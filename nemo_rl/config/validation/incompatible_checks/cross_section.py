@@ -37,10 +37,7 @@ from nemo_rl.models.generation.trtllm.config import (
     role_engine_config,
 )
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
-from nemo_rl.weight_sync.nccl_reshard_utils import (
-    _speculative_config_carries_draft_weights,
-    is_blockwise_fp8_param_storage,
-)
+from nemo_rl.weight_sync.nccl_reshard_utils import is_blockwise_fp8_param_storage
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -387,13 +384,13 @@ def _check_nvfp4_rollout(
             )
 
 
-def _check_nccl_reshard_refit_support(
+def _check_nccl_reshard_refit(
     policy: PolicyConfig | None,
     generation: GenerationConfig | None,
     *,
     entrypoint: EntryPoint,
 ) -> None:
-    """Report all incompatible source and destination settings in one error."""
+    """Check storage and parallelism requirements for nccl_reshard refit."""
     if (
         entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         or policy is None
@@ -404,138 +401,27 @@ def _check_nccl_reshard_refit_support(
 
     # resolve config
     megatron = policy.get("megatron_cfg")
-    automodel = policy.get("automodel_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
-    automodel_enabled = is_automodel_enabled(automodel)
-    vllm = generation.get("vllm_cfg") or {}
-    vllm_kwargs = generation.get("vllm_kwargs") or {}
     backend = generation.get("backend")
-    violations: list[str] = []
 
-    # colocation
-    if generation.get("colocated", {}).get("enabled", False):
-        violations.append(
-            "policy.generation.colocated.enabled must be False "
-            "(nccl_reshard_refit is only for disaggregated train/gen)."
-        )
-
-    # destination backend
-    if backend not in ("vllm", "megatron", "trtllm"):
-        violations.append(
-            f"policy.generation.backend must be 'vllm', 'megatron' or 'trtllm' (got {backend!r})."
-        )
-
-    # dynamic expert load balancing
-    if backend == "vllm" and vllm_kwargs.get("enable_eplb"):
-        violations.append(
-            "policy.generation.vllm_kwargs.enable_eplb must be False "
-            "(nccl_reshard_refit fixes the expert->rank mapping at setup; "
-            "dynamic expert load balancing can change ownership afterwards)."
-        )
-
-    # draft weight finalization
-    speculative = vllm_kwargs.get("speculative_config")
-    if _speculative_config_carries_draft_weights(speculative):
-        assert isinstance(speculative, dict)
-        violations.append(
-            "policy.generation.vllm_kwargs.speculative_config.method must not be "
-            f"{speculative.get('method')!r} "
-            "(nccl_reshard_refit finalizes the target model only; co-trained "
-            "drafter weights would stay partially finalized after every refit)."
-        )
-
-    # real quantization
-    if generation.get("real_quant"):
-        violations.append(
-            "policy.generation.real_quant must be False "
-            "(nccl_reshard_refit's bulk xferdtensor writes bypass the "
-            "layerwise-reload weight loaders that ModelOpt real quant requires)."
-        )
-
-    # simulated quantization
-    for key, quant in (
-        ("policy.quant_cfg", policy.get("quant_cfg")),
-        ("policy.generation.quant_cfg", generation.get("quant_cfg")),
-    ):
-        if quant is not None:
-            violations.append(
-                f"{key} must be null (nccl_reshard_refit's bulk xferdtensor "
-                "writes skip ModelOpt weight folding and amax export)."
-            )
-
-    # training backend
-    if not megatron_enabled:
-        violations.append(
-            "policy.megatron_cfg.enabled must be True "
-            "(this initial version supports the Megatron train backend only)."
-        )
-    if automodel_enabled:
-        violations.append(
-            "policy.automodel_cfg.enabled must be False "
-            "(this initial version supports the Megatron train backend only)."
-        )
-
+    # megatron training
     if megatron_enabled:
-        etp = megatron.get("expert_tensor_parallel_size", 1)
-
-        # expert tensor parallelism
-        if (backend == "vllm" and etp != 1) or (
-            backend == "trtllm" and etp not in (1, None)
-        ):
-            backend_name = "vLLM" if backend == "vllm" else "TRT-LLM"
-            violations.append(
-                "policy.megatron_cfg.expert_tensor_parallel_size must be 1 "
-                f"for {backend_name} generation until ETP is fully tested (got {etp})."
-            )
-
-        # pipeline layout
-        if megatron.get("pipeline_model_parallel_layout") is not None:
-            violations.append(
-                "policy.megatron_cfg.pipeline_model_parallel_layout must be unset."
-            )
-        vpp = megatron.get("virtual_pipeline_model_parallel_size")
-        if vpp not in (None, 1):
-            violations.append(
-                "policy.megatron_cfg.virtual_pipeline_model_parallel_size must be "
-                f"None or 1 (got {vpp})."
-            )
-        if megatron.get("account_for_embedding_in_pipeline_split", False):
-            violations.append(
-                "policy.megatron_cfg.account_for_embedding_in_pipeline_split must be False."
-            )
-        if megatron.get("account_for_loss_in_pipeline_split", False):
-            violations.append(
-                "policy.megatron_cfg.account_for_loss_in_pipeline_split must be False."
-            )
+        # resolve config
+        fp8 = megatron.get("fp8_cfg") or {}
+        fp8_param = fp8.get("fp8_param", False)
 
         # training storage
-        fp8 = megatron.get("fp8_cfg", {}) or {}
-        fp8_param = fp8.get("fp8_param", False)
         if fp8_param and not fp8.get("enabled", False):
-            violations.append(
+            raise ValueError(
                 "policy.megatron_cfg.fp8_cfg.fp8_param=True requires "
                 "policy.megatron_cfg.fp8_cfg.enabled=True."
             )
 
         # vllm destination precision
         if backend == "vllm":
-            gen_precision = vllm.get("precision", None)
-            if gen_precision not in (
-                None,
-                "auto",
-                "bf16",
-                "bfloat16",
-                "fp8",
-                "half",
-                "float16",
-                "float",
-                "float32",
-            ):
-                violations.append(
-                    f"policy.generation.vllm_cfg.precision={gen_precision!r} is not "
-                    "supported by nccl_reshard_refit (use 'auto', 'bf16'/'bfloat16', "
-                    "'half'/'float16', 'float'/'float32', 'fp8', or leave unset)."
-                )
+            vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
+            gen_precision = vllm.get("precision")
+
             # mxfp8 wire precision
             if (
                 gen_precision == "fp8"
@@ -543,69 +429,56 @@ def _check_nccl_reshard_refit_support(
                 and not fp8_param
                 and policy.get("precision") not in ("bfloat16", "float16")
             ):
-                violations.append(
+                raise ValueError(
                     "policy.generation.vllm_cfg.is_mx=True with unquantized training "
                     "storage requires policy.precision='bfloat16' or 'float16' "
                     f"(got {policy.get('precision')!r}); vLLM's MXFP8 quantizer "
                     "rejects FP32 wire buffers."
                 )
+
+            # blockwise fp8 weights and scales
             if is_blockwise_fp8_param_storage(dict(fp8)) and (
                 gen_precision != "fp8" or vllm.get("is_mx", False)
             ):
-                # the misc refit stream still carries physical fp8 weights
-                violations.append(
+                raise ValueError(
                     "Blockwise FP8 training storage requires "
                     "policy.generation.vllm_cfg.precision='fp8' and is_mx=False "
                     "because the unchanged misc refit stream contains physical "
                     "FP8 weights and scale_inv tensors."
                 )
 
-        # megatron destination layout
-        if backend == "megatron":
+        # megatron destination storage
+        elif backend == "megatron":
             mcore = cast("MCoreGenerationConfig", generation)
             mcore_generation = {
                 **megatron,
                 **(mcore.get("mcore_generation_config") or {}),
             }
-            gen_pp = mcore_generation.get("pipeline_model_parallel_size", 1)
-            if gen_pp != 1:
-                violations.append(
-                    "policy.generation.mcore_generation_config."
-                    "pipeline_model_parallel_size must be 1 for nccl_reshard refit "
-                    f"(got {gen_pp})."
-                )
+            gen_fp8 = mcore_generation.get("fp8_cfg") or {}
 
-            gen_fp8 = mcore_generation.get("fp8_cfg", {}) or {}
-            if gen_fp8.get("enabled") and gen_fp8.get("fp8_recipe") not in (
-                "mxfp8",
-                "blockwise",
-            ):
-                violations.append(
-                    "Megatron-generation nccl_reshard refit supports BF16, MXFP8, or blockwise FP8 "
-                    "inference weights; policy.generation.mcore_generation_config."
-                    "fp8_cfg.fp8_recipe must be 'mxfp8' or 'blockwise' when FP8 is enabled."
-                )
-
+            # blockwise fp8 storage
             if (
                 gen_fp8.get("enabled")
                 and gen_fp8.get("fp8_recipe") == "blockwise"
                 and mcore_generation.get("transformer_impl") == "inference_optimized"
             ):
-                violations.append(
+                raise ValueError(
                     "Blockwise FP8 Megatron destinations require Transformer Engine "
-                    "storage, not transformer_impl='inference_optimized'."
+                    "storage. Set policy.generation.mcore_generation_config."
+                    "transformer_impl='transformer_engine'."
                 )
 
             # refits do not reset the first-microbatch flag that refreshes the TE FP8 cache
             if (
                 gen_fp8.get("enabled")
+                and gen_fp8.get("fp8_recipe") in ("mxfp8", "blockwise")
                 and not gen_fp8.get("fp8_param")
                 and mcore_generation.get("transformer_impl") != "inference_optimized"
                 and not (mcore_generation.get("model_overrides") or {}).get(
                     "disable_parameter_transpose_cache"
                 )
             ):
-                violations.append(
+                raise ValueError(
                     "FP8 Megatron generation with Transformer Engine layers requires "
                     "fp8_cfg.fp8_param=True or "
                     "model_overrides.disable_parameter_transpose_cache=True in "
@@ -631,30 +504,11 @@ def _check_nccl_reshard_refit_support(
             tp = int(kwargs.get("tensor_parallel_size", 1) or 1)
             ep = int(kwargs.get("moe_expert_parallel_size", 1) or 1)
             if ep != tp:
-                violations.append(
+                raise ValueError(
                     f"policy.generation.{label}: "
                     f"moe_expert_parallel_size ({ep}) must equal tensor_parallel_size "
                     f"({tp}) for nccl_reshard_refit (pure expert parallelism)."
                 )
-            if int(kwargs.get("pipeline_parallel_size", 1) or 1) != 1:
-                violations.append(
-                    f"policy.generation.{label}: pipeline_parallel_size must be 1 "
-                    "for nccl_reshard_refit (this initial version)."
-                )
-
-    # vllm parallelism
-    if backend == "vllm":
-        gen_pp = vllm.get("pipeline_parallel_size", 1)
-        if gen_pp != 1:
-            violations.append(
-                f"policy.generation.vllm_cfg.pipeline_parallel_size must be 1 (got {gen_pp})."
-            )
-
-    if violations:
-        raise ValueError(
-            "nccl_reshard_refit cannot be enabled with the current config:\n"
-            + "\n".join(f"  - {v}" for v in violations)
-        )
 
 
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -674,4 +528,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_lora_refit(policy, generation)
     _check_fp32_lm_head(policy, generation)
     _check_nvfp4_rollout(policy, generation)
-    _check_nccl_reshard_refit_support(policy, generation, entrypoint=entrypoint)
+    _check_nccl_reshard_refit(policy, generation, entrypoint=entrypoint)

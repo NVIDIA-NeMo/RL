@@ -37,9 +37,13 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.weight_sync.nccl_reshard_utils import (
+    _speculative_config_carries_draft_weights,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
@@ -270,6 +274,199 @@ def _check_nvfp4_rollout(
         )
 
 
+def _check_nccl_reshard_refit(
+    policy: PolicyConfig | None,
+    generation: GenerationConfig | None,
+    *,
+    entrypoint: EntryPoint,
+) -> None:
+    """Reject unsupported training and generation features for nccl_reshard refit."""
+    if (
+        entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        or policy is None
+        or generation is None
+        or generation.get("refit_transport") != "nccl_reshard"
+    ):
+        return
+
+    # resolve config
+    megatron = policy.get("megatron_cfg")
+    automodel = policy.get("automodel_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    automodel_enabled = is_automodel_enabled(automodel)
+    backend = generation.get("backend")
+    colocated = generation.get("colocated")
+    vllm_kwargs = cast("VllmConfig", generation).get("vllm_kwargs") or {}
+    speculative = vllm_kwargs.get("speculative_config")
+
+    # colocation
+    if colocated and colocated["enabled"]:
+        raise_unsupported_feature(
+            feature="nccl_reshard refit",
+            condition="using colocated generation",
+            suggestion="set policy.generation.colocated.enabled=false.",
+        )
+
+    # generation backend
+    if backend not in ("vllm", "megatron", "trtllm"):
+        raise_unsupported_feature(
+            feature="nccl_reshard refit",
+            condition=f"using policy.generation.backend={backend}",
+            suggestion="set policy.generation.backend to vllm, megatron or trtllm.",
+        )
+
+    # training backend
+    if not megatron_enabled or automodel_enabled:
+        raise_unsupported_feature(
+            feature="nccl_reshard refit",
+            condition="training without Megatron",
+            suggestion="set policy.megatron_cfg.enabled=true and policy.automodel_cfg.enabled=false.",
+        )
+
+    # expert placement is fixed during refit setup
+    if backend == "vllm" and vllm_kwargs.get("enable_eplb"):
+        raise_unsupported_feature(
+            feature="dynamic expert load balancing",
+            condition="using nccl_reshard refit",
+            suggestion="set policy.generation.vllm_kwargs.enable_eplb=false.",
+        )
+
+    # refit finalizes only the target model
+    if _speculative_config_carries_draft_weights(speculative):
+        raise_unsupported_feature(
+            feature="co-trained draft weights",
+            condition="using nccl_reshard refit",
+            suggestion="set policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=0 or use collective refit.",
+        )
+
+    # bulk transfers bypass the modelopt weight loaders
+    if generation.get("real_quant"):
+        raise_unsupported_feature(
+            feature="policy.generation.real_quant",
+            condition="using nccl_reshard refit",
+            suggestion="set policy.generation.real_quant=false.",
+        )
+
+    # simulated quantization
+    for key, quant in (
+        ("policy.quant_cfg", policy.get("quant_cfg")),
+        ("policy.generation.quant_cfg", generation.get("quant_cfg")),
+    ):
+        if quant is not None:
+            raise_unsupported_feature(
+                feature=key,
+                condition="using nccl_reshard refit",
+                suggestion=f"set {key}=null.",
+            )
+
+    # expert tensor parallelism
+    etp = megatron.get("expert_tensor_parallel_size", 1)
+    if (backend == "vllm" and etp != 1) or (
+        backend == "trtllm" and etp not in (1, None)
+    ):
+        raise_unsupported_feature(
+            feature=f"policy.megatron_cfg.expert_tensor_parallel_size={etp}",
+            condition=f"using nccl_reshard refit with {backend} generation",
+            suggestion="set policy.megatron_cfg.expert_tensor_parallel_size=1.",
+        )
+
+    # custom pipeline layout
+    if megatron.get("pipeline_model_parallel_layout") is not None:
+        raise_unsupported_feature(
+            feature="custom pipeline layouts",
+            condition="using nccl_reshard refit",
+            suggestion="unset policy.megatron_cfg.pipeline_model_parallel_layout.",
+        )
+
+    # virtual pipeline parallelism
+    if megatron.get("virtual_pipeline_model_parallel_size") not in (None, 1):
+        raise_unsupported_feature(
+            feature="virtual pipeline parallelism",
+            condition="using nccl_reshard refit",
+            suggestion="set policy.megatron_cfg.virtual_pipeline_model_parallel_size=1.",
+        )
+
+    # pipeline stage accounting
+    for key in (
+        "account_for_embedding_in_pipeline_split",
+        "account_for_loss_in_pipeline_split",
+    ):
+        if megatron.get(key):
+            raise_unsupported_feature(
+                feature=f"policy.megatron_cfg.{key}",
+                condition="using nccl_reshard refit",
+                suggestion=f"set policy.megatron_cfg.{key}=false.",
+            )
+
+    # vllm destination
+    if backend == "vllm":
+        # resolve config
+        vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
+        precision = vllm.get("precision")
+
+        # weight precision
+        if precision not in (
+            None,
+            "auto",
+            "bf16",
+            "bfloat16",
+            "fp8",
+            "half",
+            "float16",
+            "float",
+            "float32",
+        ):
+            raise_unsupported_feature(
+                feature=f"policy.generation.vllm_cfg.precision={precision}",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.vllm_cfg.precision to auto, bf16, float16, float32 or fp8.",
+            )
+
+        # pipeline parallelism
+        if vllm.get("pipeline_parallel_size", 1) != 1:
+            raise_unsupported_feature(
+                feature="vLLM generation pipeline parallelism",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.vllm_cfg.pipeline_parallel_size=1.",
+            )
+
+    # megatron destination
+    elif backend == "megatron":
+        # resolve config
+        mcore = cast("MCoreGenerationConfig", generation)
+        mcore_generation = {**megatron, **(mcore.get("mcore_generation_config") or {})}
+        gen_fp8 = mcore_generation.get("fp8_cfg") or {}
+
+        # pipeline parallelism
+        if mcore_generation.get("pipeline_model_parallel_size", 1) != 1:
+            raise_unsupported_feature(
+                feature="Megatron generation pipeline parallelism",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.mcore_generation_config.pipeline_model_parallel_size=1.",
+            )
+
+        # fp8 recipe
+        if gen_fp8.get("enabled") and gen_fp8.get("fp8_recipe") not in (
+            "mxfp8",
+            "blockwise",
+        ):
+            raise_unsupported_feature(
+                feature=f"Megatron generation with fp8_recipe={gen_fp8.get('fp8_recipe')}",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.mcore_generation_config.fp8_cfg.fp8_recipe to mxfp8 or blockwise.",
+            )
+
+    # trtllm shares the pipeline layout across prefill and decode
+    elif backend == "trtllm":
+        trtllm = generation.get("trtllm_cfg") or {}
+        if int(trtllm.get("pipeline_parallel_size", 1) or 1) != 1:
+            raise_unsupported_feature(
+                feature="TRT-LLM generation pipeline parallelism",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.trtllm_cfg.pipeline_parallel_size=1.",
+            )
+
+
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check shared features whose support depends on multiple config sections.
 
@@ -288,3 +485,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_lora_refit(config, policy, generation)
     _check_fp32_lm_head(policy, generation)
     _check_nvfp4_rollout(policy, generation)
+    _check_nccl_reshard_refit(policy, generation, entrypoint=entrypoint)
