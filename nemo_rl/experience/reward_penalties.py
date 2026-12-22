@@ -15,7 +15,7 @@
 
 Capture observations retain each valid row's final reward until its group is
 consumed, allowing exact pooled medians, histograms and agent reward logging.
-Optional full-result JSON is retained only when full-result logging is enabled.
+With full-result tables off, only episode-end fields can persist alongside it.
 """
 
 from __future__ import annotations
@@ -457,11 +457,11 @@ class CaptureRewardSettings:
 
 @dataclass(frozen=True)
 class RewardLogContext:
-    """Attribution and optional full-result table data, without raw reward.
+    """Attribution and optional result data, without raw reward.
 
-    ``agent_name`` retains its checkpoint field name and holds the metric
-    namespace: the taskset for materialized tasks (``<taskset>/<agent>`` in a
-    multi-harness taskset) or the resolved agent name for flat rows.
+    ``agent_name`` holds the taskset, ``<taskset>/<agent>`` for multi-harness
+    tasks, or the flat row's agent name. With tables off, ``full_result_json``
+    contains only ``episode_end_*`` fields, or is None if none were reported.
     """
 
     agent_name: str

@@ -137,7 +137,9 @@ def _validate_empty_history(
             response.get("trajectory_model_calls")
             or response.get("model_call_summaries")
         ):
-            raise ValueError("Empty returned history is missing model call evidence")
+            raise ValueError(
+                f"Empty returned history is missing model call evidence: expected {count} calls"
+            )
         for field in ("trajectory_model_calls", "model_call_summaries"):
             calls = response.get(field)
             if calls is None:
@@ -145,17 +147,34 @@ def _validate_empty_history(
             if not isinstance(calls, list) or (
                 count is not None and len(calls) != count
             ):
-                raise ValueError(f"Incomplete {field} for empty returned history")
-            for call in calls:
+                actual = len(calls) if isinstance(calls, list) else type(calls).__name__
+                expected = "a list" if count is None else f"{count} calls"
+                raise ValueError(
+                    f"Incomplete {field} for empty returned history: expected {expected}, got {actual}"
+                )
+            for index, call in enumerate(calls):
                 if not isinstance(call, dict) or call.get("accepted") is not False:
-                    raise ValueError(f"Empty returned history contradicts {field}")
+                    evidence = call if isinstance(call, dict) else {}
+                    raise ValueError(
+                        f"Empty returned history contradicts {field}[{index}]: "
+                        f"response_id={evidence.get('response_id')!r}, accepted={evidence.get('accepted')!r}"
+                    )
                 if declared and call.get("response_id") == declared:
                     rejected_terminal = True
-        for transition in response.get("trajectory_transitions") or []:
-            if (transition.get("action") or {}).get("accepted_model_call_id"):
-                raise ValueError("Empty returned history omits an accepted action")
+        for index, transition in enumerate(
+            response.get("trajectory_transitions") or []
+        ):
+            call_id = (transition.get("action") or {}).get("accepted_model_call_id")
+            if call_id:
+                raise ValueError(
+                    f"Empty returned history omits an accepted action at transition {index}: "
+                    f"accepted_model_call_id={call_id!r}"
+                )
     if declared and (declared not in captured_response_ids or not rejected_terminal):
-        raise ValueError("Declared terminal is absent from accepted history")
+        raise ValueError(
+            f"Declared terminal is absent from accepted history: response_id={declared!r}, "
+            f"captured={declared in captured_response_ids}, rejected={rejected_terminal}"
+        )
 
 
 def select_captured_calls(

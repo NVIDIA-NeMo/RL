@@ -136,6 +136,34 @@ def test_prepare_rows_adds_single_controller_routing_and_keeps_only_stable_prove
         assert "trajectory_identity" not in row
 
 
+@pytest.mark.nemo_gym
+def test_preparation_strips_runtime_coordinates_from_both_owners():
+    from nemo_gym.config import global_config as gym
+
+    from nemo_rl.experience import interfaces as rl
+
+    assert rl.NEMO_GYM_TASK_INDEX_KEY == gym.TASK_INDEX_KEY_NAME
+    assert rl.NEMO_GYM_ROLLOUT_INDEX_KEY == gym.ROLLOUT_INDEX_KEY_NAME
+    keys = {
+        rl.NEMO_GYM_GROUP_ID_KEY,
+        rl.NEMO_GYM_GROUP_ATTEMPT_KEY,
+        gym.TASK_INDEX_KEY_NAME,
+        gym.ROLLOUT_INDEX_KEY_NAME,
+        gym.ATTEMPT_INDEX_KEY_NAME,
+        gym.ROLLOUT_ID_KEY_NAME,
+    }
+    rows = prepare.prepare_osworld_rows(
+        [_row() | dict.fromkeys(keys, 7)],
+        num_repeats=2,
+        agent_name="osworld_nano_omni_agent",
+        max_output_tokens=2048,
+        temperature=0.6,
+        top_p=1.0,
+    )
+    assert len(rows) == 2
+    assert all(keys.isdisjoint(row) for row in rows)
+
+
 def test_prepared_eval_rows_use_gym_derived_trajectory_identity() -> None:
     task_id = "task-1"
     resolve_identity, legacy_identity = load_legacy_identity_contract(task_id)

@@ -2295,6 +2295,11 @@ def test_bad_media_masks_all_segments_of_owner_and_keeps_healthy_sibling(dp, dam
     assert result.meta.sample_ids == ["g_g0_s0", "g_g0_s1", "g_g1_s0"]
     fields = dp.get_samples(result.meta.sample_ids, "train", result.meta.fields)
     assert fields["sample_mask"].tolist() == [0, 0, 1]
+    # Failed rows borrow the healthy input; the encoder still needs its image anchors.
+    assert [
+        row.nonzero().flatten().tolist()
+        for row in fields["media_token_validity_mask"].unbind()
+    ] == [[1, 2], [1, 2], [1, 2]]
     assert [int(mask.sum()) for mask in fields["token_mask"].unbind()] == [0, 0, 2]
     assert result.canonical_output_tokens == 2
     assert not dp.list_sample_ids("staging")

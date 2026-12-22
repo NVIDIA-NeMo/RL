@@ -1,8 +1,8 @@
 # OSWorld v1 context-compaction smoke test on NeMo RL v2 for Nemotron Omni.
 #
-# This recipe is intentionally limited to the first supported SingleController
-# envelope: one prompt, two logical generations, K=2 context compaction, no
-# lookahead, retries, validation, or checkpointing.
+# One prompt group in flight, with two logical generations. Gym compacts
+# screenshot history and can make up to five attempts to parse an action.
+# SingleController runs without lookahead, retries, validation or checkpoints.
 
 defaults: grpo_nanov3.yaml
 
@@ -120,11 +120,6 @@ policy:
       enable_prefix_caching: ${oc.decode:${oc.env:OSWORLD_VLLM_ENABLE_PREFIX_CACHING,true}}
       skip_tokenizer_init: false
       logprobs_mode: processed_logprobs
-      env_vars:
-        VLLM_ATTENTION_BACKEND: ${oc.env:OSWORLD_VLLM_ATTENTION_BACKEND,TRITON_ATTN}
-        VLLM_MM_ENCODER_ATTN_BACKEND: ${oc.env:OSWORLD_VLLM_MM_ENCODER_ATTN_BACKEND,TORCH_SDPA}
-        VLLM_GDN_PREFILL_BACKEND: ${oc.env:OSWORLD_VLLM_GDN_PREFILL_BACKEND,triton}
-        VLLM_USE_FLASHINFER_MOE_FP16: "0"
       http_server_serving_chat_kwargs:
         enable_auto_tools: false
         tool_parser: null
@@ -135,6 +130,9 @@ policy:
           enable_thinking: true
           truncate_history_thinking: false
     vllm_kwargs:
+      attention_backend: ${oc.env:OSWORLD_VLLM_ATTENTION_BACKEND,TRITON_ATTN}
+      mm_encoder_attn_backend: ${oc.env:OSWORLD_VLLM_MM_ENCODER_ATTN_BACKEND,TORCH_SDPA}
+      gdn_prefill_backend: ${oc.env:OSWORLD_VLLM_GDN_PREFILL_BACKEND,triton}
       # Gym includes the current screenshot before compacting the next prompt.
       limit_mm_per_prompt:
         image: ${oc.decode:${oc.env:OSWORLD_HISTORY_HIGH_WATER,10}}

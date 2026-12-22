@@ -23,8 +23,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-# SingleController creates these fields for each live dispatch. Dataset values
-# would alias independent attempts or logical generations onto the same ledger.
+# SingleController supplies dispatch coordinates and Gym adds the retry index.
+# Dataset copies could alias independent attempts onto the same ledger.
 _FRAMEWORK_OWNED_FIELDS = frozenset(
     {
         "_ng_attempt_index",
