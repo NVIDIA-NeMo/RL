@@ -7807,7 +7807,7 @@ def test_build_generation_passes_trtllm_config():
 
 
 def test_trtllm_max_sequence_length():
-    generation = SimpleNamespace(cfg=_trtllm_sc_config().policy["generation"])
+    generation = MagicMock(cfg=_trtllm_sc_config().policy["generation"])
     assert sc_setup_mod.resolve_generation_max_seq_len(generation) == 65536
 
 

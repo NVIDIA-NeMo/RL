@@ -519,16 +519,18 @@ def test_prepare_for_generation_resumes_only_once_generation_ready(tags, expecte
     monitor = _RecordingMonitor()
     gen = _make_generation(monitor)
 
-    gen.prepare_for_generation(tags=tags)
+    assert gen.prepare_for_generation(tags=tags) is True
 
     assert monitor.events == expected
 
 
-def test_finish_generation_pauses_monitoring():
+@pytest.mark.parametrize("needs_offload", [True, False])
+def test_finish_generation_pauses_monitoring(needs_offload: bool) -> None:
     monitor = _RecordingMonitor()
     gen = _make_generation(monitor)
+    gen.needs_offload = needs_offload
 
-    gen.finish_generation()
+    assert gen.finish_generation() is True
 
     assert monitor.events == ["pause"]
 
@@ -540,8 +542,8 @@ def test_finish_generation_keeps_dedicated_engines_resident(fake_ray: object) ->
     gen._colocated = False
     gen.all_engines = [engine]
 
-    gen.finish_generation(release_gpu=True)
-    gen.prepare_for_generation()
+    assert gen.finish_generation(release_gpu=True) is True
+    assert gen.prepare_for_generation() is True
 
     assert monitor.events == ["resume"]
     assert engine.memory_events == []
@@ -553,12 +555,12 @@ def test_memory_transitions_are_idempotent(fake_ray):
     gen = _make_generation(None)
     gen.all_engines = [engine]
 
-    gen.finish_generation()
-    gen.finish_generation()
-    gen.prepare_for_generation(tags=["weights"])
-    gen.prepare_for_generation(tags=["weights"])
-    gen.prepare_for_generation(tags=["kv_cache"])
-    gen.prepare_for_generation(tags=["kv_cache"])
+    assert gen.finish_generation() is True
+    assert gen.finish_generation() is True
+    assert gen.prepare_for_generation(tags=["weights"]) is True
+    assert gen.prepare_for_generation(tags=["weights"]) is True
+    assert gen.prepare_for_generation(tags=["kv_cache"]) is True
+    assert gen.prepare_for_generation(tags=["kv_cache"]) is True
 
     assert engine.memory_events == [
         ("release", ["weights", "kv_cache"]),

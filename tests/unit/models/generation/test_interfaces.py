@@ -63,6 +63,7 @@ _PREFIX_BATCH_LIMITS = {
             16384,
             16384,
         ),
+        ({"backend": "sglang", "sglang_cfg": {}}, 16384, 16384),
         ({"max_total_sequence_length": 32768}, None, 32768),
     ],
 )

@@ -569,9 +569,9 @@ def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
             "pipeline_parallel_size", 1
         )
     if backend == "sglang":
-        return generation_config["sglang_cfg"]["sglang_server_config"][
-            "num_gpus_per_engine"
-        ]
+        return SGLangGeneration.nvlink_domain_span(
+            cast(SGLangConfig, generation_config)
+        )
     if backend == "trtllm":
         # Under PD disaggregation the unit to keep inside one NVLink
         # domain is the whole replica, not one engine (as in grpo.setup).

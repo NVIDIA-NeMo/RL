@@ -82,6 +82,11 @@ class SGLangGeneration(GenerationInterface):
     # another process does not (see ``__getstate__``). Class default for shutdown().
     _owns_engines: bool = True
 
+    @staticmethod
+    def nvlink_domain_span(config: SGLangConfig) -> int:
+        """Return the GPU count of one engine, including all parallelism dimensions."""
+        return config["sglang_cfg"]["sglang_server_config"]["num_gpus_per_engine"]
+
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
         """Reject SingleController settings SGLang cannot honor.
@@ -153,7 +158,7 @@ class SGLangGeneration(GenerationInterface):
 
         # --- Engine topology (formerly ``ServerGroup``) ------------------
         sglang_server_cfg = sglang_cfg["sglang_cfg"]["sglang_server_config"]
-        gpus_per_engine = sglang_server_cfg["num_gpus_per_engine"]
+        gpus_per_engine = self.nvlink_domain_span(sglang_cfg)
         num_gpus_per_node = cluster.num_gpus_per_node
         num_gpu_per_engine_local = min(gpus_per_engine, num_gpus_per_node)
         num_engines = sglang_server_cfg["num_gpus"] // num_gpu_per_engine_local
@@ -765,7 +770,7 @@ class SGLangGeneration(GenerationInterface):
 
         batch_size = len(input_lengths)
         padded_input_length = input_ids.size(1)
-        context_length = self.sglang_cfg["sglang_cfg"]["context_length"]
+        context_length = self.context_length
 
         # verify inputs have correct padding
         verify_right_padding(data, pad_value=self.sglang_cfg["_pad_token_id"])
@@ -941,7 +946,7 @@ class SGLangGeneration(GenerationInterface):
 
         # Clamp max_new_tokens against the per-sample remaining context window,
         # mirroring the logic in ``generate``.
-        context_length = self.sglang_cfg["sglang_cfg"].get("context_length")
+        context_length = self.context_length
         if context_length is not None:
             max_new_tokens = min(
                 self.sglang_cfg["max_new_tokens"],
@@ -1088,19 +1093,20 @@ class SGLangGeneration(GenerationInterface):
         # The weights-only stage is mid-refit; only kv_cache can serve a probe.
         if self._health_monitor and (tags is None or "kv_cache" in tags):
             self._health_monitor.resume()
+        return True
 
     def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
         """Release colocated workers' memory between training and generation."""
         if not self._colocated:
-            return
+            return True
         if self._health_monitor:
             self._health_monitor.pause()
         if not self.needs_offload:
-            return
+            return True
         tags = kwargs.get("tags", None)
         engines = [e for e in self.engines if e is not None]
         if not engines:
-            return
+            return True
         requested_tags = (
             ["weights", "kv_cache"]
             if tags is None
@@ -1110,11 +1116,12 @@ class SGLangGeneration(GenerationInterface):
             tag for tag in requested_tags if tag not in self._offloaded_memory_tags
         ]
         if not tags_to_release:
-            return
+            return True
         ray.get(
             [e.release_memory_occupation.remote(tags=tags_to_release) for e in engines]
         )
         self._offloaded_memory_tags.update(tags_to_release)
+        return True
 
     def invalidate_kv_cache(self) -> bool:
         """Invalidate KV cache before weight updates (Megatron-style).

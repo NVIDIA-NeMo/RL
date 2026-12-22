@@ -1079,9 +1079,9 @@ def setup(
                         cast(TrtllmConfig, generation_config)
                     )
                 elif generation_config["backend"] == "sglang":
-                    gpus_per_instance = generation_config["sglang_cfg"][
-                        "sglang_server_config"
-                    ]["num_gpus_per_engine"]
+                    gpus_per_instance = SGLangGeneration.nvlink_domain_span(
+                        cast(SGLangConfig, generation_config)
+                    )
                 else:
                     raise ValueError(
                         "Unsupported generation backend for topology placement: "

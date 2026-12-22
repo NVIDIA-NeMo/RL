@@ -314,7 +314,7 @@ def resolve_generation_max_seq_len(
     cfg = generation.cfg
     backend = cfg.get("backend")
     if backend == "sglang":
-        context_length = cfg["sglang_cfg"]["context_length"]
+        context_length = cfg["sglang_cfg"].get("context_length")
         if context_length is None:
             context_length = cast("SGLangGeneration", generation).context_length
         if context_length is None:

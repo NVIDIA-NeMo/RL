@@ -227,16 +227,20 @@ class _ImmediateAsyncLoop:
 
 
 def _make_minimal_sglang_gen_for_clamp_test(
-    *, context_length: int, max_new_tokens: int
-):
+    *, context_length: int, max_new_tokens: int, inferred: bool
+) -> SGLangGeneration:
     sglang_gen = SGLangGeneration.__new__(SGLangGeneration)
     sglang_gen.all_engines = []
+    sglang_gen.context_length = context_length
+    sglang_gen.weight_synchronizer = None
     sglang_gen._health_monitor = None
     sglang_gen._router_actor = None
     sglang_gen._http_client = None
     sglang_gen.sglang_cfg = _make_sglang_generation_cfg()
     sglang_gen.sglang_cfg["max_new_tokens"] = max_new_tokens
-    sglang_gen.sglang_cfg["sglang_cfg"]["context_length"] = context_length
+    sglang_gen.sglang_cfg["sglang_cfg"]["context_length"] = (
+        None if inferred else context_length
+    )
     sglang_gen.sglang_cfg["sglang_cfg"]["sglang_server_config"][
         "sglang_server_concurrency"
     ] = 1
@@ -442,18 +446,24 @@ def test_generate_empty_input(sglang_gen):
     assert result["output_ids"].shape[0] == 0
 
 
-def test_generate_leaves_one_token_for_sglang_context_validation():
+@pytest.mark.parametrize("inferred", [False, True], ids=["configured", "inferred"])
+def test_generate_leaves_one_token_for_sglang_context_validation(
+    inferred: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SGLang warns when input + max_new_tokens reaches context_length."""
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
         context_length=8,
         max_new_tokens=16,
+        inferred=inferred,
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
-        calls.append((sampling_params, input_ids, original_idx))
+    async def _generate_one_sample(sampling_params, input_ids, index):
+        calls.append((sampling_params, input_ids, index))
         return (
-            original_idx,
+            index,
             [99] * sampling_params["max_new_tokens"],
             [-0.1] * 2,
             False,
@@ -512,18 +522,22 @@ def test_generate_async_yields_single_sample(sglang_gen, tokenizer):
     assert batch["generation_lengths"][0].item() > 0
 
 
-def test_generate_async_leaves_one_token_for_sglang_context_validation():
+@pytest.mark.parametrize("inferred", [False, True], ids=["configured", "inferred"])
+def test_generate_async_leaves_one_token_for_sglang_context_validation(
+    inferred: bool,
+) -> None:
     """Async generation uses the same context clamp as generate()."""
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
         context_length=8,
         max_new_tokens=16,
+        inferred=inferred,
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
-        calls.append((sampling_params, input_ids, original_idx))
+    async def _generate_one_sample(sampling_params, input_ids, index):
+        calls.append((sampling_params, input_ids, index))
         return (
-            original_idx,
+            index,
             [99] * sampling_params["max_new_tokens"],
             [-0.1] * 2,
             False,
