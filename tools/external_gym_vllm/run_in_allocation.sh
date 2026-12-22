@@ -664,9 +664,9 @@ if [[ "${SLURM_PROCID:-0}" -eq 0 ]]; then
   # The pool's own ENV_VARS (e.g. FLASHINFER_WORKSPACE_BASE=/tmp) must not undo the cache.
   [[ -n "${POOL_CACHE_DIR}" ]] && export_cache_env
 
-  # Keep vLLM's TCPStore and MessageQueue ports inside the reserved
-  # 7000-7999 band. serve_vllm_on_ray.py applies the NeMo RL compatibility
-  # patch that offsets the TCPStore search within this per-engine window.
+  # Keep vLLM's ports inside the reserved 7000-7999 band. NeMo RL's vLLM
+  # plugin keeps vLLM's message-queue sockets inside this per-engine window
+  # (workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/distributed.py).
   export VLLM_PORT="${VLLM_ENGINE_PORT}"
 
   vllm_args=()
