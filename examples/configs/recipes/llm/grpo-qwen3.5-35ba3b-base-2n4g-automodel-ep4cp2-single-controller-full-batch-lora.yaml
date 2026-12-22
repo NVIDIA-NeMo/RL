@@ -30,7 +30,6 @@ policy:
     lora_refit_mode: merged
     vllm_cfg:
       tensor_parallel_size: 1
-      expert_parallel_size: 1
       enforce_eager: false
     colocated:
       resources:
