@@ -11,16 +11,33 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+# An organization automation dispatches this workflow on the default branch with pr_number,
+# action and head_sha when a pull request is opened, pushed to, reopened, closed, labeled or
+# unlabeled; the gate then reads the PR from the API. A dispatch without pr_number refreshes
+# every open PR head.
 name: approve-when-fixed-gate
+run-name: "${{ inputs.pr_number && format('approve-when-fixed-gate #{0} {1}', inputs.pr_number, inputs.action) || github.workflow }}"
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, closed, labeled, unlabeled]
   check_run:
     types: [created, completed]
   schedule:
     - cron: '*/5 * * * *'
   workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number; empty refreshes every open PR head
+        required: false
+        type: string
+      action:
+        description: Pull request event action, such as synchronize or labeled
+        required: false
+        type: string
+      head_sha:
+        description: Head commit SHA of the pull request event; empty uses the current head
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -50,6 +67,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
         run: python3 .github/scripts/approve_when_fixed_gate.py --heads
 
   approval-gate:
@@ -81,7 +100,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD: ${{ matrix.head }}
-          RECONCILE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+          RECONCILE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_number) }}
         run: |
           if [[ "$RECONCILE" == 'true' ]]; then
             python3 .github/scripts/approve_when_fixed_gate.py --head "$HEAD" --if-changed

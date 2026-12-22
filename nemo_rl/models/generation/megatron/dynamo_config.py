@@ -141,31 +141,6 @@ def engine_widths(policy_config: Mapping[str, Any]) -> dict[Role, int]:
     }
 
 
-def reject_megatron_dynamo_outside_single_controller(
-    generation_config: Mapping[str, Any],
-) -> None:
-    """Refuse Megatron-behind-Dynamo keys on an entrypoint that cannot serve them.
-
-    Only the SingleController builds Megatron engines behind Dynamo and runs
-    ``MegatronGeneration.validate_settings``; on the other entrypoints these keys
-    would be ignored and the run would train plain Megatron generation.
-
-    Raises:
-        NotImplementedError: ``backend: megatron`` with ``dynamo: true``.
-        ValueError: ``mcore_generation_config.prefill_engine`` / ``decode_engine``
-            with ``dynamo`` off.
-    """
-    if generation_config["backend"] != "megatron":
-        return
-    if dynamo_enabled(generation_config):
-        raise NotImplementedError(
-            "policy.generation.dynamo=true with backend=megatron runs only under "
-            "the SingleController (examples/run_single_controller.py); use "
-            "that entrypoint or remove policy.generation.dynamo"
-        )
-    reject_role_layouts_without_dynamo(generation_config)
-
-
 def reject_role_layouts_without_dynamo(generation_config: Mapping[str, Any]) -> None:
     """Refuse per-role engine layouts on a Megatron config with ``dynamo`` off.
 

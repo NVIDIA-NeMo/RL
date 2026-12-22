@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar, cast
 
 import ray
+import yaml
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
@@ -102,14 +103,16 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.utils import get_required_env_names
+from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
+from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
 )
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     setup_response_data,
 )
@@ -191,7 +194,7 @@ from nemo_rl.utils.checkpoint import (
     validate_warm_start_checkpoint,
 )
 from nemo_rl.utils.logger import should_log_nemo_gym_full_result_tables
-from nemo_rl.utils.path_utils import is_msc_path
+from nemo_rl.utils.path_utils import is_msc_path, open_path
 from nemo_rl.weight_sync import WeightSynchronizer, create_weight_synchronizer
 from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
@@ -212,7 +215,7 @@ class SingleControllerActorArgs:
     train_cluster: Optional[RayVirtualCluster]
     inference_cluster: RayVirtualCluster
     dp_client: DataPlaneClient
-    dataloader: StatefulDataLoader
+    dataloader: StatefulDataLoader | MultipleDataloaderWrapper
     weight_synchronizer: WeightSynchronizer
     advantage_estimator: Any
     loss_fn: LossFunction
@@ -648,7 +651,7 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
     no native environments, so they reserve nothing.
     """
-    env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
+    env_names = get_required_env_names(master_config.data)
     if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]
@@ -1204,6 +1207,74 @@ def _generation_max_seq_len(generation_config) -> int:
 _TRAINER_BUILD_DATASET_WAIT_S = 20.0
 
 
+def _build_training_dataloader(
+    dataset: Any,
+    data_config: DataConfig,
+    *,
+    num_prompts_per_step: int,
+    recovery_checkpoint_path: str | None,
+) -> StatefulDataLoader | MultipleDataloaderWrapper:
+    """Build the SC input stream with any saved cursors loaded before iteration."""
+    multiple = data_config.get("use_multiple_dataloader", False)
+    batch_size = (
+        data_config["num_prompts_per_dataloader"] if multiple else num_prompts_per_step
+    )
+
+    def build(source: Any, *, suffix: str = "") -> StatefulDataLoader:
+        dataloader = StatefulDataLoader(
+            source,
+            batch_size=batch_size,
+            shuffle=data_config["shuffle"],
+            collate_fn=rl_collate_fn,
+            drop_last=True,
+            num_workers=data_config["num_workers"],
+        )
+        if recovery_checkpoint_path is not None:
+            if suffix:
+                load_dataloader_state(
+                    dataloader,
+                    recovery_checkpoint_path,
+                    data_config,
+                    suffix=suffix,
+                    require_nonempty_state=True,
+                )
+            else:
+                load_dataloader_state(dataloader, recovery_checkpoint_path, data_config)
+        return dataloader
+
+    if not multiple:
+        return build(dataset)
+
+    train_configs = cast(list[ResponseDatasetConfig], data_config["train"])
+    if len(dataset) != len(train_configs):
+        raise ValueError(
+            "SingleController multiple dataloaders require distinct task names "
+            "across data.train sources."
+        )
+    if recovery_checkpoint_path is not None:
+        with open_path(os.path.join(recovery_checkpoint_path, "config.yaml")) as f:
+            saved_config = cast(dict[str, Any], yaml.safe_load(f))
+        if saved_config["data"] != data_config:
+            raise ValueError(
+                "SingleController multiple dataloader resume requires matching data configuration."
+            )
+
+    dataloaders = {}
+    for task_name, source in dataset.items():
+        if not task_name or "/" in task_name or "\\" in task_name:
+            raise ValueError(f"Invalid dataloader checkpoint task name: {task_name!r}")
+        dataloader = build(source, suffix=f"_{task_name}")
+        if len(dataloader) == 0:
+            raise ValueError(f"Task {task_name!r} has no full dataloader batch.")
+        dataloaders[task_name] = dataloader
+    return MultipleDataloaderWrapper(
+        expected_num_prompts=num_prompts_per_step,
+        data_config=data_config,
+        dataloaders=dataloaders,
+        defer_iterator_creation=True,
+    )
+
+
 def _clamp_max_num_steps(
     master_config: MasterConfig, dataloader: StatefulDataLoader
 ) -> None:
@@ -1560,6 +1631,25 @@ def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
     )
 
 
+def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
+    """Build the policy loss of a SingleController run from its config.
+
+    The SingleController check of tests/unit/test_config_validation.py calls it too, so the
+    check builds the loss as training does.
+    """
+    algo_cfg = algo_config(master_config)
+    opd_full = opd_module.get_opd_full_config(master_config)
+    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
+    return ClippedPGLossFn(
+        master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
+        opd_full=opd_full,
+        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+        return_curr_logprobs=dump_loss_outputs,
+        return_seq_logprob_error=dump_loss_outputs,
+    )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -1615,6 +1705,7 @@ def setup_single_controller(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     data_config = master_config.data
+    use_multiple_dataloader = data_config.get("use_multiple_dataloader", False)
 
     # Validate every LoRA rollout representation and materialize native vLLM
     # settings before generation and trainer are constructed concurrently.
@@ -2075,9 +2166,35 @@ def setup_single_controller(
             f"without considering newer periodic snapshots: {trainer_checkpoint_path}",
             flush=True,
         )
+    if use_multiple_dataloader and recovery_checkpoint_path is not None:
+        if is_msc_path(recovery_checkpoint_path):
+            raise RuntimeError(
+                "Multiple dataloader resume requires a POSIX checkpoint; "
+                f"msc:// is unsupported: {recovery_checkpoint_path!r}."
+            )
+        if not master_config.checkpointing.load_replay_buffer:
+            raise RuntimeError(
+                "Multiple dataloader resume requires "
+                "checkpointing.load_replay_buffer=true."
+            )
+
     recovery_path = (
         Path(recovery_checkpoint_path) if recovery_checkpoint_path is not None else None
     )
+    if use_multiple_dataloader and recovery_path is not None:
+        missing = [
+            name
+            for name in (
+                REPLAY_BUFFER_METADATA_FILENAME,
+                ROLLOUT_RECOVERY_STATE_FILENAME,
+            )
+            if not (recovery_path / name).is_file()
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Multiple dataloader resume from {recovery_path} requires native "
+                f"replay metadata and a rollout recovery ledger; missing: {', '.join(missing)}."
+            )
     has_rollout_checkpoint_payload = recovery_path is not None and (
         (recovery_path / REPLAY_BUFFER_METADATA_FILENAME).is_file()
         or (recovery_path / ROLLOUT_RECOVERY_STATE_FILENAME).is_file()
@@ -2113,7 +2230,7 @@ def setup_single_controller(
         Any,
         Any,
         dict[str, EnvironmentInterface],
-        StatefulDataLoader,
+        StatefulDataLoader | MultipleDataloaderWrapper,
         dict[str, EnvironmentInterface],
         StatefulDataLoader | None,
     ]:
@@ -2147,28 +2264,27 @@ def setup_single_controller(
             train_dataset, val_dataset, train_env_handles, val_env_handles = (
                 response_data
             )
-        train_dataloader = StatefulDataLoader(
-            train_dataset,
-            batch_size=algo_cfg.num_prompts_per_step,
-            shuffle=data_config["shuffle"],
-            collate_fn=rl_collate_fn,
-            drop_last=True,
-            num_workers=data_config["num_workers"],
-        )
+        dataloader_load_started = time.monotonic()
         if recovery_checkpoint_path is not None:
             print(
                 f"📦 Restoring dataloader state from checkpoint: {recovery_checkpoint_path}"
             )
-            dataloader_load_started = time.monotonic()
-            load_dataloader_state(
-                train_dataloader, recovery_checkpoint_path, data_config
+        train_dataloader = _build_training_dataloader(
+            train_dataset,
+            data_config,
+            num_prompts_per_step=algo_cfg.num_prompts_per_step,
+            recovery_checkpoint_path=recovery_checkpoint_path,
+        )
+        if (
+            recovery_checkpoint_path is not None
+            and rollout_checkpoint_load_metrics is not None
+        ):
+            rollout_checkpoint_load_metrics["dataloader_load_seconds"] = (
+                time.monotonic() - dataloader_load_started
             )
-            if rollout_checkpoint_load_metrics is not None:
-                rollout_checkpoint_load_metrics["dataloader_load_seconds"] = (
-                    time.monotonic() - dataloader_load_started
-                )
 
-        _clamp_max_num_steps(master_config, train_dataloader)
+        if not isinstance(train_dataloader, MultipleDataloaderWrapper):
+            _clamp_max_num_steps(master_config, train_dataloader)
         if validation_enabled and (val_dataset is None or len(val_dataset) == 0):
             raise ValueError(
                 "SingleController validation requires a nonempty validation dataset"
@@ -2219,7 +2335,7 @@ def setup_single_controller(
             Any,
             Any,
             dict[str, EnvironmentInterface],
-            StatefulDataLoader,
+            StatefulDataLoader | MultipleDataloaderWrapper,
             dict[str, EnvironmentInterface],
             StatefulDataLoader | None,
         ]
@@ -2621,16 +2737,7 @@ def setup_single_controller(
             build_tasks["trainer"] = trainer_factory
 
     dataset_agent_names = None
-    opd_full = opd_module.get_opd_full_config(master_config)
-    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
-    loss_fn = ClippedPGLossFn(
-        master_config.loss_fn,
-        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
-        opd_full=opd_full,
-        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
-        return_curr_logprobs=dump_loss_outputs,
-        return_seq_logprob_error=dump_loss_outputs,
-    )
+    loss_fn = _build_loss_fn(master_config)
     _restore_adaptive_loss_state(loss_fn, save_state)
 
     # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.
