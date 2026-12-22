@@ -52,18 +52,24 @@ if [[ -n "${OSWORLD_GRPO_VAL_DATA_OVERRIDE:-}" ]]; then
 fi
 
 OSWORLD_DRIVER_SCRIPT="${OSWORLD_DRIVER_SCRIPT:-driver.sh}"
-OSWORLD_NUM_NODES="${OSWORLD_NUM_NODES:-4}"
 OSWORLD_JOB_NAME="${OSWORLD_JOB_NAME:-osw-v1-b8k8}"
 case "$OSWORLD_DRIVER_SCRIPT" in
-  driver.sh|eval_driver.sh) ;;
+  driver.sh)
+    # The fixed training recipe reserves one policy and three generation nodes.
+    required_gpu_nodes=4
+    unset OSWORLD_EVAL_MODE
+    ;;
+  eval_driver.sh)
+    required_gpu_nodes=1
+    # ray.sub requests singleton by job name; independent shards must not queue behind each other.
+    OSWORLD_JOB_NAME+="-$(< /proc/sys/kernel/random/uuid)"
+    ;;
   *)
     echo "Unsupported OSWORLD_DRIVER_SCRIPT: $OSWORLD_DRIVER_SCRIPT" >&2
     exit 2
     ;;
 esac
-if [[ "$OSWORLD_DRIVER_SCRIPT" != "eval_driver.sh" ]]; then
-  unset OSWORLD_EVAL_MODE
-fi
+OSWORLD_NUM_NODES="${OSWORLD_NUM_NODES:-$required_gpu_nodes}"
 
 if [[ -z "${OPENSANDBOX_BASE_URL:-}" && -n "${OPENSANDBOX_DOMAIN:-}" ]]; then
   export OPENSANDBOX_BASE_URL="$OPENSANDBOX_DOMAIN"
@@ -174,6 +180,15 @@ if ! [[ "$OSWORLD_NUM_NODES" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_NUM_NODES must be a positive integer" >&2
   exit 2
 fi
+dedicated_head="${DEDICATED_RAY_HEAD:-0}"
+if [[ "$dedicated_head" != 0 && "$dedicated_head" != 1 ]]; then
+  echo "DEDICATED_RAY_HEAD must be 0 or 1" >&2
+  exit 2
+fi
+if (( OSWORLD_NUM_NODES - dedicated_head < required_gpu_nodes )); then
+  echo "$OSWORLD_DRIVER_SCRIPT requires at least $required_gpu_nodes GPU nodes (OSWORLD_NUM_NODES=$OSWORLD_NUM_NODES, DEDICATED_RAY_HEAD=$dedicated_head)" >&2
+  exit 2
+fi
 export OSWORLD_CHAIN_LENGTH OSWORLD_GRPO_MAX_STEPS
 
 OSWORLD_CHAIN_DEPENDENCY="${OSWORLD_CHAIN_DEPENDENCY:-afterok}"
@@ -258,7 +273,13 @@ copy_runtime_lib() {
     echo "Cannot locate $library; set OSWORLD_RUNTIME_LIB_DIR to a prepared directory" >&2
     exit 2
   fi
-  cp -fL "$source" "$destination"
+  # Concurrent submissions must not cache a partial copy as a readable library.
+  local staged
+  staged="$(mktemp -- "$destination.partial.XXXXXXXX")"
+  if ! cp -L --preserve=mode -- "$source" "$staged" || ! mv -fT -- "$staged" "$destination"; then
+    rm -f -- "$staged"
+    exit 2
+  fi
 }
 
 for library in libopenblas.so.0 libgfortran.so.5 libquadmath.so.0 libgcc_s.so.1; do
@@ -274,6 +295,14 @@ for script in \
   bash -n "$script"
 done
 
+validate_mount_path() {
+  if [[ "$1" == *[,:[:space:]]* ]]; then
+    echo "Pyxis mount paths cannot contain commas, colons, or whitespace: $1" >&2
+    exit 2
+  fi
+}
+
+validate_mount_path "$RL_ROOT"
 declare -A identity_mounts=()
 mount_specs=("$RL_ROOT:/opt/nemo-rl")
 add_identity_mount() {
@@ -283,10 +312,7 @@ add_identity_mount() {
     path="$(dirname "$path")"
   fi
   path="$(readlink -f "$path")"
-  if [[ "$path" == *[,:[:space:]]* ]]; then
-    echo "Pyxis mount paths cannot contain commas, colons, or whitespace: $path" >&2
-    exit 2
-  fi
+  validate_mount_path "$path"
   for mounted_path in "${!identity_mounts[@]}"; do
     if [[ "$path" == "$mounted_path" || "$path" == "$mounted_path/"* ]]; then
       return
@@ -368,16 +394,19 @@ submission_manifest="$series_root/submissions.tsv"
 exec {manifest_fd}>>"$submission_manifest"
 flock "$manifest_fd"
 if [[ ! -s "$submission_manifest" ]]; then
-  printf 'segment\tjob_id\tdependency\tlog_dir\n' >&"$manifest_fd"
+  printf 'segment\tjob_id\tdependency\tlog_dir\tcheckpoint_writer_dir\n' >&"$manifest_fd"
 fi
 
+writer_dir=-
 if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
-  writers="$OSWORLD_CHECKPOINT_DIR/.osworld-writers"
+  writer_dir="$OSWORLD_CHECKPOINT_DIR"
+  writers="$writer_dir/.osworld-writers"
   exec {writer_fd}>>"$writers"
   flock "$writer_fd"
   if [[ ! -s "$writers" ]]; then
-    # Include jobs submitted before this wrapper recorded checkpoint writers.
-    awk -F '\t' 'NR > 1 {print $2}' "$submission_manifest" >&"$writer_fd"
+    # Untyped legacy rows could be writers. New rows identify the directory or '-' for eval.
+    awk -F '\t' 'NR > 1 && (NF < 5 || $5 == ENVIRON["OSWORLD_CHECKPOINT_DIR"]) {print $2}' \
+      "$submission_manifest" >&"$writer_fd"
   fi
   mapfile -t jobs < "$writers"
   if (( ${#jobs[@]} )); then
@@ -474,8 +503,8 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
   if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
     printf '%s\n' "$job_id" >&"$writer_fd"
   fi
-  printf '%s\t%s\t%s\t%s\n' \
-    "$segment_name" "$job_id" "$dependency_label" "$segment_root" \
+  printf '%s\t%s\t%s\t%s\t%s\n' \
+    "$segment_name" "$job_id" "$dependency_label" "$segment_root" "$writer_dir" \
     | tee -a "$submission_manifest"
   previous_job="$job_id"
 done

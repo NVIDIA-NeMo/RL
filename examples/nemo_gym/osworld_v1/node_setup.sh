@@ -17,6 +17,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/runtime_env.sh"
+cd "$OSWORLD_RL_ROOT"
 
 test -f "nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
 test -f "$OSWORLD_GYM_ROOT/resources_servers/osworld/app.py"
@@ -79,7 +80,6 @@ ParserManager.get_reasoning_parser("nano_v3")
 print("osworld-v1-reasoning-parser-preflight-ok", plugin_path)
 PY
 
-cd "$OSWORLD_RL_ROOT"
 if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
   test -f examples/nemo_gym/run_grpo_nemo_gym.py
   case "$OSWORLD_EVAL_MODE" in
@@ -95,19 +95,44 @@ if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
       ;;
   esac
   "$OSWORLD_DRIVER_PYTHON" - "${OSWORLD_EVAL_CONFIG:-$eval_config}" <<'PY'
+import os
 import sys
 
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint, validate_config
+from nemo_rl.utils.checkpoint_storage import make_storage
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+from nemo_rl.utils.path_utils import as_path
 
 register_omegaconf_resolvers()
 config_path = sys.argv[1]
 resolved = OmegaConf.to_container(load_config(config_path), resolve=True)
 if not isinstance(resolved, dict):
     raise TypeError("OSWorld evaluation recipe did not resolve to a mapping")
-MasterConfig(**resolved)
+config = validate_config(resolved, entrypoint=EntryPoint.GRPO, config_type=MasterConfig)
+if os.environ["OSWORLD_EVAL_MODE"] == "checkpoint":
+    # A dependency may publish the first step after submission. Without one,
+    # GRPO would evaluate the initial policy instead of resuming.
+    root = config.checkpointing.checkpoint_dir
+    steps = make_storage(root).published_steps() if root else []
+    if not steps:
+        raise ValueError(
+            f"No published step_N checkpoint under {root!r}. "
+            "Set OSWORLD_EVAL_CHECKPOINT_DIR to the parent of the step directories."
+        )
+    latest = as_path(steps[-1][1])
+    weights = latest / "policy" / "weights"
+    if (
+        not (latest / "training_info.json").is_file()
+        or not weights.is_dir()
+        or not any(weights.iterdir())
+    ):
+        raise ValueError(
+            f"Incomplete checkpoint {latest}: expected training_info.json "
+            "and nonempty policy/weights"
+        )
 print("osworld-v1-eval-config-ok", config_path)
 PY
 else

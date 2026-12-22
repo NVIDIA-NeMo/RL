@@ -74,9 +74,11 @@ if [[ -n "${OSWORLD_PYTORCH_CUDA_ALLOC_CONF:-}" ]]; then
   )
 fi
 if [[ -n "${OSWORLD_STORAGE_UNIT_PLACEMENT:-}" ]]; then
-  OVERRIDES+=(
-    "+data_plane.simple.storage_unit_placement=[$OSWORLD_STORAGE_UNIT_PLACEMENT]"
-  )
+  placement="$OSWORLD_STORAGE_UNIT_PLACEMENT"
+  if [[ "$placement" != all && "$placement" != null ]]; then
+    placement="[$placement]"
+  fi
+  OVERRIDES+=("+data_plane.simple.storage_unit_placement=$placement")
 fi
 if [[ -n "${OSWORLD_TEMPERATURE:-}" ]]; then
   OVERRIDES+=(

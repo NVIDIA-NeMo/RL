@@ -103,12 +103,12 @@ echo "${JOB_ID:-41};test"
 
 
 def _submit(
-    checkout: Path, shard: str | None = None, **env: str
+    checkout: Path, shard: str | None = None, *, eval_mode: str = "sft", **env: str
 ) -> subprocess.CompletedProcess[str]:
     root = checkout.parent
     args = ["submit.sh", str(root / "osworld.env")]
     if shard:
-        args = ["submit_eval.sh", "sft", args[1], str(root / shard)]
+        args = ["submit_eval.sh", eval_mode, args[1], str(root / shard)]
     return subprocess.run(
         ["bash", str(checkout / SCRIPTS / args[0]), *args[1:]],
         cwd=checkout,
@@ -195,6 +195,34 @@ def test_invalid_image_pin_prevents_submission(
     assert not (checkout / "submissions").exists()
 
 
+def test_failed_runtime_library_copy_is_not_cached(
+    tmp_path: Path, checkout: Path
+) -> None:
+    cached = tmp_path / "results/.cache/runtime-libs/libopenblas.so.0"
+    cached.unlink()
+    source = tmp_path / "inputs" / cached.name
+    source.write_bytes(b"complete library")
+    _executable(tmp_path / "ldconfig", f"echo '{cached.name} => {source}'\n")
+    _executable(tmp_path / "cp", 'printf partial > "${!#}"\nexit 1\n')
+    failed = _submit(checkout)
+    assert failed.returncode != 0
+    assert not list(cached.parent.glob(f"{cached.name}*"))
+    assert not (checkout / "submissions").exists()
+
+    (tmp_path / "cp").unlink()
+    retry = _submit(checkout)
+    assert retry.returncode == 0, retry.stderr
+    assert cached.read_bytes() == source.read_bytes()
+
+
+def test_dry_run_rejects_unmountable_checkout(checkout: Path) -> None:
+    checkout = checkout.rename(checkout.with_name("two words"))
+    result = _submit(checkout, OSWORLD_SUBMIT_DRY_RUN="1")
+    assert result.returncode == 2
+    assert "Pyxis mount paths" in result.stderr
+    assert str(checkout) in result.stderr
+
+
 @pytest.mark.parametrize("external_series", [False, True], ids=["default", "external"])
 def test_osworld_submit_mount_covers_segment_logs(
     tmp_path: Path, checkout: Path, external_series: bool
@@ -224,23 +252,151 @@ def test_osworld_submit_mount_covers_segment_logs(
     assert Path(output["checkpoint_dir"]) not in identity_mounts
 
 
+def test_eval_preflight_requires_published_checkpoint_after_dependency(
+    tmp_path: Path, checkout: Path
+) -> None:
+    root = tmp_path / "checkpoints"
+    root.mkdir()
+    submitted = _submit(
+        checkout,
+        "inputs/train.jsonl",
+        eval_mode="checkpoint",
+        OSWORLD_EVAL_CHECKPOINT_DIR=str(root),
+        OSWORLD_CHAIN_AFTER_JOB="17",
+    )
+    assert submitted.returncode == 0, submitted.stderr
+    assert "--dependency=afterok:17" in (checkout / "submissions").read_text()
+
+    # Stub the container probes and GRPO schema, keeping the real recipe loader
+    # and checkpoint storage. Start outside the checkout as Pyxis can do.
+    scripts = checkout / SCRIPTS
+    (scripts / "runtime_env.sh").write_text(
+        """\
+OSWORLD_COMPONENT_PYTHON=/opt/python
+function /opt/python() { :; }
+uv() { echo "$OSWORLD_COMPONENT_PYTHON"; }
+OSWORLD_DRIVER_PYTHON=driver
+driver() {
+  if (( $# > 1 )); then "$PYTHON" -BP "$@"; fi
+}
+"""
+    )
+    package = checkout / "nemo_rl"
+    (package / "algorithms").mkdir(parents=True)
+    (package / "__init__.py").touch()
+    (package / "utils").symlink_to(REPO_ROOT / "nemo_rl/utils")
+    (package / "algorithms/grpo.py").write_text(
+        "from omegaconf import DictConfig as MasterConfig\n"
+    )
+    (package / "config.py").write_text(
+        "class EntryPoint: GRPO = 'grpo'\n"
+        "def validate_config(config, *, entrypoint, config_type): return config_type(config)\n"
+    )
+    config = tmp_path / "eval.yaml"
+    config.write_text("checkpointing:\n  checkpoint_dir: ${oc.env:RECIPE_ROOT}\n")
+
+    def preflight(
+        path: Path, mode: str = "checkpoint"
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", str(scripts / "node_setup.sh")],
+            cwd=tmp_path,
+            env={
+                "PATH": os.defpath,
+                "PYTHON": sys.executable,
+                "PYTHONPATH": str(checkout),
+                "OSWORLD_RL_ROOT": str(REPO_ROOT),
+                "OSWORLD_GYM_ROOT": str(REPO_ROOT / "3rdparty/Gym-workspace/Gym"),
+                "OSWORLD_EVAL_MODE": mode,
+                "OSWORLD_EVAL_CONFIG": str(config),
+                "OSWORLD_EVAL_CHECKPOINT_DIR": str(root),
+                "RECIPE_ROOT": str(path),
+            },
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    sft = preflight(root, mode="sft")
+    assert sft.returncode == 0, sft.stderr
+    for path in (root / "missing", root):
+        rejected = preflight(path)
+        assert rejected.returncode != 0
+        assert "No published step_N" in rejected.stderr
+    staged = root / "tmp_step_7"
+    weights = staged / "policy/weights"
+    weights.mkdir(parents=True)
+    (staged / "training_info.json").write_text('{"current_step":7}')
+    (weights / "latest_checkpointed_iteration.txt").write_text("0")
+    assert "No published step_N" in preflight(root).stderr
+    published = staged.rename(root / "step_7")
+    ready = preflight(root)
+    assert ready.returncode == 0, ready.stderr
+    assert "No published step_N" in preflight(published).stderr
+    (root / "step_10/policy/weights").mkdir(parents=True)
+    (root / "step_10/training_info.json").write_text('{"current_step":10}')
+    incomplete = preflight(root)
+    assert incomplete.returncode != 0
+    assert "Incomplete checkpoint" in incomplete.stderr
+
+
+@pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
+def test_shared_template_preserves_eval_agent_settings(
+    tmp_path: Path, checkout: Path, eval_mode: str
+) -> None:
+    env_file = tmp_path / "osworld.env"
+    template = (REPO_ROOT / SCRIPTS / "env.example").read_text()
+    env_file.write_text(template + "\n" + env_file.read_text())
+    _executable(
+        tmp_path / "sbatch",
+        """\
+for name in OSWORLD_PARSE_RETRIES OSWORLD_LEGACY_RESPONSE_PARSER OSWORLD_VALIDATE_PYTHON_SYNTAX \
+    OSWORLD_REQUIRE_CLEAN_FINISH OSWORLD_TRAIN_INVALID_TERMINAL_CALL OSWORLD_ROLLOUT_TIMEOUT_S; do
+  if [[ -v $name ]]; then echo "Unexpected override: $name" >&2; exit 1; fi
+done
+test "$OSWORLD_CC_PROMPT_TOKEN_GUARD" = 40000
+echo 41
+""",
+    )
+    result = _submit(
+        checkout,
+        "inputs/train.jsonl",
+        eval_mode=eval_mode,
+        OSWORLD_EVAL_CHECKPOINT_DIR=str(tmp_path / "results"),
+        OSWORLD_CC_PROMPT_TOKEN_GUARD="40000",
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("shared_series", [False, True])
-def test_parallel_eval_shards_have_distinct_outputs(
-    tmp_path: Path, checkout: Path, shared_series: bool
+@pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
+def test_parallel_eval_shards_have_distinct_jobs_and_outputs(
+    tmp_path: Path, checkout: Path, shared_series: bool, eval_mode: str
 ) -> None:
     shards = ["a.jsonl", "b.jsonl"]
     for shard in shards:
         (tmp_path / shard).write_text("{}\n")
     env = {"OSWORLD_RUN_NAME": "shared"} if shared_series else {}
+    if eval_mode == "checkpoint":
+        env["OSWORLD_EVAL_CHECKPOINT_DIR"] = str(tmp_path / "results")
     with ThreadPoolExecutor(2) as pool:
-        runs = [pool.submit(_submit, checkout, shard, **env) for shard in shards]
+        runs = [
+            pool.submit(_submit, checkout, shard, eval_mode=eval_mode, **env)
+            for shard in shards
+        ]
         for run in runs:
             result = run.result()
             assert result.returncode == 0, result.stderr
-    logs = [
-        Path(line.split()[0])
-        for line in (checkout / "submissions").read_text().splitlines()
-    ]
+    submissions = (checkout / "submissions").read_text().splitlines()
+    names = {
+        arg
+        for line in submissions
+        for arg in line.split()
+        if arg.startswith("--job-name=")
+    }
+    assert len(names) == 2  # ray.sub requests singleton per job name.
+    assert all("--nodes=1" in line.split() for line in submissions)
+    logs = [Path(line.split()[0]) for line in submissions]
     assert len(set(logs)) == 2
     if shared_series:
         assert {log.parent.name for log in logs} == {"segment-001", "segment-002"}
@@ -248,6 +404,58 @@ def test_parallel_eval_shards_have_distinct_outputs(
         assert len(manifest.read_text().splitlines()) == 3
     else:
         assert len({log.parents[2] for log in logs}) == 2
+
+
+def test_shared_series_only_tracks_writers_to_the_same_checkpoint_dir(
+    checkout: Path, tmp_path: Path
+) -> None:
+    series = tmp_path / "series"
+    env = {"OSWORLD_SERIES_ROOT": str(series), "QUEUE_EXIT": "1"}
+    reader = _submit(checkout, "inputs/train.jsonl", JOB_ID="41", **env)
+    assert reader.returncode == 0, reader.stderr
+    train = _submit(checkout, JOB_ID="42", **env)
+    assert train.returncode == 0, train.stderr
+    other = _submit(
+        checkout, OSWORLD_CHECKPOINT_DIR=str(tmp_path / "other"), JOB_ID="43", **env
+    )
+    assert other.returncode == 0, other.stderr
+
+    writers = series / "checkpoints/.osworld-writers"
+    writers.unlink()
+    retry = _submit(checkout, OSWORLD_SERIES_ROOT=str(series), JOB_STATES="42 RUNNING")
+    assert retry.returncode == 2
+    assert "Checkpoint writer 42" in retry.stderr
+    assert writers.read_text() == "42\n"
+
+
+def test_legacy_series_is_treated_as_potential_writers(
+    checkout: Path, tmp_path: Path
+) -> None:
+    series = tmp_path / "series"
+    series.mkdir()
+    (series / "submissions.tsv").write_text(
+        "segment\tjob_id\tdependency\tlog_dir\nsegment-001\t41\t\t/old\n"
+    )
+    retry = _submit(checkout, OSWORLD_SERIES_ROOT=str(series))
+    assert retry.returncode == 2
+    assert "Checkpoint writer 41" in retry.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize(
+    "nodes,head,valid", [("2", "0", False), ("4", "1", False), ("5", "1", True)]
+)
+def test_training_allocation_excludes_dedicated_head(
+    checkout: Path, nodes: str, head: str, valid: bool
+) -> None:
+    result = _submit(checkout, OSWORLD_NUM_NODES=nodes, DEDICATED_RAY_HEAD=head)
+    if valid:
+        assert result.returncode == 0, result.stderr
+        assert f"--nodes={nodes}" in (checkout / "submissions").read_text()
+    else:
+        assert result.returncode == 2
+        assert "4 GPU nodes" in result.stderr
+        assert not (checkout / "submissions").exists()
 
 
 def test_training_requires_dependency_on_active_checkpoint_writer(
@@ -432,21 +640,26 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
 
 
 @pytest.mark.parametrize(
-    "driver,discard,wandb,setup_exit",
+    "driver,discard,wandb,setup_exit,placement,expected_placement",
     [
-        ("driver.sh", "1", "", 42),
-        ("driver.sh", "1", "true", 0),
-        ("driver.sh", "0", "", 0),
-        ("eval_driver.sh", "0", "false", 0),
+        ("driver.sh", "1", "", 42, "", ""),
+        ("driver.sh", "1", "true", 0, "", ""),
+        ("driver.sh", "0", "", 0, "", ""),
+        ("eval_driver.sh", "0", "false", 0, "", ""),
+        ("driver.sh", "0", "", 0, "all", "all"),
+        ("driver.sh", "0", "", 0, "null", "null"),
+        ("driver.sh", "0", "", 0, "train,inference", "[train,inference]"),
     ],
 )
-def test_driver_preserves_checkpoint_and_respects_logger_settings(
+def test_driver_preserves_checkpoint_and_applies_overrides(
     checkout: Path,
     tmp_path: Path,
     driver: str,
     discard: str,
     wandb: str,
     setup_exit: int,
+    placement: str,
+    expected_placement: str,
 ) -> None:
     scripts = checkout / SCRIPTS
     runtime = scripts / "runtime_env.sh"
@@ -485,6 +698,7 @@ def test_driver_preserves_checkpoint_and_respects_logger_settings(
             "OSWORLD_COMPONENT_PYTHON": sys.executable,
             "OSWORLD_DISCARD_REPLAY_ON_RESUME": discard,
             "OSWORLD_WANDB_ENABLED": wandb,
+            "OSWORLD_STORAGE_UNIT_PLACEMENT": placement,
             "OSWORLD_EVAL_MODE": "sft" if driver == "eval_driver.sh" else "",
             "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
         },
@@ -501,4 +715,8 @@ def test_driver_preserves_checkpoint_and_respects_logger_settings(
     assert ("++checkpointing.load_replay_buffer=false" in args) == (discard == "1")
     assert [arg for arg in args if arg.startswith("logger.wandb_enabled=")] == (
         [f"logger.wandb_enabled={wandb}"] if wandb else []
+    )
+    prefix = "+data_plane.simple.storage_unit_placement="
+    assert [arg for arg in args if arg.startswith(prefix)] == (
+        [prefix + expected_placement] if expected_placement else []
     )

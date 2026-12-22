@@ -106,6 +106,8 @@ fails, check the source and stage a fresh snapshot at a new path.
 
 ## 3. Dry run and submit training
 
+Training requires four 8-GPU nodes. If you reserve a dedicated Ray head (`DEDICATED_RAY_HEAD=1`), set `OSWORLD_NUM_NODES` to at least `5`.
+
 ```bash
 OSWORLD_SUBMIT_DRY_RUN=1 \
   bash examples/nemo_gym/osworld_v1/submit.sh /shared/private/osworld-v1.env
@@ -132,6 +134,10 @@ recipe's W&B setting. To log online, set both `OSWORLD_WANDB_ENABLED=true` and
 
 ## 4. Dry run and submit evaluation
 
+Leave training-only agent overrides such as `OSWORLD_LEGACY_RESPONSE_PARSER`, `OSWORLD_PARSE_RETRIES` and `OSWORLD_ROLLOUT_TIMEOUT_S` out of a shared env file so evaluation uses its own settings.
+
+For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the existing parent directory, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step before starting Ray.
+
 Set `OSWORLD_GRPO_VAL_DATA` (and `OSWORLD_EVAL_CHECKPOINT_DIR` for checkpoint
 evaluation) in the env file:
 
@@ -143,7 +149,6 @@ bash examples/nemo_gym/osworld_v1/submit_eval.sh sft /shared/private/osworld-v1.
 bash examples/nemo_gym/osworld_v1/submit_eval.sh checkpoint /shared/private/osworld-v1.env
 ```
 
-For parallel evaluation, pass a disjoint shard path as the optional third
-argument to `submit_eval.sh`. Each shard gets a unique series by default, even
-when launched in the same second. Explicitly sharing `OSWORLD_SERIES_ROOT` or
-`OSWORLD_RUN_NAME` gives each submission a distinct segment in that series.
+For parallel evaluation, pass a disjoint shard path as the optional third argument to `submit_eval.sh`.
+Each submission gets a unique Slurm job name so `ray.sub`'s `singleton` dependency does not serialize the shards.
+Shards get distinct series by default, even when launched in the same second. Explicitly sharing `OSWORLD_SERIES_ROOT` or `OSWORLD_RUN_NAME` gives each submission a distinct segment in that series.
