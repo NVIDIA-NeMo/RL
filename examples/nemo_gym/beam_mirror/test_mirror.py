@@ -18,7 +18,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -177,12 +177,17 @@ def test_task_routing_and_retained_verdict(
         assert client.post("/bash", json={"command": "pwd"}).text == "ok"
         assert client.post("/step", json={"command": "true"}).text == "(no output)"
         assert client.post("/bash", json={"command": "true"}).text == "again"
-        for _ in range(2):
-            response = (
-                client.post("/verify", json=_verify_body(row)).raise_for_status().json()
-            )
-            assert response["mask_sample"] is masked
-            assert response["reward"] == (0 if masked else score)
+        # A lost reply can be retried after Gym's default 300-second receipt expires.
+        with patch("nemo_gym.server_runtime.base_resources_server.monotonic") as clock:
+            for elapsed in (0, 301):
+                clock.return_value = elapsed
+                response = (
+                    client.post("/verify", json=_verify_body(row))
+                    .raise_for_status()
+                    .json()
+                )
+                assert response["mask_sample"] is masked
+                assert response["reward"] == (0 if masked else score)
     assert not server._sessions
     env.close.assert_awaited_once()
     assert [a.args[0] for a in env.step.await_args_list] == [
@@ -206,6 +211,70 @@ def test_failed_seed_closes_session(timeout: bool) -> None:
         asyncio.run(server._initialize_session("id", TaskSeed(task_id="requested")))
     env.close.assert_awaited_once()
     assert not server._sessions
+
+
+def test_failed_seed_retries_partial_cleanup() -> None:
+    server, env, row = _attempt()
+    server.config.session_ttl_s = 0.01
+    env.reset.side_effect = TimeoutError()
+    env.close.side_effect = [
+        TimeoutError(),
+        ConnectionError(),
+        asyncio.CancelledError(),
+        None,
+    ]
+
+    async def fail_seed() -> None:
+        transport = httpx.ASGITransport(app=server.setup_webserver())
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            response = await client.post("/seed_session", json=row)
+            assert response.status_code == 404 and not response.cookies
+            session = next(iter(server._sessions.values()))
+            assert session.expiry is not None
+            await asyncio.wait_for(session.expiry, timeout=5)
+            assert not server._sessions
+
+    asyncio.run(fail_seed())
+    assert env.close.await_count == 4
+    env.step.assert_not_awaited()
+
+
+def test_failed_reseed_cleanup_preserves_previous_grade() -> None:
+    server, env, row = _attempt()
+    env.step.return_value = SimpleNamespace(
+        observation=SimpleNamespace(
+            success=True, info=server.config.required_grade_info
+        ),
+        done=True,
+        reward=1,
+    )
+    failed = AsyncMock()
+    failed.reset.side_effect = TimeoutError()
+    failed.close.side_effect = [TimeoutError(), None]
+    server._env_class.side_effect = [env, failed]
+
+    async def reseed() -> None:
+        transport = httpx.ASGITransport(app=server.setup_webserver())
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            (await client.post("/seed_session", json=row)).raise_for_status()
+            first = await client.post("/verify", json=_verify_body(row))
+            assert first.raise_for_status().json()["reward"] == 1
+            server.config.session_ttl_s = 0.01
+            assert (await client.post("/seed_session", json=row)).status_code == 404
+            session = next(iter(server._sessions.values()))
+            await asyncio.wait_for(session.expiry, timeout=5)
+            assert not server._sessions
+            retry = await client.post("/verify", json=_verify_body(row))
+            assert retry.raise_for_status().json()["reward"] == 1
+
+    asyncio.run(reseed())
+    assert failed.close.await_count == 2
+    failed.step.assert_not_awaited()
+    env.step.assert_awaited_once()
 
 
 def test_interrupted_command_is_not_replayed_or_graded() -> None:

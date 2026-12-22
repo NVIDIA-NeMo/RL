@@ -15,6 +15,7 @@
 """Async NeMo Gym adapter for OpenEnv tasks with exec and terminal evaluate actions."""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, ClassVar
@@ -168,11 +169,39 @@ class OpenEnvExecServer(OpenEnvResourcesServer):
             raise ResourcesSessionLostError("OpenEnv did not reset the requested task")
         session.initialized = True
 
+    async def _retry_partial_close(self, session_id: str, session: ExecSession) -> None:
+        """A failed seed gives the caller no cookie with which to retry cleanup."""
+        while True:
+            await asyncio.sleep(min(30, self.config.session_ttl_s))
+            async with self.session_lock(session_id):
+                if self._sessions.get(session_id) is not session:
+                    return
+                try:
+                    await self.release_session_state(session_id)
+                except asyncio.CancelledError:
+                    # A cancelled child can interrupt close without cancelling this task.
+                    task = asyncio.current_task()
+                    if task is None or task.cancelling():
+                        raise
+                    continue
+                except _ENV_ERRORS:
+                    logging.exception("OpenEnv cleanup failed for %s", session_id)
+                    continue
+                # Finish Gym's _initialize_session failure path. Full retirement
+                # would also discard a previous attempt's retained verdict.
+                self._initializing_sessions.pop(session_id, None)
+                self._cookie_sessions.discard(session_id)
+                return
+
     async def release_session_state(self, session_id: str) -> None:
         """Keep the client and its expiry task until close succeeds."""
         session = self._sessions.get(session_id)
         if session is not None:
             session.done = True
+            if not session.initialized and session.expiry is None:
+                session.expiry = asyncio.create_task(
+                    self._retry_partial_close(session_id, session)
+                )
             await session.env.close()
             if (
                 session.expiry is not None

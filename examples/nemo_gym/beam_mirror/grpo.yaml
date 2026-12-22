@@ -165,6 +165,8 @@ env:
           base_url: ${oc.env:OPENENV_URL}
           message_timeout_s: 2100
           session_ttl_s: ${env.nemo_gym.mirror_environment.environment_servers.legacy_agent.default_episode_timeout_seconds}
+          # Keep a grade available for retries until the episode deadline.
+          session_close_retry_window_seconds: ${env.nemo_gym.mirror_environment.environment_servers.legacy_agent.default_episode_timeout_seconds}
           max_output_chars: 20000
           required_grade_info:
             evaluation_status: graded
