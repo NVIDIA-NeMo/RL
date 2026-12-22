@@ -39,7 +39,10 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
-from nemo_rl.models.generation.vllm.config import _requested_linear_backend
+from nemo_rl.models.generation.vllm.config import (
+    _requested_linear_backend,
+    parse_nvfp4_pertoken_rollout,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -66,6 +69,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     megatron_enabled = is_megatron_enabled(megatron)
     automodel_enabled = is_automodel_enabled(automodel)
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
+    rollout = parse_nvfp4_pertoken_rollout(generation)
+    api_server_count = vllm.get("http_api_server_count", 1)
+    tp_size = vllm.get("tensor_parallel_size")
+    ep_size = vllm.get("expert_parallel_size")
     refit_transport = generation.get("refit_transport")
     colocated = generation.get("colocated")
     colocated_enabled = bool(colocated and colocated["enabled"])
@@ -76,6 +83,55 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         path = "generation"
     else:
         path = "policy.generation"
+
+    # per-token nvfp4 rollout
+    if rollout is not None:
+        if entrypoint == EntryPoint.EVAL:
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="running standalone evaluation",
+                suggestion=f"disable {path}.nvfp4_pertoken_rollout.",
+            )
+
+        # a stage cannot refit expert weights owned by another stage
+        if vllm.get("pipeline_parallel_size", 1) > 1 or ep_size != 1:
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="using vLLM pipeline or expert parallelism",
+                suggestion=f"set {path}.vllm_cfg.pipeline_parallel_size=1 and {path}.vllm_cfg.expert_parallel_size=1.",
+            )
+
+        # speculative decoding
+        speculative = vllm_kwargs.get("speculative_config")
+        if speculative and not (
+            isinstance(speculative, dict)
+            and speculative.get("num_speculative_tokens") == 0
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="using speculative decoding",
+                suggestion=f"remove {path}.vllm_kwargs.speculative_config.",
+            )
+
+    # multiple http api servers
+    if api_server_count > 1:
+        if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
+            raise_unsupported_feature(
+                feature="multiple HTTP API servers",
+                condition="using sparse refit",
+                suggestion=f"set {path}.vllm_cfg.http_api_server_count=1.",
+            )
+        data_parallel_size = vllm_kwargs.get("data_parallel_size")
+        if (
+            (data_parallel_size is not None and data_parallel_size != 1)
+            or vllm_kwargs.get("data_parallel_backend") == "ray"
+            or (tp_size is not None and ep_size is not None and ep_size > tp_size)
+        ):
+            raise_unsupported_feature(
+                feature="multiple HTTP API servers",
+                condition="using vLLM DP other than 1 or the Ray data parallel backend",
+                suggestion=f"use local vLLM DP=1 or set {path}.vllm_cfg.http_api_server_count=1.",
+            )
 
     # router replay
     if (
@@ -635,21 +691,24 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=suggestion,
             )
 
-    # sampler_replay
-    if replay_enabled and entrypoint in (
-        EntryPoint.GRPO,
-        EntryPoint.PPO,
-        EntryPoint.DISTILLATION,
-    ):
-        if entrypoint == EntryPoint.DISTILLATION:
-            condition = "using distillation"
-        else:
-            condition = f"using legacy {entrypoint.value.upper()}"
-        raise_unsupported_feature(
-            feature="policy.generation.sampler_replay.enabled",
-            condition=condition,
-            suggestion="use SingleController with NeMo-Gym and vLLM.",
-        )
+    # sampler replay
+    if replay_enabled and entrypoint != EntryPoint.EVAL:
+        if backend != "vllm":
+            raise_unsupported_feature(
+                feature="policy.generation.sampler_replay.enabled",
+                condition=f"using {backend} generation",
+                suggestion="use the vLLM generation backend.",
+            )
+        if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
+            if entrypoint == EntryPoint.DISTILLATION:
+                condition = "using distillation"
+            else:
+                condition = f"using legacy {entrypoint.value.upper()}"
+            raise_unsupported_feature(
+                feature="policy.generation.sampler_replay.enabled",
+                condition=condition,
+                suggestion="use SingleController with NeMo-Gym and vLLM.",
+            )
 
     # offload before refit
     if (

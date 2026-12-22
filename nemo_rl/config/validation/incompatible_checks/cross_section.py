@@ -14,12 +14,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
@@ -190,7 +188,7 @@ def _check_resources(
 
 
 def _check_lora_refit(
-    config: BaseModel, policy: PolicyConfig | None, generation: GenerationConfig | None
+    policy: PolicyConfig | None, generation: GenerationConfig | None
 ) -> None:
     """Check how the rollout engine receives the trainer's adapters."""
     if policy is None or generation is None or not is_lora_enabled(policy):
@@ -200,7 +198,6 @@ def _check_lora_refit(
     automodel = policy.get("automodel_cfg")
     lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
     mode = generation.get("lora_refit_mode")
-    async_engine = uses_async_rollouts(config, generation)
 
     # refit mode
     if "lora_refit_mode" not in generation:
@@ -213,91 +210,15 @@ def _check_lora_refit(
         )
 
     # native refit
-    if mode == "native":
-        if generation["backend"] != "vllm":
-            raise ValueError(
-                "Native LoRA refit requires policy.generation.backend=vllm. "
-                "Use lora_refit_mode=merged with other rollout backends."
-            )
-
+    if (
+        mode == "native"
+        and generation["backend"] == "vllm"
+        and lora is not None
+        and lora["enabled"] is True
+    ):
         generation = cast("VllmConfig", generation)
         vllm = generation["vllm_cfg"]
         vllm_kwargs = generation.get("vllm_kwargs") or {}
-
-        # training backend
-        if lora is None or lora["enabled"] is not True:
-            raise ValueError(
-                "Native LoRA refit currently requires the Automodel LoRA policy. "
-                "Set policy.generation.lora_refit_mode=merged for Megatron LoRA."
-            )
-
-        # adapter options
-        if lora.get("use_dora"):
-            raise ValueError(
-                "Native LoRA refit does not support use_dora=true because vLLM "
-                "cannot apply the additional trainable magnitude vector."
-            )
-        if lora.get("moe_rank_scaling"):
-            raise ValueError(
-                "Native LoRA refit does not support moe_rank_scaling=true because "
-                "vLLM currently accepts one adapter rank and scaling factor."
-            )
-
-        # training precision
-        if policy["precision"] not in (
-            "bfloat16",
-            "bf16",
-            "float16",
-            "fp16",
-        ):
-            raise ValueError(
-                "Native LoRA refit currently supports bfloat16 or float16 policy "
-                f"precision, got {policy['precision']!r}."
-            )
-
-        # refit transport
-        if generation.get("refit_transport") is not None:
-            raise ValueError(
-                "Native LoRA refit currently supports only the topology-default "
-                "collective/non-colocated or CUDA-IPC/colocated transport. Set "
-                "policy.generation.refit_transport=null, or opt into merged refit."
-            )
-
-        # rollout engine
-        if async_engine:
-            raise ValueError(
-                "Native LoRA refit does not yet support vllm_cfg.async_engine=true."
-            )
-        if vllm.get("expose_http_server"):
-            raise ValueError(
-                "Native LoRA refit does not yet support vLLM's exposed HTTP server "
-                "because every request must carry the in-memory LoRARequest."
-            )
-
-        # discard weights on sleep
-        if vllm.get("discard_weights_on_sleep") is True:
-            raise ValueError(
-                "Native LoRA refit does not support vllm_cfg.discard_weights_on_sleep=true "
-                "because it streams only adapter tensors and cannot restore discarded "
-                "base weights."
-            )
-
-        # quantized rollouts
-        if generation.get("real_quant") or generation.get("quant_cfg"):
-            raise ValueError(
-                "Native LoRA refit does not yet support quantized rollout models."
-            )
-
-        # speculative decoding
-        speculative = vllm_kwargs.get("speculative_config")
-        speculative_decoding_enabled = speculative is not None and not (
-            isinstance(speculative, Mapping)
-            and int(speculative.get("num_speculative_tokens", 0)) == 0
-        )
-        if speculative_decoding_enabled:
-            raise ValueError(
-                "Native LoRA refit does not yet support speculative decoding."
-            )
 
         # adapter loading
         if vllm_kwargs.get("enable_lora") is False:
@@ -331,9 +252,9 @@ def _check_lora_refit(
             "float16": "float16",
             "fp16": "float16",
         }
-        lora_dtype = lora_dtype_by_precision[precision]
+        lora_dtype = lora_dtype_by_precision.get(precision)
         rollout_precision = vllm.get("precision")
-        if (
+        if lora_dtype is not None and (
             not isinstance(rollout_precision, str)
             or lora_dtype_by_precision.get(rollout_precision) != lora_dtype
         ):
@@ -342,7 +263,11 @@ def _check_lora_refit(
                 f"policy={precision!r} and vLLM={rollout_precision!r}."
             )
         configured_lora_dtype = vllm_kwargs.get("lora_dtype")
-        if configured_lora_dtype not in (None, "auto", lora_dtype):
+        if lora_dtype is not None and configured_lora_dtype not in (
+            None,
+            "auto",
+            lora_dtype,
+        ):
             raise ValueError(
                 f"vllm_kwargs.lora_dtype={configured_lora_dtype!r} does not match "
                 f"policy precision {precision!r}."
@@ -376,20 +301,9 @@ def _check_fp32_lm_head(
     # resolve config
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
-    automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
     megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
     megatron_fp32 = bool(megatron_fp32_value)
     vllm_fp32 = bool(vllm.get("fp32_lm_head"))
-    env_vars = vllm.get("env_vars") or {}
-
-    # legacy environment override
-    if LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
-        raise ValueError(
-            f"{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read; configure "
-            "the fp32 LM head with policy.generation.vllm_cfg.fp32_lm_head "
-            "instead."
-        )
 
     # head dtype overrides
     for name, overrides in (
@@ -406,12 +320,6 @@ def _check_fp32_lm_head(
             )
 
     # matching the trainer and rollout LM-head dtypes reduces logprob drift
-    if automodel_enabled and vllm_fp32:
-        raise ValueError(
-            "policy.generation.vllm_cfg.fp32_lm_head=true is only supported "
-            "with the Megatron trainer because Automodel has no matching "
-            "policy.automodel_cfg fp32 LM-head implementation."
-        )
     if megatron_enabled and megatron_fp32 != vllm_fp32:
         raise ValueError(
             "fp32 LM head must be enabled on both Megatron training and vLLM "
@@ -440,15 +348,8 @@ def _check_nvfp4_rollout(
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
 
-    # training backend
-    if rollout is not None:
-        if not megatron_enabled:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires the Megatron "
-                "training backend (policy.megatron_cfg.enabled=true)."
-            )
-
-        # transformer engine precision settings
+    # transformer engine precision settings
+    if rollout is not None and megatron_enabled:
         fp4 = megatron.get("fp4_cfg")
         if isinstance(fp4, dict):
             fp4 = policy_schema.Fp4Config.model_validate(fp4)
@@ -530,15 +431,6 @@ def _check_nccl_reshard_refit_support(
             "policy.generation.vllm_kwargs.enable_eplb must be False "
             "(nccl_reshard_refit fixes the expert->rank mapping at setup; "
             "dynamic expert load balancing can change ownership afterwards)."
-        )
-
-    # reload refit
-    if vllm.get("refit_with_reload_api"):
-        violations.append(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is "
-            "explicitly unsupported with refit_transport='nccl_reshard' "
-            "(nccl_reshard_refit is its own refit path and does not use "
-            "vLLM's reload_weights API)."
         )
 
     # draft weight finalization
@@ -752,14 +644,7 @@ def _check_nccl_reshard_refit_support(
 
     # vllm parallelism
     if backend == "vllm":
-        gen_tp = vllm.get("tensor_parallel_size", 1)
-        gen_ep = vllm.get("expert_parallel_size", 1)
         gen_pp = vllm.get("pipeline_parallel_size", 1)
-        if gen_ep > 1 and (gen_tp < 1 or gen_ep % gen_tp != 0):
-            violations.append(
-                "policy.generation.vllm_cfg.expert_parallel_size must be a multiple "
-                f"of tensor_parallel_size (got ep={gen_ep}, tp={gen_tp})."
-            )
         if gen_pp != 1:
             violations.append(
                 f"policy.generation.vllm_cfg.pipeline_parallel_size must be 1 (got {gen_pp})."
@@ -786,7 +671,7 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     _check_validation_sampling(config, generation, entrypoint=entrypoint)
     _check_resources(config, generation, entrypoint=entrypoint)
-    _check_lora_refit(config, policy, generation)
+    _check_lora_refit(policy, generation)
     _check_fp32_lm_head(policy, generation)
     _check_nvfp4_rollout(policy, generation)
     _check_nccl_reshard_refit_support(policy, generation, entrypoint=entrypoint)

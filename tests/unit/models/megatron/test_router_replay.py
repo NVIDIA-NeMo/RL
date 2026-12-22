@@ -18,7 +18,7 @@ import pytest
 import torch
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
@@ -33,7 +33,7 @@ def test_configure_vllm_for_router_replay_preserves_prefix_cache():
             "vllm_cfg": {"enable_prefix_caching": True},
             "vllm_kwargs": {},
         },
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
     configure_vllm_for_router_replay(config)
@@ -48,7 +48,7 @@ def test_router_replay_allows_prefix_cache_default():
     config = {
         "router_replay": {"enabled": True},
         "generation": {"backend": "vllm", "vllm_cfg": {}, "vllm_kwargs": {}},
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
     check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
@@ -62,7 +62,7 @@ def test_router_replay_allows_megatron_generation():
             "backend": "megatron",
             "mcore_generation_config": {},
         },
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
     check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
@@ -111,7 +111,7 @@ def test_router_replay_allows_async_sched_mode(mcore_generation_config):
             "backend": "megatron",
             "mcore_generation_config": mcore_generation_config,
         },
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
     check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
@@ -140,10 +140,10 @@ def test_router_replay_rejects_unsupported_generation_backend():
     config = {
         "router_replay": {"enabled": True},
         "generation": {"backend": "sglang"},
-        "megatron_cfg": {"enabled": True},
+        "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
-    with pytest.raises(ValueError, match="requires vLLM or Megatron generation"):
+    with pytest.raises(ValueError, match="use vLLM or Megatron generation"):
         check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 

@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
@@ -68,6 +67,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     vllm = generation["vllm_cfg"]
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
+    rollout = parse_nvfp4_pertoken_rollout(generation)
     is_mx = vllm.get("is_mx")
     patterns = vllm.get("quantization_ignore_patterns")
     policy = get_policy_config(config)
@@ -138,13 +138,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 f"kv_cache_dtype must be one of {kv_cache_dtypes}, but got {kv_cache_dtype}"
             )
-    if (
-        kv_cache_dtype == "fp8_per_token_head"
-        or (
-            entrypoint in (EntryPoint.GRPO, EntryPoint.PPO)
-            and kv_cache_dtype.startswith("fp8")
-        )
-    ) and vllm.get("precision") != "fp8":
+    if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
         raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
 
     # real quantization
@@ -224,45 +218,24 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # per-token nvfp4 rollout
-    if generation.get("nvfp4_pertoken_rollout") is not None:
-        if parse_nvfp4_pertoken_rollout(generation) is not None:
-            if entrypoint == EntryPoint.EVAL:
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout does not support standalone evaluation"
-                )
-            if generation.get("quant_cfg") is not None or generation.get("real_quant"):
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout is mutually exclusive with "
-                    "generation.quant_cfg and generation.real_quant"
-                )
-            if transport is not None:
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout requires refit_transport=null"
-                )
-            if pp_size > 1:
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "
-                    "a stage that owns quantized layers rejects another stage's expert "
-                    "weights during refit. Set generation.vllm_cfg.pipeline_parallel_size=1."
-                )
-            if vllm.get("expert_parallel_size") != 1:
-                raise ValueError("generation.nvfp4_pertoken_rollout requires vLLM EP=1")
-            if vllm.get("kv_cache_dtype") != "auto":
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
-                )
-            if vllm.get("precision") != "bfloat16":
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
-                )
-            speculative_config = vllm_kwargs.get("speculative_config")
-            if speculative_config and not (
-                isinstance(speculative_config, dict)
-                and speculative_config.get("num_speculative_tokens") == 0
-            ):
-                raise ValueError(
-                    "generation.nvfp4_pertoken_rollout does not support speculative decoding"
-                )
+    if rollout is not None:
+        if generation.get("quant_cfg") is not None or generation.get("real_quant"):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout is mutually exclusive with "
+                "generation.quant_cfg and generation.real_quant"
+            )
+        if transport is not None:
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+            )
+        if vllm.get("kv_cache_dtype") != "auto":
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
+            )
+        if vllm.get("precision") != "bfloat16":
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
+            )
 
     # pipeline parallelism
     if pp_size > 1 and not async_engine:
@@ -321,18 +294,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         if not (async_engine and expose_http_server):
             raise ValueError(
                 "Multiple API servers require async_engine=true and expose_http_server=true"
-            )
-        if transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-            raise ValueError("Multiple HTTP API servers do not support sparse refit")
-        data_parallel_size = vllm_kwargs.get("data_parallel_size")
-        if (
-            (data_parallel_size is not None and data_parallel_size != 1)
-            or vllm_kwargs.get("data_parallel_backend") == "ray"
-            or (tp_size is not None and ep_size is not None and ep_size > tp_size)
-        ):
-            raise ValueError(
-                "Multiple HTTP API servers require local vLLM DP=1 and "
-                "data_parallel_backend other than 'ray'"
             )
 
     # flat_logprobs
@@ -830,12 +791,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # sampler replay
-    if entrypoint != EntryPoint.EVAL and replay is not None and replay.enabled:
-        if backend != "vllm":
-            raise ValueError(
-                "policy.generation.sampler_replay.enabled requires the vllm "
-                f"generation backend (got backend={backend!r})"
-            )
+    if (
+        entrypoint != EntryPoint.EVAL
+        and backend == "vllm"
+        and replay is not None
+        and replay.enabled
+    ):
         if top_p_enabled and not top_k_enabled:
             raise ValueError(
                 "top-p replay requires top_k: top_p < 1 requires a positive top_k "

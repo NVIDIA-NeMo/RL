@@ -20,6 +20,9 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
 from nemo_rl.models.policy.utils import configure_lora_refit
@@ -229,7 +232,7 @@ def test_native_lora_refit_rejects_non_vllm_rollout() -> None:
     policy_config["generation"]["backend"] = "sglang"
 
     with pytest.raises(ValueError, match="backend=vllm"):
-        check_cross_section(
+        check_cross_section_support(
             GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
         )
 
@@ -269,7 +272,7 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
             lambda cfg: cfg["generation"]["vllm_cfg"].update(
                 {"discard_weights_on_sleep": True}
             ),
-            "cannot restore discarded base weights",
+            "discard_weights_on_sleep=true",
         ),
         (
             lambda cfg: cfg["generation"].update({"real_quant": True}),
@@ -305,7 +308,7 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
         ),
         (
             lambda cfg: cfg.update({"precision": "float32"}),
-            "supports bfloat16 or float16",
+            "use bfloat16 or float16",
         ),
         (
             lambda cfg: cfg["generation"]["vllm_kwargs"].update(
@@ -329,10 +332,10 @@ def test_native_lora_refit_rejects_unsupported_config(mutation, message) -> None
     policy_config = _native_policy_config()
     mutation(policy_config)
 
+    config = GenerationTestConfig(policy=policy_config)
     with pytest.raises(ValueError, match=message):
-        check_cross_section(
-            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
-        )
+        check_cross_section(config, entrypoint=EntryPoint.NONE)
+        check_cross_section_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_native_lora_refit_rejects_megatron_policy() -> None:
@@ -344,6 +347,6 @@ def test_native_lora_refit_rejects_megatron_policy() -> None:
     }
 
     with pytest.raises(ValueError, match="Automodel"):
-        check_cross_section(
+        check_cross_section_support(
             GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
         )

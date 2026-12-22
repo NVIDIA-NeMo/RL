@@ -3294,14 +3294,14 @@ def test_generation_sampler_replay_requires_vllm(
         backend=backend,
         colocated={"enabled": False},
         mcore_generation_config={},
-        trtllm_cfg={"async_engine": True},
+        trtllm_cfg={"async_engine": True, "logprobs_mode": "processed_logprobs"},
         sglang_cfg={"quantization": {"scheme": "bf16"}},
         sampler_replay=SamplerReplayConfig(enabled=True),
         top_k=None,
         top_p=0.9,
         top_logprobs=0,
     )
-    with pytest.raises(ValueError, match="requires the vllm generation backend"):
+    with pytest.raises(ValueError, match="use the vLLM generation backend"):
         check_generation(config)
 
 
@@ -3499,9 +3499,8 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
 @pytest.mark.parametrize(
     "mutation",
     [
-        {"vllm_cfg": {"pipeline_parallel_size": 2}},
         {"vllm_cfg": {"expert_parallel_size": 2}},
-        {"vllm_cfg": {"kv_cache_dtype": "fp8"}},
+        {"vllm_cfg": {"kv_cache_dtype": "fp8", "precision": "fp8"}},
         {"vllm_cfg": {"precision": "fp8"}},
     ],
 )
@@ -3526,11 +3525,19 @@ def test_nvfp4_pertoken_validation_accepts_vllm_tensor_parallelism(
     check_generation(config)
 
 
-@pytest.mark.parametrize("async_engine", [False, True])
-def test_nvfp4_pertoken_rejects_pipeline_parallel_refit(async_engine: bool) -> None:
+@pytest.mark.parametrize(
+    "async_engine, message",
+    [
+        (False, "async_engine must be set to True"),
+        (True, "nvfp4_pertoken_rollout.*pipeline"),
+    ],
+)
+def test_nvfp4_pertoken_rejects_pipeline_parallel_refit(
+    async_engine: bool, message: str
+) -> None:
     config = _make_nvfp4_pertoken_generation_config()
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=async_engine)
-    with pytest.raises(ValueError, match="does not support vLLM PP>1.*refit"):
+    with pytest.raises(ValueError, match=message):
         check_generation(config)
 
 

@@ -739,12 +739,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         # resolve config
         loss_fn = config.loss_fn
 
-        # loss normalization
-        if loss_fn.resolved_normalization == "group_token_mean":
-            raise ValueError(
-                "group_token_mean does not support OPD-full. Set loss_fn.normalization=global_token_mean."
-            )
-
         # full OPD computes reverse KL directly, bypassing PPO ratios and importance sampling
         if not loss_fn.disable_ppo_ratio:
             raise ValueError("opd_full requires loss_fn.disable_ppo_ratio=true.")

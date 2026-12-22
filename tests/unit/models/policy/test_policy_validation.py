@@ -26,14 +26,17 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.utils import is_megatron_enabled
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.config.validation.unsupported_checks.policy import (
     check_policy as check_policy_support,
 )
@@ -301,6 +304,17 @@ def construct_policy_with_mocks(config: PolicyConfig) -> Policy:
         )
 
 
+@pytest.mark.parametrize("section", ["teacher", "reward_model"])
+def test_automodel_rejects_invalid_fsdp_output_dtype(section):
+    policy = {"automodel_cfg": {"enabled": True, "fsdp_output_dtype": "bf16"}}
+    if section == "teacher":
+        config = DistillationMasterConfig.model_construct(teacher=policy)
+    else:
+        config = MasterConfig.model_construct(env={"reward_model": policy})
+    with pytest.raises(ValueError, match="fsdp_output_dtype: bf16"):
+        check_policy(config, entrypoint=EntryPoint.NONE)
+
+
 def test_policy_accepts_matched_vllm_and_megatron_fp32_lm_head():
     config = create_megatron_config("test-model", tp=1)
     config["megatron_cfg"]["fp32_lm_head"] = True
@@ -338,8 +352,8 @@ def test_policy_rejects_vllm_fp32_lm_head_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {"fp32_lm_head": True})
 
-    with pytest.raises(ValueError, match="Automodel has no matching"):
-        check_cross_section(
+    with pytest.raises(ValueError, match="fp32_lm_head=true.*Automodel"):
+        check_cross_section_support(
             MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
 
@@ -348,22 +362,12 @@ def test_policy_accepts_vllm_fp32_lm_head_disabled_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {})
 
-    check_cross_section(
+    check_cross_section_support(
         MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
     )
     policy = construct_policy_with_mocks(config)
 
     assert policy.worker_group is not None
-
-
-def test_policy_rejects_legacy_fp32_lm_head_env_var():
-    config = create_automodel_config("test-model", tp=1)
-    set_vllm_generation(config, {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}})
-
-    with pytest.raises(ValueError, match="no longer read"):
-        check_cross_section(
-            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
-        )
 
 
 @pytest.mark.parametrize("where", ["hf_config_overrides", "vllm_kwargs"])
@@ -449,8 +453,8 @@ def test_nvfp4_pertoken_rejects_automodel_training_backend():
     config["generation"]["backend"] = "vllm"
     config["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
 
-    with pytest.raises(ValueError, match="requires the Megatron training backend"):
-        check_cross_section(
+    with pytest.raises(ValueError, match="nvfp4_pertoken_rollout.*Megatron"):
+        check_cross_section_support(
             MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
 

@@ -50,6 +50,7 @@ def _check_automodel(
         "attn_implementation", "flash_attention_2"
     )
     precision = policy.get("precision")
+    fsdp_output_dtype = automodel.get("fsdp_output_dtype", "float32")
     lora = automodel.get("lora_cfg")
     draft = get_draft_config(policy)
     reward_model = policy.get("reward_model_cfg")
@@ -66,12 +67,13 @@ def _check_automodel(
         )
 
     # precision
-    if precision is not None and precision not in (
-        "float32",
-        "float16",
-        "bfloat16",
-    ):
+    supported_dtypes = ("float32", "float16", "bfloat16")
+    if precision is not None and precision not in supported_dtypes:
         raise ValueError(f"Unknown precision for {path}: {precision}")
+    if fsdp_output_dtype not in supported_dtypes:
+        raise ValueError(
+            f"Unknown FSDP output dtype for {path}.automodel_cfg.fsdp_output_dtype: {fsdp_output_dtype}"
+        )
 
     # pipeline parallelism
     if pp_size < 1:
@@ -176,7 +178,6 @@ def _check_megatron(
     chunk_size = policy.get("logprob_chunk_size")
     chunking_enabled = chunk_size is not None and chunk_size > 0
     generation = policy.get("generation")
-    router_replay = policy.get("router_replay")
     peft = megatron.get("peft")
     fp8 = megatron.get("fp8_cfg")
     fp4 = megatron.get("fp4_cfg")
@@ -274,35 +275,6 @@ def _check_megatron(
             raise ValueError(
                 f"Set {path}.megatron_cfg.fp4_cfg.fp4 when FP4 is enabled."
             )
-
-        if fp4.fp4_param and generation is not None:
-            raise ValueError(
-                f"{path}.megatron_cfg.fp4_cfg.fp4_param=true is not supported when "
-                f"{path}.generation is configured because NeMo-RL refit has no FP4 "
-                "parameter-and-scale export path. Set fp4_param=false."
-            )
-
-    # router replay
-    if router_replay and router_replay["enabled"]:
-        if not generation or generation.get("backend") not in ("vllm", "megatron"):
-            raise ValueError(
-                "router_replay.enabled requires vLLM or Megatron generation."
-            )
-        if generation["backend"] == "megatron":
-            # inference inherits training pp unless the generation model overrides it
-            mcore = generation.get("mcore_generation_config") or {}
-            inference_pp = mcore.get(
-                "pipeline_model_parallel_size",
-                megatron.get("pipeline_model_parallel_size", 1),
-            )
-            if inference_pp != 1:
-                raise ValueError(
-                    "router_replay.enabled with Megatron generation requires "
-                    "pipeline_model_parallel_size=1 on the generation model (got "
-                    f"{inference_pp}). Routing indices are recorded per pipeline stage "
-                    f"and never gathered across PP. Set {path}.generation."
-                    "mcore_generation_config.pipeline_model_parallel_size=1."
-                )
 
     # activation offloading
     if megatron.get("fine_grained_activation_offloading") and (

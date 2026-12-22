@@ -15,6 +15,7 @@
 
 from typing import Any
 
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.utils import get_policy_configs
 
 
@@ -417,6 +418,29 @@ def reject_outdated_checkpoint_engine(config: dict[str, Any]) -> None:
         )
 
 
+def reject_outdated_vllm_fp32_lm_head(config: dict[str, Any]) -> None:
+    """Reject the old vLLM environment override before schema validation."""
+    policy = config.get("policy")
+    for path, generation in (
+        (
+            "policy.generation",
+            policy.get("generation") if isinstance(policy, dict) else None,
+        ),
+        ("generation", config.get("generation")),
+    ):
+        if not isinstance(generation, dict):
+            continue
+        vllm = generation.get("vllm_cfg")
+        if not isinstance(vllm, dict):
+            continue
+        env_vars = vllm.get("env_vars")
+        if isinstance(env_vars, dict) and LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
+            raise ValueError(
+                f"{path}.vllm_cfg.env_vars.{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read. "
+                f"Set {path}.vllm_cfg.fp32_lm_head instead."
+            )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -444,3 +468,4 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_gdpo_reward_weights(config)
     reject_outdated_token_level_loss(config)
     reject_outdated_checkpoint_engine(config)
+    reject_outdated_vllm_fp32_lm_head(config)

@@ -30,6 +30,7 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.models import policy as policy_schema
 
 if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
@@ -313,6 +314,9 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     reward_model = policy.get("reward_model_cfg")
     router_replay = policy.get("router_replay")
     hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
+    fp4 = megatron.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
 
     # hybridep input prepadding
     if hybridep_prepadding_enabled:
@@ -338,16 +342,44 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
             tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/720",
         )
 
-    # router replay
-    if (
-        router_replay
-        and router_replay["enabled"]
-        and megatron.get("virtual_pipeline_model_parallel_size") not in (None, 1)
-    ):
+    # refit has no FP4 parameter-and-scale export path
+    if fp4 and fp4.enabled and fp4.fp4_param and generation is not None:
         raise_unsupported_feature(
-            feature=f"{path}.router_replay.enabled with virtual pipeline parallelism",
-            suggestion=f"set {path}.megatron_cfg.virtual_pipeline_model_parallel_size=1.",
+            feature=f"{path}.megatron_cfg.fp4_cfg.fp4_param=true",
+            condition=f"{path}.generation is configured",
+            suggestion=f"set {path}.megatron_cfg.fp4_cfg.fp4_param=false.",
         )
+
+    # router replay
+    if router_replay and router_replay["enabled"]:
+        backend = generation.get("backend") if generation else None
+        if backend not in ("vllm", "megatron"):
+            raise_unsupported_feature(
+                feature=f"{path}.router_replay.enabled",
+                condition=f"using Megatron training with {path}.generation.backend={backend}",
+                suggestion="use vLLM or Megatron generation.",
+            )
+
+        # inference inherits training pp and routing indices stay local to each stage
+        if generation and backend == "megatron":
+            mcore = generation.get("mcore_generation_config") or {}
+            inference_pp = mcore.get(
+                "pipeline_model_parallel_size",
+                megatron.get("pipeline_model_parallel_size", 1),
+            )
+            if inference_pp != 1:
+                raise_unsupported_feature(
+                    feature=f"{path}.router_replay.enabled",
+                    condition=f"using Megatron generation with pipeline_model_parallel_size={inference_pp}",
+                    suggestion=f"set {path}.generation.mcore_generation_config.pipeline_model_parallel_size=1.",
+                )
+
+        # virtual pipeline parallelism
+        if megatron.get("virtual_pipeline_model_parallel_size") not in (None, 1):
+            raise_unsupported_feature(
+                feature=f"{path}.router_replay.enabled with virtual pipeline parallelism",
+                suggestion=f"set {path}.megatron_cfg.virtual_pipeline_model_parallel_size=1.",
+            )
 
     # xtoken student and teachers
     if entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION and (

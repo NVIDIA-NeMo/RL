@@ -37,7 +37,8 @@ from nemo_rl.algorithms.opd import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.algorithms.utils import calculate_kl
-from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.algo import check_common
 from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.tensor_ops import masked_mean
@@ -291,11 +292,13 @@ def test_batch_distinguishes_the_reductions() -> None:
 def test_unsupported_combinations_are_rejected(normalization: str, term: str) -> None:
     cfg, extra = _loss_config(normalization, term)
     config = MasterConfig.model_construct(
-        policy={},
+        policy={"megatron_cfg": {"enabled": True}},
         loss_fn=cfg,
         on_policy_distillation=OnPolicyDistillationConfig(
             enabled=True, full=extra["opd_full"]
         ),
     )
-    with pytest.raises(ValueError, match="group_token_mean does not support OPD-full"):
-        check_single_controller(config)
+    with pytest.raises(
+        ValueError, match="group_token_mean.*on_policy_distillation.enabled=false"
+    ):
+        check_common(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

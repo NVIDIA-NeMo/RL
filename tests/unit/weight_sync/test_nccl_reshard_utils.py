@@ -31,6 +31,10 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     LocalParamSpec,
     MeshInfo,
@@ -165,8 +169,8 @@ def test_check_nccl_reshard_refit_support_rejects_invalid_vllm_native_dp(
         }
     )
 
-    with pytest.raises(ValueError, match="expert_parallel_size must be a multiple"):
-        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="EP must be a multiple of TP"):
+        check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_refit_support_rejects_megatron_etp_with_vllm() -> None:
@@ -181,8 +185,8 @@ def test_check_nccl_reshard_refit_support_rejects_reload_api() -> None:
     config = _valid_nccl_reshard_config()
     config.policy["generation"]["vllm_cfg"]["refit_with_reload_api"] = True
 
-    with pytest.raises(ValueError, match="explicitly unsupported"):
-        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="refit_with_reload_api=true.*nccl_reshard"):
+        check_generation_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(

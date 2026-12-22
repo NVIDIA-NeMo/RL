@@ -2026,6 +2026,7 @@ class TestApplyPrecisionConfig:
             "generation": {"backend": "vllm"},
             "megatron_cfg": {
                 "enabled": True,
+                "pipeline_model_parallel_size": 1,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2035,8 +2036,10 @@ class TestApplyPrecisionConfig:
             },
         }
 
-        with pytest.raises(ValueError, match="no FP4 parameter-and-scale export path"):
-            check_policy(
+        with pytest.raises(
+            ValueError, match="fp4_param=true.*generation is configured"
+        ):
+            check_policy_support(
                 GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
             )
 

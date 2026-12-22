@@ -39,16 +39,30 @@ def test_supported_kv_cache_dtype_is_accepted(cache_dtype: str) -> None:
     check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
 
 
-def test_fp8_per_token_head_requires_fp8_precision() -> None:
-    with pytest.raises(ValueError, match="requires precision"):
-        check_vllm(
-            {
-                "vllm_cfg": {
-                    "precision": "bfloat16",
-                    "kv_cache_dtype": "fp8_per_token_head",
-                }
-            }
-        )
+@pytest.mark.parametrize(
+    "cache_dtype", ["fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.DISTILLATION,
+        EntryPoint.EVAL,
+    ],
+)
+def test_fp8_kv_cache_requires_fp8_precision(cache_dtype, entrypoint):
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"precision": "bfloat16", "kv_cache_dtype": cache_dtype},
+    }
+    if entrypoint == EntryPoint.EVAL:
+        config = GenerationTestConfig(generation=generation)
+    else:
+        config = GenerationTestConfig(policy={"generation": generation})
+    with pytest.raises(ValueError, match="requires precision='fp8'"):
+        check_generation(config, entrypoint=entrypoint)
 
 
 def test_fp8_per_token_head_rejects_real_quant() -> None:
@@ -615,3 +629,23 @@ def test_hf_overrides_policy_nested_mapping_is_not_aliased() -> None:
 def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
     with pytest.raises(ValueError, match="must be a mapping"):
         merge_vllm_hf_overrides({"hf_overrides": "oops"}, {})
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"refit_transport": "vllm_zmq_sparse"}, "sparse refit"),
+        ({"vllm_kwargs": {"data_parallel_size": 2}}, "local vLLM DP=1"),
+        ({"vllm_kwargs": {"data_parallel_backend": "ray"}}, "local vLLM DP=1"),
+    ],
+)
+def test_multiple_api_servers_reject_unsupported_refit_and_parallelism(
+    settings, message
+):
+    vllm = {
+        "http_api_server_count": 2,
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    with pytest.raises(ValueError, match=message):
+        check_vllm({"vllm_cfg": vllm, **settings})

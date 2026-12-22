@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 
 
@@ -593,3 +594,25 @@ def test_removed_checkpoint_engine_is_rejected(config):
 def test_current_or_absent_checkpoint_engine_passes(generation):
     check_outdated_config({"policy": {"generation": generation}})
     check_outdated_config({"generation": generation})
+
+
+# ============================================================================
+# reject_outdated_vllm_fp32_lm_head
+# ============================================================================
+
+
+@pytest.mark.parametrize("path", ["policy.generation", "generation"])
+def test_removed_vllm_fp32_lm_head_env_var_is_rejected(path):
+    generation = {"vllm_cfg": {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}}}
+    config = {"generation": generation}
+    if path == "policy.generation":
+        config = {"policy": config}
+    with pytest.raises(ValueError, match="no longer read") as error:
+        check_outdated_config(config)
+    assert f"Set {path}.vllm_cfg.fp32_lm_head instead" in str(error.value)
+
+
+@pytest.mark.parametrize("vllm", [{"fp32_lm_head": True}, {"env_vars": {}}, {}])
+def test_current_or_absent_vllm_fp32_lm_head_passes(vllm):
+    check_outdated_config({"policy": {"generation": {"vllm_cfg": vllm}}})
+    check_outdated_config({"generation": {"vllm_cfg": vllm}})
