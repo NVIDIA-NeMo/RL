@@ -43,7 +43,7 @@ loss_fn:
   positive_example_nll_weight: 0.0
 
 policy:
-  train_global_batch_size: 128
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
   train_micro_batch_size: 1
   logprob_batch_size: 1
   # Bounded fp32 logits conversion: 1024 can OOM once optimizer state and

@@ -442,13 +442,16 @@ def _load_agentenv_recipe(
     monkeypatch.setenv("AGENTENV_API_KEY", "test-key")
     monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
     monkeypatch.delenv("OSWORLD_RLVR_FUNCTIONS_ROOT", raising=False)
-    monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
+    monkeypatch.delenv("OSWORLD_CANONICAL_HARNESS_ROOT", raising=False)
+    monkeypatch.delenv("OSWORLD_CANONICAL_AGENT_SHA256", raising=False)
+    monkeypatch.delenv("OSWORLD_CANONICAL_FEEDBACK_SHA256", raising=False)
 
     config = _load_training_recipe([], config_path=AGENTENV_CONFIG)
     return config, _resolve_gym_config(config)
 
 
 def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatch):
+    monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
     config, gym = _load_agentenv_recipe(monkeypatch)
     assert config.grpo.adv_estimator.name == "grpo"
     assert config.grpo.adv_estimator.normalize_rewards is False
@@ -460,6 +463,17 @@ def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatc
     assert agent.fork_rollout_groups is True
     assert agent.fork_require_snapshot is True
     assert agent.frozen_evaluator_root is None
+
+    # The inner agent, not the outer server, rejects incompatible history settings.
+    monkeypatch.syspath_prepend(str(RECIPES.parents[1] / "3rdparty/Gym-workspace/Gym"))
+    from responses_api_agents.osworld_agent.runner_registry import load_attr
+
+    load_attr(agent.agent_class_path)(
+        model=config.policy["model_name"],
+        max_steps=agent.max_steps,
+        client_password="unused",
+        **OmegaConf.to_container(agent.agent_kwargs, resolve=True),
+    )
 
 
 @pytest.mark.parametrize(

@@ -4000,15 +4000,22 @@ class TestGenerateForFinalizationFlow:
         from nemo_gym.client import ServerClient
         from nemo_gym.config import BaseServerConfig
         from nemo_gym.core import FailureHeader
-        from nemo_gym.models.token_capture.staging.records import staging_key
         from nemo_gym.rollouts.rollout_collection import _agent_request_failure_row
         from responses_api_agents.osworld_agent import app as osworld
+        from responses_api_agents.osworld_agent.fork_groups import (
+            GROUP_ROLLOUT_INDICES_KEY,
+        )
 
         from nemo_rl.algorithms.single_controller_utils.setup import _build_retry_policy
+        from tests.unit.data_plane.token_capture_test_fixtures import (
+            build_fixture_artifacts,
+        )
         from tests.unit.single_controller.test_osworld_v1_recipe import (
             _load_agentenv_recipe,
         )
 
+        # A stale operator setting must not turn off the same-state guarantee.
+        monkeypatch.setenv("OSWORLD_FORK_ROLLOUT_GROUPS", "false")
         config, gym = _load_agentenv_recipe(monkeypatch)
         name = "osworld_nano_omni_agent"
         settings = gym[name].responses_api_agents.osworld_agent
@@ -4081,21 +4088,17 @@ class TestGenerateForFinalizationFlow:
             response.raise_for_status()
             # No policy server: supply the token-capture receipt for a successful guest.
             rollout_id = row["_ng_rollout_id"]
+            _, receipt, _ = build_fixture_artifacts(
+                "single_call", rollout_id=rollout_id
+            )
+            response_id = receipt.manifest[0].response_id
+            assert response_id is not None
             result = {
                 "message_log": [],
                 "input_message_log": [],
-                "receipt": {
-                    "capture_key": rollout_id,
-                    "manifest": [
-                        {
-                            "model_call_id": "call",
-                            "staging_key": staging_key(rollout_id, "call"),
-                            "response_id": rollout_id,
-                        }
-                    ],
-                },
+                "receipt": receipt.model_dump(),
                 "logical_selection": RolloutSelection(
-                    (rollout_id,), (ActionOutputFlags(False, False),)
+                    (response_id,), (ActionOutputFlags(False, False),)
                 ),
                 "scored_text_checks": (False, True),
                 "rollout_id": rollout_id,
@@ -4152,7 +4155,7 @@ class TestGenerateForFinalizationFlow:
             for row in rows:
                 assert row[NEMO_GYM_GROUP_ID_KEY] == request.group_id
                 assert row[NEMO_GYM_GROUP_ATTEMPT_KEY] == attempt
-                assert row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] == [0, 1, 2, 3]
+                assert row[GROUP_ROLLOUT_INDICES_KEY] == [0, 1, 2, 3]
 
         assert prepare.options.return_value.remote.call_count == 2
         assert [

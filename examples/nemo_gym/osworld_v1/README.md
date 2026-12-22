@@ -60,7 +60,7 @@ validated run used 128 sandboxes with 16 prompt groups in flight).
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
 - Four homogeneous 8-GPU nodes for full OpenSandbox or AgentENV training, two 8-GPU nodes for the OpenSandbox smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
-- An OpenSandbox deployment with a live API credential (`OPENSANDBOX_BASE_URL` and, when enabled, `OPENSANDBOX_API_KEY`), a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
+- An OpenSandbox deployment with `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY` set, a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
 - The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles with Ray `>=2.58`.
 
 Verify the required Gym profile is present in the checkout:
@@ -130,7 +130,7 @@ Set these variables before launching a recipe:
 - `OSWORLD_CACHE_ROOT`: writable directory visible to Gym for the shared `osworld-assets` cache
 - `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
-- `OPENSANDBOX_BASE_URL` (and `OPENSANDBOX_API_KEY` if enabled), plus `OSWORLD_POOL_REF` (default `osworld-kvm`) for OpenSandbox only
+- `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`, plus `OSWORLD_POOL_REF` (default `osworld-kvm`) for OpenSandbox only. Gym resolves both environment variables when loading the profile.
 - `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
 
 ## 4. Launch training
@@ -220,9 +220,10 @@ input JSONL determines which tasks run.
 
 AgentENV-specific environment variables:
 
-- `AGENTENV_URL`, `AGENTENV_API_KEY`, `AGENTENV_TEMPLATE`: endpoint, credential, and OSWorld template for your AgentENV deployment (optional `AGENTENV_TEMPLATE_WEIGHTS`).
+- `AGENTENV_URL` and `AGENTENV_API_KEY`: endpoint and credential for your AgentENV deployment.
+- `AGENTENV_TEMPLATE` (default `osworld-slim`): an untagged template name. Use `AGENTENV_TEMPLATE_WEIGHTS` to sample untagged names per prompt group. For a tagged name or template ID, set `sandbox_spec.provider_options.template` on the OSWorld agent instead. A fixed provider template overrides image sampling.
 - `OSWORLD_RLVR_FUNCTIONS_ROOT` *(optional)*: directory of frozen per-task evaluator modules (`<task_id>/getters/` and `<task_id>/metrics/`). Leave unset for standard OSWorld tasks.
-- `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave unset to use Gym's bundled canonical harness; set all three to override with a verified external checkout.
+- `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave all three unset for Gym's bundled harness. For an external checkout, set the root to a directory readable by every worker and supply the lowercase SHA-256 hex digests of `mm_agents/nvidia/nemotron_agent.py` and `desktop_env/execution_feedback.py`, respectively.
 - `OSWORLD_TOP_P` *(optional)*: overrides `policy.generation.top_p` (default `1.0`).
 
 The pinned Gym revision includes the AgentENV fork registry ([Gym #6458](https://github.com/NVIDIA-NeMo/Gym/pull/6458)) and strict snapshot claims ([Gym #7686](https://github.com/NVIDIA-NeMo/Gym/pull/7686)).

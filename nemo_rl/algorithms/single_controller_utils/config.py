@@ -1167,8 +1167,12 @@ def validate_forest_objective(
         if divergence_gate:
             bad_gate_bounds = (
                 ratio_max is None
+                or not math.isfinite(ratio_max)
                 or ratio_max <= 0
-                or (ratio_min is not None and ratio_min > 0)
+                or (
+                    ratio_min is not None
+                    and (not math.isfinite(ratio_min) or ratio_min > 0)
+                )
             )
         else:
             bad_gate_bounds = (

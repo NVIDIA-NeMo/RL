@@ -1712,7 +1712,7 @@ class SingleControllerActor:
                         ) from cleanup_error
                     replacement = self._take_replacement(replacements_used)
                     lineage_group_id, replacement_step = self._substitute_dropped_group(
-                        cut, replacement, target_step
+                        cut, replacement, target_step, prompt_idx=request.prompt_idx
                     )
                     rejected = BelowValidFractionGroup(
                         replacement=replacement,
@@ -1740,7 +1740,11 @@ class SingleControllerActor:
                         # below the floor, like the non-capture filtered path.
                         lineage_group_id, replacement_step = (
                             self._substitute_dropped_group(
-                                cut, replacement, target_step, filtered=True
+                                cut,
+                                replacement,
+                                target_step,
+                                prompt_idx=request.prompt_idx,
+                                filtered=True,
                             )
                         )
                     else:
@@ -2345,7 +2349,11 @@ class SingleControllerActor:
                             self._discard_prompt_group(cut, lineage_group_id)
                             lineage_group_id, target_step = (
                                 self._substitute_dropped_group(
-                                    cut, replacement, target_step, filtered=filtered
+                                    cut,
+                                    replacement,
+                                    target_step,
+                                    prompt_idx=prompt.get("idx"),
+                                    filtered=filtered,
                                 )
                             )
                         if replacement is None:
@@ -2927,6 +2935,7 @@ class SingleControllerActor:
         replacement: Optional[DatumSpec],
         target_step: Optional[int],
         *,
+        prompt_idx: Optional[int],
         filtered: bool = False,
     ) -> tuple[Optional[str], Optional[int]]:
         """Stand a spare prompt in for a dropped group, or close its step short.
@@ -2941,6 +2950,7 @@ class SingleControllerActor:
             replacement: The spare already taken from its pool, or ``None`` if there
                 was none, which credits ``target_step`` short.
             target_step: The step the dropped group was stamped for.
+            prompt_idx: Dataset index of the dropped prompt, when known.
             filtered: Whether the group was dropped by dynamic-sampling filtering
                 rather than a rollout failure. A filtered group that closes its step
                 short is allowed below the floor; a failed one is not.
@@ -2950,7 +2960,9 @@ class SingleControllerActor:
             or without a spare) and the step the spare is generated for.
         """
         if replacement is None:
-            self._step_assembler.credit_shortfall(target_step, allow_short=filtered)
+            self._step_assembler.credit_shortfall(
+                target_step, allow_short=filtered, prompt_idx=prompt_idx
+            )
             return None, target_step
         # Attempted only now that a spare is in hand, because the borrow is a debt
         # and the spare is what repays it. Borrowing without one would leave the

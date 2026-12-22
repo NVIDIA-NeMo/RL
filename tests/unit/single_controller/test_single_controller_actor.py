@@ -3475,6 +3475,36 @@ def test_a_lost_group_names_its_prompt(capsys) -> None:
     assert "target_step=3 is one group short (2 total)" in out
 
 
+def test_no_spare_keeps_the_lost_prompt_when_selection_moves_its_step(capsys):
+    class Sampler(_EmptySampler):
+        def charge_step_for_lost_group(self, *, target_step, assembling_version):
+            return assembling_version
+
+    ctrl = _train_pump_controller(sampler=Sampler())
+    asm = ctrl._step_assembler
+    asm.begin_step(0)
+    assembly = asm.step_assembly
+    assert assembly is not None
+    assembly.selection_credits = []
+    ctrl._substitute_dropped_group(None, None, None, prompt_idx=0, filtered=True)
+    assert (
+        "target_step=0 is one group short (lost prompt idx=0)"
+        in capsys.readouterr().out
+    )
+
+    # Selection filled step 0 while the group was being dropped.
+    credits = assembly.selection_credits
+    assembly.selection_credits = None
+    assembly.selected_groups = 2
+    asm.reconcile_selection_credits(0, credits)
+    assert ctrl._rollout_runtime.batch_shortfall == {1: 1}
+    assert ctrl._rollout_runtime.steps_allowed_short == {1}
+    assert (
+        "target_step=1 is one group short (lost prompt idx=0)"
+        in capsys.readouterr().out
+    )
+
+
 def test_a_group_lost_while_the_last_chunk_trains_counts_toward_the_next_step(
     monkeypatch,
 ) -> None:

@@ -36,6 +36,7 @@ class ShortfallCredit:
     target_step: Optional[int]
     charged_step: int
     allow_short: bool
+    prompt_idx: Optional[int] = None
 
 
 @dataclass
@@ -166,7 +167,11 @@ class StepAssembler:
         self._assembling_version = assembling_version
         self.advance_assembling_version()
         for credit in credits:
-            self.credit_shortfall(credit.target_step, allow_short=credit.allow_short)
+            self.credit_shortfall(
+                credit.target_step,
+                allow_short=credit.allow_short,
+                prompt_idx=credit.prompt_idx,
+            )
         self._runtime.shortfall_reconciliation_pending = False
 
     def credit_shortfall(
@@ -197,7 +202,7 @@ class StepAssembler:
             and assembly.selection_credits is not None
         ):
             assembly.selection_credits.append(
-                ShortfallCredit(target_step, charged_step, allow_short)
+                ShortfallCredit(target_step, charged_step, allow_short, prompt_idx)
             )
             self._runtime.shortfall_reconciliation_pending = True
         self.advance_assembling_version()
