@@ -360,19 +360,20 @@ def test_consecutive_cutoffs_keep_sampled_token_penalties(unwanted: int) -> None
 
 
 @pytest.mark.parametrize(
-    "gen_1, gen_2, allow, expected",
+    "gen_1, gen_2, scored_call_id, expected",
     [
-        # the terminal turn was cut off mid-thought
-        ([11, 2, 12], [14, 15], False, 1),
-        ([11, 2, 12], [14, 15], True, 0),
-        # only the final span is exempt
-        ([11, 12], [14, 2, 15], True, 1),
+        # Only the scored cutoff may lack its closing tag, even inside a path.
+        ([11, 2, 12], [14, 15], None, 1),
+        ([11, 2, 12], [14, 15], "c2", 0),
+        ([11, 12], [14, 2, 15], "c2", 1),
+        ([11, 12], [14, 2, 15], "c1", 0),
+        ([11, 12], [14, 15], "c1", 1),
         # the exemption does not cover a generated open tag or a second close tag
-        ([11, 2, 12], [1, 14], True, 1),
-        ([11, 2, 12], [14, 2, 2], True, 1),
+        ([11, 2, 12], [1, 14], "c2", 1),
+        ([11, 2, 12], [14, 2, 2], "c2", 1),
     ],
 )
-def test_final_span_may_be_unclosed(gen_1, gen_2, allow, expected):
+def test_only_scored_cutoff_may_be_unclosed(gen_1, gen_2, scored_call_id, expected):
     prompt_1, prompt_2 = [10, THINK_OPEN], [13, THINK_OPEN]
     reward, counts, _ = finalize_capture_reward(
         1.0,
@@ -389,7 +390,8 @@ def test_final_span_may_be_unclosed(gen_1, gen_2, allow, expected):
         ],
         decode=_decode,
         thinking_tags=["<think>", "</think>"],
-        final_span_may_be_unclosed=allow,
+        cutoff_call_ids=frozenset({"c1", "c2"}),
+        scored_call_id=scored_call_id,
     )
     assert (counts["malformed_think_tag"], reward) == (expected, 1.0 - expected)
 

@@ -562,17 +562,12 @@ def finalize_capture_reward(
     thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
-    final_span_may_be_unclosed: bool = False,
+    scored_call_id: str | None = None,
 ) -> tuple[float, dict[str, int], dict[str, float]]:
     """Shape, then penalize. Token IDs and spans must already be verified by Gym.
 
-    Token-scoped penalties walk the verified (carry, generation) spans, the
-    capture-path equivalent of the echo path's (user, assistant) message pairs.
-    The malformed-think-tag check needs ``decode`` and the resolved
-    ``thinking_tags``; the echo path's message-level ``has_malformed_thinking``
-    flag has no capture source and is not consulted.
-    ``final_span_may_be_unclosed`` is for callers whose last span is the
-    rollout's terminal call (see ``has_malformed_think_tag``'s ``allow_unclosed``).
+    Capture has no message-level ``has_malformed_thinking`` flag. Check the
+    verified generations using ``decode`` and the resolved ``thinking_tags``.
     """
     counts = {spec.name: 0 for spec in CAPTURE_PENALTIES}
     metrics: dict[str, float] = {}
@@ -610,7 +605,7 @@ def finalize_capture_reward(
                 thinking_markers=thinking_markers,
                 decode=decode,
                 thinking_tags=thinking_tags,
-                final_span_may_be_unclosed=final_span_may_be_unclosed,
+                scored_call_id=scored_call_id,
             )
         )
     return (0.0 if any(counts.values()) else reward), counts, metrics
@@ -625,12 +620,13 @@ def capture_token_penalty_counts(
     thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
-    final_span_may_be_unclosed: bool = False,
+    scored_call_id: str | None = None,
 ) -> dict[str, int]:
     """Count token-level penalties over the generated spans of one captured row.
 
-    Text penalties are rollout-scoped and read the final result instead. The
-    malformed-think-tag check needs ``decode`` and the open/close ``thinking_tags``.
+    Text penalties are rollout-scoped and read the final result instead.
+    A length-limited scored call can be a shared ancestor, not the last span
+    of every path. Only that call may lack a close without a verified continuation.
     """
     counts: dict[str, int] = {}
     unwanted_ids: list[int] | None = None
@@ -688,8 +684,8 @@ def capture_token_penalty_counts(
                     thinking_tags=thinking_tags,
                     decode=decode,
                     template_closed=template_closed,
-                    allow_unclosed=final_span_may_be_unclosed
-                    and i == len(link_spans) - 1,
+                    allow_unclosed=call_id == scored_call_id
+                    and call_id in cutoff_call_ids,
                 )
             )
             previous_template_close = template_closed
