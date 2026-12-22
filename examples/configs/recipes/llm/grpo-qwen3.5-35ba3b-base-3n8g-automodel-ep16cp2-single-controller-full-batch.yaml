@@ -1,0 +1,17 @@
+defaults: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
+policy:
+  logprob_chunk_size: 512
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 8192
+    logprob_mb_tokens: 8192
+    sequence_length_round: 128
+  automodel_cfg:
+    context_parallel_size: 2
+  make_sequence_length_divisible_by: 128
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch
+logger:
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch
+  wandb:
+    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch

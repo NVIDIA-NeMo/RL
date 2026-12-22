@@ -18,7 +18,7 @@ import time
 from typing import Any, Literal
 
 import ray
-from pydantic import BaseModel, PositiveFloat, model_validator
+from pydantic import BaseModel, PositiveFloat, PositiveInt, model_validator
 
 
 class WatchdogConfig(BaseModel, extra="allow"):
@@ -32,6 +32,9 @@ class WatchdogConfig(BaseModel, extra="allow"):
     stall_action: Literal["warn", "abort"] = "warn"
     # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
     gym_subprocess_check: bool = True
+    # Health checks in a row that one NeMo-Gym actor fails or leaves unanswered
+    # before stall_action "abort" ends the run. A check it passes resets its count.
+    gym_unhealthy_threshold: PositiveInt = 1
 
     @model_validator(mode="after")
     def _check_consistent(self) -> "WatchdogConfig":

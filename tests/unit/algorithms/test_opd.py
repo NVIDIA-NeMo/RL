@@ -15,6 +15,8 @@
 import pytest
 import torch
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -1484,30 +1486,45 @@ def test_create_advantage_estimator_opd_branch():
         ({"subtract_global_baseline": True}, "subtract_global_baseline"),
     ],
 )
-def test_create_advantage_estimator_rejects_tropd_with_full_vocab_opd(
-    tropd_overrides, match
-):
-    from types import SimpleNamespace
-
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
     from nemo_rl.algorithms.advantage_estimator import AdvEstimatorConfig
-    from nemo_rl.algorithms.grpo import GRPOConfig, _create_advantage_estimator
+    from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
+    from nemo_rl.algorithms.loss import ClippedPGLossConfig
     from nemo_rl.algorithms.opd import (
         OnPolicyDistillationConfig,
         OnPolicyDistillationFullConfig,
     )
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
+    from nemo_rl.distributed.virtual_cluster import ClusterConfig
 
-    master_config = SimpleNamespace(
+    config_type = (
+        MasterConfig if entrypoint == EntryPoint.GRPO else SingleControllerMasterConfig
+    )
+    master_config = config_type.model_construct(
+        policy={
+            "megatron_cfg": {"enabled": True},
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "colocated": {"enabled": True},
+            },
+        },
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=1),
+        data={},
         grpo=GRPOConfig(
             adv_estimator=AdvEstimatorConfig(name="opd", **tropd_overrides)
         ),
-        loss_fn=SimpleNamespace(force_on_policy_ratio=False),
+        loss_fn=ClippedPGLossConfig(),
         on_policy_distillation=OnPolicyDistillationConfig(
             enabled=True,
             full=OnPolicyDistillationFullConfig(enabled=True),
         ),
     )
     with pytest.raises(ValueError, match=match):
-        _create_advantage_estimator(master_config)
+        check_incompatible_config(master_config, entrypoint=entrypoint)
 
 
 def _meta_teacher_class():

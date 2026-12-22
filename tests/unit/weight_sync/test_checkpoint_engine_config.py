@@ -16,6 +16,9 @@
 
 import pytest
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
@@ -70,3 +73,32 @@ def test_checkpoint_engine_refit_config_rejects_legacy_block():
 def test_checkpoint_engine_refit_config_rejects_unknown_selector():
     with pytest.raises(ValueError, match="Unknown vLLM refit transport"):
         checkpoint_engine_refit_config({"refit_transport": "nixll"})
+
+
+@pytest.mark.parametrize(
+    ("transport", "colocated", "supported"),
+    [
+        ("nixl", False, True),
+        ("package.engine:CustomCheckpointEngine", False, True),
+        ("nixl", True, False),
+        ("nccl_reshard", False, False),
+        ("vllm_zmq_sparse", False, False),
+    ],
+)
+def test_sglang_checkpoint_engine_transport_validation(
+    transport: str, colocated: bool, supported: bool
+) -> None:
+    config = MasterConfig.model_construct(
+        policy={
+            "generation": {
+                "backend": "sglang",
+                "colocated": {"enabled": colocated},
+                "refit_transport": transport,
+            }
+        }
+    )
+    if supported:
+        check_generation(config, entrypoint=EntryPoint.GRPO)
+    else:
+        with pytest.raises(ValueError, match="refit_transport"):
+            check_generation(config, entrypoint=EntryPoint.GRPO)

@@ -54,6 +54,7 @@ FAKE_SBATCH = """#!/bin/bash
 printf '%s\\n' "$@" > "$SBATCH_RECORD.args"
 printf '%s\\n' "$COMMAND" > "$SBATCH_RECORD.command"
 printf '%s\\n' "${EXTERNAL_VLLM_POOLS:-}" > "$SBATCH_RECORD.pools"
+printf '%s\\n' "${SETUP_COMMAND-<unset>}" > "$SBATCH_RECORD.setup"
 echo "Submitted batch job 4242"
 """
 
@@ -77,7 +78,9 @@ def repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _launch(repo: Path, script: str, dryrun: str = "") -> subprocess.CompletedProcess:
+def _launch(
+    repo: Path, script: str, dryrun: str = "", setup_command: str = ""
+) -> subprocess.CompletedProcess:
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(
@@ -97,6 +100,7 @@ def _launch(repo: Path, script: str, dryrun: str = "") -> subprocess.CompletedPr
         # The snapshot and HF_HOME stand in for the shared filesystem.
         "EXTERNAL_VLLM_SHARED_ROOT": str(repo.parent),
         "DRYRUN": dryrun,
+        "SETUP_COMMAND": setup_command,
     }
     return subprocess.run(
         ["bash", "tools/launch", script],
@@ -156,3 +160,36 @@ def test_external_pools_need_a_pools_file(repo):
     result = _launch(repo, "tests/judge.sh", dryrun="1")
     assert result.returncode == 1
     assert "needs pool definitions in tests/judge.pools" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "extra, expected",
+    [
+        ("", "caller setup"),
+        ('SETUP_COMMAND="bash tools/x.sh --flag"', "bash tools/x.sh --flag"),
+        ('SETUP_COMMAND=""', ""),
+    ],
+    ids=["caller-value", "config-value", "config-empty"],
+)
+def test_setup_command_reaches_sbatch_and_resume(repo, extra, expected):
+    (repo / "tests" / "plain.sh").write_text(CONFIG.format(extra=extra))
+
+    result = _launch(repo, "tests/plain.sh", setup_command="caller setup")
+    assert result.returncode == 0, result.stderr
+    setup = (repo.parent / "sbatch").with_suffix(".setup")
+    assert setup.read_text() == f"{expected}\n"
+
+    # A resumed job keeps the launch-time value, whatever the resuming shell sets.
+    (continue_sh,) = (repo / "code_snapshots").glob("*/continue.sh")
+    subprocess.run(
+        ["bash", str(continue_sh)],
+        env={
+            **os.environ,
+            "PATH": f"{repo.parent / 'bin'}:{os.environ['PATH']}",
+            "SBATCH_RECORD": str(repo.parent / "sbatch"),
+            "SETUP_COMMAND": "other setup",
+        },
+        check=True,
+        capture_output=True,
+    )
+    assert setup.read_text() == f"{expected}\n"

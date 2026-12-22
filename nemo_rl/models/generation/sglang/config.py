@@ -245,6 +245,8 @@ class SglangSpecificArgs(TypedDict):
     pp_size: NotRequired[int]
     # Expert parallelism size (MoE).
     ep_size: NotRequired[int]
+    # MoE GEMM runner backend (e.g. "auto", "triton", "flashinfer_cutlass").
+    moe_runner_backend: NotRequired[str]
     # --- LoRA ---
     # Enable LoRA support; auto-set when `lora_paths` is provided.
     enable_lora: NotRequired[bool | None]
@@ -290,11 +292,8 @@ class SGLangConfig(GenerationConfig):
 
     sglang_cfg: SglangSpecificArgs
     sglang_kwargs: NotRequired[dict[str, Any]]
-    # Null selects the default refit path: Ray CUDA-IPC when colocated, and
-    # SGLang's own NCCL weight-update group when non-colocated -- which today
-    # is Megatron-policy only (see weight_sync/factory.py). ``nixl`` and custom
-    # ``module:ClassName`` checkpoint engines are supported for non-colocated
-    # generation with any policy backend.
+    # Null selects Ray CUDA IPC when colocated and NCCL otherwise. Non-colocated
+    # engines also support NIXL and custom module:ClassName checkpoint engines.
     refit_transport: NotRequired[str | None]
     # Normalized by the same schema as vLLM's: ``checkpoint_engine_refit_config``
     # runs ``normalize_vllm_refit_config`` and writes the validated model back.
