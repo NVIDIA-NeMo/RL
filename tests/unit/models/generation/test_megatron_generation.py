@@ -24,6 +24,9 @@ import torch
 import nemo_rl.models.policy.lm_policy as lm_policy
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import generation as incompatible
+from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
@@ -47,7 +50,10 @@ from nemo_rl.weight_sync.megatron_weight_synchronizer import (
     MegatronWeightSynchronizer,
 )
 from nemo_rl.weight_sync.membership import RefitMembership
-from tests.unit.models.generation.config_validation import check_generation
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+)
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
@@ -218,8 +224,13 @@ def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    with pytest.raises(ValueError, match="only supported with non-colocated"):
-        check_generation(config["generation"])
+    master = GenerationTestConfig(policy={"generation": config["generation"]})
+    incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
+
+    with pytest.raises(
+        ValueError, match="nccl_m2n is not supported.*colocated Megatron generation"
+    ):
+        unsupported.check_generation(master, entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore

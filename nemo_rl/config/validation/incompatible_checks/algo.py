@@ -94,10 +94,13 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # group token mean
         if normalization == "group_token_mean":
+            # positive example loss
             if loss_fn.positive_example_nll_weight != 0:
                 raise ValueError(
                     "group_token_mean requires loss_fn.positive_example_nll_weight=0."
                 )
+
+            # in-loss filtering
             if loss_fn.seq_logprob_error_in_loss:
                 raise ValueError(
                     "group_token_mean requires masks finalized before training. Set loss_fn.seq_logprob_error_in_loss=false."
@@ -111,18 +114,25 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # cispo
         if loss_fn.use_cispo:
+            # ppo ratio
             if loss_fn.disable_ppo_ratio:
                 raise ValueError(
                     "loss_fn.use_cispo requires loss_fn.disable_ppo_ratio=false."
                 )
+
+            # on-policy ratio
             if loss_fn.force_on_policy_ratio and not (correction and tis_type == "tis"):
                 raise ValueError(
                     "loss_fn.use_cispo with force_on_policy_ratio requires importance sampling correction with TIS."
                 )
+
+            # token-level normalization
             if sequence_ratios or normalization == "sequence_mean":
                 raise ValueError(
                     "loss_fn.use_cispo requires token-level ratios and global_token_mean or group_token_mean normalization."
                 )
+
+            # dual clipping
             if loss_fn.ratio_clip_c is not None:
                 raise ValueError(
                     "Dual clipping overwrites CISPO. Set loss_fn.ratio_clip_c=null when loss_fn.use_cispo=true."
@@ -130,10 +140,13 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # truncated importance sampling
         if tis_type is not None:
+            # importance sampling correction
             if not correction:
                 raise ValueError(
                     f"loss_fn.truncated_importance_sampling_type={tis_type} requires use_importance_sampling_correction=true."
                 )
+
+            # ratio bounds
             if tis_max is None or not tis_max > 0:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio > 0, got {tis_max}."
@@ -146,6 +159,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio_min."
                 )
+
+            # sequence-level ratios
             if tis_type in ("seq-mask-tis", "adaptive-ppo-clip") and sequence_ratios:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.sequence_level_importance_ratios=false."
@@ -153,10 +168,13 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # adaptive ppo clipping
         if tis_type == "adaptive-ppo-clip":
+            # on-policy ratio
             if not loss_fn.force_on_policy_ratio:
                 raise ValueError(
                     "adaptive-ppo-clip is intended for async RL. Set loss_fn.force_on_policy_ratio=true."
                 )
+
+            # entropy metrics
             if loss_fn.metrics_level != "full":
                 raise ValueError(
                     "adaptive-ppo-clip requires loss_fn.metrics_level=full to compute approx_entropy."
@@ -742,16 +760,24 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         # full OPD computes reverse KL directly, bypassing PPO ratios and importance sampling
         if not loss_fn.disable_ppo_ratio:
             raise ValueError("opd_full requires loss_fn.disable_ppo_ratio=true.")
+
+        # dual clipping
         if loss_fn.ratio_clip_c is not None:
             raise ValueError(
                 "opd_full is incompatible with dual PPO clipping. Set loss_fn.ratio_clip_c=null."
             )
+
+        # truncated importance sampling
         if loss_fn.truncated_importance_sampling_type is not None:
             raise ValueError(
                 "opd_full requires loss_fn.truncated_importance_sampling_type=null."
             )
+
+        # positive example loss
         if loss_fn.positive_example_nll_weight != 0:
             raise ValueError("opd_full requires loss_fn.positive_example_nll_weight=0.")
+
+        # loss modifiers
         for option in (
             "use_cispo",
             "force_on_policy_ratio",
@@ -783,11 +809,14 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
 
     # teacher weighting
     if mode != "sum":
+        # weighting metric
         if loss_fn.sum_weights_metric is not None:
             raise ValueError(
                 f"loss_fn.sum_weights_metric={loss_fn.sum_weights_metric!r} "
                 f"requires kd_loss_mode=sum, got {mode}."
             )
+
+        # vocabulary normalization
         if loss_fn.normalize_teacher_by_vocab:
             raise ValueError(
                 f"loss_fn.normalize_teacher_by_vocab requires kd_loss_mode=sum, got {mode}."

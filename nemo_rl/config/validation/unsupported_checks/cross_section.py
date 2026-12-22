@@ -129,12 +129,15 @@ def _check_lora_refit(
 
     # native refit
     if mode == "native":
+        # generation backend
         if generation["backend"] != "vllm":
             raise_unsupported_feature(
                 feature="native LoRA refit",
                 condition=f"using {generation['backend']} generation",
                 suggestion="set policy.generation.backend=vllm or use lora_refit_mode=merged.",
             )
+
+        # automodel lora
         if not lora or not lora["enabled"]:
             raise_unsupported_feature(
                 feature="native LoRA refit",
@@ -149,6 +152,8 @@ def _check_lora_refit(
                 condition="using use_dora=true",
                 suggestion="disable DoRA or use merged refit to apply the magnitude vector.",
             )
+
+        # moe rank scaling
         if lora.get("moe_rank_scaling"):
             raise_unsupported_feature(
                 feature="native LoRA refit",
@@ -181,6 +186,8 @@ def _check_lora_refit(
                 condition="using vllm_cfg.async_engine=true",
                 suggestion="use synchronous generation or merged refit.",
             )
+
+        # http server
         if vllm.get("expose_http_server"):
             raise_unsupported_feature(
                 feature="native LoRA refit",

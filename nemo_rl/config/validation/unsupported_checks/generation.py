@@ -115,12 +115,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # multiple http api servers
     if api_server_count > 1:
+        # sparse refit
         if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
             raise_unsupported_feature(
                 feature="multiple HTTP API servers",
                 condition="using sparse refit",
                 suggestion=f"set {path}.vllm_cfg.http_api_server_count=1.",
             )
+
+        # data parallelism
         data_parallel_size = vllm_kwargs.get("data_parallel_size")
         if (
             (data_parallel_size is not None and data_parallel_size != 1)
@@ -169,6 +172,14 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     suggestion=f"set {path}.vllm_cfg.{key}=true or omit it.",
                 )
 
+    # per-token fp8 kv cache
+    if kv_cache_dtype == "fp8_per_token_head" and generation.get("real_quant"):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.kv_cache_dtype=fp8_per_token_head",
+            condition=f"using {path}.real_quant=true",
+            suggestion=f"set {path}.vllm_cfg.kv_cache_dtype=auto.",
+        )
+
     # fp8 kv-scale synchronization
     if (
         async_ppo_enabled
@@ -207,6 +218,24 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 feature="pipeline parallelism",
                 condition="using FP8 KV cache",
                 suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
+            )
+
+    # prequantized refit
+    if vllm.get("refit_prequantize"):
+        # nccl_reshard handles weight conversion itself
+        if refit_transport == "nccl_reshard":
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.refit_prequantize",
+                condition=f"using {path}.refit_transport=nccl_reshard",
+                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
+            )
+
+        # native reload cannot read prequantized receiver scale names
+        if vllm.get("refit_with_reload_api"):
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.refit_prequantize",
+                condition=f"using {path}.vllm_cfg.refit_with_reload_api=true",
+                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
             )
 
     # reload refit
@@ -341,6 +370,20 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     transformer_impl = mcore.get(
         "transformer_impl", (megatron or {}).get("transformer_impl")
     )
+    colocated = generation.get("colocated")
+
+    # native mcore refit
+    if (
+        generation.get("refit_transport") == "mcore"
+        and mcore.get("refit_backend") == "nccl_m2n"
+        and colocated
+        and colocated["enabled"]
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.mcore_generation_config.refit_backend=nccl_m2n",
+            condition="using colocated Megatron generation",
+            suggestion="set policy.generation.colocated.enabled=false or use refit_backend=nccl.",
+        )
 
     # context parallelism
     if mcore.get("context_parallel_size") not in (None, 1):
@@ -693,12 +736,15 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # sampler replay
     if replay_enabled and entrypoint != EntryPoint.EVAL:
+        # generation backend
         if backend != "vllm":
             raise_unsupported_feature(
                 feature="policy.generation.sampler_replay.enabled",
                 condition=f"using {backend} generation",
                 suggestion="use the vLLM generation backend.",
             )
+
+        # entrypoint
         if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
             if entrypoint == EntryPoint.DISTILLATION:
                 condition = "using distillation"

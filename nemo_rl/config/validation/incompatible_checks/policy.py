@@ -73,6 +73,8 @@ def _check_automodel(
     supported_dtypes = ("float32", "float16", "bfloat16")
     if precision is not None and precision not in supported_dtypes:
         raise ValueError(f"Unknown precision for {path}: {precision}")
+
+    # fsdp output dtype
     if fsdp_output_dtype not in supported_dtypes:
         raise ValueError(
             f"Unknown FSDP output dtype for {path}.automodel_cfg.fsdp_output_dtype: {fsdp_output_dtype}"
@@ -83,6 +85,8 @@ def _check_automodel(
         raise ValueError(
             f"{path}.automodel_cfg.pipeline_parallel_size must be >= 1, got {pp_size}."
         )
+
+    # pipeline schedule
     if pp_size > 1 and path != "value":
         if pipeline is None:
             raise ValueError(
@@ -93,11 +97,15 @@ def _check_automodel(
                 f"{path}.automodel_cfg.pipeline.microbatches_per_step="
                 f"{pipeline.microbatches_per_step} must be >= pipeline_parallel_size={pp_size}."
             )
+
+        # gradient synchronization
         if "defer_fsdp_grad_sync" not in automodel:
             raise ValueError(
                 f"PP > 1 requires {path}.automodel_cfg.defer_fsdp_grad_sync to be set "
                 "explicitly (false is recommended)."
             )
+
+        # logprob microbatch size
         if (
             "logprob_batch_size" in policy
             and policy["logprob_batch_size"] != policy["train_micro_batch_size"]
@@ -194,6 +202,8 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
     if fp4 and fp4.enabled:
         if fp8 and fp8["enabled"]:
             raise ValueError(f"{path}.fp8_cfg and fp4_cfg cannot both be enabled.")
+
+        # fp4 format
         if fp4.fp4 is None:
             raise ValueError(f"Set {path}.fp4_cfg.fp4 when FP4 is enabled.")
 
@@ -225,6 +235,8 @@ def check_megatron_settings(
             raise ValueError(
                 f"HybridEP input prepadding requires {path}.megatron_cfg.moe_token_dispatcher_type=flex."
             )
+
+        # sequence packing
         if not packing_enabled:
             raise ValueError(
                 f"HybridEP input prepadding requires {path}.sequence_packing.enabled=true."
@@ -310,6 +322,8 @@ def _check_megatron(
     # fp32 lm head
     if megatron.get("fp32_lm_head") not in (None, True, False):
         raise ValueError(f"{path}.megatron_cfg.fp32_lm_head must be true or false.")
+
+    # fused linear logprobs
     if megatron.get("fp32_lm_head") and use_fused_linear_logprobs:
         raise ValueError(
             f"{path}.megatron_cfg.fp32_lm_head has no effect with "
@@ -319,14 +333,19 @@ def _check_megatron(
 
     # optimizer cpu offloading
     if optimizer and optimizer.get("optimizer_cpu_offload"):
+        # offload fraction
         if not 0 < optimizer["optimizer_offload_fraction"] <= 1:
             raise ValueError(
                 f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires 0 < optimizer_offload_fraction <= 1"
             )
+
+        # distributed optimizer
         if not optimizer["use_distributed_optimizer"]:
             raise ValueError(
                 f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires use_distributed_optimizer=True"
             )
+
+        # optimizer type
         if optimizer["optimizer"] not in {"adam", "sgd"}:
             raise ValueError(
                 f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires optimizer to be adam or sgd"
@@ -371,6 +390,8 @@ def _check_megatron(
                 "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
                 f"a positive {path}.logprob_chunk_size"
             )
+
+        # sampling filters
         if generation and (
             (generation["top_k"] is not None and generation["top_k"] > 0)
             or (generation["top_p"] is not None and generation["top_p"] != 1.0)

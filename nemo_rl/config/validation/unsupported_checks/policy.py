@@ -128,12 +128,15 @@ def _check_automodel(
 
     # reward models
     if reward_model and reward_model["enabled"]:
+        # context parallelism
         if cp_enabled and reward_model.get("reward_model_type") == "bradley_terry":
             raise_unsupported_feature(
                 feature="context parallelism",
                 condition="training Bradley-Terry reward models",
                 suggestion=f"set {path}.automodel_cfg.context_parallel_size=1.",
             )
+
+        # sequence packing
         if packing_enabled and reward_model.get("reward_model_type") != "regression":
             raise_unsupported_feature(
                 feature="sequence packing",
@@ -271,12 +274,15 @@ def check_hybridep_prepadding(
 
     # hybridep input prepadding
     if hybridep_prepadding_enabled:
+        # pipeline parallelism
         if pp_enabled:
             raise_unsupported_feature(
                 feature="HybridEP input prepadding",
                 condition="using pipeline parallelism",
                 suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1.",
             )
+
+        # multi-token prediction
         if megatron.get("mtp_num_layers"):
             raise_unsupported_feature(
                 feature="HybridEP input prepadding",

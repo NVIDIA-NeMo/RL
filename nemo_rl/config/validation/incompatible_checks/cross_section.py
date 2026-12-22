@@ -619,7 +619,7 @@ def _check_nccl_reshard_refit_support(
     if backend == "trtllm":
         trtllm_generation = cast("TrtllmConfig", generation)
         if resolve_disagg_layout(trtllm_generation).enabled:
-            # Idempotent, so an already-resolved config passes through as is.
+            # resolve per-role engine settings
             resolved = resolve_role_overrides(trtllm_generation)
             roles = {
                 f"trtllm_cfg.{role}_engine": role_engine_config(resolved, role)

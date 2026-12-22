@@ -138,6 +138,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 f"kv_cache_dtype must be one of {kv_cache_dtypes}, but got {kv_cache_dtype}"
             )
+
+    # fp8 cache precision
     if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
         raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
 
@@ -151,12 +153,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # per-token fp8 kv cache
     if kv_cache_dtype == "fp8_per_token_head":
-        if generation.get("real_quant"):
-            raise ValueError("fp8_per_token_head does not support real_quant")
-        attention_config = vllm_kwargs.get("attention_config") or {}
+        attention = vllm_kwargs.get("attention_config") or {}
         for backend in (
             vllm_kwargs.get("attention_backend"),
-            attention_config.get("backend"),
+            attention.get("backend"),
         ):
             if backend is not None and backend != "TRITON_ATTN":
                 raise ValueError(
@@ -169,21 +169,12 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # prequantized refit
     if refit_prequantize is not None and not isinstance(refit_prequantize, bool):
         raise ValueError(f"{path}.vllm_cfg.refit_prequantize must be a boolean.")
+
+    # prequantized refit precision
     if refit_prequantize and not (vllm.get("precision") == "fp8" and is_mx is True):
         raise ValueError(
             f"{path}.vllm_cfg.refit_prequantize requires "
             "precision='fp8' and is_mx=true."
-        )
-    if refit_prequantize and transport == "nccl_reshard":
-        raise ValueError(
-            f"{path}.vllm_cfg.refit_prequantize is not supported with "
-            "nccl_reshard; that transport owns its weight-format conversion."
-        )
-    if refit_prequantize and vllm.get("refit_with_reload_api"):
-        raise ValueError(
-            f"{path}.vllm_cfg.refit_prequantize is not supported with "
-            "refit_with_reload_api; prequantized refit uses receiver scale names "
-            "that are not accepted by vLLM's native reload path."
         )
 
     # mxfp8 precision
@@ -192,8 +183,11 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # quantization exclusions
     if patterns is not None:
+        # mxfp8 requirement
         if not is_mx:
             raise ValueError("quantization_ignore_patterns requires is_mx=True")
+
+        # exclusion patterns
         if isinstance(patterns, (str, bytes)) or not isinstance(patterns, Sequence):
             raise ValueError("quantization_ignore_patterns must be a list of strings")
         if any(
@@ -210,6 +204,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 "generation.real_quant_export_cpu_offload must be a boolean"
             )
+
+        # refit transport
         if not export_cpu_offload and (colocated is None or transport is not None):
             raise ValueError(
                 "generation.real_quant_export_cpu_offload=false requires "
@@ -219,19 +215,26 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # per-token nvfp4 rollout
     if rollout is not None:
+        # quantization
         if generation.get("quant_cfg") is not None or generation.get("real_quant"):
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout is mutually exclusive with "
                 "generation.quant_cfg and generation.real_quant"
             )
+
+        # refit transport
         if transport is not None:
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout requires refit_transport=null"
             )
+
+        # kv cache
         if vllm.get("kv_cache_dtype") != "auto":
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
             )
+
+        # rollout precision
         if vllm.get("precision") != "bfloat16":
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
@@ -254,11 +257,13 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "When EP > 1, EP must be a multiple of TP since vLLM's EP = DP * TP."
         )
 
-    # sampling parameters
+    # top-k sampling
     if top_k is not None and top_k != -1 and top_k < 1:
         raise ValueError(
             f"top_k valid values: i) None or -1: no filtering. ii) >= 1: top-k filtering. Got top_k={top_k}."
         )
+
+    # top-p sampling
     if top_p is not None and (top_p <= 0 or top_p > 1.0):
         raise ValueError(
             f"top_p valid values: i) 1.0: no filtering. ii) (0, 1]: top-p filtering. Got top_p={top_p}."
@@ -281,6 +286,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "VllmGeneration and must not be set in the configuration; set "
             "vllm_cfg.http_server_api_key_required: true instead."
         )
+
+    # http server authentication
     if vllm.get("http_server_api_key_required") and not expose_http_server:
         raise ValueError(
             f"{path}.vllm_cfg.http_server_api_key_required requires "
@@ -290,6 +297,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # http servers
     if api_server_count < 1:
         raise ValueError("http_api_server_count must be a positive integer")
+
+    # multiple http servers
     if api_server_count > 1:
         if not (async_engine and expose_http_server):
             raise ValueError(
@@ -373,11 +382,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         if set_ and not async_engine:
             raise ValueError(f"{path}.vllm_cfg.{key} requires async_engine: true.")
+
+    # actor gil switch interval
     if interval_ms is not None and interval_ms <= 0:
         raise ValueError(
             f"{path}.vllm_cfg.actor_gil_switch_interval_ms must be "
             f"positive (or null for Python's default), got {interval_ms}."
         )
+
+    # actor garbage collection thresholds
     if threshold is not None and (
         len(threshold) != 3
         or any(
@@ -485,11 +498,6 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
                 "policy.generation.mcore_generation_config.refit_backend "
                 "must be 'gloo', 'nccl', 'nccl_m2n', or 'nvshmem' when "
                 f"refit_transport='mcore', got {refit_backend!r}."
-            )
-        if colocated and colocated["enabled"] and refit_backend == "nccl_m2n":
-            raise ValueError(
-                "policy.generation.mcore_generation_config.refit_backend="
-                "'nccl_m2n' is only supported with non-colocated generation."
             )
     elif refit_backend is not None:
         raise ValueError(
@@ -617,6 +625,8 @@ def _check_trtllm(config: BaseModel) -> None:
                     f"{label}.precision='fp8' requires load_format='dummy'; the initial "
                     "BF16 trainer refit populates the FP8 weights and scales."
                 )
+
+            # quantization overrides
             quantization = (kwargs.get("model_kwargs") or {}).get("quantization_config")
             if quantization is not None:
                 if quantization != build_quant_config(is_mx):
@@ -626,13 +636,13 @@ def _check_trtllm(config: BaseModel) -> None:
                     )
 
             # fp8 moe backend
-            moe_config = kwargs.get("moe_config")
-            if moe_config is not None:
+            moe = kwargs.get("moe_config")
+            if moe is not None:
                 allowed = ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
-                if isinstance(moe_config, dict):
-                    backend = moe_config.get("backend", allowed[0])
+                if isinstance(moe, dict):
+                    backend = moe.get("backend", allowed[0])
                 else:
-                    backend = getattr(moe_config, "backend", allowed[0])
+                    backend = getattr(moe, "backend", allowed[0])
                 if str(backend).upper() not in allowed:
                     expected = " or ".join(
                         f"trtllm_kwargs.moe_config.backend={name!r}" for name in allowed
@@ -666,6 +676,8 @@ def _check_trtllm(config: BaseModel) -> None:
                         f"in clear_reusable_blocks() during weight refit; omit "
                         f"use_kv_cache_manager_v2 or set it to False."
                     )
+
+            # disaggregated cache transfer
             if disagg_enabled:
                 transceiver = kwargs.get("cache_transceiver_config")
                 if isinstance(transceiver, dict):
@@ -690,6 +702,7 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
     else:
         path = "policy.generation"
 
+    # vllm backend
     if backend == "vllm":
         # dynamo frontend
         vllm = cast("VllmConfig", generation).get("vllm_cfg")
@@ -697,6 +710,8 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
             dynamo_cfg(generation)
             api_server_count = vllm.get("http_api_server_count", 1)
             colocated = generation.get("colocated")
+
+            # http server authentication
             if vllm.get("http_server_api_key_required"):
                 raise ValueError(
                     f"{path}.vllm_cfg.http_server_api_key_required is not "
@@ -704,6 +719,8 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
                     "frontend serves the same engines on 0.0.0.0 and checks no "
                     "bearer token."
                 )
+
+            # multiple http servers
             if api_server_count > 1:
                 raise ValueError(
                     f"{path}.vllm_cfg.http_api_server_count > 1 is not "
@@ -712,6 +729,8 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
                     "frontends would serve none of them. Size "
                     "dynamo_cfg.frontend_args.render_workers instead."
                 )
+
+            # colocation
             if colocated is not None and colocated["enabled"]:
                 raise ValueError(
                     f"{path}.dynamo=true requires non-colocated generation "
@@ -797,6 +816,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and replay is not None
         and replay.enabled
     ):
+        # top-p replay
         if top_p_enabled and not top_k_enabled:
             raise ValueError(
                 "top-p replay requires top_k: top_p < 1 requires a positive top_k "
@@ -804,11 +824,15 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "the set of tokens the trainer replays. See "
                 "docs/guides/sampler-replay.md#head-size-and-top-p"
             )
+
+        # sampling filters
         if not filtered:
             raise ValueError(
                 "policy.generation.sampler_replay.enabled needs top-k/top-p "
                 "sampling (policy.generation.top_k/top_p)"
             )
+
+        # captured logprobs
         if not generation.get("top_logprobs"):
             raise ValueError(
                 "policy.generation.sampler_replay.enabled reads the sampler's "

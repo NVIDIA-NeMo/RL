@@ -19,6 +19,9 @@ import pytest
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -66,16 +69,22 @@ def test_fp8_kv_cache_requires_fp8_precision(cache_dtype, entrypoint):
 
 
 def test_fp8_per_token_head_rejects_real_quant() -> None:
-    with pytest.raises(ValueError, match="does not support real_quant"):
-        check_vllm(
-            {
-                "real_quant": True,
-                "vllm_cfg": {
-                    "precision": "fp8",
-                    "kv_cache_dtype": "fp8_per_token_head",
-                },
-            }
-        )
+    generation = {
+        "backend": "vllm",
+        "real_quant": True,
+        "real_quant_export_cpu_offload": True,
+        "vllm_cfg": {
+            "precision": "fp8",
+            "kv_cache_dtype": "fp8_per_token_head",
+        },
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
+
+    with pytest.raises(
+        ValueError, match="fp8_per_token_head is not supported.*real_quant"
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.parametrize(
@@ -190,37 +199,43 @@ def test_refit_prequantize_accepts_mxfp8() -> None:
 
 
 def test_refit_prequantize_rejects_nccl_reshard() -> None:
-    generation_config = cast(
-        VllmConfig,
-        {
-            "refit_transport": "nccl_reshard",
-            "vllm_cfg": {
-                "precision": "fp8",
-                "is_mx": True,
-                "refit_prequantize": True,
-            },
+    generation = {
+        "backend": "vllm",
+        "refit_transport": "nccl_reshard",
+        "vllm_cfg": {
+            "precision": "fp8",
+            "is_mx": True,
+            "refit_prequantize": True,
         },
-    )
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
 
-    with pytest.raises(ValueError, match="not supported with nccl_reshard"):
-        check_vllm(generation_config)
+    with pytest.raises(
+        ValueError,
+        match="refit_prequantize is not supported.*refit_transport=nccl_reshard",
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_refit_prequantize_rejects_native_reload() -> None:
-    generation_config = cast(
-        VllmConfig,
-        {
-            "vllm_cfg": {
-                "precision": "fp8",
-                "is_mx": True,
-                "refit_prequantize": True,
-                "refit_with_reload_api": True,
-            },
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {
+            "precision": "fp8",
+            "is_mx": True,
+            "refit_prequantize": True,
+            "refit_with_reload_api": True,
         },
-    )
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
 
-    with pytest.raises(ValueError, match="not supported with refit_with_reload_api"):
-        check_vllm(generation_config)
+    with pytest.raises(
+        ValueError,
+        match="refit_prequantize is not supported.*refit_with_reload_api=true",
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_vllm_requires_backend_settings() -> None:
