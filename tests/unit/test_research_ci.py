@@ -34,7 +34,11 @@ def test_research_runners_sync_before_tests(
         if kind == "unit"
         else "tests/functional/L1_Functional_Tests_Other_1.sh"
     )
-    for name in (runner, "tests/unit/run_unit_shard_common.sh"):
+    for name in (
+        runner,
+        "tests/unit/run_unit_shard_common.sh",
+        "tests/scripts/uv_lock_flag.sh",
+    ):
         destination = tmp_path / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(root / name, destination)

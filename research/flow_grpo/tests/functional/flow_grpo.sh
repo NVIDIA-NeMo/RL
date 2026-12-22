@@ -13,8 +13,9 @@ set -euo pipefail
 PROJECT_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NEMO_RL_ROOT=$(realpath "$PROJECT_ROOT/../..")
 cd "$PROJECT_ROOT"
-# `--locked` overrides UV_FROZEN, so pass `--frozen` when UV_FROZEN is set (as in the CI shards).
-case "${UV_FROZEN:-}" in 1|true|yes|on) LOCK_FLAG=--frozen ;; *) LOCK_FLAG=--locked ;; esac
+# `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+source "$NEMO_RL_ROOT/tests/scripts/uv_lock_flag.sh"
+LOCK_FLAG=$(uv_lock_flag)
 uv sync $LOCK_FLAG --inexact --group test
 PY=${NRL_PYTHON:-uv run $LOCK_FLAG --no-sync python}
 

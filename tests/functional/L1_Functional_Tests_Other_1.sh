@@ -44,8 +44,9 @@ run_test      uv run --no-sync bash ./tests/functional/test_mcore_extra_installe
 
 # Research functional tests (self-discovery)
 if [[ "${FAST:-0}" != "1" ]]; then
-    # `--locked` overrides UV_FROZEN, so pass `--frozen` when UV_FROZEN is set (as in the CI shards).
-    case "${UV_FROZEN:-}" in 1|true|yes|on) LOCK_FLAG=--frozen ;; *) LOCK_FLAG=--locked ;; esac
+    # `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+    source "${SCRIPT_DIR}/../scripts/uv_lock_flag.sh"
+    LOCK_FLAG=$(uv_lock_flag)
     for test_script in research/*/tests/functional/*.sh; do
         [[ -f "$test_script" ]] || continue
         project_dir=${test_script%%/tests/*}
