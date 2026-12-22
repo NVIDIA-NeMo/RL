@@ -39,6 +39,7 @@ tests/test_suites/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.sh
 tests/test_suites/llm/grpo-qwen2.5-0.5b-1n4g-megatron-trtllm-noncolocated-async.sh
 # Prefill/decode disaggregation with the SWE pivot single-step environment.
 tests/test_suites/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.sh
+tests/test_suites/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.sh
 
 tests/test_suites/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.sh
 # Same recipe with the shard-to-shard (nccl_reshard) refit into TRT-LLM's EP slots.

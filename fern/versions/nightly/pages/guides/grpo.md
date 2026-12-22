@@ -309,9 +309,10 @@ GRPO expects datasets to have the following form:
 Then, you can set the data up as follows:
 
 ```python
+from nemo_rl.config.utils import get_required_env_names
 
 # 1) Setup environments from data config
-env_name_list = extract_necessary_env_names(data_config)
+env_name_list = get_required_env_names(data_config)
 envs = {
     env_name: create_env(env_name=env_name, env_config=env_configs[env_name])
     for env_name in env_name_list
@@ -368,7 +369,9 @@ For more information about environments, see the [Environments Guide](/guides/en
 Example (simplified):
 
 ```python
-env_name_list = extract_necessary_env_names(data_config)
+from nemo_rl.config.utils import get_required_env_names
+
+env_name_list = get_required_env_names(data_config)
 envs = {
     env_name: create_env(env_name=env_name, env_config=env_configs[env_name])
     for env_name in env_name_list

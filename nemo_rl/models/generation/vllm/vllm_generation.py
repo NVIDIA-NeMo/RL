@@ -36,6 +36,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
@@ -61,7 +62,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VllmConfig,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,

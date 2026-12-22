@@ -35,6 +35,15 @@ run_test() {
 }
 
 run_test      uv run --no-sync bash ./tests/functional/dpo_automodel_lora.sh
+
+# Exercise refit after a training step with TE attention and no state-dict adapter.
+run_test      uv run --no-sync bash ./tests/functional/grpo.sh \
+    ++policy.automodel_cfg.automodel_kwargs.force_hf=false \
+    ++policy.automodel_cfg.automodel_kwargs.backend._target_=nemo_automodel.components.models.common.utils.BackendConfig \
+    ++policy.automodel_cfg.automodel_kwargs.backend.attn=te
+run_test      uv run tests/check_metrics.py tests/functional/grpo/metrics.json \
+    'data["timing/train/prepare_for_generation/transfer_and_update_weights"]["2"] > 0'
+
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_lora.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_ref_anchor_resume.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_lora_async.sh
@@ -48,6 +57,8 @@ run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_sm
     policy.dynamic_batching.enabled=true \
     policy.dynamic_batching.train_mb_tokens=1024 \
     policy.dynamic_batching.logprob_mb_tokens=2048
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_dapo_smoke.sh \
+    policy.dynamic_batching.enabled=true
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then
