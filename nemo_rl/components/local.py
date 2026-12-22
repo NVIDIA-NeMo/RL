@@ -87,10 +87,21 @@ def describe_generation(
     reported = reported() if callable(reported) else None
     sender = getattr(generation, "get_collective_sender_spec", None)
     sender = sender() if callable(sender) else None
+    capabilities = _capabilities(generation, "GENERATOR_CAPABILITIES", GeneratorAPI)
+    if isinstance(getattr(type(generation), "GENERATOR_CAPABILITIES", None), tuple):
+        # Lazily: the components package stays free of the config package's imports.
+        from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+
+        if config.get("refit_transport") not in VLLM_SPARSE_REFIT_TRANSPORTS:
+            # Delta receivers exist only when this backend's own recipe set a sparse
+            # transport, so a generator serving another recipe must not claim them.
+            capabilities = tuple(
+                name for name in capabilities if name != "delta_weights"
+            )
     return GeneratorInfo(
         backend=str(config.get("backend", type(generation).__name__)),
         model_name=str(config.get("model_name", "")),
-        capabilities=_capabilities(generation, "GENERATOR_CAPABILITIES", GeneratorAPI),
+        capabilities=capabilities,
         openai_base_urls=tuple(urls),
         world_size=reported if reported is not None else world_size,
         requires_kv_scale_sync=_fact(generation, "requires_kv_scale_sync"),

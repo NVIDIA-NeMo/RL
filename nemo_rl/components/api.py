@@ -184,8 +184,8 @@ class GeneratorAPI(Protocol):
     Core: ``describe``, the generation phase (``prepare_for_generation`` /
     ``finish_generation``), the weight-update bracket
     (``pause_for_weight_update`` / ``resume_after_weight_update``), metrics and
-    ``shutdown``. Optional: ``token_capture`` and the receiver half of
-    ``collective_weights``.
+    ``shutdown``. Optional: ``token_capture`` and the receiver halves of
+    ``collective_weights`` and ``delta_weights``.
     """
 
     def describe(self) -> GeneratorInfo: ...
@@ -291,6 +291,30 @@ class GeneratorAPI(Protocol):
     @optional("collective_weights")
     def receive_weights(self, *, refit_timeout_s: float | None = ...) -> bool:
         """Receive one full weight broadcast; True when every rank applied it."""
+        ...
+
+    # Receiver half of a delta (sparse) weight update: the trainer sends only the
+    # changed bits, over ZeroMQ or S3, to receivers served by the engines' HTTP
+    # servers, then drives them over HTTP. These set the receivers up.
+    @optional("delta_weights")
+    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+        """Get the receivers ready for a delta transport ("zmq" or "s3").
+
+        Returns:
+            ``{"receiver_urls": [...], "relay_addresses": [...]}``: each receiver's
+            HTTP base URL, and for ZeroMQ each relay the trainer sends payloads to.
+            For S3 there are no relays.
+        """
+        ...
+
+    @optional("delta_weights")
+    def prepare_delta_update(self) -> bool:
+        """Get the engines ready to be patched in place; False if they could not be."""
+        ...
+
+    @optional("delta_weights", fallback=None)
+    def stop_delta_receivers(self) -> None:
+        """Stop what ``start_delta_receivers`` started."""
         ...
 
 
