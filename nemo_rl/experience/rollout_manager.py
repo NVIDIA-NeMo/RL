@@ -1351,10 +1351,16 @@ class AsyncNemoGymRolloutImpl:
             rollout_ids=rollout_ids,
             generation_indices=generation_indices,
         )
+        # Stamping removes legacy task markers, so decide ownership from the
+        # original sample. Other Gym agents can supply their own identity.
+        source = input_sample["extra_env_info"]
         completions, prompt_message_log, rollout_metrics = await self._run_rollouts(
             rollout_inputs,
             timer,
             timer_prefix,
+            owns_osworld_identity=rollout_ids is not None
+            and source is not None
+            and _osworld_task_id(source) is not None,
             on_completion=on_completion,
             recovery_granularity=recovery_granularity,
             gym_instance_id=environment_instance_id,
@@ -1934,8 +1940,6 @@ class AsyncNemoGymRolloutImpl:
             # which keep their rollout IDs, move to the new attempt too.
             for row in pending:
                 row[NEMO_GYM_GROUP_ATTEMPT_KEY] = replaced.group_attempt
-        for row in pending:
-            _refresh_osworld_trajectory_identity(row)
 
     async def _run_rollouts(
         self,
@@ -1943,6 +1947,7 @@ class AsyncNemoGymRolloutImpl:
         timer: Timer,
         timer_prefix: str,
         *,
+        owns_osworld_identity: bool = False,
         on_completion: Optional[RolloutCompletionCallback] = None,
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         gym_instance_id: Optional[str] = None,
@@ -2021,6 +2026,9 @@ class AsyncNemoGymRolloutImpl:
                     if not pending:
                         break
                     if attempt > 1:
+                        if owns_osworld_identity:
+                            for row in pending:
+                                _refresh_osworld_trajectory_identity(row)
                         print(
                             f"NeMo-Gym: re-dispatching {len(pending)}/{total_rows} "
                             f"row(s) (attempt {attempt}/{max_row_attempts})",

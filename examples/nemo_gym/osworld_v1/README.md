@@ -60,13 +60,17 @@ validated run used 128 sandboxes with 16 prompt groups in flight).
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
 - Four homogeneous 8-GPU nodes for full OpenSandbox training, two 8-GPU nodes for the smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
-- An OpenSandbox deployment with a live API credential (`OPENSANDBOX_BASE_URL` and, when enabled, `OPENSANDBOX_API_KEY`), a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
-- The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles with Ray `>=2.58`.
+- An OpenSandbox deployment with a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`) and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
+- The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles. Gym constrains Ray to its parent's version during setup. These recipes reuse complete prebuilt environments (`skip_venv_if_present: true`), so build those with the **same Ray version as the driver**.
 
-Verify the required Gym profile is present in the checkout:
+Gym's base environment omits some desktop runtime dependencies. After `gym env prefetch` for the selected profile, point `NEMO_GYM_VENV_DIR` at the same server environment root on each node. Install the separately locked runtime in the **agent** environment before starting the job (once per environment):
 
 ```bash
-test -f 3rdparty/Gym-workspace/Gym/benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml
+gym_root=3rdparty/Gym-workspace/Gym
+test -f "$gym_root/benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml"
+agent_env="${NEMO_GYM_VENV_DIR:?set the prefetched server environment root}/responses_api_agents/osworld_agent/.venv"
+bash "$gym_root/responses_api_agents/osworld_agent/install_optional_runtime_deps.sh" "$agent_env"
+"$agent_env/bin/python" "$gym_root/responses_api_agents/osworld_agent/runtime_dependencies.py" check
 ```
 
 ## 2. Prepare the 361-task training and evaluation datasets
@@ -130,7 +134,7 @@ Set these variables before launching a recipe:
 - `OSWORLD_CACHE_ROOT`: writable directory visible to Gym for the shared `osworld-assets` cache
 - `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
-- `OPENSANDBOX_BASE_URL` (and `OPENSANDBOX_API_KEY` if enabled), plus `OSWORLD_POOL_REF` (default `osworld-kvm`)
+- `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`: Gym resolves both variables during startup. On a pool with authentication disabled, export an empty `OPENSANDBOX_API_KEY` instead of leaving it unset. `OSWORLD_POOL_REF` defaults to `osworld-kvm`.
 - `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
 
 ## 4. Launch training
@@ -149,8 +153,8 @@ uv run --no-sync examples/run_single_controller.py \
 Use these files in `examples/nemo_gym/`:
 
 - `osworld_nano_omni_30ba3b_opensandbox_smoke.yaml`: one prompt, two generations and one optimizer step.
-- `osworld_nano_omni_30ba3b_opensandbox.yaml`: four-node B=8/N=8/K=8 training without checkpointing.
-- `osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`: the same training with checkpointing and resume. For a second job, reuse the checkpoint directory and set `grpo.max_num_steps` above the saved step.
+- `osworld_nano_omni_30ba3b_opensandbox.yaml`: four-node B=8/N=8/K=8 training without checkpointing or a save deadline. Allocate enough time to finish all steps.
+- `osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`: the same training with checkpointing and resume. Set `OSWORLD_CHECKPOINT_MUST_SAVE_BY` (`DD:HH:MM:SS`, default `00:03:40:00`) below the job time limit, leaving time for the current step and checkpoint write. For a second job, reuse the checkpoint directory and set `grpo.max_num_steps` above the saved step.
 
 For multi-node runs, pass the command as `COMMAND` to `ray.sub` inside
 the allocated cluster.
@@ -158,7 +162,8 @@ the allocated cluster.
 ## 5. Evaluate the SFT model or a trained checkpoint
 
 Evaluation uses the legacy validation runner (`examples/nemo_gym/run_grpo_nemo_gym.py`)
-because SingleController does not own the standalone evaluation loop. Both
+to colocate generation on the policy node. SingleController validation needs
+non-colocated vLLM. Both
 evaluation profiles run four independent rollouts per task with binary rewards
 (`reward_mode: binary`) on one 8-GPU node.
 
@@ -176,8 +181,14 @@ keeps only the contiguous prefix for token logging. Token lengths may therefore
 undercount the episode. Accuracy and pass@4 use the full episode reward already
 returned by Gym. Router replay stays enabled for training only.
 
-The checkpoint evaluator sets `checkpointing.load_optimizer: false` and
-`grpo.val_at_resume: true`. For a cross-runner smoke test, point
+The SFT evaluator uses `grpo.resume_mode: never` so a previous training run
+in the same results directory cannot change the evaluated model. The checkpoint
+evaluator uses `grpo.resume_mode: required`, `checkpointing.load_optimizer: false`
+and `grpo.val_at_resume: true`. It loads the most recent published step and
+fails if `OSWORLD_EVAL_CHECKPOINT_DIR` is empty or points to `step_N` itself.
+Legacy training retains automatic discovery by default.
+
+For a cross-runner smoke test, point
 `OSWORLD_GRPO_VAL_DATA` at a small shard and enable `logger.wandb_enabled=true`.
 Check that the log reports the expected restored step, fresh validation at
 that step and an early exit before the first optimizer update.

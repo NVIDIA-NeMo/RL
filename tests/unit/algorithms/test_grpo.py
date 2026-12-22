@@ -97,6 +97,9 @@ from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_grpo as check_grpo_config,
+)
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_common as check_common_support,
@@ -4307,6 +4310,87 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
         check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize(
+    ("resume_mode", "published", "restore"),
+    [
+        ("never", True, False),
+        ("required", True, True),
+        ("required", False, None),
+        ("auto", False, False),
+        ("auto", True, True),
+    ],
+)
+def test_setup_respects_checkpoint_source(
+    mock_grpo_components, monkeypatch, tmp_path, resume_mode, published, restore
+):
+    """Select a published policy, never a partial save or an accidental fallback."""
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = resume_mode
+    config.checkpointing = CheckpointingConfig(
+        enabled=False,
+        checkpoint_dir=str(tmp_path),
+        metric_name=None,
+        higher_is_better=True,
+    )
+    config.policy.update(
+        model_name="test-model",
+        automodel_cfg={"enabled": False},
+        megatron_cfg={"enabled": False},
+    )
+    config.policy["generation"]["backend"] = "megatron"
+    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
+    manager = grpo_mod.CheckpointManager(config.checkpointing)
+    try:
+        if published:
+            path = manager.init_tmp_checkpoint(7, {"total_steps": 7})
+            manager.finalize_checkpoint(path)
+        manager.init_tmp_checkpoint(8, {"total_steps": 8})
+        monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: manager)
+
+        class StateSelected(Exception):
+            pass
+
+        selected = MagicMock(side_effect=StateSelected)
+        monkeypatch.setattr(grpo_mod, "_get_grpo_save_state", selected)
+        if restore is None:
+            with pytest.raises(ValueError, match="no published checkpoint"):
+                setup(config, MagicMock(), MagicMock(), None)
+            selected.assert_not_called()
+        else:
+            with pytest.raises(StateSelected):
+                setup(config, MagicMock(), MagicMock(), None)
+            selected.assert_called_once_with({"total_steps": 7} if restore else None)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("saving", "val_at_resume", "reason"),
+    [
+        (True, False, "checkpointing.enabled=false"),
+        (False, True, "grpo.val_at_resume=true"),
+    ],
+)
+def test_skip_resume_requires_read_only_fresh_run(
+    mock_grpo_components, saving, val_at_resume, reason
+):
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "never"
+    config.grpo.val_at_start = True
+    config.grpo.val_at_resume = val_at_resume
+    config.checkpointing.enabled = saving
+    with pytest.raises(ValueError, match=reason):
+        check_grpo_config(config)
+
+
+def test_resume_validation_requires_initial_validation(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    config.grpo.val_at_resume = True
+    config.grpo.val_at_start = False
+    with pytest.raises(ValueError, match="grpo.val_at_start=true"):
+        check_grpo_config(config)
+
+
 @pytest.mark.parametrize("load_optimizer", [False, True, None])
 def test_setup_restores_optimizer_by_default_and_supports_weights_only(
     mock_grpo_components: dict[str, Any],
@@ -6745,7 +6829,8 @@ def test_training_stops_at_initial_validation(
     master_config.grpo.val_at_end = False
     save_state = _get_grpo_save_state(
         {
-            "current_step": restored_step,
+            # A synchronous checkpoint can be at a new epoch's first batch.
+            "current_step": 0 if train_func is grpo_train else restored_step,
             "total_steps": restored_step,
             "consumed_samples": restored_step,
         }
@@ -6807,6 +6892,46 @@ def test_training_stops_at_initial_validation(
         mock_validate.assert_not_called()
         assert not validation_logs
         policy.train.assert_called_once()
+
+
+def test_async_resume_at_limit_validates_without_collecting(mock_grpo_components):
+    parts = mock_grpo_components
+    config = parts["master_config"]
+    config.grpo.max_num_steps = 2
+    config.grpo.val_at_start = True
+    config.grpo.val_at_resume = True
+    config.policy["generation"]["colocated"]["enabled"] = False
+    generation = _mock_policy_generation()
+    with (
+        patch.object(grpo_mod, "refit_policy_generation") as refit,
+        patch.object(grpo_mod, "validate", return_value=({"accuracy": 0.5}, {})) as run,
+        patch("nemo_rl.algorithms.async_utils.AsyncTrajectoryCollector") as collector,
+        patch("nemo_rl.algorithms.async_utils.ReplayBuffer") as buffer,
+    ):
+        async_grpo_train(
+            parts["policy"],
+            generation,
+            parts["train_dataloader"],
+            parts["val_dataloader"],
+            parts["tokenizer"],
+            parts["loss_fn"],
+            parts["task_to_env"],
+            parts["val_task_to_env"],
+            parts["logger"],
+            parts["checkpointer"],
+            _get_grpo_save_state({"current_step": 2, "total_steps": 2}),
+            config,
+        )
+    refit.assert_called_once()
+    run.assert_called_once()
+    assert run.call_args.kwargs["step"] == 2
+    parts["logger"].log_metrics.assert_any_call(
+        {"accuracy": 0.5}, 2, prefix="validation"
+    )
+    parts["policy"].train.assert_not_called()
+    collector.options.assert_not_called()
+    buffer.options.assert_not_called()
+    parts["checkpointer"].shutdown.assert_called_once()
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])

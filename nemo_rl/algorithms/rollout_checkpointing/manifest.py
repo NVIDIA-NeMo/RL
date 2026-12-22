@@ -392,6 +392,13 @@ def bootstrap_compatibility_identity(
     dumped = master_config.model_dump(mode="json")
     # Preserve the fingerprint and exclusion list stored by earlier versions.
     dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    grpo = dumped.get("grpo")
+    if grpo is not None:
+        # Older SC anchors predate these legacy evaluator options.
+        if grpo.get("val_at_resume") is False:
+            grpo.pop("val_at_resume")
+        if grpo.get("resume_mode") == "auto":
+            grpo.pop("resume_mode")
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

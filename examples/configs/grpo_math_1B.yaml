@@ -22,6 +22,7 @@ grpo:
   val_start_at: -1  # First step eligible for periodic validation; -1 disables the delay
   val_at_start: false
   val_at_resume: false  # Legacy GRPO only: also run val_at_start after restoring a nonzero step
+  resume_mode: auto  # Legacy GRPO: "auto" discovers checkpoints, "required" needs one, "never" skips discovery.
   val_at_end: false
   overlong_filtering: false
   agent_overrides: null  # per-environment overlong_filtering / normalize_rewards; see GRPOConfig

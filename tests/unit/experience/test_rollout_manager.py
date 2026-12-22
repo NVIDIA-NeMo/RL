@@ -2633,8 +2633,9 @@ def test_nemo_gym_build_inputs_rejects_dataset_trajectory_identity():
         impl._build_inputs(sample, task_index=0, rollout_ids=["owner-0", "owner-1"])
 
 
+@pytest.mark.parametrize("route", ["osworld", "legacy-task", "other-agent"])
 @pytest.mark.parametrize("returned", [1, 0], ids=["partial", "whole-group"])
-def test_osworld_trajectory_identity_on_stream_resend(returned: int) -> None:
+def test_trajectory_identity_on_stream_resend(returned: int, route: str) -> None:
     dispatched: list[list[dict]] = []
 
     async def stream(rows: list[dict]) -> AsyncIterator[asyncio.Future]:
@@ -2664,7 +2665,14 @@ def test_osworld_trajectory_identity_on_stream_resend(returned: int) -> None:
     manager = _make_capture_manager(_FakeCaptureBuffer())
     manager._impl = _make_gym_impl(method, row_attempts=2)
     sample = _osworld_sample() | {"idx": 7, "message_log": []}
-    sample["extra_env_info"]["task_source"] = "osworld"
+    info = sample["extra_env_info"]
+    info["task_source"] = route
+    if route != "osworld":
+        info["agent_ref"]["name"] = "custom_agent"
+        del info["verifier_metadata"]
+    if route == "other-agent":
+        del info["context_compaction_task_id"]
+        info["trajectory_identity"] = {"rollout_id": "user-defined", "attempt_index": 9}
     request, _ = _run(manager.generate_for_finalization(sample))
 
     first, resent = dispatched
@@ -2682,6 +2690,10 @@ def test_osworld_trajectory_identity_on_stream_resend(returned: int) -> None:
         assert row[NEMO_GYM_GROUP_ID_KEY] == request.group_id
         assert row[NEMO_GYM_GROUP_ATTEMPT_KEY] == attempt
         assert row[NEMO_GYM_ROLLOUT_INDEX_KEY] == index
+        if route == "other-agent":
+            assert row["trajectory_identity"] == info["trajectory_identity"]
+            assert row["trajectory_identity"] == original["trajectory_identity"]
+            continue
         assert row["trajectory_identity"] == {
             **original["trajectory_identity"],
             "rollout_id": row["_ng_rollout_id"],

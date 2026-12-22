@@ -9,6 +9,7 @@ grpo:
   max_num_steps: 300
   val_at_start: true
   val_at_resume: true
+  resume_mode: required
   stop_at_validation_metric: accuracy
   stop_at_validation_threshold: -1.0
 

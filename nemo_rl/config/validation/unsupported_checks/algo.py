@@ -466,7 +466,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="set policy.megatron_cfg.fp8_cfg.fp8_param=false or use full-batch PPO.",
             )
 
-    # validation
+    # checkpoint source and validation
+    if grpo is not None and (grpo.val_at_resume or grpo.resume_mode != "auto"):
+        raise_unsupported_feature(
+            feature="grpo.val_at_resume=true or a non-default grpo.resume_mode",
+            condition="using SingleController",
+            suggestion="use the legacy GRPO evaluator or leave both options at their defaults.",
+        )
     if validation_enabled and (
         grpo is None
         or backend != "vllm"

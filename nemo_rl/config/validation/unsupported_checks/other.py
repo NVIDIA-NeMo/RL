@@ -53,6 +53,18 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
             snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
 
+    # weights-only resume
+    if (
+        checkpointing is not None
+        and entrypoint not in (EntryPoint.GRPO, EntryPoint.NONE)
+        and not checkpointing.load_optimizer
+    ):
+        raise_unsupported_feature(
+            feature="checkpointing.load_optimizer=false",
+            condition=f"using {entrypoint.value}",
+            suggestion="use legacy GRPO for weights-only evaluation or restore the optimizer.",
+        )
+
     # defer_async_checkpoint_finalize
     if (
         entrypoint == EntryPoint.SFT
