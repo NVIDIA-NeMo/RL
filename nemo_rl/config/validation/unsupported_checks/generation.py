@@ -18,37 +18,136 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import (
+    REFITTABLE_FP8_KV_CACHE_DTYPES,
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+)
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_config,
     is_async_grpo_enabled,
+    is_async_ppo_enabled,
     is_automodel_enabled,
+    is_megatron_enabled,
+    uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
-def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported vLLM generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("vllm_cfg") is None:
-        raise ValueError("vLLM generation requires generation.vllm_cfg.")
-
     # resolve config
-    generation = cast("VllmConfig", generation)
+    generation = cast("VllmConfig", get_generation_config(config))
     vllm = generation["vllm_cfg"]
+    policy = get_policy_config(config)
+    router_replay = policy.get("router_replay") if policy is not None else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+    megatron = policy.get("megatron_cfg") if policy else None
+    automodel = policy.get("automodel_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+    automodel_enabled = is_automodel_enabled(automodel)
+    kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
+    refit_transport = generation.get("refit_transport")
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
+
+    # router replay
+    if (
+        router_replay
+        and router_replay["enabled"]
+        and vllm.get("enable_prefix_caching") is False
+    ):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.enable_prefix_caching=false",
+            condition="using router replay with vLLM generation",
+            suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
+        )
+
+    # fp8 kv-scale synchronization
+    if (
+        async_ppo_enabled
+        and vllm.get("kv_cache_dtype") in REFITTABLE_FP8_KV_CACHE_DTYPES
+    ):
+        raise_unsupported_feature(
+            feature="FP8 KV-scale synchronization",
+            condition="using async PPO",
+            suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+        )
+
+    # fp8 kv cache
+    if (
+        entrypoint == EntryPoint.GRPO
+        and kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+    ) or (entrypoint == EntryPoint.PPO and kv_cache_dtype.startswith("fp8")):
+        # automodel
+        if automodel_enabled:
+            raise_unsupported_feature(
+                feature="the Automodel backend",
+                condition="using FP8 KV cache",
+                suggestion="use Megatron or set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+            )
+
+        # async rollouts
+        if uses_async_rollouts(config, generation):
+            raise_unsupported_feature(
+                feature="async rollouts",
+                condition="using FP8 KV cache",
+                suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+            )
+
+        # pipeline parallelism
+        if megatron_enabled and megatron["pipeline_model_parallel_size"] != 1:
+            raise_unsupported_feature(
+                feature="pipeline parallelism",
+                condition="using FP8 KV cache",
+                suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
+            )
+
+    # remote sparse refit
+    if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
+        # distillation
+        if entrypoint == EntryPoint.DISTILLATION:
+            raise_unsupported_feature(
+                feature="remote sparse refit",
+                condition="using distillation",
+                suggestion="set policy.generation.refit_transport=null.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
+            )
+
+        # grpo
+        if entrypoint == EntryPoint.GRPO and (
+            generation["colocated"]["enabled"]
+            or not megatron_enabled
+            or vllm.get("precision") == "fp8"
+            or generation.get("quant_cfg")
+            or generation.get("real_quant")
+        ):
+            raise_unsupported_feature(
+                feature=f"policy.generation.refit_transport={refit_transport}",
+                condition="using colocated generation, a non-Megatron policy or quantized vLLM rollouts",
+                suggestion="use non-colocated BF16/FP16 vLLM without quantization and a Megatron policy, or set policy.generation.refit_transport=null.",
+            )
+
+    # ppo refit
+    if entrypoint == EntryPoint.PPO and refit_transport is not None:
+        raise_unsupported_feature(
+            feature=f"policy.generation.refit_transport={refit_transport}",
+            condition="using legacy PPO",
+            suggestion="set policy.generation.refit_transport=null.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
+        )
 
     # real_quant
     if generation.get("real_quant") and entrypoint == EntryPoint.PPO:
@@ -83,12 +182,6 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("mcore_generation_config") is None:
-        raise ValueError(
-            "Megatron generation requires generation.mcore_generation_config."
-        )
-
     # resolve config
     policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
@@ -105,14 +198,11 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
-def _check_trtllm_generation(config: BaseModel) -> None:
+def _check_trtllm(config: BaseModel) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("trtllm_cfg") is None:
-        raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
-
     # resolve config
-    trtllm = cast("TrtllmConfig", generation)["trtllm_cfg"]
+    generation = cast("TrtllmConfig", get_generation_config(config))
+    trtllm = generation["trtllm_cfg"]
 
     # pipeline parallelism
     if trtllm.get("pipeline_parallel_size", 1) > 1:
@@ -123,41 +213,58 @@ def _check_trtllm_generation(config: BaseModel) -> None:
         )
 
 
+def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+    """Reject unsupported Dynamo generation configurations."""
+    # resolve config
+    backend = generation["backend"]
+
+    # megatron generation
+    if backend == "megatron" and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.dynamo=true with backend=megatron",
+            condition=f"using legacy {entrypoint.value}",
+            suggestion="use SingleController or disable Dynamo.",
+        )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
     if generation is None or not generation.get("backend"):
-        if entrypoint == EntryPoint.EVAL:
-            raise ValueError("generation.backend is required.")
-        if entrypoint in (
-            EntryPoint.GRPO,
-            EntryPoint.PPO,
-            EntryPoint.DISTILLATION,
-            EntryPoint.SINGLE_CONTROLLER,
-        ):
-            raise ValueError("policy.generation.backend is required.")
         return
 
     # resolve config
     backend = generation["backend"]
+    dynamo = generation.get("dynamo")
     colocated = generation.get("colocated")
     refit_transport = generation.get("refit_transport")
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+    async_rl_enabled = async_grpo_enabled or async_ppo_enabled
+    grpo = getattr(config, "grpo", None)
+    disaggregation = generation.get("disaggregation")
     policy = get_policy_config(config)
+    megatron = policy.get("megatron_cfg") if policy else None
     automodel = policy.get("automodel_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
     automodel_enabled = is_automodel_enabled(automodel)
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # dispatch checks
+    if dynamo:
+        _check_dynamo(generation, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "trtllm":
-        _check_trtllm_generation(config)
+        _check_trtllm(config)
     elif backend == "vllm":
-        _check_vllm_generation(config, entrypoint=entrypoint)
+        _check_vllm(config, entrypoint=entrypoint)
 
     # single controller with automodel
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and automodel_enabled:
@@ -170,17 +277,24 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # gym and dynamo enable the async engine during setup
-        if (
-            backend == "vllm"
-            and not enable_nemo_gym
-            and not generation.get("dynamo")
-            and not cast("VllmConfig", generation)["vllm_cfg"]["async_engine"]
-        ):
+        if backend == "vllm" and not uses_async_rollouts(config, generation):
             raise_unsupported_feature(
                 feature="policy.generation.vllm_cfg.async_engine=false",
                 condition="using SingleController with Automodel",
                 suggestion="set policy.generation.vllm_cfg.async_engine=true.",
             )
+
+    # deduplicate_multimodal_data
+    if (
+        entrypoint == EntryPoint.GRPO
+        and backend != "vllm"
+        and getattr(grpo, "deduplicate_multimodal_data", False)
+    ):
+        raise_unsupported_feature(
+            feature="grpo.deduplicate_multimodal_data",
+            condition=f"using {backend} generation",
+            suggestion="set policy.generation.backend=vllm.",
+        )
 
     # async grpo backend
     if async_grpo_enabled and backend not in ("vllm", "megatron", "trtllm"):
@@ -188,6 +302,14 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             feature=f"{backend} generation",
             condition="using async GRPO",
             suggestion="use vLLM, Megatron or TRT-LLM.",
+        )
+
+    # async ppo backend
+    if async_ppo_enabled and backend != "vllm":
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using async PPO",
+            suggestion="set policy.generation.backend=vllm.",
         )
 
     # legacy ppo backend
@@ -230,20 +352,35 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion="set generation.backend=vllm.",
         )
 
+    # disaggregated generation
+    if (
+        entrypoint == EntryPoint.GRPO
+        and disaggregation is not None
+        and disaggregation.enabled
+        and backend != "trtllm"
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.disaggregation.enabled",
+            condition=f"using {backend} generation",
+            suggestion="use TRT-LLM or disable disaggregation.",
+        )
+
     # colocated generation
     if (
-        (async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER)
+        (async_rl_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER)
         and backend != "megatron"
         and colocated
         and colocated["enabled"]
     ):
-        if async_grpo_enabled:
-            condition = "using async GRPO"
+        if async_ppo_enabled:
+            condition = "using async PPO"
+        elif async_grpo_enabled:
+            condition = "using async GRPO without Megatron generation"
         else:
-            condition = "using SingleController"
+            condition = "using SingleController without Megatron generation"
         raise_unsupported_feature(
             feature="colocated generation",
-            condition=f"{condition} without Megatron generation",
+            condition=condition,
             suggestion="set policy.generation.colocated.enabled=false.",
         )
 
@@ -284,6 +421,37 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             condition=condition,
             suggestion="use SingleController with NeMo-Gym and vLLM.",
         )
+
+    # offload before refit
+    if (
+        entrypoint
+        in (
+            EntryPoint.GRPO,
+            EntryPoint.PPO,
+            EntryPoint.DISTILLATION,
+            EntryPoint.SINGLE_CONTROLLER,
+        )
+        and policy
+        and policy.get("offload_policy_before_refit")
+    ):
+        # policy backend
+        if not megatron_enabled:
+            raise_unsupported_feature(
+                feature="policy.offload_policy_before_refit",
+                condition="using a non-Megatron policy",
+                suggestion="use Megatron or set policy.offload_policy_before_refit=false.",
+            )
+
+        # generation backend and transport
+        if backend not in ("megatron", "vllm", "trtllm") or (
+            refit_transport not in (None, "nccl_reshard")
+            and not (backend == "megatron" and refit_transport == "mcore")
+        ):
+            raise_unsupported_feature(
+                feature="policy.offload_policy_before_refit",
+                condition=f"using {backend} generation with refit_transport={refit_transport}",
+                suggestion="use vLLM, Megatron or TRT-LLM with collective or nccl_reshard refit, or use Megatron with mcore refit.",
+            )
 
     # refit_transport
     if refit_transport is not None and not (

@@ -20,10 +20,30 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
-Both prompt-drop budgets must be zero.
+AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+With `PP=1`, dynamic batching supports both full-batch and streaming execution. Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches.
+Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
+Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
+Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
 Explicit unsupported settings fail at setup.
+
+The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
+
+```yaml
+policy:
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 8192
+    logprob_mb_tokens: 8192
+    sequence_length_round: 128
+```
+
+Choose a positive `sequence_length_round` that is a multiple of `policy.make_sequence_length_divisible_by`.
+Set `train_mb_tokens` to fit the longest sequence after rounding. The same requirement applies to `logprob_mb_tokens` when either the policy or reference logprob pass runs.
+
+Dynamic batching requires MoE router bias updates to be disabled. Padding tokens can affect expert loads with both fixed and dynamic batching.
+For model implementations that support `moe_overrides`, set `policy.automodel_cfg.automodel_kwargs.moe_overrides.gate_bias_update_factor` to `0.0`. This sets the runtime attribute `Gate.bias_update_factor`. Qwen3.5 MoE already uses this value.
+If the checkpoint contains `e_score_correction_bias` (for example, DeepSeek-V3 or GLM-4 MoE), also set `force_e_score_correction_bias: true` under the same `moe_overrides` block. This keeps the buffer registered so AutoModel can load the pretrained bias even when updates are disabled.
 
 With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
 
@@ -46,7 +66,8 @@ The script runs the AutoModel SC exemplar with a small batch on one training GPU
 It saves after step 1 and resumes through step 4.
 Append normal config overrides for a local model path or W&B logging; set the `EXP_DIR` environment variable to a fresh parent directory to choose where both launches write logs and checkpoints.
 
-For numerical parity against `train()`, run the two-GPU unit test in the AutoModel environment:
+Run the numerical parity suite against `train()` on two GPUs in the AutoModel environment.
+Dynamic batching tests use CP1 × DP2 for dense and MoE models and CP2 × DP1 for the dense model.
 
 ```bash
 cd tests
@@ -61,13 +82,14 @@ See the [AutoModel full-batch design](/design-docs/automodel-single-controller-f
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
 Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
-The sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
+With static batching, the sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
+With dynamic batching, chunks need only align to the DP split. Each dispatch is divided into synchronized token-budget microbatches.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
 `train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
 
-Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Streaming retains the full-batch restrictions above and requires `policy.automodel_cfg.pipeline_parallel_size: 1`.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
@@ -441,6 +463,7 @@ Field definitions:
 - `refit_actor.enabled` — runs the weight synchronizer in a separate CPU Ray actor (`RefitActor`) on the controller's node. `false` (the default) keeps it in the controller process, where every refit's fan-out to the train workers and generation leaders, and the wait on their replies, shares the controller's process with rollout dispatch and advantage computation. Enabled, the controller awaits the actor's refit under the same deadline and keeps the rollout gate, generation pause/resume, refit membership and `RefitAborted` recovery; only the transport moves. A RefitActor that dies ends the run with an error naming it: it dies only on an OOM or node loss on the controller's node, which a refit retry cannot recover. Requires non-colocated vLLM or TensorRT-LLM generation with `policy.generation.refit_transport` `null` (collective) or `nccl_reshard`; setup rejects anything else before starting any workers.
 - `log_full_train_data` — writes every consumed sample to the log dir, as Parquet chunks by default or as `train_data_step<N>.jsonl` with `debug_writer.target: json`. The advantage stage is what holds the untruncated tensors, so the stage writes the dump wherever it runs: with a pool and the `json` writer each shard writes its own `train_data_step<N>.jsonl.part-<shard>` and the controller merges them in shard order on a completed optimizer step, assigning `idx` across the merged file. That requires the pool to share a filesystem with the controller: the log dir was controller-only before this, so a node-local one worked and now would not. The controller checks the merged row count against what the shards reported and fails the step rather than publishing a dump that is short a shard. JSON serialization runs in the background. The `train_data_dump` timer sums chunk preparation, submission and backpressure waits with the controller's remaining flush wait and final-file publication; serialization overlapped with computation is excluded. Debug-only — leave it `false` for production runs.
 - `defer_async_checkpoint_finalize` — with `policy.megatron_cfg.checkpoint.async_save: true`, finalizes an async policy checkpoint at a later step boundary, once every rank's background write is done, instead of from a background thread whose blocking finalize holds the policy workers until the write lands. The train pump polls at the top of each step, before the step's first policy-worker call; the next save and training exit still finalize blocking, and so does teardown after a failure. `tmp_step_N` is renamed to `step_N` only after that finalize, and resume reads only `step_N`, so a crash in that window — typically one step — resumes from the previous checkpoint. It cannot be combined with rollout snapshots taken while training continues (`rollout_checkpointing.snapshot_attempt_interval_s`, or `snapshot_on_trainer_checkpoint` with turn-level recovery), and setup rejects that combination: a snapshot anchors on `step_N`, which a deferred finalize publishes only after training has moved past step N. The snapshot at the `checkpoint_must_save_by` deadline is allowed: that save publishes `step_N` in the background right away, and the run then stops. Only non-colocated generation gains: a colocated refit, and PPO's per-chunk critic handoff, block on the finalize anyway. Time spent finalizing at a step boundary is reported as `timing/train/checkpoint_finalize`. Leave it `false` (the default) when `async_save` is off; setup rejects that combination.
+- `stall_watchdog.gym_unhealthy_threshold` — with `stall_watchdog.stall_action: abort`, the number of health checks in a row that one NeMo-Gym actor fails before the run ends. The check (`stall_watchdog.gym_subprocess_check`, on by default) asks every NeMo-Gym actor once per watchdog tick whether its Gym servers are alive. An actor's check fails when it raises, which it does for a dead server, or when it is not answered within `stall_watchdog.interval_s`. Each actor has its own count, so failed checks of different actors do not add up, and a check that the actor passes sets its count to zero. `1` (the default) ends the run at the first failed check. Raise it when a run ends because an actor `did not answer its health check` although its Gym servers are alive: the actor answers on the event loop that also streams its rollouts, and the controller waits for that answer on its own event loop, so either one being busy for longer than `interval_s` leaves a check unanswered. A dead server fails every later check, so a higher threshold only delays the end of such a run by `gym_unhealthy_threshold - 1` ticks. Below the threshold, each tick with a failed check prints one warning that states every failing actor's count and the threshold. Ticks are at least `interval_s` apart, and an unanswered check adds up to `interval_s` more. Under `stall_action: warn` every failed check only prints a warning, so the threshold is not read.
 
 ### Prompt-group staleness
 
@@ -684,7 +707,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
-  - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration rejects non-finite bounds and requires `source_min < source_max`.
+  - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration requires `source_min < source_max`.
   - `reward_shaping` — supported, both the DAPO overlong penalty and the `stop_properly_penalty_coef` truncation penalty. Applied after `reward_scaling`, as v1 orders them: the overlong penalty is subtracted from the reward, so its magnitude is only meaningful against the scaled range. Response length comes from `token_mask`, which the stage already fetches, so nothing is added to the rollout schema. Setup rejects an enabled DAPO block missing any of `overlong_buffer_length` / `overlong_buffer_penalty` / `max_response_length`, one whose `overlong_buffer_length` is not positive, or one whose `overlong_buffer_penalty` is negative or non-finite; `stop_properly_penalty_coef` needs none of them and must be in `[0, 1]`. Setup warns when `max_response_length <= overlong_buffer_length`. Not supported under `token_capture.forest.enabled`, which rejects it at setup.
   - `overlong_filtering` — supported. Truncated completions are excluded from the loss through `sample_mask`.
   - `grpo.agent_overrides` — supported with token capture: per-environment `overlong_filtering` and `adv_estimator.normalize_rewards`. See [Per-Environment Settings](/guides/grpo#per-environment-settings).

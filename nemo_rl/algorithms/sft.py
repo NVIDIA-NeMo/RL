@@ -18,7 +18,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from functools import partial
-from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import numpy as np
 import torch
@@ -50,7 +50,7 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
     prepare_segment_topology,
 )
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import PolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -222,30 +222,6 @@ def _validate_direct_megatron_sft_setup(
         )
 
 
-def _validate_automodel_pipeline_sft_setup(master_config: MasterConfig) -> None:
-    """Reject SFT settings a pipeline-parallel Automodel policy cannot run.
-
-    Pipeline stage buffers are sized for policy.train_micro_batch_size, so
-    validation must run microbatches of the same size.
-    """
-    policy_config = master_config.policy
-    automodel_cfg = policy_config.get("automodel_cfg")
-    if automodel_cfg is None or not automodel_cfg["enabled"]:
-        return
-    if cast(AutomodelConfig, automodel_cfg)["pipeline_parallel_size"] == 1:
-        return
-    if (
-        master_config.sft.val_micro_batch_size
-        != policy_config["train_micro_batch_size"]
-    ):
-        raise ValueError(
-            "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
-            "sft.val_micro_batch_size to equal policy.train_micro_batch_size; got "
-            f"{master_config.sft.val_micro_batch_size} and "
-            f"{policy_config['train_micro_batch_size']}."
-        )
-
-
 def _build_sft_collate_fn(
     policy_config: PolicyConfig,
 ) -> Callable[[list[DatumSpec]], BatchedDataDict[Any]]:
@@ -313,7 +289,6 @@ def setup(
         val_dataset,
         loss_fn,
     )
-    _validate_automodel_pipeline_sft_setup(master_config)
 
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:

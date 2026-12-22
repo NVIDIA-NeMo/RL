@@ -32,6 +32,8 @@ import pytest
 import ray.exceptions
 from omegaconf import DictConfig, OmegaConf
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
     NEMO_GYM_ACTOR_FQN,
@@ -41,7 +43,6 @@ from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_config,
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
-    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
@@ -1696,9 +1697,16 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
         with pytest.raises(
             ValueError, match="prioritize_later_turns requires NeMo-Gym rollouts"
         ):
-            reject_turn_priority_without_nemo_gym(config)
+            check_generation(config, entrypoint=EntryPoint.GRPO)
     else:
-        reject_turn_priority_without_nemo_gym(config)
+        check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_non_vllm_generation_ignores_vllm_turn_priority():
+    config = _turn_priority_config(
+        {"should_use_nemo_gym": False}, backend="trtllm", trtllm_cfg={}
+    )
+    check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
@@ -1710,7 +1718,7 @@ def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
         async_engine=True, expose_http_server=True
     )
 
-    reject_turn_priority_without_nemo_gym(config)
+    check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_prioritize_later_turns_rejects_another_scheduling_policy() -> None:
@@ -3043,8 +3051,8 @@ def test_an_unhealthy_actor_of_a_shard_set_is_named_by_its_instance_label():
     problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
 
     assert len(problems) == 1, problems
-    assert "'nemo_gym' instance 'search' reported unhealthy" in problems[0]
-    assert "instance 'tools'" not in problems[0]
+    assert "'nemo_gym' instance 'search' reported unhealthy" in problems["search"]
+    assert "instance 'tools'" not in problems["search"]
     assert asked == ["tools"], "the healthy actor should have been asked too"
 
 
@@ -3061,10 +3069,10 @@ def test_a_dead_gym_server_is_reported_in_one_line():
         handles={"search": [_gym_actor(lambda: _failed(task_error))]}
     )
 
-    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == [
-        "environment 'nemo_gym' instance 'search' reported unhealthy: "
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == {
+        "search": "environment 'nemo_gym' instance 'search' reported unhealthy: "
         "Process `search` finished unexpectedly!"
-    ]
+    }
 
 
 def test_a_dead_actor_is_reported_by_its_instance_label():
@@ -3080,7 +3088,7 @@ def test_a_dead_actor_is_reported_by_its_instance_label():
     problems = asyncio.run(shard_set.check_health(timeout_s=5.0))
 
     assert len(problems) == 1, problems
-    assert "instance 'search' reported unhealthy" in problems[0]
+    assert "instance 'search' reported unhealthy" in problems["search"]
 
 
 def test_a_shard_set_of_healthy_actors_reports_nothing():
@@ -3092,7 +3100,7 @@ def test_a_shard_set_of_healthy_actors_reports_nothing():
         handles={"tools": [tools], "search": [search]}
     )
 
-    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == []
+    assert asyncio.run(shard_set.check_health(timeout_s=5.0)) == {}
     assert set(asked) == {"tools", "search"}, (
         "every actor of the shard set should have been asked"
     )
@@ -3124,9 +3132,10 @@ def test_a_silent_actor_of_a_shard_set_does_not_hide_the_other_actors():
 
     assert len(problems) == 1, problems
     assert (
-        "'nemo_gym' instance 'tools/0' did not answer its health check" in problems[0]
+        "'nemo_gym' instance 'tools/0' did not answer its health check"
+        in problems["tools/0"]
     )
-    assert "tools/1" not in problems[0]
+    assert "tools/1" not in problems["tools/0"]
     assert never_resolves, "the silent actor was never asked"
     assert asked, "the actor after the silent one was never asked"
 
@@ -3152,9 +3161,9 @@ def test_every_unhealthy_actor_of_a_shard_set_is_reported():
         asyncio.wait_for(shard_set.check_health(timeout_s=0.01), timeout=10.0)
     )
 
-    assert len(problems) == 2, problems
-    assert "instance 'tools' did not answer its health check" in problems[0]
-    assert "instance 'search' reported unhealthy" in problems[1]
+    assert list(problems) == ["tools", "search"], problems
+    assert "instance 'tools' did not answer its health check" in problems["tools"]
+    assert "instance 'search' reported unhealthy" in problems["search"]
 
 
 def test_the_actors_of_a_shard_set_are_asked_concurrently():
