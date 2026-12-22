@@ -3014,6 +3014,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._opd_stat_sumsq = 0.0
     ctrl._opd_stat_count = 0
     ctrl._teacher_coordinator = None
+    ctrl._refit_metrics = {}
     return ctrl
 
 
