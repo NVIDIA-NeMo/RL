@@ -27,6 +27,8 @@
 #   --build-arg BUILD_DYNAMO=1
 # Optional: drop the uv cache from the image (smaller, but no offline `uv run --extra`):
 #   --build-arg STRIP_UV_CACHE=1
+# Optional: install packages over the locked ones in the worker venvs (see fern/versions/nightly/pages/docker.md), e.g. for Rubin:
+#   --build-arg VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
 
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.05-cuda13.2-devel-ubuntu24.04
 # Global so every stage's uv cache mount id (BASE_IMAGE-UV_VERSION-HYBRID_EP_MULTINODE)
@@ -287,6 +289,10 @@ COPY --from=nemo-rl pyproject.toml uv.lock ./
 # transformers_compat.py comes along because __init__.py imports it, and setuptools imports the
 # package to resolve the dynamic version whenever `uv lock --check` below has to build root metadata.
 COPY --from=nemo-rl nemo_rl/__init__.py nemo_rl/package_info.py nemo_rl/transformers_compat.py ./nemo_rl/
+# __init__.py also installs the DCP metadata allowlist patch; that module and its (empty)
+# parent packages use only the standard library.
+COPY --from=nemo-rl nemo_rl/models/__init__.py ./nemo_rl/models/
+COPY --from=nemo-rl nemo_rl/models/megatron/__init__.py nemo_rl/models/megatron/dcp_metadata.py ./nemo_rl/models/megatron/
 # The single source of truth for which extras each Ray actor's venv needs. Run as a
 # script by the prefetch below; imported by nemo_rl.distributed.ray_actor_environment_registry
 # at runtime. Kept dependency-free so it can be copied in without the rest of the source.
@@ -298,9 +304,12 @@ COPY --from=nemo-rl docker/install_mooncake.sh /usr/local/libexec/install_moonca
 # Part of this recipe, not of the selected source: an older NRL_GIT_REF has no such script.
 COPY docker/prune_uv_cache.py /usr/local/bin/prune_uv_cache.py
 COPY --from=nemo-rl --link research/ ./research/
+# Megatron-LM also ships a megatron.bridge package; leave it out so Megatron-Bridge is the only provider.
 COPY --from=nemo-rl --link \
     --exclude=TensorRT-LLM-workspace \
     --exclude=TensorRT-LLM-workspace/** \
+    --exclude=Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge \
+    --exclude=Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/** \
     3rdparty/ ./3rdparty/
 
 RUN --mount=type=ssh \
@@ -464,7 +473,7 @@ COPY --from=nemo-rl --link 3rdparty/TensorRT-LLM-workspace/ ./3rdparty/TensorRT-
 # the environment of every later RUN, so declaring it above the dependency RUN
 # would make a NIXL bump bust that hour-long layer for every image, including
 # SKIP_TRTLLM_BUILD=1 ones.
-ARG NIXL_VERSION=v1.4.0
+ARG NIXL_VERSION=v1.5.2
 # The NGC base image sets ENV NIXL_VERSION=1.0.1, and an ARG only changes the
 # build-time environment. Re-export so the image -- and _backend.py's wheel
 # cache key, since build_wheel.py bundles NIXL into the wheel -- see the
@@ -732,7 +741,10 @@ ENV LD_LIBRARY_PATH="/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:${LD_LIBRARY_P
 
 # Copy in source from build context (defaults to cloned repo, can be overridden)
 # Exclude pyproject.toml and uv.lock since those may be altered by build-custom-vllm.sh
-COPY --from=nemo-rl --exclude=pyproject.toml --exclude=uv.lock . /opt/nemo-rl
+COPY --from=nemo-rl --exclude=pyproject.toml --exclude=uv.lock \
+    --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge \
+    --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/** \
+    . /opt/nemo-rl
 
 # The control-plane binaries Dynamo serving starts. Default image builds skip them.
 # Not a uv-writing RUN (install.sh only downloads etcd and nats-server), so it
@@ -748,6 +760,9 @@ EOF
 # Potentially not necessary if the repo is passed in as a complete repository (w/ full git history),
 # so do a quick check before trying to unshallow.
 RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow || true
+# Opt-in, off by default: <dir>/<extra>.txt is installed over the locked packages in every worker
+# venv that carries that extra. Rules and limits: fern/versions/nightly/pages/docker.md, "Overriding Packages in the Worker Venvs".
+ARG VENV_PACKAGE_OVERRIDES_DIR=
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 # Same materialize/sync-back/strip dance as the dependency-install and
@@ -782,6 +797,9 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
+if [[ -n "${VENV_PACKAGE_OVERRIDES_DIR:-}" ]]; then
+    bash docker/override_venv_packages.sh /opt/actor_venvs.tsv "${VENV_PACKAGE_OVERRIDES_DIR}"
+fi
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
 # unconditional even when STRIP_UV_CACHE is set -- see the dependency layer's chown above

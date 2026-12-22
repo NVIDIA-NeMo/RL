@@ -505,11 +505,40 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         # The canonical planner reads scales from the owning weights and excludes
         # quantizer modules before Bridge validates the HF parameter mappings.
         with draft_model_detached([self.model]):
-            # Fail instead of rolling out without quantizers the export drops (e.g. KV cache).
+            # Fail instead of rolling out without quantizers the export drops (e.g. outputs).
             check_exportable_quantizers([self.model])
+            self._reject_kv_cache_quantizers()
             plan = self.megatron_bridge.build_hf_modelopt_export_plan([self.model])
         self._modelopt_export_plan = plan
         return plan
+
+    def _reject_kv_cache_quantizers(self) -> None:
+        """Fail on every rank when any rank holds an enabled KV-cache (BMM) quantizer.
+
+        Megatron-Bridge exports their scales, but real-quant refit runs vLLM with
+        ``kv_cache_dtype=auto`` and cannot sync KV-cache scales, so rollout would skip
+        the quantization training applies.
+        """
+        kv_quantizers = sorted(
+            name
+            for name, module in self.model.named_modules()
+            if isinstance(module, TensorQuantizer)
+            and module.is_enabled
+            and name.rpartition(".")[2]
+            in ("q_bmm_quantizer", "k_bmm_quantizer", "v_bmm_quantizer")
+        )
+        failed = torch.tensor(bool(kv_quantizers), dtype=torch.uint8)
+        if (
+            torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            failed = failed.cuda()
+            torch.distributed.all_reduce(failed, op=torch.distributed.ReduceOp.MAX)
+        if failed.item():
+            raise RuntimeError(
+                "ModelOpt real-quant refit does not support KV-cache quantizers: "
+                f"{kv_quantizers[:4] or 'enabled on another rank'}"
+            )
 
     def get_real_quantization_config(self) -> dict:
         """Return the canonical ModelOpt deployment config for vLLM."""

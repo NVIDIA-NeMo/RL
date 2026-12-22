@@ -55,10 +55,7 @@ defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
 
-permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -67,12 +64,14 @@ concurrency:
 jobs:
   previous-tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.find.outputs.tag }}
     steps:
       - name: Checkout release ref
         if: ${{ github.event_name == 'workflow_dispatch' }}
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ inputs.release-ref }}
           sparse-checkout: nemo_rl/package_info.py
@@ -106,12 +105,15 @@ jobs:
   release:
     needs: [previous-tag]
     if: ${{ !cancelled() && needs.previous-tag.result == 'success' }}
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@d98ebd557712eeff155f3ab8e411abab629f4b0c # v1.6.0
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo_rl
       library-name: NeMo-RL
-      app-id: ${{ vars.BOT_ID }}
       validate-only: ${{ github.event_name != 'workflow_dispatch' }}
       dry-run: ${{ inputs.dry-run || false }}
       version-bump-branch: ${{ inputs.version-bump-branch || github.ref_name }}
@@ -132,6 +134,7 @@ jobs:
     needs: [release]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Result
         env:

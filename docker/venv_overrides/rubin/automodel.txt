@@ -1,0 +1,7 @@
+# Rubin (VR200, sm_107): the Triton whose compiler knows sm_107, and the CUDA 13.4
+# run-time compiler (NVRTC). The NVRTC of the locked torch (CUDA 13.0) rejects sm_107.
+triton==3.9.0
+# fla-core 0.5.2 does not import on Triton 3.9 (a stale autotune key, fixed in 0.6.0).
+flash-linear-attention==0.6.0
+fla-core==0.6.0
+nvidia-cuda-nvrtc==13.4.92

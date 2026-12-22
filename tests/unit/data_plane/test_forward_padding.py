@@ -39,11 +39,13 @@ def test_model_alignment_applies_to_driver_and_all_dp_workers(
 ):
     # 2336 triggered HybridEP's 64-token alignment assertion in live SC.
     lengths = torch.tensor([2200, 2336], dtype=torch.int32)
+    routes = torch.arange(2 * 2336 * 2 * 2, dtype=torch.int16).reshape(2, 2336, 2, 2)
     batch = BatchedDataDict(
         input_ids=torch.ones(2, 2336, dtype=torch.long),
         input_lengths=lengths,
         token_mask=torch.ones(2, 2336),
         sample_mask=torch.ones(2),
+        routed_experts=routes,
     )
     client = NoOpDataPlaneClient()
     register_train_partition(client, num_samples=2, fields=list(batch))
@@ -71,6 +73,11 @@ def test_model_alignment_applies_to_driver_and_all_dp_workers(
     shards, _ = shard_meta_for_dp(dispatch, dp_world=2)
     worker = TQWorkerMixin()
     worker._dp_client = client
+    unsharded = worker._fetch(dispatch)
+    assert unsharded["input_ids"].shape == (2, expected_length)
+    assert unsharded["routed_experts"].is_nested
+    for i, row in enumerate(unsharded["routed_experts"].unbind()):
+        assert torch.equal(row, routes[i, : lengths[i]])
     for shard in shards:
         local = worker._fetch(shard)
         assert local["input_ids"].shape == (1, expected_length)

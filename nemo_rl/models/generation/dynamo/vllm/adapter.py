@@ -37,7 +37,7 @@ import json
 import logging
 import math
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -53,6 +53,7 @@ from dynamo.llm.exceptions import InvalidArgument
 from pydantic_core import to_jsonable_python
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import TokensPrompt
+from vllm.sampling_params import RequestOutputKind
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.metrics.loggers import StatLoggerBase
 
@@ -78,7 +79,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     held_acks,
@@ -113,6 +114,11 @@ _MAIN_ATTENTION_KINDS = (
     KVCacheSpecKind.MLA_ATTENTION,
     KVCacheSpecKind.SINK_FULL_ATTENTION,
 )
+
+# Output tokens between the pieces of a Gym call the engine sends the frontend
+# while the call runs. The frontend's router stops counting a call 300 to 600 s
+# after its last piece.
+PROGRESS_INTERVAL_TOKENS = 256
 
 
 def dynamo_kv_events_config(
@@ -330,6 +336,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     ) -> AsyncGenerator[GenerateChunk, None]:
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
+            apply_scheduling_priority,
             chat_request_from_render,
         )
 
@@ -347,19 +354,50 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             parse_admission=host._parse_capture_admission,
         )
         chat = chat_request_from_render(wire["request"])
+        apply_scheduling_priority(chat, vllm_cfg=host.cfg["vllm_cfg"])
+        # The tokens the call has generated, in pieces, then the finished call.
+        events: asyncio.Queue[Any] = asyncio.Queue()
+        call = asyncio.ensure_future(
+            self._answer_gym_call(chat, plan, wire, context, events.put_nowait)
+        )
+        call.add_done_callback(events.put_nowait)
+        sent = 0
         try:
-            chunk = await self._serve_gym_call(chat, plan, wire, context)
+            while (event := await events.get()) is not call:
+                sent += len(event)
+                # The frontend's router ends a request's prefill load, and renews
+                # its lease, only on an item that carries output tokens.
+                yield {"token_ids": event, "index": 0}
+            chunk = call.result()
+        finally:
+            if not call.done():
+                # The frontend stopped reading: end the call as a disconnect does.
+                call.cancel()
+                await asyncio.wait({call})
+        if chunk is not None:
+            # The tokens sent ahead are not sent twice.
+            yield {**chunk, "token_ids": chunk["token_ids"][sent:]}
+
+    async def _answer_gym_call(
+        self,
+        chat: Any,
+        plan: PreparedPrompt,
+        wire: ForwardedCall,
+        context: Context,
+        on_tokens: Callable[[list[int]], None],
+    ) -> Optional[GenerateChunk]:
+        """A Gym call's last chunk: its result, or the refusal that answers it."""
+        try:
+            return await self._serve_gym_call(chat, plan, wire, context, on_tokens)
         except BaseException as error:
-            failure = await abort_capture(host, chat, error)
+            failure = await abort_capture(self._host, chat, error)
             if failure is None:
                 raise
             message = failure.message
             if failure.code != failure.status:
                 # The frontend forwards only a status and a message.
                 message = f"{message} ({failure.code})"
-            chunk = _refusal(failure.status, message, acknowledge=failure.acknowledge)
-        if chunk is not None:
-            yield chunk
+            return _refusal(failure.status, message, acknowledge=failure.acknowledge)
 
     @functools.cached_property
     def _media_renderer(self) -> "FrontendRenderer":
@@ -383,7 +421,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     async def _render_media(self, media: ForwardedMedia) -> dict[str, Any]:
         """This engine's render of a media call, which processes its media.
 
-        Returns the engine input, in the template's coordinates.
+        Returns the engine input, in the template's coordinates, with the
+        frontend's key for each media item.
         """
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
@@ -419,10 +458,18 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 "processor cache can cause this; set "
                 "policy.generation.vllm_kwargs.mm_processor_cache_gb to 0."
             )
+        # vLLM puts an item's key on the KV events of its blocks; the frontend's
+        # carries the ID its request named the item by.
+        engine_prompt["mm_hashes"] = media["mm_hashes"]
         return engine_prompt
 
     async def _serve_gym_call(
-        self, chat: Any, plan: PreparedPrompt, wire: ForwardedCall, context: Context
+        self,
+        chat: Any,
+        plan: PreparedPrompt,
+        wire: ForwardedCall,
+        context: Context,
+        on_tokens: Callable[[list[int]], None],
     ) -> Optional[GenerateChunk]:
         """One NeMo-Gym chat call, after the frontend prepared its prompt.
 
@@ -459,7 +506,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         )
         captured = chat in host._capture_registry
         final_output = await self._generate(
-            chat, engine_prompt, wire, engine_client, context
+            chat, engine_prompt, wire, engine_client, context, on_tokens
         )
         if plan.admission is not None and context.is_stopped():
             # Dynamo aborts the vLLM request on a disconnect but never cancels
@@ -516,8 +563,14 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         wire: ForwardedCall,
         engine_client: Any,
         context: Context,
+        on_tokens: Callable[[list[int]], None],
     ) -> Any:
-        """Generate as the native server does, with the SamplingParams it builds."""
+        """Generate with the SamplingParams the native server builds.
+
+        One difference: vLLM is asked for the call's tokens in pieces, each
+        handed to ``on_tokens`` but the last. The output returned is the whole
+        call's.
+        """
         model_config = self._llm.model_config
         default_sampling_params = model_config.get_diff_sampling_param()
         override_max_tokens = (
@@ -538,6 +591,10 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             truncate_prompt_tokens=chat.truncate_prompt_tokens,
         )
         params = chat.to_sampling_params(max_tokens, default_sampling_params)
+        # vLLM then emits the first token, and after that a piece per interval,
+        # with no work per token in between.
+        params.output_kind = RequestOutputKind.DELTA
+        params.stream_interval = PROGRESS_INTERVAL_TOKENS
         if chat.ng_capture is not None:
             # As the native request does: a cut needs the call's resolved budget.
             self._host._prefix_recovery.on_sampling_params(chat, params)
@@ -548,14 +605,31 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             context.id(),
             reasoning_ended=wire["reasoning_ended"],
             reasoning_parser_kwargs=wire["reasoning_parser_kwargs"],
+            priority=chat.priority,
             # As the native server does with the call's traceparent, so vLLM's
             # span joins the caller's trace.
             trace_headers=context.trace_headers(),
         ):
+            new_token_ids = list(output.outputs[0].token_ids)
+            running = output.outputs[0].finish_reason is None
+            if final_output is not None:
+                if running and len(new_token_ids) < PROGRESS_INTERVAL_TOKENS:
+                    raise RuntimeError(
+                        f"vLLM emitted {len(new_token_ids)} tokens of request "
+                        f"{context.id()} at once: it ignores "
+                        "SamplingParams.stream_interval."
+                    )
+                # vLLM's own join of the pieces' completions; the last output
+                # keeps its request-level fields.
+                final_output.add(output, aggregate=True)
+                output.outputs = final_output.outputs
+            final_output = output
+            if running:
+                on_tokens(new_token_ids)
+                continue
             # Recorded before asking for the next output, which releases
             # vLLM's finished state for this request.
-            self._host._prefix_recovery.observe(chat, output)
-            final_output = output
+            self._host._prefix_recovery.observe(chat, final_output)
         if final_output is None:
             raise RuntimeError(f"No output received for request {context.id()}")
         return final_output
@@ -628,7 +702,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             (
                 message["sampler_topk_token_ids"],
                 message["sampler_topk_logprobs"],
-            ) = extract_score_centering_samples(
+            ) = extract_output_score_centering_samples(
                 completion, num_candidates=self._host._capture_top_logprobs
             )
         return {
