@@ -105,6 +105,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation import validate_config
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
@@ -8034,29 +8035,58 @@ def test_sparse_refit_resume_check_allows_other_runs(
     sc_setup_mod._reject_sparse_refit_resume(generation_config, checkpoint_path)
 
 
-@pytest.mark.parametrize("expose_http_server", [True, False])
-def test_sparse_refit_recipe_needs_the_async_engine_http_server(
-    monkeypatch, expose_http_server
-):
-    """SC runs vLLM's async engine, whose sparse refit routes live on its HTTP
-    server; without it, setup would only fail after the engines had started."""
-    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+def _sc_sparse_refit_recipe(overrides: list[str]) -> dict:
+    """The SC delta-weight nightly recipe, resolved with CLI-style overrides."""
     register_omegaconf_resolvers()
-    repo_root = Path(__file__).resolve().parents[3]
-    recipe = repo_root / (
+    recipe = Path(__file__).resolve().parents[3] / (
         "examples/configs/recipes/llm/"
         "grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller.yaml"
     )
-    overrides = OmegaConf.from_dotlist(
-        [f"policy.generation.vllm_cfg.expose_http_server={expose_http_server}"]
-    )
-    resolved = OmegaConf.to_container(
-        OmegaConf.merge(load_config(recipe), overrides), resolve=True
-    )
-    config = MasterConfig.model_validate(resolved)
+    merged = OmegaConf.merge(load_config(recipe), OmegaConf.from_dotlist(overrides))
+    return OmegaConf.to_container(merged, resolve=True)
 
-    if expose_http_server:
-        validate_single_controller_config(config)
-    else:
-        with pytest.raises(ValueError, match="expose_http_server=true"):
-            validate_single_controller_config(config)
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        # SC runs vLLM's async engine, whose sparse refit routes live on its HTTP
+        # server; checked at load time, before any engine starts.
+        (["policy.generation.vllm_cfg.expose_http_server=false"], "expose_http_server"),
+        # Dynamo turns the async engine on later in setup.
+        (
+            [
+                "policy.generation.vllm_cfg.async_engine=false",
+                "policy.generation.vllm_cfg.expose_http_server=false",
+                "policy.generation.dynamo=true",
+            ],
+            "expose_http_server",
+        ),
+        # SC allows an FP8 KV cache with BF16 weights; sparse refit sends no KV scales.
+        (["policy.generation.vllm_cfg.kv_cache_dtype=fp8"], "FP8 KV cache"),
+        (["policy.generation.colocated.enabled=true"], "colocated generation"),
+    ],
+)
+def test_sc_sparse_refit_rejects_unsupported_setups_at_load(
+    monkeypatch, overrides, message
+):
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    with pytest.raises(ValueError, match=message):
+        validate_config(
+            _sc_sparse_refit_recipe(overrides),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+            config_type=MasterConfig,
+        )
+
+
+def test_sc_sparse_refit_allows_gym_to_turn_on_the_http_server(monkeypatch):
+    """NeMo-Gym setup turns the HTTP server on itself, so it may be unset at load."""
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    config = _sc_sparse_refit_recipe(
+        [
+            "policy.generation.vllm_cfg.expose_http_server=false",
+            "env.should_use_nemo_gym=true",
+        ]
+    )
+    validate_config(
+        config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )

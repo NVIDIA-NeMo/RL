@@ -126,23 +126,17 @@ def create_weight_synchronizer(
     ):
         # Keep optional remote transport dependencies off the default path.
         from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
+            REMOTE_SPARSE_TRANSPORTS,
             VllmRemoteSparseWeightSynchronizer,
-            validate_vllm_remote_sparse_refit,
         )
 
-        transport = validate_vllm_remote_sparse_refit(
-            generation.cfg,
-            colocated=colocated,
-            megatron_enabled=bool(
-                (policy_cfg.get("megatron_cfg") or {}).get("enabled", False)
-            ),
-        )
+        # validate_config already checked the topology and storage for this transport.
         refit_config = normalize_vllm_refit_config(generation.cfg)
-        assert transport is not None and refit_config is not None
+        assert refit_config is not None
         return VllmRemoteSparseWeightSynchronizer(
             policy,
             generation,
-            transport=transport,
+            transport=REMOTE_SPARSE_TRANSPORTS[generation.cfg["refit_transport"]],
             api_key_env_var=generation.cfg["vllm_cfg"].get(
                 "http_refit_api_key_env_var"
             ),

@@ -1384,17 +1384,6 @@ class TestFactory:
         assert sync._request_timeout_s == 42.0
         assert sync._api_key_env_var == "REFIT_KEY"
 
-    def test_sparse_transport_rejects_unsupported_topology(self):
-        with pytest.raises(ValueError, match="non-colocated Megatron policy"):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=self._sparse_generation(),
-                generation_backend=VLLM_BACKEND,
-                colocated=False,
-                train_cluster=_mock_cluster(),
-                inference_cluster=_mock_cluster(),
-            )
-
     def test_non_colocated_vllm_returns_collective(self):
         policy = _mock_policy()
         gen = _mock_generation()

@@ -112,6 +112,12 @@ def _check_sparse_refit(generation, *, colocated=False, megatron_enabled=True):
     check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
+def test_validate_remote_sparse_refit_accepts_async_engine_with_http_server():
+    config = _valid_config()
+    config["vllm_cfg"].update(async_engine=True, expose_http_server=True)
+    _check_sparse_refit(config)
+
+
 def test_validate_remote_sparse_refit_accepts_supported_scope():
     config = _valid_config()
     _check_sparse_refit(config)
@@ -153,6 +159,19 @@ def test_reject_unknown_refit_transport():
             },
             {},
             "refit_prequantize requires",
+        ),
+        # The async engine has no refit endpoints without its HTTP server.
+        (
+            {
+                "vllm_cfg": {
+                    "precision": "bfloat16",
+                    "kv_cache_dtype": "auto",
+                    "async_engine": True,
+                    "expose_http_server": False,
+                }
+            },
+            {},
+            "expose_http_server=true",
         ),
     ],
 )

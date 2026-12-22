@@ -92,8 +92,11 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
             )
 
-    # sparse storage
-    if entrypoint == EntryPoint.GRPO and transport in VLLM_SPARSE_REFIT_TRANSPORTS:
+    # sparse refit
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and transport in VLLM_SPARSE_REFIT_TRANSPORTS
+    ):
         # vllm.config imports config.constants before defining the refit helper
         from nemo_rl.models.generation.vllm.config import normalize_vllm_refit_config
 
@@ -104,6 +107,19 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise ValueError(
                     "vllm_s3_sparse requires policy.generation.refit_cfg.sparse.storage.s3_bucket."
                 )
+
+        # The sync engine starts its own refit server; the async engine (also
+        # turned on by Dynamo) serves the refit endpoints on its HTTP server.
+        # NeMo-Gym setup turns the HTTP server on itself.
+        if (
+            (vllm.get("async_engine") or generation.get("dynamo"))
+            and not vllm.get("expose_http_server")
+            and not (env and env.get("should_use_nemo_gym"))
+        ):
+            raise ValueError(
+                f"policy.generation.refit_transport={transport} with the async vLLM "
+                "engine requires policy.generation.vllm_cfg.expose_http_server=true."
+            )
 
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:

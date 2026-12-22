@@ -98,7 +98,6 @@ from nemo_rl.experience.rollouts import get_effort_config
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
@@ -2339,24 +2338,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             generation_backend=generation_config["backend"],
             colocated=generation_config["colocated"]["enabled"],
             refit_transport=cast(VllmConfig, generation_config).get("refit_transport"),
-        )
-
-    generation_config = master_config.policy["generation"]
-    if (
-        generation_config["backend"] == "vllm"
-        and generation_config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
-    ):
-        # Here, not first at refit setup, which runs after the engines have started.
-        from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
-            validate_vllm_remote_sparse_refit,
-        )
-
-        megatron_cfg = master_config.policy.get("megatron_cfg")
-        # A copy: the validator stores the parsed refit_cfg back into its argument.
-        validate_vllm_remote_sparse_refit(
-            cast(VllmConfig, dict(generation_config)),
-            colocated=generation_config["colocated"]["enabled"],
-            megatron_enabled=bool(megatron_cfg and megatron_cfg["enabled"]),
         )
 
     if async_config.defer_async_checkpoint_finalize:
