@@ -23,14 +23,15 @@ import pytest
 
 from nemo_rl.data_plane.adapters import transfer_queue as tq_adapter
 from nemo_rl.data_plane.adapters import transfer_queue_env as tq_env
+from nemo_rl.utils import nixl as nixl_utils
 
 
 @pytest.fixture
 def fake_fabric(monkeypatch):
     """Install a synthetic device inventory.
 
-    The sysfs scan lives in ``tq_env.rail_link_layers`` and the uverbs gate in
-    the adapter, but both reach it through the same stdlib ``glob`` module
+    The sysfs scan lives in ``nixl_utils.rail_link_layers`` and the uverbs gate
+    in the adapter, but both reach it through the same stdlib ``glob`` module
     object, so one patch covers both: the uverbs glob gates on device
     availability and the link_layer glob enumerates.
     """
@@ -57,12 +58,14 @@ def fake_fabric(monkeypatch):
                 return "4: DOWN" if device in inactive else "4: ACTIVE"
             return layers[device]
 
-        monkeypatch.setattr(tq_env.glob, "glob", fake_glob)
-        monkeypatch.setattr(tq_env.Path, "read_text", fake_read_text)
+        monkeypatch.setattr(nixl_utils.glob, "glob", fake_glob)
+        monkeypatch.setattr(nixl_utils.Path, "read_text", fake_read_text)
         # The default route sits on `mgmt`; a device owns no netdev unless the
         # test says so (no management RDMA port by default).
-        monkeypatch.setattr(tq_env, "_default_route_netdev", lambda: mgmt)
-        monkeypatch.setattr(tq_env, "_netdevs_of", lambda dev: netdevs.get(dev, set()))
+        monkeypatch.setattr(nixl_utils, "_default_route_netdev", lambda: mgmt)
+        monkeypatch.setattr(
+            nixl_utils, "_netdevs_of", lambda dev: netdevs.get(dev, set())
+        )
         monkeypatch.setattr(os, "environ", dict(os.environ))
         monkeypatch.delenv("MC_MOONCAKE_DEVICE", raising=False)
 
@@ -185,13 +188,30 @@ def test_default_route_netdev_reads_proc_net_route(
     route_file = tmp_path / "route"
     if route is not None:
         route_file.write_text(route)
-    real_path = tq_env.Path
+    real_path = nixl_utils.Path
     monkeypatch.setattr(
-        tq_env,
+        nixl_utils,
         "Path",
         lambda p: real_path(route_file) if p == "/proc/net/route" else real_path(p),
     )
-    assert tq_env._default_route_netdev() == expected
+    assert nixl_utils._default_route_netdev() == expected
+
+
+def test_nixl_utils_is_stdlib_only():
+    """nemo_rl.utils.nixl must stay stdlib-only and never pull in ray or torch."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(nixl_utils.__file__).read_text())
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    assert imported <= sys.stdlib_module_names
+    assert "ray" not in imported
+    assert "torch" not in imported
 
 
 def test_empty_without_verbs_node(fake_fabric):

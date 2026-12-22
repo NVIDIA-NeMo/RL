@@ -484,7 +484,7 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo", "trtllm"])
 def test_spinup_passes_parent_resolution_to_gym(
     forest_training, generation_backend, tmp_path, monkeypatch
 ):
