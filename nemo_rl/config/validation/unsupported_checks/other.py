@@ -22,6 +22,7 @@ from nemo_rl.config.utils import (
     get_env_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    uses_vllm_reward_model,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -198,6 +199,25 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     env = get_env_config(config)
+
+    # Each vLLM replica loads a complete Hugging Face model on its own GPU.
+    reward = env.get("reward_model") if env else None
+    if reward and uses_vllm_reward_model(reward):
+        if reward.get("checkpoint_path") is not None:
+            raise_unsupported_feature(
+                feature="env.reward_model.checkpoint_path",
+                condition="using env.reward_model.backend=vllm",
+                suggestion="set env.reward_model.model_name to the Hugging Face model or directory.",
+            )
+        automodel = reward.get("automodel_cfg")
+        for axis in ("tensor", "context", "pipeline"):
+            key = f"{axis}_parallel_size"
+            if automodel and automodel.get(key) not in (None, 1):
+                raise_unsupported_feature(
+                    feature=f"env.reward_model.automodel_cfg.{key}={automodel[key]}",
+                    condition="using env.reward_model.backend=vllm",
+                    suggestion="set the parallel sizes to 1 or use the AutoModel backend.",
+                )
 
     # sample masking
     if (

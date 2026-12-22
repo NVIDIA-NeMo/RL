@@ -54,6 +54,16 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     return dict(env) if isinstance(env, BaseModel) else env
 
 
+def uses_vllm_reward_model(reward_model: dict[str, Any]) -> bool:
+    """Older reward-model configs omit the backend and use AutoModel."""
+    backend = reward_model.get("backend")
+    if backend not in (None, "automodel", "vllm"):
+        raise ValueError(
+            f"env.reward_model.backend must be 'automodel' or 'vllm', got {backend!r}."
+        )
+    return backend == "vllm"
+
+
 def get_policy_config(config: BaseModel) -> PolicyConfig | None:
     """Read the top-level policy block."""
     policy = getattr(config, "policy", None)
@@ -112,6 +122,9 @@ def get_policy_configs(
         if isinstance(block, BaseModel):
             block = dict(block)
         if isinstance(block, dict):
+            # Pooling replicas do not select a training backend.
+            if path == "env.reward_model" and uses_vllm_reward_model(block):
+                continue
             yield path, cast("PolicyConfig", block)
 
 

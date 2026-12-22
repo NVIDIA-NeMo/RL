@@ -6,7 +6,8 @@ data:
     env_name: "reward_model"
 
 env:
-  reward_model:  
+  reward_model:
+    backend: "automodel"
     processor: "math_hf_data_processor"
     model_name: "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
     tokenizer:

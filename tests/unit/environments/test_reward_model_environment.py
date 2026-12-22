@@ -13,20 +13,29 @@
 # limitations under the License.
 
 import os
+from unittest.mock import Mock, call
 
 import pytest
 import ray
 import torch
 
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
+from nemo_rl.environments import utils as env_utils
 from nemo_rl.environments.reward_model_environment import (
     RewardModelEnvironment,
     RewardModelEnvironmentConfig,
 )
+from nemo_rl.models.generation.vllm import reward_model as vllm_rm
 
 # Model configuration constants for testing
 REWARD_MODEL_NAME = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
 MAX_MODEL_LEN = 1024
+
+# Raw Skywork logits for the Brasilia and Paris answers below, evaluated with
+# Hugging Face eager attention on CPU in FP32, both individually and together.
+FRANCE_FP32_SCORES = torch.tensor([-5.303838, 2.615852])
+FRANCE_BF16_SCORES = FRANCE_FP32_SCORES.bfloat16().float()
 
 # Basic reward model environment configuration for testing
 # This config sets up a minimal reward model environment for unit testing
@@ -210,13 +219,9 @@ class TestRewardModelEnvironment:
         assert output.rewards is not None
         assert output.rewards.shape == (2,)
         assert output.rewards.dtype == torch.float32
-        # Verify expected reward values (with tolerance for floating point precision).
-        # The incorrect-answer score is sensitive to the transformers/torch/kernel build
-        # (observed -5.2500 / -5.3750 / -5.4062 across environments); -5.4062 is what the
-        # CI build produces. The version-robust correct>incorrect invariant below is the
-        # primary check.
-        expected_rewards = torch.tensor([-5.4062, 2.6719])
-        assert torch.allclose(output.rewards, expected_rewards, atol=1e-1)
+        # BF16 kernels vary by build. Compare to the rounded reference instead
+        # of a single GPU result (observed from -5.40625 to -5.21875).
+        assert torch.allclose(output.rewards, FRANCE_BF16_SCORES, atol=1e-1)
         # Version-robust invariant: correct answer must out-score the incorrect one.
         assert output.rewards[1] > output.rewards[0]
 
@@ -239,4 +244,97 @@ class TestRewardModelEnvironment:
 
         assert output.rewards.shape == (1,)
         assert output.rewards.dtype == torch.float32
-        assert torch.allclose(output.rewards, torch.tensor([2.6719]), atol=1e-1)
+        assert torch.allclose(output.rewards, FRANCE_BF16_SCORES[1:], atol=1e-1)
+
+
+@pytest.mark.parametrize("backend", [None, "automodel", "vllm"])
+def test_only_vllm_reward_steps_can_overlap(monkeypatch, backend):
+    actor = Mock()
+    monkeypatch.setattr(env_utils, "get_object", lambda _: actor)
+    config = {} if backend is None else {"backend": backend}
+    env_utils.create_env("reward_model", config)
+
+    options = actor.options.call_args.kwargs
+    if backend == "vllm":
+        assert options["max_concurrency"] > 1
+    else:
+        assert "max_concurrency" not in options
+
+
+def test_reward_model_rejects_unknown_backend():
+    with pytest.raises(ValueError, match="env.reward_model.backend"):
+        env_utils.create_env("reward_model", {"backend": "vlllm"})
+
+
+def test_vllm_routes_unpadded_rows_across_calls(monkeypatch):
+    group = Mock(workers=[Mock(), Mock()])
+    monkeypatch.setattr(vllm_rm, "RayWorkerGroup", lambda **kwargs: group)
+    get = Mock(side_effect=lambda refs: refs)
+    monkeypatch.setattr(ray, "get", get)
+    model = vllm_rm.VllmRewardModel(
+        Mock(world_size=lambda: 2),
+        model=REWARD_MODEL_NAME,
+        precision="bfloat16",
+        max_model_len=MAX_MODEL_LEN,
+    )
+    first, second = group.workers
+    first.score.remote.side_effect = [2.5, 0.0]
+    second.score.remote.side_effect = [-1.5, 4.5]
+    batch = BatchedDataDict(
+        {
+            "input_ids": torch.tensor([[1, 2, 0], [3, 0, 0], [4, 5, 6]]),
+            "input_lengths": torch.tensor([2, 1, 3]),
+        }
+    )
+
+    scores = model.score(batch)["scores"]
+    torch.testing.assert_close(scores, torch.tensor([2.5, -1.5, 0.0]))
+    assert first.score.remote.call_args_list == [call([1, 2]), call([4, 5, 6])]
+    second.score.remote.assert_called_once_with([3])
+    get.assert_called_with([2.5, -1.5, 0.0])
+
+    # SingleController sends separate singleton calls. Routing must not reset.
+    single = BatchedDataDict(
+        {"input_ids": torch.tensor([[7]]), "input_lengths": torch.tensor([1])}
+    )
+    torch.testing.assert_close(model.score(single)["scores"], torch.tensor([4.5]))
+    assert second.score.remote.call_args_list[-1] == call([7])
+    model.shutdown()
+    group.shutdown.assert_called_once_with(cleanup_method="shutdown")
+
+
+@pytest.mark.gpu
+def test_vllm_concurrent_scores_match_automodel():
+    """Compare raw logits at higher precision to isolate padding and ordering errors."""
+    conversations = [
+        [
+            {"role": "user", "content": "What is the capital of France?"},
+            {"role": "assistant", "content": answer},
+        ]
+        for answer in (
+            "Paris.",
+            "The capital of Brazil is Brasilia.",
+            "The capital of France is Paris.",
+        )
+    ]
+    config = {**basic_env_config, "precision": "float32"}
+    baseline = env_utils.create_env("reward_model", config)
+    try:
+        expected = ray.get(baseline.step.remote(conversations, [])).rewards
+        torch.testing.assert_close(
+            expected[1:], FRANCE_FP32_SCORES, rtol=0.005, atol=0.02
+        )
+    finally:
+        env_utils.shutdown_environments({"reward_model": baseline})
+
+    env = env_utils.create_env("reward_model", {**config, "backend": "vllm"})
+    try:
+        pending = [env.step.remote([log], []) for log in conversations]
+        outputs = ray.get(pending)
+        batch = ray.get(env.step.remote(conversations, []))
+        assert all(out.rewards.shape == (1,) for out in outputs)
+        scores = torch.cat([out.rewards for out in outputs])
+        torch.testing.assert_close(scores, expected, rtol=0.005, atol=0.02)
+        torch.testing.assert_close(batch.rewards, expected, rtol=0.005, atol=0.02)
+    finally:
+        env_utils.shutdown_environments({"reward_model": env})

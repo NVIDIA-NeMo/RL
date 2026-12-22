@@ -128,27 +128,19 @@ data:
 
 ## Reward Model Environment
 
-The Reward Model Environment uses pre-trained reward models to score conversation quality. 
+The reward model scores each conversation with a scalar Bradley-Terry logit. AutoModel is the default. For text GRPO with SingleController, select vLLM to batch requests from overlapping rollouts.
 
 ### Usage
-```python
-from nemo_rl.environments.reward_model_environment import RewardModelEnvironment
 
-env_config = {
-    "enabled": True,
-    "model_name": "Skywork/Skywork-Reward-V2-Qwen3-0.6B",
-    "tokenizer": {"name": "Skywork/Skywork-Reward-V2-Qwen3-0.6B"},
-    "precision": "bfloat16",
-    "batch_size": 32,
-    "resources": {"gpus_per_node": 1, "num_nodes": 1},
-    "reward_model_cfg": {
-        "enabled": True,
-        "reward_model_type": "bradley_terry",
-    },
-}
+Run the [SingleController reward-model example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_rm_1B_megatron_single_controller.yaml) with one dedicated scoring GPU.
 
-reward_env = RewardModelEnvironment.remote(env_config)
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml \
+  env.reward_model.backend=vllm
 ```
+
+Both backends apply the reward tokenizer's chat template in the environment. vLLM receives the same token IDs with right padding removed and returns raw scores without a sigmoid. Set `env.reward_model.max_model_len` to cover the full formatted conversation. Use a Hugging Face sequence classifier with one label in `env.reward_model.model_name`. The vLLM backend does not load a separate `checkpoint_path`.
 
 ### Resource Allocation in GRPO Training
 
@@ -181,9 +173,11 @@ In the future, the resource control part will be refactored to enable fine-grain
 
 ### Throughput with SingleController and Async Rollouts
 
-With the SingleController and with legacy async GRPO, each rollout asks the reward model for its score as soon as it finishes, one sample at a time. The `RewardModelEnvironment` is a single Ray actor that handles one request at a time, so concurrent rollouts queue behind batch-size-1 forward passes. Under high rollout concurrency, or with a large reward model, scoring can become the throughput bottleneck.
+SingleController and legacy async GRPO submit one score request when each rollout finishes. AutoModel serializes those calls. SingleController limits AutoModel to one data-parallel copy because sharding a single example gives the other copies padding. Use the supported AutoModel parallelism settings to split a larger model.
 
-For the same reason, the SingleController rejects a reward model that would run more than one data-parallel copy: extra copies add no throughput. To give a reward model more than one GPU, split it with `env.reward_model.automodel_cfg.tensor_parallel_size`, `context_parallel_size`, or `pipeline_parallel_size` instead.
+With `env.reward_model.backend=vllm`, the environment accepts concurrent calls and sends each conversation to one independent pooling engine. Requests that overlap can share a forward pass. Each model must fit on one GPU. Leave tensor, context and pipeline parallel sizes at 1. To use two scoring replicas on one node, add `cluster.gpus_per_node=3 env.reward_model.resources.gpus_per_node=2` to the example above. The third GPU serves colocated training and generation.
+
+For a custom driver, use `create_env("reward_model", config)` from `nemo_rl.environments.utils` so the environment actor also allows concurrent calls. Set `NRL_LOG_LEVEL=DEBUG` to inspect the context request count per vLLM iteration. Isolated arrivals can still produce batches of one.
 
 ### Complete GRPO Training with Reward Model Environments
 

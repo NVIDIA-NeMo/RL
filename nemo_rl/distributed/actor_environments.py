@@ -58,6 +58,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
         "vllm",
         "nemo_gym",
     ],
+    "nemo_rl.models.generation.vllm.reward_model.VllmRewardModelWorker": ["vllm"],
     "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker": ["sglang"],
     "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker": [
         "automodel"

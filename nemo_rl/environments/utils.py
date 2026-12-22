@@ -17,6 +17,7 @@ from typing import Any, Dict, NotRequired, Optional, TypedDict
 import ray
 from hydra.utils import get_object
 
+from nemo_rl.config.utils import uses_vllm_reward_model
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.utils.venvs import (
@@ -131,11 +132,17 @@ def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
             "VIRTUAL_ENV": actor_py_venv,
             "UV_PROJECT_ENVIRONMENT": actor_py_venv,
         }
+    # Allow other rollouts to submit work while step() waits for a score.
+    # AutoModel still needs serialized calls to its collective worker group.
+    options = {}
+    if env_name == "reward_model" and uses_vllm_reward_model(env_config):
+        options["max_concurrency"] = 32
     env = actor_class.options(  # type: ignore # it's wrapped with ray.remote
+        **options,
         runtime_env={
             "py_executable": actor_py_exec,
             "env_vars": {**driver_env_for_workers(), **extra_env_vars},
-        }
+        },
     ).remote(env_config)
     return env
 
