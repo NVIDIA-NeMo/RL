@@ -66,7 +66,7 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.policy import PolicyConfig, PolicyDispatchLimits
+from nemo_rl.models.policy import DispatchLimit, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
@@ -74,7 +74,7 @@ from nemo_rl.utils.timer import Timer
 if TYPE_CHECKING:
     from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 
-_DISPATCH_LIMITS_ADAPTER = TypeAdapter(PolicyDispatchLimits)
+_DISPATCH_LIMITS_ADAPTER = TypeAdapter(dict[str, DispatchLimit])
 
 # ──────────────────────────────────────────────────────────────────────────
 # Per-stage aggregators that assemble per-rank worker results into the
@@ -205,7 +205,16 @@ class TQPolicy(TQDriverMixin, Policy):
         # A direct Python caller can pass a raw dict instead of a validated
         # YAML config. Check just these caps with the same schema before
         # starting workers, without writing defaults back into the config.
-        _DISPATCH_LIMITS_ADAPTER.validate_python(config)
+        _DISPATCH_LIMITS_ADAPTER.validate_python(
+            {
+                key: config[key]
+                for key in (
+                    "train_max_physical_rows_per_dispatch",
+                    "logprob_max_physical_rows_per_dispatch",
+                )
+                if key in config
+            }
+        )
         super().__init__(cluster, config, *args, **kwargs)
         # Validate the topology the data plane fan-out (`shard_meta_for_dp`)
         # depends on. Failing here surfaces a clear error at policy
@@ -444,21 +453,25 @@ class TQPolicy(TQDriverMixin, Policy):
         """
         spa, dba = self._packing_args("logprob_mb_tokens")
         dp_world = self.sharding_annotations.get_axis_size("data_parallel")
-        logprob_mbs = common_kwargs.get("micro_batch_size")
-        if logprob_mbs is None:
-            logprob_mbs = self.cfg.get("logprob_batch_size")
-        alignment = _dispatch_row_alignment(
-            dp_world,
-            micro_batch_size=logprob_mbs,
-            sequence_packing_args=spa,
-            dynamic_batching_args=dba,
-        )
+        # An explicit null disables the logprob bound even with a training cap.
         if "logprob_max_physical_rows_per_dispatch" in self.cfg:
             row_limit = self.cfg["logprob_max_physical_rows_per_dispatch"]
             config_name = "logprob_max_physical_rows_per_dispatch"
         else:
             row_limit = self.cfg.get("train_max_physical_rows_per_dispatch")
             config_name = "train_max_physical_rows_per_dispatch"
+        logprob_mbs = common_kwargs.get("micro_batch_size")
+        if logprob_mbs is None:
+            logprob_mbs = self.cfg.get("logprob_batch_size")
+        if row_limit is not None and logprob_mbs is None:
+            # Match the static worker fallback before computing DP-aligned splits.
+            logprob_mbs = self.cfg["train_micro_batch_size"]
+        alignment = _dispatch_row_alignment(
+            dp_world,
+            micro_batch_size=logprob_mbs,
+            sequence_packing_args=spa,
+            dynamic_batching_args=dba,
+        )
         partitions = _bounded_meta_partitions(
             meta,
             row_limit,

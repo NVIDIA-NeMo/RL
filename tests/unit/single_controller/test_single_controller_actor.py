@@ -2857,8 +2857,9 @@ class _EpochRecordingTrainer(_OrderRecordingTrainer):
 
 
 class _StepMetricRecordingTrainer(_NoOpTrainer):
-    def __init__(self, events: list[str]) -> None:
+    def __init__(self, events: list[str], dispatches: int | None = None) -> None:
         self._events = events
+        self._dispatches = dispatches
 
     def begin_train_step(self, loss_fn) -> None:
         del loss_fn
@@ -2872,7 +2873,9 @@ class _StepMetricRecordingTrainer(_NoOpTrainer):
 
     def finish_train_step(self) -> dict:
         self._events.append("finish_train_step")
-        return {}
+        if self._dispatches is None:
+            return {}
+        return {"policy_train_dispatches": self._dispatches}
 
 
 class _StepMetricRecordingGeneration:
@@ -4362,8 +4365,9 @@ def test_train_pump_logs_row_stats_once_per_step_and_resets_them(
 
 
 @pytest.mark.parametrize("dies_in", [None, "get_step_metrics"])
+@pytest.mark.parametrize("dispatches", [None, 5])
 def test_train_pump_collects_generation_metrics_at_step_boundaries(
-    monkeypatch, dies_in
+    monkeypatch, dies_in, dispatches
 ) -> None:
     """A shard killed mid-step (grpo_dp_single_controller_chaos) must not end the pump
     from the metrics fan-out; the typed failure belongs to the probe/refit paths."""
@@ -4377,7 +4381,7 @@ def test_train_pump_collects_generation_metrics_at_step_boundaries(
     )
     events: list[str] = []
     ctrl = _train_pump_controller(sampler=_ChunkedSampler(meta, chunks=2))
-    ctrl._trainer = _StepMetricRecordingTrainer(events)
+    ctrl._trainer = _StepMetricRecordingTrainer(events, dispatches)
     ctrl._gen = _StepMetricRecordingGeneration(events, dies_in=dies_in)
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
@@ -4393,7 +4397,10 @@ def test_train_pump_collects_generation_metrics_at_step_boundaries(
         "get_step_metrics",
     ]
     train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
-    assert train_metrics["policy_train_dispatches"] == 2
+    if dispatches is None:
+        assert "policy_train_dispatches" not in train_metrics
+    else:
+        assert train_metrics["policy_train_dispatches"] == dispatches
     if dies_in == "get_step_metrics":
         assert "vllm/spec_acceptance_rate" not in train_metrics
     else:
