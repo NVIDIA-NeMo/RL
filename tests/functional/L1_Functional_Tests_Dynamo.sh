@@ -36,10 +36,21 @@ run_test() {
 # Dynamo overlays: native SingleController tests rerun with policy.generation.dynamo=true.
 # Each keeps the native test's checks and adds check_dynamo_overlay.sh's.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller.sh ++policy.generation.dynamo=true
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true ++policy.generation.dynamo=true ++policy.generation.dynamo_cfg.frontend_args.num_frontends=2
+run_gym_validation() {
+    run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh \
+        ++policy.generation.dynamo=true grpo.val_period=5 grpo.val_batch_size=2 \
+        grpo.max_val_samples=2 policy.generation.val_temperature=0.0 "$@"
+    if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
+        uv run --no-sync tests/check_metrics.py "$SCRIPT_DIR/grpo_async_gym_single_controller/metrics.json" \
+            'set(data["validation/accuracy"]) == {"5", "10"}' \
+            'all_finite(data["validation/accuracy"])'
+    fi
+}
+
+run_gym_validation ++token_capture.enabled=true ++policy.generation.dynamo_cfg.frontend_args.num_frontends=2
 # Gym's default mode: token arrays come back in the reply's nvext.nemo_rl. Turn priority rides
 # in the Gym annotation through the frontend to the engines.
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++policy.generation.dynamo=true ++policy.generation.vllm_cfg.prioritize_later_turns=true
+run_gym_validation ++policy.generation.vllm_cfg.prioritize_later_turns=true
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh ++policy.generation.dynamo=true
 # Forest training: token-capture calls that may continue an earlier call.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_context_compaction.sh ++policy.generation.dynamo=true

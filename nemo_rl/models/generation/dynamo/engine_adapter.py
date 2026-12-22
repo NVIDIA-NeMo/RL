@@ -52,6 +52,7 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (
     DYNAMO_ENDPOINT,
 )
 from nemo_rl.models.generation.dynamo.rollout_client import ROLLOUT_ANNOTATION
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.rollout_result import (
     RolloutResult,
     rollout_result_to_wire,
@@ -128,10 +129,14 @@ class DynamoEngineAdapter(LLMEngine):
         the driver assembles the same output ``generate_async`` returns.
         """
         rollout = json.loads(rollout_spec)
+        sampling = rollout.get("sampling_params")
         served = await self.serve_rollout(
             list(request["token_ids"]),
             greedy=rollout["greedy"],
             stop_strings=rollout["stop_strings"],
+            sampling_params=GenerationSamplingParams(**sampling)
+            if sampling is not None
+            else None,
             request_id=context.id(),
         )
         chunk: GenerateChunk = {
@@ -154,6 +159,7 @@ class DynamoEngineAdapter(LLMEngine):
         *,
         greedy: bool,
         stop_strings: Optional[list[str]],
+        sampling_params: GenerationSamplingParams | None,
         request_id: str,
     ) -> ServedRollout:
         """Serve one rollout exactly as the worker's native ``generate_async`` does."""

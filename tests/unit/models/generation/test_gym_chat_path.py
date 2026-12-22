@@ -842,6 +842,7 @@ def _off_policy(name: str, value: Any) -> _Case:
 CASES = [
     # A plain call: the render and the reply's reasoning and tool parsers.
     _Case("plain"),
+    _Case("validation", fields={"temperature": 0.0, "top_p": 1.0}),
     # No max_tokens: each path fills the budget the way vLLM's server does.
     _Case("no_max_tokens", fields={"max_tokens": None}),
     # Gym's echo of turn 1 without capture: the model's tokens replace the
@@ -1137,6 +1138,8 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
             for item in (block or {"mm_objects": []})["mm_objects"]
         } == {int(key[:16], 16) for key in keys}
     _assert_same_sampling_params(dynamo_params, native_params)
+    if case.id == "validation":
+        assert (dynamo_params.temperature, dynamo_params.top_p) == (0.0, 1.0)
     # ...and was told the same of the call's reasoning, read from its template.
     assert dynamo.reasoning_ended == native.reasoning_ended
     if case.reasoning_ended is not None:
