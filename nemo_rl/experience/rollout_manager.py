@@ -3359,15 +3359,24 @@ class RolloutManager:
     ) -> Optional[tuple["ReassemblyRequest", dict[str, Any]]]:
         """Capture siblings with stable lineage and configured retry granularity.
 
-        Returns the metadata-only request and the group's rollout metrics, which
-        are empty unless the successful attempt dispatched every sibling. Returns
-        ``None`` when infrastructure retries are exhausted within the configured
-        drop budget, or when the data budget is exhausted within
-        ``max_skipped_prompts``. The caller then owns the backpressure permit and
-        target-step shortfall.
+        Returns:
+            The metadata-only request and the group's rollout metrics. The metrics
+            are empty unless the successful attempt dispatched every sibling. The
+            method returns ``None`` instead when it gives up on the prompt within a
+            budget: its infrastructure budget within
+            ``max_consecutive_dropped_prompts``, or its data budget within
+            ``max_skipped_prompts``. Before it returns ``None``, it discards a group
+            it reserved itself. The caller owns the backpressure permit, the
+            target-step shortfall and, if it passed ``lineage_group_id``, the
+            discard of that group.
 
         Raises:
+            RolloutRedispatchExhausted: The infrastructure budget ran out, and more
+                than ``max_consecutive_dropped_prompts`` prompts in a row were
+                dropped.
             RolloutDataFailure: The data budget ran out beyond ``max_skipped_prompts``.
+            Exception: The prompt's own error, when its data budget ran out and
+                ``max_skipped_prompts`` is 0.
         """
         assert self._tq_buffer is not None, (
             "generate_for_finalization requires tq_buffer to be set at __init__"
