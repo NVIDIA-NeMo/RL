@@ -45,6 +45,8 @@ grpo:
     overlong_buffer_penalty: 1
     max_response_length: ${policy.max_total_sequence_length}
     stop_properly_penalty_coef: null
+    clamp_overlong_penalty: false
+    combine_stop_properly_and_overlong: false
 
   # Advantage Estimator Configuration
   # Options: "grpo" (default) or "reinforce_plus_plus"
@@ -156,6 +158,7 @@ checkpointing:
   # toward short rollouts at a save boundary).
   load_replay_buffer: true
   save_optimizer: true
+  publish_hooks: []
   # SingleController only: include native TQ state and the metadata-only replay
   # index. Required for recovery-capable samplers to preserve completed,
   # unconsumed rollouts.
@@ -164,6 +167,7 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
   tokenizer:
+    use_gigatoken: false # Accelerate text encoding in the driver and Megatron HTTP server (requires mcore).
     name: ${policy.model_name} ## specify if you'd like to use a tokenizer different from the model's default
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
     tokenizer_kwargs: null # extra kwargs forwarded to tokenizer loading, e.g., {fix_mistral_regex: false}
@@ -202,8 +206,8 @@ policy:
     context_parallel_size: 1
     # Pipeline parallel size. Values > 1 need the `pipeline` block below and an
     # explicit defer_fsdp_grad_sync (false is recommended), and do not support
-    # sequence packing, dynamic batching, LoRA, or non-colocated generation.
-    # See docs/design-docs/automodel-pipeline-parallel.md.
+    # sequence packing, dynamic batching, LoRA, or non-default refit_transport.
+    # See fern/versions/nightly/pages/design-docs/automodel-pipeline-parallel.md.
     pipeline_parallel_size: 1
     # pipeline:  # 1F1B schedule, one stage per pipeline rank
     #   microbatches_per_step: 8  # Required. Microbatches per schedule call; >= pipeline_parallel_size
@@ -296,6 +300,7 @@ policy:
     pipeline_dtype: ${policy.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    freeze_params_regex: null
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none" # "seq_aux_loss" causes logprob error divergence for grpo
     moe_router_bias_update_rate: 0.0 # by default, disable bias updates for grpo
@@ -606,12 +611,16 @@ policy:
       precision: ${policy.precision}
       # MXFP8 + Megatron only: quantize on trainer and stream E4M3 values plus scales.
       refit_prequantize: false
+      # Opt into vLLM sleep level 2 at safe lifecycle boundaries. Keep false
+      # unless host-memory pressure from level-1 weight backups is measured.
+      discard_weights_on_sleep: false
       # auto, fp8, fp8_e4m3, fp8_ds_mla, or fp8_per_token_head.
       # fp8_per_token_head requires precision=fp8 and a compatible backend (TRITON_ATTN).
       kv_cache_dtype: "auto"
       logprobs_mode: processed_logprobs
       fp32_lm_head: ${policy.megatron_cfg.fp32_lm_head} # Compute vLLM logits with an fp32 LM head.
-      # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
+      # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights for generic refit.
+      # Per-token NVFP4 rollout uses native reload automatically over the default transport (CUDA IPC / NCCL).
       refit_with_reload_api: false
       tensor_parallel_size: 1
       pipeline_parallel_size: 1
@@ -628,14 +637,20 @@ policy:
       num_first_layers_in_bf16: 0
       enable_vllm_metrics_logger: true # Set to true to enable vLLM internal metrics logger, turn off for better performance
       flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
+      packed_capture_logprobs: false # Packs captured requests' logprobs, with or without top-k or media; requires flat_logprobs; each HTTP API server packs the requests it serves
       output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
+      prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
       expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
+      turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
+      actor_gil_switch_interval_ms: null # Requires async_engine: true. e.g. 0.5: threads that release the GIL (TransferQueue client, HTTP server) get it back sooner from vLLM's output loop
+      actor_gc_freeze: false # Requires async_engine: true. Freeze the post-startup heap out of later garbage collections
+      actor_gc_threshold: null # Requires async_engine: true. e.g. [50000, 50, 100]: collect less often with many requests in flight
       vllm_metrics_logger_interval: 0.5 # Interval in seconds to collect vLLM logger metrics
       http_refit_api_key_env_var: null # Optional env var containing the internal refit API key.
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).
       http_refit_server_port: null # Optional fixed port for Kubernetes targetPorts.
       zmq_refit_server_port: null # Optional fixed ZeroMQ relay port for Kubernetes targetPorts.
-    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, and the policy value wins on a shared key
+    # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
     vllm_kwargs: {}
     colocated:
       # true: generation shares training GPUs

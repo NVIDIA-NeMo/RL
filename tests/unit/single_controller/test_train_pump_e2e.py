@@ -355,6 +355,7 @@ def test_train_pump_drives_mcore_training_step(
             resume_request_deadlines=lambda: None,
             drain_step_reward_metrics=lambda _step: {},
             filter_zero_variance_groups=False,
+            pop_mask_rule_metrics=lambda: {},
         )
 
         master_config = MasterConfig.model_construct(
@@ -542,6 +543,7 @@ def test_train_pump_consumes_batches_with_the_no_op_trainer(tmp_path):
             resume_request_deadlines=lambda: None,
             drain_step_reward_metrics=lambda _step: {},
             filter_zero_variance_groups=False,
+            pop_mask_rule_metrics=lambda: {},
         )
         master_config = MasterConfig.model_construct(
             data_plane={

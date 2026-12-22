@@ -42,8 +42,10 @@ from transformers import AutoConfig
 from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
+    algo_config,
     is_ppo_run,
 )
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data_plane import is_metrics_client
 from nemo_rl.data_plane.factory import build_data_plane_client
 from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
@@ -51,13 +53,13 @@ from nemo_rl.data_plane.observability import reduce_step_snapshots
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
 )
 from nemo_rl.models.generation.vllm.worker_utils import (
     find_dummy_weights_only_checkpoint,
 )
+from nemo_rl.models.policy import AutomodelConfig, MegatronConfig
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
@@ -159,6 +161,12 @@ def apply_simulator_overrides(
             if recipe_epochs is None
             else max(int(recipe_epochs), settings.num_steps)
         )
+    if algo is not None:
+        algo.update(val_period=0, val_at_start=False, val_at_end=False)
+        if algo_key == "grpo":
+            algo.update(
+                stop_at_validation_metric=None, stop_at_validation_threshold=None
+            )
     raw_config["data"]["validation"] = None
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
@@ -227,7 +235,7 @@ def validate_simulator_config(
     """Refuse the recipes a rollout-only run cannot serve faithfully.
 
     Runs after ``validate_single_controller_config``, so the SC-wide rules
-    (non-colocated vLLM, one optimizer step per RL step, no validation) are
+    (such as one optimizer step per RL step) are
     already enforced and only the trainer-less gaps are named here.
     """
     if is_ppo_run(master_config):
@@ -235,6 +243,9 @@ def validate_simulator_config(
             "rollout_only does not support PPO: the critic is a second trainer, "
             "and the no_op train backend stands in for neither."
         )
+    algo = algo_config(master_config)
+    if algo.val_at_start or algo.val_period > 0 or algo.val_at_end:
+        raise ValueError("rollout_only does not support training-time validation")
     generation_config = cast(dict[str, Any], master_config.policy["generation"])
     backend = generation_config["backend"]
     if backend != "vllm":
@@ -266,10 +277,11 @@ def validate_simulator_config(
             f"vllm_cfg.kv_cache_dtype={kv_cache_dtype!r} calibrates its KV scales "
             "on the trainer at every refit, which rollout_only has no trainer for."
         )
-    megatron = cast(Optional[dict[str, Any]], master_config.policy.get("megatron_cfg"))
-    if megatron is not None and megatron["enabled"]:
-        peft = megatron.get("peft")
-        if (
+    megatron = master_config.policy.get("megatron_cfg")
+    automodel = master_config.policy.get("automodel_cfg")
+    if megatron and megatron["enabled"]:
+        peft = cast(MegatronConfig, megatron).get("peft")
+        has_initial_weights = (
             master_config.checkpointing.pretrained_checkpoint is not None
             or master_config.policy.get("pretrained_checkpoint") is not None
             or (
@@ -277,12 +289,18 @@ def validate_simulator_config(
                 and peft["enabled"]
                 and peft.get("restore_from") is not None
             )
-        ):
-            raise ValueError(
-                "rollout_only cannot load trainer-side initial checkpoints. "
-                "Use an HF-exported initial policy via policy.model_name and "
-                "remove the trainer-only checkpoint selectors."
-            )
+        )
+    elif automodel and automodel["enabled"]:
+        lora = cast(AutomodelConfig, automodel).get("lora_cfg")
+        has_initial_weights = lora is not None and lora.get("restore_from") is not None
+    else:
+        has_initial_weights = False
+    if has_initial_weights:
+        raise ValueError(
+            "rollout_only cannot load trainer-side initial checkpoints. "
+            "Use an HF-exported initial policy via policy.model_name and "
+            "remove the trainer-only checkpoint selectors."
+        )
     if master_config.checkpointing.enabled:
         raise ValueError(
             "rollout_only requires checkpointing.enabled=false: the no_op train "

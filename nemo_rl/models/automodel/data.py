@@ -184,8 +184,7 @@ def make_processed_microbatch_iterator(
     enable_seq_packing = cfg.get("sequence_packing", {}).get("enabled", False)
 
     for data_dict in raw_iterator:
-        # The data plane leaves these fields jagged when a replica group has more
-        # than one rank; pad each microbatch to its own width, as megatron/data.py does.
+        # Pad to the microbatch width to avoid materializing full-batch routes.
         for key, pad in MICROBATCH_PADDED_FIELDS.items():
             if key in data_dict:
                 data_dict[key] = pad_field(
@@ -436,9 +435,17 @@ def check_sequence_dim(
         # call sites need it and none of them should know the wire format.
         if k in PACKED_MULTIMODAL_FIELDS:
             continue
-        # Jagged MICROBATCH_PADDED_FIELDS (e.g. routed_experts) are padded per
-        # microbatch in make_processed_microbatch_iterator.
         if torch.is_tensor(v) and not v.is_nested and len(v.shape) > 1:
+            # Equal-length rows can arrive dense before microbatch padding.
+            if k in MICROBATCH_PADDED_FIELDS and v.shape[sequence_dim] != seq_dim_size:
+                lengths = data.get("input_lengths")
+                assert lengths is not None and (
+                    lengths.numel() == v.shape[0] == data["input_ids"].shape[0]
+                ), f"{k} requires input_lengths aligned with its rows"
+                assert int(lengths.max()) <= v.shape[sequence_dim] <= seq_dim_size, (
+                    f"{k} must cover every real token without exceeding the input width"
+                )
+                continue
             assert v.shape[sequence_dim] == seq_dim_size, (
                 f"Dim 1 must be the sequence dim, expected dim 1={seq_dim_size} but got shape {v.shape}"
             )

@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import errno
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -33,6 +36,7 @@ from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     ensure_bootstrap_anchor,
     prepare_snapshot_paths,
     prune_bootstrap_snapshots,
+    published_snapshot_dirs,
     resolve_latest_snapshot,
     validate_bootstrap_anchor,
 )
@@ -184,6 +188,24 @@ def test_bootstrap_anchor_mismatch_names_redacted_config_paths(tmp_path: Path) -
     assert "custom-secret-one" not in manifest
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
+    tmp_path: Path, enabled: bool
+) -> None:
+    sampler = {"name": "windowed", "max_staleness_versions": 3}
+    original = _DumpedConfig({"async_rl": {"sampler": sampler}})
+    legacy = bootstrap_compatibility_identity(cast(Any, original))
+    # The exclusion list is itself stored in every bootstrap anchor.
+    assert "async_rl.log_staleness_buckets" not in legacy.excluded_paths
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=legacy)
+    resumed = _DumpedConfig(
+        {"async_rl": {"sampler": sampler, "log_staleness_buckets": enabled}}
+    )
+    validate_bootstrap_anchor(
+        anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
+    )
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},
@@ -227,6 +249,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "gym_prepare_timeout_s": 300.0,
             "prefix_write_max_rows": 256,
             "prefix_write_max_tokens": 4_194_304,
+            "prefix_writers": 1,
             "prefix_read_max_rows": 256,
         },
         "cluster": {"num_nodes": 2},
@@ -266,6 +289,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
             "gym_prepare_timeout_s": 900.0,
             "prefix_write_max_rows": 64,
             "prefix_write_max_tokens": 1_048_576,
+            "prefix_writers": 4,
             "prefix_read_max_rows": 1,
         },
         "cluster": {"num_nodes": 8},
@@ -797,6 +821,77 @@ def test_resolver_ignores_unpublished_temporary_snapshot(tmp_path):
     assert resolved.path == published
 
 
+def test_published_snapshot_dirs_lists_only_what_a_restore_could_resolve(
+    tmp_path: Path,
+) -> None:
+    """List every anchor's published snapshots, and no temporary, trash or staged one."""
+    published = [
+        tmp_path / "bootstrap" / "rollout_snapshots" / "snapshot_000001",
+        tmp_path / "step_3" / "rollout_snapshots" / "snapshot_000002",
+        tmp_path / "step_5" / "rollout_snapshots" / "snapshot_000001",
+    ]
+    unpublished = [
+        tmp_path / "step_5" / "rollout_snapshots" / "tmp_snapshot_000002",
+        tmp_path / "step_5" / "rollout_snapshots" / "trash_snapshot_000000",
+        tmp_path / "tmp_rollout_snapshot_step_6",
+    ]
+    for path in published + unpublished:
+        path.mkdir(parents=True)
+
+    assert published_snapshot_dirs(tmp_path) == sorted(published)
+    assert published_snapshot_dirs(tmp_path / "missing") == []
+
+
+@pytest.mark.parametrize("unreadable", ["checkpoint_dir", "rollout_snapshots"])
+def test_published_snapshot_dirs_raises_when_a_directory_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    """A short list would release external state a published snapshot still needs."""
+    snapshots = tmp_path / "step_1" / "rollout_snapshots"
+    (snapshots / "snapshot_000001").mkdir(parents=True)
+    failing = tmp_path if unreadable == "checkpoint_dir" else snapshots
+    scandir = os.scandir
+
+    def flaky_scandir(path):
+        if Path(path) == failing:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+        return scandir(path)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", flaky_scandir)
+
+    with pytest.raises(OSError, match=os.strerror(errno.EIO)):
+        published_snapshot_dirs(tmp_path)
+
+
+def test_published_snapshot_dirs_leaves_out_only_a_checkpoint_deleted_while_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checkpoint pruning deletes old step_N directories in the background."""
+    kept = tmp_path / "step_1" / "rollout_snapshots" / "snapshot_000001"
+    kept.mkdir(parents=True)
+    (tmp_path / "step_2" / "rollout_snapshots" / "snapshot_000001").mkdir(parents=True)
+    scandir = os.scandir
+
+    class _Deleted:
+        def __init__(self, entry: os.DirEntry) -> None:
+            self.name, self.path = entry.name, entry.path
+
+        def is_dir(self) -> bool:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.path)
+
+    def scandir_deleting_step_2(path):
+        with scandir(path) as entries:
+            listed = [
+                _Deleted(entry) if entry.name == "step_2" else entry
+                for entry in entries
+            ]
+        return contextlib.nullcontext(listed)
+
+    monkeypatch.setattr(snapshot_manifest.os, "scandir", scandir_deleting_step_2)
+
+    assert published_snapshot_dirs(tmp_path) == [kept]
+
+
 def test_resolver_fails_when_no_committed_snapshot_matches_anchor(tmp_path):
     anchor = _ensure_test_bootstrap_anchor(tmp_path)
     _commit_snapshot(
@@ -1087,6 +1182,37 @@ def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty
     assert (
         fingerprint("scored_segment") != fingerprint("all_segments")
     ) is token_penalty
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_forest_bootstrap_anchor_checks_rewritten_history(
+    tmp_path: Path, enabled: bool
+) -> None:
+    original = {
+        "token_capture": {
+            "enabled": True,
+            "forest": {"enabled": True, "penalty_scope": "scored_segment"},
+        },
+        "reward_penalties": {},
+        "env": {},
+    }
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    saved = manifest_path.read_bytes()
+    resumed = deepcopy(original)
+    resumed["token_capture"]["forest"]["invalidate_rewritten_history"] = enabled
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if enabled:
+        with pytest.raises(ValueError, match="invalidate_rewritten_history"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+    assert manifest_path.read_bytes() == saved
 
 
 @pytest.mark.parametrize("counter", [None, 0, 123])

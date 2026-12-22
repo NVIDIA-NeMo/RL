@@ -671,7 +671,7 @@ class MegatronGeneration(GenerationInterface):
             ]
         return True
 
-    def finish_generation(self, *, release_gpu: bool = True) -> bool:
+    def finish_generation(self, *, release_gpu: bool = True, **kwargs: Any) -> bool:
         """Clean up after generation.
 
         When `release_gpu` is False, a colocated engine keeps serving instead of standing down.
@@ -695,7 +695,9 @@ class MegatronGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install MInf's canonical prompt and completion capture hooks.
 

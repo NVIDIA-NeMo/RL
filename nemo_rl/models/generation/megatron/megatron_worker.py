@@ -99,6 +99,7 @@ from nemo_rl.models.generation.megatron.utils import (
     resolve_torch_dtype,
     sample_vision_tensors,
 )
+from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
 from nemo_rl.models.megatron.memory_saver import (
     HAVE_TORCH_MEMORY_SAVER,
     pause_inference_weights,
@@ -347,6 +348,7 @@ class MegatronGenerationMixin:
         self.inference_context = None
         self.inference_wrapped_model = None
         self.base_url = None
+        self.coordinator_addr = None
         self._inference_engine_initialized = False
         self._inference_engine_asleep = (
             True  # Start paused since we begin with training
@@ -1438,7 +1440,8 @@ class MegatronGenerationMixin:
                 dp_client,
                 staging_partition=staging_partition,
                 capture_media=capture_media,
-            )
+            ),
+            thinking_markers=thinking_marker_ids(self.tokenizer),
         )
         engine.prompt_preparer = prompt_preparer
         self._request_prompt_preparer = prompt_preparer

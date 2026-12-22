@@ -63,6 +63,19 @@ jobs:
             const maxRetries = ${{ inputs.max_retries }};
             const sleepDuration = ${{ inputs.sleep_duration }};
 
+            if (!/^[1-9][0-9]{0,17}$/.test(prNumber)) {
+              core.setFailed('Input pr_number must be a pull request number.');
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/.test(headSha)) {
+              core.setFailed('Input head_sha must be a full 40-character commit SHA.');
+              return;
+            }
+            // The inputs are only hints: read the PR itself from the API.
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(prNumber)
+            });
+
             console.log(`Waiting for artifact: ${artifactName}`);
             console.log(`PR: #${prNumber}, Head SHA: ${headSha}`);
             console.log(`Max retries: ${maxRetries}, Sleep duration: ${sleepDuration}s`);
@@ -87,8 +100,8 @@ jobs:
                 // Search through each workflow run for the artifact
                 for (const run of workflowRuns.data.workflow_runs) {
                   if (run.status !== 'completed' || run.head_sha !== headSha ||
-                      run.head_repository?.id !== context.payload.pull_request.head.repo?.id ||
-                      run.head_branch !== context.payload.pull_request.head.ref) continue;
+                      run.head_repository?.id !== pr.head.repo?.id ||
+                      run.head_branch !== pr.head.ref) continue;
                   console.log(`Checking workflow run: ${run.name} (ID: ${run.id})`);
 
                   try {

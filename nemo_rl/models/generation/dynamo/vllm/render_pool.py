@@ -72,6 +72,33 @@ class RestoredReply(TypedDict):
 
 
 @dataclass(frozen=True)
+class MediaFeature:
+    """One media item of a call.
+
+    The hash vLLM's processor gave it, and the range of its placeholder tokens
+    in a prompt.
+    """
+
+    mm_hash: str
+    offset: int
+    length: int
+
+
+def _media_features(engine_prompt: dict[str, Any]) -> dict[str, list[MediaFeature]]:
+    """A rendered prompt's media items, without the tensors vLLM keeps on them."""
+    hashes = engine_prompt.get("mm_hashes") or {}
+    return {
+        modality: [
+            MediaFeature(
+                mm_hash=mm_hash, offset=placeholder.offset, length=placeholder.length
+            )
+            for mm_hash, placeholder in zip(hashes[modality], ranges, strict=True)
+        ]
+        for modality, ranges in (engine_prompt.get("mm_placeholders") or {}).items()
+    }
+
+
+@dataclass(frozen=True)
 class RenderedCall:
     """What the frontend needs from a render to plan, route and serve a call.
 
@@ -87,8 +114,12 @@ class RenderedCall:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
     # Whether the call has media, which the engine then processes itself.
     has_media: bool
+    # Its media items by modality, placed in the template's ids; the chat
+    # engine tells the router which blocks of the prompt hold them.
+    media_features: dict[str, list[MediaFeature]]
     # The chat request as rendered (parsers may adjust it), without messages:
     # the engine builds its SamplingParams from it, as the native server does.
     request: dict[str, Any]
@@ -131,7 +162,10 @@ class _Worker:
         from vllm.renderers.registry import renderer_from_config
         from vllm.v1.engine.input_processor import InputProcessor
 
-        from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
+        from nemo_rl.models.generation.openai_server_utils import (
+            thinking_marker_ids,
+            turn_end_token_ids,
+        )
         from nemo_rl.models.generation.vllm import chat_server
         from nemo_rl.models.generation.vllm.utils import model_stop_token_ids
         from nemo_rl.models.generation.vllm.video_utils import (
@@ -197,6 +231,7 @@ class _Worker:
         )
         self.loop = asyncio.new_event_loop()
         # Every id a turn can end on: the splice in the frontend cuts by them.
+        self.thinking_markers = thinking_marker_ids(self.tokenizer)
         self.turn_end_token_ids = sorted(
             turn_end_token_ids(
                 model_stop_token_ids(self.model_config, cfg), self.tokenizer
@@ -256,7 +291,9 @@ class _Worker:
             admission=rendered.admission,
             serving_admission=rendered.serving_admission,
             verify_retained_media=rendered.verify_retained_media,
+            rewritten_history=rendered.rewritten_history,
             has_media=bool(rendered.engine_prompt.get("mm_kwargs")),
+            media_features=_media_features(rendered.engine_prompt),
             request=chat.model_dump(mode="json", exclude={"messages"}),
             request_max_tokens=rendered.request_max_tokens,
             reasoning_ended=rendered.reasoning_ended,
@@ -409,6 +446,7 @@ def _info() -> dict[str, Any]:
     assert _WORKER is not None
     return {
         "turn_end_token_ids": _WORKER.turn_end_token_ids,
+        "thinking_markers": _WORKER.thinking_markers,
         "max_model_len": _WORKER.model_config.max_model_len,
         "build_seconds": _WORKER.build_seconds,
     }

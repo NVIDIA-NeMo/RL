@@ -79,7 +79,10 @@ from nemo_rl.models.automodel.router_replay import (
     require_automodel_moe_model,
     validate_automodel_router_replay_config,
 )
-from nemo_rl.models.automodel.utils import resolve_model_class
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    resolve_model_class,
+)
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import (
@@ -119,16 +122,26 @@ def _has_optimizer_fp32_master(
     )
 
 
+# Dense architectures that NeMo RL runs on the HuggingFace implementation unless
+# force_hf is set explicitly. Their Automodel adapters lacked convert_single_tensor_to_hf,
+# so force_hf was auto-set; Automodel dropped those adapters, which would otherwise
+# switch these models to the custom implementation silently.
+_DEFAULT_FORCE_HF_ARCHS = frozenset(
+    {"LlamaForCausalLM", "Qwen2ForCausalLM", "Qwen3ForCausalLM"}
+)
+
+
 def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
     """Validate and maybe auto-set force_hf based on adapter compatibility.
 
-    Custom model implementations (e.g. Qwen2, Llama) use state_dict_adapters to
-    convert between native and HF weight formats. NeMo RL's weight syncing requires
-    the adapter to implement `convert_single_tensor_to_hf`. Some adapters (like
-    CombinedProjectionStateDictAdapter) don't implement this yet.
+    Custom model implementations use state_dict_adapters to convert between native
+    and HF weight formats. NeMo RL's weight syncing requires the adapter to
+    implement `convert_single_tensor_to_hf`.
 
-    This function checks the adapter BEFORE model loading to avoid wasting time:
+    The checks run in this order, BEFORE model loading to avoid wasting time:
     - force_hf=True: no check needed, HF model won't have an adapter.
+    - arch in _DEFAULT_FORCE_HF_ARCHS: force_hf not set -> auto-set force_hf=True;
+      force_hf=False -> kept, Automodel's implementation is used.
     - force_hf not set + adapter incompatible: auto-set force_hf=True with a warning.
     - force_hf=False + adapter incompatible: raise an error telling the user to set
       force_hf=True or file an issue to NeMo-Automodel.
@@ -149,6 +162,9 @@ def _maybe_set_force_hf(automodel_kwargs: dict, model_config) -> None:
         return
 
     arch = architectures[0]
+    if arch in _DEFAULT_FORCE_HF_ARCHS:
+        automodel_kwargs.setdefault("force_hf", True)
+        return
     model_cls = ModelRegistry.model_arch_name_to_cls[arch]
 
     # Check the adapter class from the model's sibling state_dict_adapter module.
@@ -378,12 +394,6 @@ def validate_and_prepare_config(
     # Get HF config overrides
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}
 
-    rope_scaling = hf_config_overrides.get("rope_scaling") or {}
-    assert rope_scaling.get("rope_type") != "yarn", (
-        "YaRN RoPE scaling is not supported with the Automodel backend. "
-        "Please use the Megatron backend (policy.megatron_cfg.enabled=True) for YaRN."
-    )
-
     # NeMoAutoModelForCausalLM uses flash_attention_2 by default
     # so we need to set it to None if sequence packing is disabled
     # See https://github.com/NVIDIA-NeMo/Automodel/blob/7e748be260651349307862426c0c168cebdeeec3/nemo_automodel/components/_transformers/auto_model.py#L180
@@ -448,15 +458,7 @@ def validate_and_prepare_config(
 
     # Get parallelization sizes
     tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
-    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
     sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
-
-    # Validate parallelization configuration
-    if cp_size > 1 and enable_seq_packing:
-        raise ValueError(
-            "Context parallel is not supported for sequence packing. "
-            "Refer to https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel for more details."
-        )
 
     if sequence_parallel_enabled and tp_size == 1:
         print(
@@ -482,25 +484,23 @@ def validate_and_prepare_config(
 
 
 def setup_reference_model_state(
-    model: torch.nn.Module,
+    model: torch.nn.Module, *, lora_enabled: bool = False
 ) -> dict[str, torch.Tensor]:
-    """Set up reference model state dict by creating a CPU copy of the model's state dict.
-
-    This creates a reference copy of the model weights on CPU with pinned memory
-    for efficient CPU-GPU transfers. The reference model is typically used to
-    compute reference log probabilities during RL training.
+    """Copy the state that reference scoring swaps to pinned CPU memory.
 
     Args:
-        model: The model to create a reference copy from
+        model: The model to snapshot.
+        lora_enabled: If True, skip frozen parameters, because the policy and the
+            reference share them. Trainable parameters and buffers are still copied.
 
     Returns:
-        Dictionary mapping parameter names to CPU tensors with pinned memory
-
-    Example:
-        >>> model = setup_model(...)
-        >>> reference_model_state_dict = setup_reference_model_state(model)
+        A dict mapping state-dict keys to pinned CPU tensors. With ``lora_enabled`` this
+        is a partial state dict: frozen parameters are absent.
     """
-    return get_cpu_state_dict(model.state_dict().items(), pin_memory=True)
+    return get_cpu_state_dict(
+        reference_model_state_items(model, lora_enabled=lora_enabled),
+        pin_memory=True,
+    )
 
 
 def setup_distributed(
@@ -892,9 +892,8 @@ def setup_model_and_optimizer(
     if "attn_implementation" in automodel_kwargs:
         requested = automodel_kwargs.pop("attn_implementation")
         # Sequence packing relies on flash_attention_2 to honor cu_seqlens; any
-        # other backend would silently run cross-document attention. Packing with
-        # cp_size > 1 is already rejected above (see the cp_size/enable_seq_packing
-        # check), so enable_seq_packing here implies cp_size == 1 -> flash_attention_2.
+        # other backend would silently run cross-document attention.
+        # Entrypoint validation rejects Automodel packing with cp_size > 1.
         if runtime_config.enable_seq_packing and requested != "flash_attention_2":
             raise ValueError(
                 "sequence_packing requires attn_implementation='flash_attention_2', "

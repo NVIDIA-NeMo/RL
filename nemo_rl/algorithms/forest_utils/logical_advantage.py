@@ -14,6 +14,7 @@
 """Validate logical owners for replay restore and the existing GRPO estimator."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 import torch
 
@@ -33,6 +34,22 @@ class LogicalOwnerBatch:
     def fanout(self, values: torch.Tensor) -> torch.Tensor:
         """Broadcast one scalar per owner, with zero for ownerless padding."""
         return values[self.row_owner.clamp_min(0)] * (self.row_owner >= 0)
+
+    def action_token_counts(self, action_mask: torch.Tensor) -> torch.Tensor:
+        """Sum eligible action tokens over every physical segment per owner."""
+        if action_mask.ndim != 2 or action_mask.shape[0] != self.row_owner.shape[0]:
+            raise ValueError(
+                "Forest action mask must be row-aligned and two-dimensional"
+            )
+        row_counts = action_mask.float().sum(dim=-1).to(self.row_owner.device)
+        counts = torch.zeros(
+            len(self.representative_rows),
+            dtype=row_counts.dtype,
+            device=self.row_owner.device,
+        )
+        owned = self.row_owner >= 0
+        counts.scatter_add_(0, self.row_owner[owned], row_counts[owned])
+        return counts
 
 
 def validate_logical_owner_metadata(
@@ -119,11 +136,17 @@ def build_logical_owner_batch(
     rewards: torch.Tensor,
     sample_mask: torch.Tensor,
     expected_group_size: int,
+    live_mask: torch.Tensor | None = None,
+    failure_scope: Literal["owner", "row"] = "owner",
 ) -> LogicalOwnerBatch:
     """Check complete groups, deduplicate owner rows, and combine their validity.
 
     Dispatch IDs determine the estimator's grouping, independently of prompt
     tokens. Each logical owner contributes once, regardless of segment count.
+    ``live_mask`` marks the rows the finalizer published as trainable; rows it
+    masked inside a valid owner do not decide that owner. With
+    ``failure_scope="owner"`` every live row must survive filtering; with
+    ``"row"`` one surviving live row keeps the owner.
     """
     if (
         prompt_ids.ndim != 2
@@ -156,7 +179,13 @@ def build_logical_owner_batch(
             row_owner[rows] = len(representatives)
             representatives.append(first)
             group_ids.append(group_index)
-            validity.append(sample_mask[rows].amin())
+            live = rows if live_mask is None else [r for r in rows if live_mask[r] > 0]
+            if not live:
+                validity.append(sample_mask.new_zeros(()))
+            elif failure_scope == "row":
+                validity.append(sample_mask[live].amax())
+            else:
+                validity.append(sample_mask[live].amin())
     if (sample_mask[row_owner < 0] != 0).any():
         raise ValueError("Forest execution padding must be masked")
     return LogicalOwnerBatch(

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
@@ -25,6 +26,7 @@ from pydantic import (
     PositiveInt,
 )
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
@@ -41,8 +43,6 @@ from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
-VLLM_SPARSE_REFIT_TRANSPORTS = frozenset({"vllm_s3_sparse", "vllm_zmq_sparse"})
-REFITTABLE_FP8_KV_CACHE_DTYPES = frozenset({"fp8", "fp8_e4m3"})
 
 
 # TODO(rohitrango): Move model-specific video fields behind ProcessorInterface.
@@ -65,6 +65,9 @@ class VllmSpecificArgs(TypedDict):
     # Additional arguments for vLLM inserted by nemo rl based on the context of when vllm is used
     skip_tokenizer_init: bool
     async_engine: bool
+    # Release colocated vLLM weights during sleep in legacy synchronous GRPO,
+    # which refits the full weights before the next generation.
+    discard_weights_on_sleep: NotRequired[bool]
     # Optional video contract. When present, NeMo RL registers its TorchCodec
     # loader and uses these exact sampling values on both sides of GRPO.
     video: NotRequired[VllmVideoConfig]
@@ -108,6 +111,7 @@ class VllmSpecificArgs(TypedDict):
         "auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"
     ]
     enforce_eager: NotRequired[bool]
+    enable_prefix_caching: NotRequired[bool | None]
     enable_return_routed_experts: NotRequired[bool]
     # Collect vLLM request, cache, and cumulative token counters in a model-owner
     # background thread for performance diagnostics.
@@ -119,12 +123,45 @@ class VllmSpecificArgs(TypedDict):
     # server that ask for logprobs but not prompt logprobs, so it requires
     # async_engine: true and expose_http_server: true. Default false.
     flat_logprobs: NotRequired[bool]
+    # Pack sample-logprob histories (sampled token plus top-k) for captured
+    # FINAL_ONLY HTTP requests; each HTTP frontend packs the requests it serves.
+    # Requires flat_logprobs; off when absent.
+    packed_capture_logprobs: NotRequired[bool]
     # Bound how long vLLM's front-end output loops may hold the generation actor's
     # event loop under a backlog: output_handler yields once per engine step and the
     # output-socket reader after this many ms of continuous work (20 is a good value).
     # Keeps refit and other control calls responsive. Requires async_engine: true.
     # None (default) disables it.
     output_loop_yield_budget_ms: NotRequired[float | None]
+    # NeMo-Gym only. Schedule the later turns of rollouts already in flight
+    # before the first turns of new ones: vLLM runs with
+    # vllm_kwargs.scheduling_policy="priority", and Gym's policy model server
+    # sends each model call's priority as minus its assistant turns
+    # (vllm_model priority_by_turn), also through the Dynamo frontend. Not
+    # supported with another vllm_kwargs.scheduling_policy. Default false.
+    prioritize_later_turns: NotRequired[bool]
+    # With prioritize_later_turns: a waiting request gains one turn of priority
+    # per this many seconds in the queue, so the first turns of new rollouts are
+    # not starved while later turns keep arriving. NeMo RL's chat server serves
+    # each call at priority * aging + arrival time (ms), the order of the aged
+    # priority at any instant. None (default) keeps strict turn priority.
+    turn_priority_aging_s: NotRequired[float | None]
+    # GIL switch interval of the async generation actor's process, in ms (Python's
+    # default is 5). vLLM's output loop holds the GIL most of the time under a large
+    # backlog, so a thread that releases it for a native call (the TransferQueue
+    # client loop, the HTTP server) can wait up to this long to get it back, once per
+    # call. 0.5 is a good value with token capture. Requires async_engine: true.
+    # None (default) keeps Python's default.
+    actor_gil_switch_interval_ms: NotRequired[float | None]
+    # After the engine starts, collect once and freeze the surviving objects out of
+    # later garbage collections, so a full collection scans only what serving
+    # allocates. Requires async_engine: true. Default false.
+    actor_gc_freeze: NotRequired[bool]
+    # gc.set_threshold for the async generation actor's process, as
+    # [gen0, gen1, gen2]. [50000, 50, 100] collects far less often than Python's
+    # defaults when many requests are in flight. Requires async_engine: true.
+    # None (default) keeps Python's defaults.
+    actor_gc_threshold: NotRequired[list[int] | None]
     # Sampling cadence for the optional vLLM metrics logger.
     vllm_metrics_logger_interval: NotRequired[float]
     # Whether to show a tqdm progress bar during generation. Defaults to vLLM's own default (True) when absent. Only applies when async_engine is False.
@@ -162,10 +199,12 @@ class VllmSpecificArgs(TypedDict):
     # Extra environment variables forwarded to every vLLM worker process. Useful
     # for per-recipe knobs (e.g. forcing a specific fused-MoE backend) without
     # affecting other test cases.
-    env_vars: NotRequired[dict[str, str]]
-    # Opt into vLLM's native reload_weights API for refit. The default stays
-    # False so existing IPC/NCCL refit behavior keeps using NeMo-RL's legacy
-    # loader path.
+    env_vars: NotRequired[dict[str, str] | None]
+    # Opt into vLLM's native reload_weights API for generic refit. The default
+    # stays False so existing IPC/NCCL refit behavior keeps using NeMo-RL's
+    # legacy loader path. Per-token NVFP4 rollout (nvfp4_pertoken_rollout)
+    # uses native reload automatically over the default transport (CUDA IPC
+    # when colocated, NCCL otherwise) regardless of this flag.
     refit_with_reload_api: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
@@ -183,18 +222,60 @@ def vllm_fp32_lm_head_enabled(
     return bool(vllm_cfg.get("fp32_lm_head"))
 
 
+def _merge_hf_overrides(
+    generation: Mapping[str, Any],
+    policy: Mapping[str, Any],
+    path: str,
+    conflicts: list[str],
+) -> dict[str, Any]:
+    merged = dict(generation)
+    for key, value in policy.items():
+        existing = generation.get(key)
+        if isinstance(existing, Mapping) and isinstance(value, Mapping):
+            merged[key] = _merge_hf_overrides(
+                existing, value, f"{path}{key}.", conflicts
+            )
+        elif key in generation and existing != value:
+            conflicts.append(f"{path}{key}")
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def merge_vllm_hf_overrides(
     vllm_kwargs: dict[str, Any], policy_config: Mapping[str, Any]
 ) -> None:
-    """Make vLLM HF overrides match the policy while keeping generation-only keys.
+    """Sync ``vllm_kwargs["hf_overrides"]`` with ``policy.hf_config_overrides`` in place.
 
-    Policy ``hf_config_overrides`` win on shared keys so generation and training
-    see the same model config.
+    The trainer and vLLM must load the same HF config, so a leaf set to different
+    values in both dicts raises a ``ValueError`` naming its full path. Keys only set
+    under ``policy.generation.vllm_kwargs.hf_overrides`` survive, including sub-keys
+    of a nested config such as ``text_config``: they exist to correct the generation
+    engine's view of the HF config without touching the trainer.
     """
-    vllm_kwargs["hf_overrides"] = {
-        **(vllm_kwargs.get("hf_overrides") or {}),
-        **(policy_config.get("hf_config_overrides") or {}),
-    }
+    generation_overrides = vllm_kwargs.get("hf_overrides") or {}
+    if not isinstance(generation_overrides, Mapping):
+        raise ValueError("policy.generation.vllm_kwargs.hf_overrides must be a mapping")
+
+    # Recurse into nested mappings: vLLM merges a nested PreTrainedConfig such as
+    # text_config key by key (ModelConfig._apply_dict_overrides), and so does
+    # AutoConfig.from_pretrained on the trainer side, so disjoint sub-keys agree.
+    conflicts: list[str] = []
+    merged = _merge_hf_overrides(
+        generation_overrides,
+        policy_config.get("hf_config_overrides") or {},
+        "",
+        conflicts,
+    )
+    if conflicts:
+        raise ValueError(
+            f"policy.generation.vllm_kwargs.hf_overrides sets {sorted(conflicts)} to "
+            "values that differ from policy.hf_config_overrides. The trainer and vLLM "
+            "must load the same HF config; remove these keys from "
+            "vllm_kwargs.hf_overrides or make both values equal."
+        )
+
+    vllm_kwargs["hf_overrides"] = merged
 
 
 class VllmDeltaCompressionConfig(BaseModel, extra="allow"):
@@ -410,19 +491,97 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
             "through the async engine's HTTP server; it requires async_engine: true "
             "and expose_http_server: true."
         )
+    scheduling_policy = (config.get("vllm_kwargs") or {}).get("scheduling_policy")
+    if vllm_cfg.get("prioritize_later_turns") and scheduling_policy != "priority":
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns requires "
+            "policy.generation.vllm_kwargs.scheduling_policy='priority', which "
+            f"NeMo-Gym setup sets; got {scheduling_policy!r}."
+        )
+    aging_s = vllm_cfg.get("turn_priority_aging_s")
+    if aging_s is not None:
+        if not vllm_cfg.get("prioritize_later_turns"):
+            raise ValueError(
+                "policy.generation.vllm_cfg.turn_priority_aging_s ages the turn "
+                "priorities of prioritize_later_turns, which is not set. Set "
+                "prioritize_later_turns: true or unset turn_priority_aging_s."
+            )
+        if aging_s <= 0:
+            raise ValueError(
+                "policy.generation.vllm_cfg.turn_priority_aging_s must be positive, "
+                f"got {aging_s}."
+            )
+    if vllm_cfg.get("packed_capture_logprobs") and not vllm_cfg.get("flat_logprobs"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"flat_logprobs: true, got {vllm_cfg.get('flat_logprobs')!r}"
+        )
     budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
-    if budget_ms is None:
-        return
-    if not vllm_cfg.get("async_engine"):
+    if budget_ms is not None:
+        if not vllm_cfg.get("async_engine"):
+            raise ValueError(
+                "policy.generation.vllm_cfg.output_loop_yield_budget_ms requires "
+                "async_engine: true."
+            )
+        if budget_ms <= 0:
+            raise ValueError(
+                "policy.generation.vllm_cfg.output_loop_yield_budget_ms must be "
+                f"positive (or null to disable), got {budget_ms}."
+            )
+    interval_ms = vllm_cfg.get("actor_gil_switch_interval_ms")
+    threshold = vllm_cfg.get("actor_gc_threshold")
+    for key, set_ in (
+        ("actor_gil_switch_interval_ms", interval_ms is not None),
+        ("actor_gc_freeze", bool(vllm_cfg.get("actor_gc_freeze"))),
+        ("actor_gc_threshold", threshold is not None),
+    ):
+        if set_ and not vllm_cfg.get("async_engine"):
+            raise ValueError(
+                f"policy.generation.vllm_cfg.{key} requires async_engine: true."
+            )
+    if interval_ms is not None and interval_ms <= 0:
         raise ValueError(
-            "policy.generation.vllm_cfg.output_loop_yield_budget_ms requires "
-            "async_engine: true."
+            "policy.generation.vllm_cfg.actor_gil_switch_interval_ms must be "
+            f"positive (or null for Python's default), got {interval_ms}."
         )
-    if budget_ms <= 0:
+    if threshold is not None and (
+        len(threshold) != 3
+        or any(
+            not isinstance(x, int) or isinstance(x, bool) or x < 0 for x in threshold
+        )
+    ):
         raise ValueError(
-            "policy.generation.vllm_cfg.output_loop_yield_budget_ms must be positive "
-            f"(or null to disable), got {budget_ms}."
+            "policy.generation.vllm_cfg.actor_gc_threshold must be three "
+            f"non-negative integers [gen0, gen1, gen2] (or null), got {threshold}."
         )
+
+
+def enable_vllm_turn_priority(config: VllmConfig) -> None:
+    """Serve vLLM with the priority scheduling policy for ``prioritize_later_turns``.
+
+    NeMo-Gym setup calls this; Gym's policy model server sends the priorities.
+    """
+    vllm_kwargs = config.setdefault("vllm_kwargs", {})
+    if vllm_kwargs.get("scheduling_policy") not in (None, "priority"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns runs vLLM with "
+            "scheduling_policy='priority', but policy.generation.vllm_kwargs."
+            f"scheduling_policy is {vllm_kwargs['scheduling_policy']!r}. Remove "
+            "vllm_kwargs.scheduling_policy, or set prioritize_later_turns to false."
+        )
+    vllm_kwargs["scheduling_policy"] = "priority"
+
+
+def aged_turn_priority(priority: int, *, aging_s: float, arrival_ms: int) -> int:
+    """The vLLM priority that serves ``priority`` with ``turn_priority_aging_s`` aging.
+
+    A request that has waited ``w`` seconds has aged priority
+    ``priority - w / aging_s``. Between two waiting requests the current time
+    cancels, so their order is that of ``priority + arrival / aging_s``, fixed
+    at arrival; scaled by ``aging_s`` in milliseconds it is an integer vLLM's
+    static priority heap can order (smaller first, as vLLM serves them).
+    """
+    return priority * round(aging_s * 1000) + arrival_ms
 
 
 def resolve_vllm_video_config(config: VllmConfig) -> VllmVideoConfig | None:
@@ -503,7 +662,7 @@ def materialize_vllm_video_config(
 # Entry points with end-to-end coverage for the per-token NVFP4 rollout.
 # Every other entry point shares the same Megatron training worker and vLLM
 # refit path, so the mode is expected to work there, but is unvalidated.
-NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo"})
+NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo", "single_controller"})
 
 
 def parse_nvfp4_pertoken_rollout(
@@ -627,10 +786,7 @@ def validate_nvfp4_pertoken_generation(
         raise ValueError(
             "generation.nvfp4_pertoken_rollout requires refit_transport=null"
         )
-    colocated = config.get("colocated") or {}
     vllm_cfg = config["vllm_cfg"]
-    if not colocated.get("enabled"):
-        raise ValueError("generation.nvfp4_pertoken_rollout requires colocated rollout")
     if vllm_cfg["pipeline_parallel_size"] > 1:
         raise ValueError(
             "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "

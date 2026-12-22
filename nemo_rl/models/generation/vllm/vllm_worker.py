@@ -35,6 +35,7 @@ from nemo_rl.models.generation.interfaces import (
     ROUTED_EXPERTS_FALLBACK_DTYPE,
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     get_num_routed_experts,
     resolve_routed_experts_dtype,
     verify_right_padding,
@@ -158,6 +159,20 @@ def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
         "per generation request; expect high span volume at rollout scale.",
         endpoint,
     )
+
+
+def _engine_defaults_kept_from_vllm_033(vllm_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Engine defaults vLLM changed after 0.33, kept at their 0.33 values.
+
+    From 0.34, vLLM turns the extensible KV cache on by default (KV memory is
+    mapped by the driver outside the CuMem pool that sleep mode frees, and sized
+    after warmup), and ``numa_bind=None`` lets vLLM wrap mp/uni executor
+    workers in numactl. NeMo RL sleeps colocated engines between rollouts and
+    sets placement itself, so keep both off. Keys the user sets in
+    ``vllm_kwargs`` win.
+    """
+    defaults = {"enable_extensible_kv_cache": False, "numa_bind": False}
+    return {key: value for key, value in defaults.items() if key not in vllm_kwargs}
 
 
 def _resolve_enable_prefix_caching(vllm_cfg: dict[str, Any]) -> bool:
@@ -425,10 +440,8 @@ class BaseVllmGenerationWorker:
             env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] = "1"
             init_kwargs["fraction_of_gpus"] = num_gpus
         else:
-            # TP=1: profile the outer worker directly since it runs the engine in-process.
-            # When TP>1, nsight is NOT applied here to avoid interfering with Ray's compiled
-            # DAG used by the internal vLLM TP workers. Instead, ray_workers_use_nsight is
-            # set in _create_engine_from_config to profile the internal workers.
+            # TP=1: the engine runs in this worker, so profile it here. TP>1: _load_model sets
+            # ray_workers_use_nsight and the nemo_rl vLLM plugin configures the internal TP workers.
             runtime_env = get_nsight_config_if_pattern_matches("vllm_generation_worker")
 
         env_vars["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
@@ -527,11 +540,6 @@ class BaseVllmGenerationWorker:
                 *(extra_env_vars or []),
                 *compile_cache.env_overrides("vllm"),
             ],
-            require_moe_routed_experts_capture=bool(
-                (self.cfg.get("vllm_kwargs") or {}).get(
-                    "enable_return_routed_experts", False
-                )
-            ),
         )
 
         # Skip model loading if we're not the model owner
@@ -557,6 +565,13 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
+        if "ray_workers_use_nsight" in (self.cfg.get("vllm_kwargs") or {}):
+            raise ValueError(
+                "generation.vllm_kwargs.ray_workers_use_nsight is not supported: NeMo RL "
+                "sets it from NRL_NSYS_WORKER_PATTERNS. To profile the vLLM workers, set "
+                "NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead."
+            )
+
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -685,13 +700,13 @@ class BaseVllmGenerationWorker:
             and vllm_kwargs["distributed_executor_backend"] == "ray"
         ):
             logger.warning(
-                "Nsight profiling is enabled for vllm internal TP workers via ray_workers_use_nsight. "
-                "The outer VllmGenerationWorker is NOT profiled to avoid interfering with Ray's compiled DAG. "
-                "vLLM's default nsight config is overridden with capture-range=cudaProfilerApi so that "
-                "profiling is deferred until start_gpu_profiling() is called."
+                "Nsight profiling is enabled for the vLLM internal TP workers via "
+                "ray_workers_use_nsight; the nemo_rl vLLM plugin gives them NeMo RL's "
+                "deferred-capture config, so profiling starts when start_gpu_profiling() "
+                "is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
-            self._patch_vllm_nsight_config()
+            self._check_vllm_nsight_plugin()
 
         # Call init_fp8 when precision is fp8
         # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
@@ -804,6 +819,7 @@ class BaseVllmGenerationWorker:
             enable_sleep_mode=True,
             # Set disable_log_stats=False so that self.llm.get_metrics() works.
             disable_log_stats=False,
+            **_engine_defaults_kept_from_vllm_033(vllm_kwargs),
             **vllm_kwargs,
         )
 
@@ -896,11 +912,17 @@ class BaseVllmGenerationWorker:
         greedy: bool,
         stop_strings,
         max_new_tokens: Optional[int] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ):
-        top_k_cfg = self.cfg["top_k"]
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.cfg)
+            if sampling_params is None
+            else sampling_params
+        )
+        top_k_cfg = profile.top_k
         top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
 
-        temperature = 0.0 if greedy else self.cfg["temperature"]
+        temperature = 0.0 if greedy else profile.temperature
 
         max_tokens = (
             max_new_tokens if max_new_tokens is not None else self.cfg["max_new_tokens"]
@@ -908,7 +930,7 @@ class BaseVllmGenerationWorker:
 
         return self.SamplingParams(
             temperature=temperature,
-            top_p=self.cfg["top_p"],
+            top_p=profile.top_p,
             top_k=top_k_val,
             max_tokens=max_tokens,
             logprobs=0,
@@ -975,38 +997,45 @@ class BaseVllmGenerationWorker:
         return max_new_tokens
 
     @staticmethod
-    def _patch_vllm_nsight_config() -> None:
-        """Override vLLM's nsight config for internal TP workers to use deferred capture.
+    def _check_vllm_nsight_plugin() -> None:
+        """Fail at engine startup unless vLLM loads NeMo RL's vLLM plugin (``nemo_rl``).
 
         vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
-        (no capture-range, cuda-graph-trace=node) which causes significant
-        overhead and hangs Ray's compiled DAG. This patch replaces it with NeMo RL's
-        lighter config that uses capture-range=cudaProfilerApi, deferring actual
-        tracing until start_gpu_profiling() triggers cudaProfilerStart() on each
-        internal worker via collective_rpc.
+        (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
+        point ``nemo_rl`` (``nemo_rl.utils.vllm_plugin.register``) installs NeMo RL's
+        config, which uses capture-range=cudaProfilerApi so tracing waits until
+        start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
+        collective_rpc. vLLM loads the plugin in every process it starts, including a
+        spawned EngineCore, which runs in this worker's venv: this checks the same entry
+        points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
+        plugin, since vLLM only logs a plugin that fails to import.
         """
-        from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
+        from importlib.metadata import entry_points
 
-        from nemo_rl.utils.nsys import NRL_NSYS_PROFILE_STEP_RANGE
-
-        nsight_config = {
-            "t": "cuda,cudnn,cublas,nvtx",
-            "o": f"'vllm_tp_worker_{NRL_NSYS_PROFILE_STEP_RANGE}_%p'",
-            "stop-on-exit": "true",
-            "s": "none",
-            "capture-range": "cudaProfilerApi",
-            "capture-range-end": "repeat",
-            "cuda-graph-trace": "node",
-        }
-        original_build_runtime_env = RayExecutorV2._build_runtime_env
-
-        def _patched_build_runtime_env(self) -> dict:
-            runtime_env = original_build_runtime_env(self)
-            if self.parallel_config.ray_workers_use_nsight:
-                runtime_env["nsight"] = nsight_config
-            return runtime_env
-
-        RayExecutorV2._build_runtime_env = _patched_build_runtime_env
+        name = "nemo_rl"
+        plugins = [
+            ep for ep in entry_points(group="vllm.general_plugins") if ep.name == name
+        ]
+        if not plugins:
+            raise RuntimeError(
+                f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
+                "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
+            )
+        # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
+        allowed_plugins = os.environ.get("VLLM_PLUGINS")
+        if allowed_plugins is not None and name not in allowed_plugins.split(","):
+            raise RuntimeError(
+                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
+                "the inner TP workers."
+            )
+        try:
+            plugins[-1].load()  # vLLM keeps the last entry point of a name
+        except Exception as e:
+            raise RuntimeError(
+                f"The vLLM plugin {name!r} ({plugins[-1].value}) fails to import in this "
+                "venv, so vLLM would run without it; rebuild the venv with "
+                "NRL_FORCE_REBUILD_VENVS=true."
+            ) from e
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
         """Get the vLLM engine's Prometheus counters.
@@ -1684,7 +1713,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         gc.collect()
         torch.cuda.empty_cache()
 
-    def sleep(self):
+    def sleep(self, sleep_level: int = 1) -> None:
         """Put the vLLM engine to sleep."""
         assert self.llm is not None, (
             "Attempting to sleep with either an uninitialized vLLM or non-model-owner"
@@ -1707,7 +1736,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             self.llm.renderer, "clear_mm_cache"
         ):
             self.llm.renderer.clear_mm_cache()
-        self.llm.sleep(level=1)
+        self.llm.sleep(level=sleep_level)
 
         gc.collect()
         torch.cuda.empty_cache()
