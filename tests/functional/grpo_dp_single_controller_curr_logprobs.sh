@@ -29,10 +29,19 @@ set -eou pipefail
 export EXP_NAME=${EXP_NAME:-$(basename $0 .sh)}
 LOG_DIR=$SCRIPT_DIR/$EXP_NAME/logs
 
-bash $SCRIPT_DIR/grpo_dp_single_controller.sh \
+# The eight rows in each step cross a dispatch boundary in both passes.
+bash "$SCRIPT_DIR/grpo_dp_single_controller.sh" \
+    ++policy.train_max_physical_rows_per_dispatch=4 \
+    ++policy.logprob_max_physical_rows_per_dispatch=4 \
     ++async_rl.log_full_train_data=true \
     ++async_rl.debug_writer.target=json \
     "$@"
+
+if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
+    uv run "$SCRIPT_DIR/../check_metrics.py" "$SCRIPT_DIR/$EXP_NAME/metrics.json" \
+        'min(data["train/policy_train_dispatches"]) == 2' \
+        'max(data["train/policy_train_dispatches"]) == 2'
+fi
 
 uv run python - "$LOG_DIR" <<'EOF'
 import glob

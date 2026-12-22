@@ -43,7 +43,7 @@ leader      TQ ─get─► CPU batch, unpadded rows (+ route fragments)
                   │ _broadcast_batched_data_dict: one field at a time,
                   │ CPU → GPU staging for NCCL: packed tensors in bounded chunks,
                   │ dense tensors and nested values whole
-every rank  ◄─────┘ full DP batch on CPU (leader keeps its GPU copies)
+every rank  ◄─────┘ CPU-origin rows on CPU (temporary GPU staging released)
 every rank  pad rows to GLOBAL_FORWARD_PAD_SEQLEN, except MICROBATCH_PADDED_FIELDS
 every rank  per microbatch (bins = driver's micro_batch_indices):
               pad MICROBATCH_PADDED_FIELDS ─.to("cuda")─► pack [1, T]

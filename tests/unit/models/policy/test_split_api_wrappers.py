@@ -469,7 +469,8 @@ class TestTQPolicySplitFanout:
     )
     def test_logprob_dispatch_bound_defaults_to_the_training_bound(self, method):
         p, wg = _make_tq_policy()
-        # Static logprob with dp_world=2 and default logprob_batch_size=1 -> alignment=2.
+        # The last two rows must make one logprob microbatch on each DP rank.
+        p.cfg["logprob_batch_size"] = 1
         p.cfg["train_max_physical_rows_per_dispatch"] = 4
         meta = KVBatchMeta(
             partition_id="train",
@@ -577,10 +578,19 @@ class TestTQPolicySplitFanout:
         ):
             p.train_microbatches_from_meta(meta)
 
-    def test_logprob_row_bound_rejects_static_logprob_batch_size_misalignment(self):
-        p, _ = _make_tq_policy()
+    @pytest.mark.parametrize(
+        "method",
+        ["get_logprobs_from_meta", "get_reference_policy_logprobs_from_meta"],
+    )
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_logprob_row_bound_rejects_static_logprob_batch_size_misalignment(
+        self, method, explicit
+    ):
+        p, wg = _make_tq_policy()
         p.sharding_annotations.get_axis_size.return_value = 4
-        p.cfg["logprob_batch_size"] = 2
+        if explicit:
+            p.cfg["train_micro_batch_size"] = 1
+            p.cfg["logprob_batch_size"] = 2
         p.cfg["logprob_max_physical_rows_per_dispatch"] = 12
         meta = KVBatchMeta(
             partition_id="train",
@@ -595,7 +605,17 @@ class TestTQPolicySplitFanout:
                 match="logprob_max_physical_rows_per_dispatch=12 must be divisible by the dispatch alignment 8",
             ),
         ):
-            p.get_reference_policy_logprobs_from_meta(meta)
+            getattr(p, method)(meta)
+        wg.run_all_workers_sharded_data.assert_not_called()
+
+        # A caller override takes precedence over both configured sizes.
+        with patch.object(TQPolicy, "_packing_args", return_value=(None, None)):
+            getattr(p, method)(meta, micro_batch_size=1)
+        dispatches = wg.run_all_workers_sharded_data.call_args_list
+        assert [[m.size for m in call.kwargs["meta"]] for call in dispatches] == [
+            [3, 3, 3, 3],
+            [3, 3, 3, 3],
+        ]
 
     def test_train_microbatches_fetches_only_requested_fields(self):
         p, _ = _make_tq_policy()
