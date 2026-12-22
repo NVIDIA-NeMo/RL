@@ -1221,7 +1221,7 @@ def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
         validate_single_controller_config(mc)
 
 
-def test_gdpo_rejects_reward_shaping():
+def test_gdpo_rejects_length_shaping_only():
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.grpo.reward_shaping = RewardShapingConfig(
@@ -1230,8 +1230,13 @@ def test_gdpo_rejects_reward_shaping():
         overlong_buffer_penalty=1,
         max_response_length=4096,
     )
-    with pytest.raises(NotImplementedError, match="reward_shaping.enabled=false"):
+    with pytest.raises(
+        NotImplementedError, match="reward_shaping.length_rewards.enabled=false"
+    ):
         validate_single_controller_config(mc)
+    mc.grpo.reward_shaping.length_rewards.enabled = False
+    mc.grpo.reward_shaping.looping_rewards.enabled = True
+    validate_single_controller_config(mc)
 
 
 def test_gdpo_rejects_length_penalty():
@@ -3932,6 +3937,10 @@ class TestSetup:
             tokenizer=tokenizer,
             enable_router_replay=False,
             use_fastokens=False,
+            looping_workload=sc_setup_mod.GymLoopingWorkload(
+                inflight_prompt_groups=mc.async_rl.max_inflight_prompts,
+                generations_per_prompt=mc.grpo.num_generations_per_prompt,
+            ),
             turn_checkpointing_enabled=False,
             generation_prefix_cuts_enabled=False,
             # The vLLM server's bearer token, handed to the Gym model server.
@@ -6676,7 +6685,11 @@ def test_master_config_reports_the_reward_shaping_field_path(
     with pytest.raises(ValidationError) as error:
         MasterConfig(**config)
 
-    assert error.value.errors()[0]["loc"] == (algorithm, "reward_shaping")
+    assert error.value.errors()[0]["loc"] == (
+        algorithm,
+        "reward_shaping",
+        "length_rewards",
+    )
 
 
 def test_accepts_dapo_reward_shaping_on_a_grpo_run() -> None:

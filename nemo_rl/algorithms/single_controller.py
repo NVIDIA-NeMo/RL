@@ -50,7 +50,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
@@ -225,6 +225,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
     ValidationRollout,
 )
+from nemo_rl.experience.rollouts import finalize_looping_metrics, pop_looping_counts
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
@@ -1235,6 +1236,7 @@ class SingleControllerActor:
         rewards: list[float] = []
         message_logs = []
         total_length: float | None = 0.0
+        looping_totals: Counter[str] = Counter()
         prompts_seen = 0
         max_inflight = self._async_cfg.max_inflight_prompts
         started_at = time.monotonic()
@@ -1268,6 +1270,7 @@ class SingleControllerActor:
                     rewards.extend(
                         float(completion.reward) for completion in record.completions
                     )
+                    looping_totals.update(pop_looping_counts(record.rollout_metrics))
                     mean_length = record.rollout_metrics.get(
                         "mean_gen_tokens_per_sample"
                     )
@@ -1290,7 +1293,9 @@ class SingleControllerActor:
                 rewards, total_length, cfg.val_num_generations_per_prompt
             ),
             VALIDATION_NUM_SAMPLES_KEY: len(rewards),
+            **looping_totals,
         }
+        finalize_looping_metrics(metrics)
         step = self._train_steps
         print(f"Validation step {step}: {metrics}", flush=True)
         samples_to_print = self._master_config.logger.num_val_samples_to_print
@@ -2358,6 +2363,10 @@ class SingleControllerActor:
                                     rollout_metrics,
                                     target_step=target_step,
                                     replacements_used=replacements,
+                                )
+                            if "looping/assessed_total" in rollout_metrics:
+                                self._rollout_manager.record_looping_counts(
+                                    target_step, rollout_metrics
                                 )
                             if finalized is None:
                                 # Finalizer dropped the group as a structural
@@ -4480,6 +4489,8 @@ class SingleControllerActor:
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
                 )
+                for key in ("looping/coverage", "looping/rate"):
+                    step_metrics.pop(key, None)
                 step_metrics.update(reward_metrics)
 
                 if should_validate:

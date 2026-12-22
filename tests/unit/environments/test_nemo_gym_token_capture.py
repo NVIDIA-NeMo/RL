@@ -51,6 +51,7 @@ def _capture_stream_env(
     env = _capture_env()
     env._forest_training = forest_training
     env._token_capture_enabled = True
+    env._looping_assessor = None
     env._tokenizer = object()
     env.cfg = {}
     env.head_server_config = object()
@@ -114,6 +115,7 @@ def test_capture_stream_reads_no_manifest_for_a_rollout_rl_skipped() -> None:
 @pytest.mark.parametrize("forest_training", [False, True])
 def test_capture_stream_yields_ready_sibling_before_slow_drain(
     forest_training: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def run() -> None:
         drain_started = asyncio.Event()
@@ -123,11 +125,20 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
             # The second Gym result arrives after the first starts draining.
             if row["_rowidx"] == 1:
                 await drain_started.wait()
-            return row, {"reward": 1.0}
+            return row, {"reward": 1.0, "response": {"output": []}}
 
         env, rows = _capture_stream_env(forest_training, completed)
+        env.cfg.update(assess_looping=True, looping_workers=2)
+        assessor_factory = MagicMock(
+            return_value=MagicMock(assess=AsyncMock(return_value=True))
+        )
+        monkeypatch.setattr("nemo_gym.rollouts.LoopingAssessor", assessor_factory)
+        env._init_looping_assessor()
 
         async def postprocess(row: dict, result: dict) -> dict:
+            result.pop("response")
+            env._looping_assessor.assess.assert_any_await({"output": []})
+            assert result.pop("is_looping") is True
             if row["_rowidx"] == 0:
                 drain_started.set()
                 await release_drain.wait()
@@ -156,6 +167,7 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
             assert 0 <= last[3]["test/postprocess_results_pct"] <= 100
             with pytest.raises(StopAsyncIteration):
                 await anext(stream)
+            assessor_factory.assert_called_once_with(max_workers=2)
         finally:
             release_drain.set()
             first.cancel()

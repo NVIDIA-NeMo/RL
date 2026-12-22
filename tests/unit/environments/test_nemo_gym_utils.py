@@ -38,6 +38,7 @@ from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
     NEMO_GYM_ACTOR_FQN,
     NEMO_GYM_GRACEFUL_SHUTDOWN_TIMEOUT_S,
+    GymLoopingWorkload,
     _detect_invalid_tool_call_and_malformed_thinking,
     build_nemo_gym_actors,
     build_nemo_gym_config,
@@ -52,6 +53,26 @@ from nemo_rl.environments.nemo_gym_multi_harness import (
     parse_multi_harness,
     resolve_multi_harness,
 )
+
+
+def test_looping_workload_uses_busiest_replica_and_cpu_budget() -> None:
+    workload = GymLoopingWorkload(
+        inflight_prompt_groups=513,
+        generations_per_prompt=16,
+        replicas=16,
+        assessment_cpus=3,
+    )
+    with pytest.raises(ValueError, match="528 nominal in-flight responses"):
+        workload.validate(2)
+    with pytest.raises(ValueError, match="exceeds the Gym actor CPU budget"):
+        workload.validate(4)
+    workload.validate(3)
+    GymLoopingWorkload(
+        inflight_prompt_groups=512,
+        generations_per_prompt=16,
+        replicas=16,
+        assessment_cpus=2,
+    ).validate(2)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
@@ -300,6 +321,7 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
 ):
     """NeMo-RL-only knobs become top-level fields; the rest is Gym's global config."""
     env_configs = _env_configs()
+    env_configs["nemo_gym"]["looping_workers"] = 2
     if truncate_noncontiguous_episodes is not None:
         env_configs["nemo_gym"]["truncate_noncontiguous_episodes"] = (
             truncate_noncontiguous_episodes
@@ -319,6 +341,7 @@ def test_build_nemo_gym_config_splits_nemo_rl_keys(
     assert cfg["base_urls"] == ["http://vllm-0"]
     assert cfg["invalid_tool_call_patterns"] == ["bad_call"]
     assert cfg["thinking_tags"] == ["<think>"]
+    assert cfg["looping_workers"] == 2
     assert cfg["truncate_noncontiguous_episodes"] is (
         truncate_noncontiguous_episodes is True
     )
@@ -901,6 +924,7 @@ def test_nemo_gym_shutdown_is_idempotent():
         nemo_gym_mod.NemoGym.__ray_metadata__.modified_class
     )
     actor.rh = MagicMock()
+    actor._looping_assessor = None
     run_helper = actor.rh
 
     actor.shutdown()
@@ -2304,11 +2328,19 @@ def test_every_replica_gets_the_tokenizer_installed(detected_uv_dirs):
         actor.set_tokenizer.remote.assert_called_once_with(_TOKENIZER)
 
 
-def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
+@pytest.mark.parametrize("actor_cpus", [64, 8.5])
+def test_actor_cpus_override_sizes_that_shards_bundle(
+    detected_uv_dirs, actor_cpus: float
+):
     cluster = _FakeGymCluster()
     env_configs = _shard_env_configs(
         shards=[
-            {"name": "code_gen", "config_paths": ["code.yaml"], "actor_cpus": 64},
+            {
+                "name": "code_gen",
+                "config_paths": ["code.yaml"],
+                "actor_cpus": actor_cpus,
+                "overrides": {"assess_looping": True},
+            },
             {"name": "tools", "config_paths": ["tools.yaml"]},
         ]
     )
@@ -2322,13 +2354,21 @@ def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
             enable_router_replay=False,
             use_fastokens=False,
             turn_checkpointing_enabled=False,
+            looping_workload=GymLoopingWorkload(
+                inflight_prompt_groups=1, generations_per_prompt=1
+            ),
         )
 
     (pg_kwargs,) = cluster.placement_group_calls
     assert pg_kwargs["bundles"] == [
-        {"CPU": 64.0},
+        {"CPU": float(actor_cpus)},
         {"CPU": float(nemo_gym_mod.DEFAULT_SHARD_CPUS)},
     ]
+    assert [cfg["assess_looping"] for cfg in cluster.actor_configs] == [True, False]
+    assert all(cfg["report_looping"] for cfg in cluster.actor_configs)
+    workload = cluster.actor_configs[0]["looping_workload"]
+    assert workload.assessment_cpus == int(actor_cpus)
+    assert type(workload.assessment_cpus) is int
 
 
 def test_shard_spinup_timeout_is_one_global_deadline():

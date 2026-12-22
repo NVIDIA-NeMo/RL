@@ -86,8 +86,12 @@ from nemo_rl.distributed.virtual_cluster import (
     prepare_segment_topology,
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_looping_reward_safeguard,
+)
 from nemo_rl.experience.rollouts import (
+    finalize_looping_metrics,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
@@ -343,6 +347,9 @@ def setup(
     value_config = master_config.value
     generation_config = master_config.policy["generation"]
     env_configs = master_config.env
+    validate_looping_reward_safeguard(
+        env_configs, enabled=master_config.ppo.reward_shaping.looping_rewards.enabled
+    )
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     ppo_config = master_config.ppo
     data_config = master_config.data
@@ -1378,6 +1385,7 @@ def ppo_train(
                         input_ids = nemo_gym_rollout_result.input_ids
                         repeated_batch = nemo_gym_rollout_result.final_batch
                         rollout_metrics = nemo_gym_rollout_result.rollout_metrics
+                        finalize_looping_metrics(rollout_metrics)
                         del nemo_gym_rollout_result
 
                     elif should_use_async_rollouts(master_config.policy["generation"]):
@@ -1419,10 +1427,9 @@ def ppo_train(
                     repeated_batch, master_config.ppo.reward_scaling
                 )
                 reward_shaping_config = master_config.ppo.reward_shaping
-                if reward_shaping_config.enabled:
-                    repeated_batch = apply_reward_shaping(
-                        repeated_batch, reward_shaping_config
-                    )
+                repeated_batch = apply_reward_shaping(
+                    repeated_batch, reward_shaping_config
+                )
 
                 # Process rewards and build training data
                 memory_tracker.snapshot_start_of_stage("Processing rewards", dir())

@@ -77,6 +77,8 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.reward_functions import (
+    LengthRewardConfig,
+    LoopingRewardConfig,
     RewardShapingConfig,
     apply_reward_shaping,
 )
@@ -127,7 +129,11 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     TRAINED_TASK_INDICES_KEY,
 )
-from nemo_rl.experience.rollouts import calculate_rewards
+from nemo_rl.experience.rollouts import (
+    LOOPING_COUNT_KEYS,
+    calculate_rewards,
+    looping_counts_from_flags,
+)
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
     DisaggConfig,
@@ -1622,6 +1628,24 @@ def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
     config.grpo.async_grpo.enabled = True
     with pytest.raises(ValueError, match="discard_weights_on_sleep.*async GRPO"):
         check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_async_grpo_accepts_loop_zeroing_but_rejects_length_shaping(
+    grpo_validation_config,
+) -> None:
+    config = grpo_validation_config
+    config.grpo.async_grpo.enabled = True
+    config.policy["generation"]["colocated"]["enabled"] = False
+    config.grpo.reward_shaping = RewardShapingConfig(
+        looping_rewards=LoopingRewardConfig(enabled=True)
+    )
+    check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+    config.grpo.reward_shaping.length_rewards = LengthRewardConfig(
+        enabled=True, stop_properly_penalty_coef=0.5
+    )
+    with pytest.raises(ValueError, match=r"grpo\.reward_shaping\.length_rewards"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(
@@ -5044,6 +5068,10 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
         enable_router_replay=False,
         use_fastokens=False,
         turn_checkpointing_enabled=False,
+        looping_workload=grpo_mod.GymLoopingWorkload(
+            inflight_prompt_groups=master_config.grpo.num_prompts_per_step,
+            generations_per_prompt=master_config.grpo.num_generations_per_prompt,
+        ),
         # A TensorRT-LLM server checks no bearer token on its OpenAI routes.
         policy_api_key=None,
     )
@@ -5358,7 +5386,13 @@ def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     policy_generation.get_logger_metrics.return_value = {}
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
     rollout_metrics = {"gen_kl_error": 0.0, "mean_gen_tokens_per_sample": 2.0}
-    mock_rollout = MagicMock(return_value=(mock_batch, rollout_metrics))
+    mock_rollout = MagicMock(
+        side_effect=[
+            (mock_batch, {**rollout_metrics, **looping_counts_from_flags(flags)})
+            for flags in ([True, None, None], [False, False, False])
+        ]
+    )
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
     mock_refit = MagicMock()
     sampling_round = 0
     calls_before_advantages = []
@@ -5439,6 +5473,12 @@ def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     assert calls_before_advantages == expected_calls_before_advantages
     assert mock_refit.call_count == 1
     assert mock_rollout.call_count == 2
+    logger = mock_grpo_components["logger"]
+    for call in logger.log_metrics.call_args_list:
+        assert call.args[0].keys().isdisjoint(LOOPING_COUNT_KEYS)
+    metrics = _logged_train_metrics_with_key(logger, "looping/rate")
+    assert metrics["looping/rate"] == 1 / 4
+    assert metrics["looping/coverage"] == 4 / 6
 
 
 @pytest.mark.parametrize("val_at_start", [True, False], ids=["initial", "periodic"])
@@ -7999,9 +8039,10 @@ class TestValidateFunction:
             }
         )
         mock_dataloader = MagicMock(spec=StatefulDataLoader)
-        mock_dataloader.__iter__ = MagicMock(return_value=iter([mock_batch]))
+        mock_dataloader.__iter__ = MagicMock(return_value=iter([mock_batch] * 2))
         mock_config = mock_grpo_components["master_config"]
-        mock_config.grpo.max_val_samples = 2
+        mock_config.grpo.max_val_samples = 4
+        flags = iter(([True, None, None, None], [False, False, False, None]))
         mock_config.grpo.val_batch_size = 2
         mock_config.grpo.val_num_generations_per_prompt = 2
         # Train samples at 1.0/1.0; validation runs near-greedy.
@@ -8019,7 +8060,10 @@ class TestValidateFunction:
             repeated_batch["total_reward"] = torch.tensor([1.0, 0.0, 0.0, 0.0])
             return MagicMock(
                 final_batch=repeated_batch,
-                rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+                rollout_metrics={
+                    "mean_gen_tokens_per_sample": 1.0,
+                    **looping_counts_from_flags(next(flags)),
+                },
             )
 
         with (
@@ -8039,6 +8083,9 @@ class TestValidateFunction:
                 master_config=mock_config,
             )
 
+        assert val_metrics.keys().isdisjoint(LOOPING_COUNT_KEYS)
+        assert val_metrics["looping/coverage"] == 0.5
+        assert val_metrics["looping/rate"] == 0.25
         sampling_params = mock_rollout.call_args.kwargs["sampling_params"]
         assert sampling_params.temperature == pytest.approx(0.1)
         assert sampling_params.top_p == pytest.approx(0.9)
@@ -8706,6 +8753,22 @@ class TestComputeAndApplySeqLogprobErrorMasking:
 
 class TestAggregateRolloutMetrics:
     """Tests for aggregate_rollout_metrics which aggregates per-group metrics by semantic type."""
+
+    def test_looping_ratios_use_pooled_denominators(self) -> None:
+        metrics = {
+            "looping/completed_total": [2, 6],
+            "looping/assessed_total": [1, 3],
+            "looping/flagged_total": [1, 0],
+            "looping/rate": [1.0, 0.0],
+            "looping/other_total": [1, 3],
+        }
+        assert aggregate_rollout_metrics(metrics) == {
+            "looping/rate": 0.25,
+            "looping/coverage": 0.5,
+            "looping/other_total": 2.0,
+        }
+        empty = {k: [0] for k in LOOPING_COUNT_KEYS}
+        assert aggregate_rollout_metrics(empty) == {}
 
     def test_min_metrics_take_minimum(self):
         metrics = {
@@ -9411,3 +9474,39 @@ def test_grpo_train_forwards_policy_failure_kinds_to_gym_rollout(
     assert gym_rollout.call_args.kwargs["policy_failure_kinds"] == (
         frozenset(cfg.grpo.policy_failure_kinds) if policy == "exclude_infra" else None
     )
+
+
+def test_async_looping_labels_reach_estimator_and_logger(
+    mock_grpo_components, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
+    components = mock_grpo_components
+    cfg = components["master_config"]
+    cfg.grpo.reward_shaping = RewardShapingConfig(
+        looping_rewards=LoopingRewardConfig(enabled=True)
+    )
+    cfg.loss_fn.use_kl_in_reward = False
+    batch = _two_row_rollout_batch(
+        components, total_reward=[2.0, 4.0], loss_multiplier=[1.0, 1.0]
+    )
+    batch["is_looping"] = [True, False]
+    batch["verifier_reward"] = batch["total_reward"].clone().double()
+    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
+    monkeypatch.setattr(grpo_mod, "_create_advantage_estimator", lambda _cfg: estimator)
+    policy = components["policy"]
+    policy.get_logprobs.side_effect = lambda data, **kw: {
+        "logprobs": torch.zeros_like(data["token_mask"])
+    }
+    policy.get_reference_policy_logprobs.side_effect = lambda data, **kw: {
+        "reference_logprobs": torch.zeros_like(data["token_mask"])
+    }
+    trained = _run_grpo_train_step_on_batch(components, async_grpo_train, batch)
+    torch.testing.assert_close(
+        estimator.compute_advantage.call_args.kwargs["rewards"],
+        torch.tensor([0.0, 4.0]),
+    )
+    saved = components["logger"].log_batched_dict_as_jsonl.call_args.args[0]
+    assert saved["rewards"] == [0.0, 4.0]
+    assert saved["verifier_rewards"] == [2.0, 4.0]
+    assert saved["metadata"] == [{"is_looping": True}, {"is_looping": False}]
+    torch.testing.assert_close(trained["sample_mask"], torch.ones(2))

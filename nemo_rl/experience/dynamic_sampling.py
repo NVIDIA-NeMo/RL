@@ -172,6 +172,9 @@ class StepRewardStats:
     # First attempts only: the prompts originally scheduled, not their replacements.
     first_attempt_reward_sum: float = 0.0
     first_attempt_samples: int = 0
+    looping_completed: int = 0
+    looping_assessed: int = 0
+    looping_flagged: int = 0
 
 
 def record_group_rewards(
@@ -208,6 +211,16 @@ def record_group_rewards(
         tally.first_attempt_samples += len(rewards)
 
 
+def looping_ratios(*, completed: int, assessed: int, flagged: int) -> dict[str, float]:
+    """Report each looping ratio only when its denominator is nonzero."""
+    metrics: dict[str, float] = {}
+    if completed:
+        metrics["looping/coverage"] = assessed / completed
+    if assessed:
+        metrics["looping/rate"] = flagged / assessed
+    return metrics
+
+
 def drain_step_reward_metrics(
     step_rewards: dict[int, StepRewardStats], step: int
 ) -> dict[str, float]:
@@ -227,14 +240,23 @@ def drain_step_reward_metrics(
     for old_step in list(step_rewards):
         if old_step <= step:
             del step_rewards[old_step]
-    if tally is None or not tally.groups:
+    if tally is None:
         return {}
-    metrics = {
-        "unfiltered_reward": tally.reward_sum / tally.samples,
-        "generated_prompt_groups": float(tally.groups),
-        "zero_variance_prompt_groups": float(tally.zero_variance_groups),
-        "zero_variance_fraction": tally.zero_variance_groups / tally.groups,
-    }
+    metrics = looping_ratios(
+        completed=tally.looping_completed,
+        assessed=tally.looping_assessed,
+        flagged=tally.looping_flagged,
+    )
+    if not tally.groups:
+        return metrics
+    metrics.update(
+        {
+            "unfiltered_reward": tally.reward_sum / tally.samples,
+            "generated_prompt_groups": float(tally.groups),
+            "zero_variance_prompt_groups": float(tally.zero_variance_groups),
+            "zero_variance_fraction": tally.zero_variance_groups / tally.groups,
+        }
+    )
     if tally.first_attempt_samples:
         metrics["first_attempt_reward"] = (
             tally.first_attempt_reward_sum / tally.first_attempt_samples

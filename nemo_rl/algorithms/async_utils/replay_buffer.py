@@ -67,6 +67,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.metric_utils import resolve_rollout_category
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.rollout_recovery import PromptRef
+from nemo_rl.experience.rollouts import looping_counts_from_flags, pop_looping_counts
 from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 from nemo_rl.utils.r3_trace import trace_rollout_payload
 
@@ -533,6 +534,8 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         self,
         max_size: int,
         drop_incomplete_targets_on_restore: bool,
+        *,
+        report_looping: bool = False,
     ) -> None:
         if max_size <= 0:
             raise ValueError(f"max_size must be positive, got {max_size}")
@@ -540,6 +543,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         # True discards partial restored rows. The dataloader is not rewound,
         # so replacement rollouts come from subsequent prompts.
         self._drop_incomplete_targets_on_restore = drop_incomplete_targets_on_restore
+        self._report_looping = report_looping
         self.trajectories = []  # List[dict[str, Any]]
         # If trajectory_version is 1 and target_weight_version is 4 it means that weight version 1 was used for generating a trajectory and this trajectory will be used for training when weight version is 4.
         self.trajectory_versions = []  # it is the weight-version used for generation of a trajectory
@@ -962,21 +966,30 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                     f"target_weight_versions={len(target_weight_versions)}"
                 )
 
-            # Checkpoints written before taskset attribution hold only flat rows,
-            # whose attribution is the agent name. Restore the column so these
-            # batches merge with newly collected ones in from_batches.
+            # Restored Gym groups need the columns that newly collected groups add.
+            # Missing verifier grades cannot be recovered from shaped rewards.
             for trajectory in trajectories:
                 batch = (
                     trajectory.get("batch") if isinstance(trajectory, dict) else None
                 )
-                if (
-                    batch is not None
-                    and "agent_ref" in batch
-                    and "attribution_key" not in batch
-                ):
+                if batch is None or "agent_ref" not in batch:
+                    continue
+                if "attribution_key" not in batch:
                     batch["attribution_key"] = [
                         ref["name"] for ref in batch["agent_ref"]
                     ]
+                num_rows = len(batch["agent_ref"])
+                batch.setdefault("is_looping", [None] * num_rows)
+                # A whole step can come from replay, with no fresh group to signal assessment.
+                metrics = trajectory.setdefault("rollout_metrics", {})
+                if self._report_looping:
+                    metrics.update(looping_counts_from_flags(batch["is_looping"]))
+                else:
+                    pop_looping_counts(metrics)
+                if "verifier_reward" not in batch:
+                    batch["verifier_reward"] = torch.full_like(
+                        batch["total_reward"], float("nan"), dtype=torch.float64
+                    )
 
             if "max_size" in state and state["max_size"] != self.max_size:
                 print(

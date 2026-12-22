@@ -78,7 +78,7 @@ from nemo_rl.environments.nemo_gym_task import (
 from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
-from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
+from nemo_rl.experience.dynamic_sampling import looping_ratios, mask_sample_flagged
 from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
     FAILURE_KIND,
@@ -3257,6 +3257,49 @@ def _group_reward_diagnostics(
     return metrics
 
 
+LOOPING_COUNT_KEYS = (
+    "looping/completed_total",
+    "looping/assessed_total",
+    "looping/flagged_total",
+)
+
+
+def looping_counts_from_flags(flags: Sequence[object]) -> dict[str, int]:
+    """Count all completed outputs, including masked and unassessed rows."""
+    return {
+        "looping/completed_total": len(flags),
+        "looping/assessed_total": sum(type(flag) is bool for flag in flags),
+        "looping/flagged_total": sum(flag is True for flag in flags),
+    }
+
+
+def gym_looping_counts(results: Sequence[dict]) -> dict[str, int]:
+    """An absent label disables reporting, while a null label is unassessed."""
+    if not any("is_looping" in result["full_result"] for result in results):
+        return {}
+    return looping_counts_from_flags(
+        [result["full_result"].get("is_looping") for result in results]
+    )
+
+
+def pop_looping_counts(metrics: dict[str, Any]) -> dict[str, int]:
+    """Collect counts before logging a batch or filtering its rows."""
+    return {key: metrics.pop(key) for key in LOOPING_COUNT_KEYS if key in metrics}
+
+
+def finalize_looping_metrics(metrics: dict[str, Any]) -> None:
+    """Replace the pooled counts in a rollout or step with its public ratios."""
+    totals = pop_looping_counts(metrics)
+    if "looping/assessed_total" in totals:
+        metrics.update(
+            looping_ratios(
+                completed=totals["looping/completed_total"],
+                assessed=totals["looping/assessed_total"],
+                flagged=totals["looping/flagged_total"],
+            )
+        )
+
+
 def _nemo_gym_group_metrics(
     results: list[dict], group_size: int | None = None
 ) -> dict[str, Any]:
@@ -3271,6 +3314,7 @@ def _nemo_gym_group_metrics(
         return {}
 
     metrics: dict[str, Any] = _group_reward_diagnostics(results, group_size)
+    metrics.update(gym_looping_counts(results))
     valid_token_counts = [
         result
         for result in results
@@ -3373,6 +3417,16 @@ def nemo_gym_rollout_hit_max_tokens(
     return incomplete_details.get("reason") in _LENGTH_LIMIT_INCOMPLETE_REASONS
 
 
+def nemo_gym_logging_metadata(batch: BatchedDataDict) -> dict[str, Any]:
+    """Project Gym assessments and verifier grades into the existing row logger."""
+    if "is_looping" not in batch:
+        return {}
+    return {
+        "metadata": [{"is_looping": flag} for flag in batch["is_looping"]],
+        "verifier_rewards": batch["verifier_reward"].tolist(),
+    }
+
+
 def _postprocess_single_nemo_gym_group(
     nemo_gym_rows: list[dict],
     results: list[dict],
@@ -3404,6 +3458,9 @@ def _postprocess_single_nemo_gym_group(
         result["attribution_key"] = attribution_key
         result["agent_ref"] = None if is_nemo_gym_task(row) else row["agent_ref"]
 
+    verifier_rewards = torch.tensor(
+        [r["full_result"]["reward"] for r in results], dtype=torch.float64
+    )
     # Length-based reward shaping for low-effort prompts
     shaping = _apply_effort_shaping(results, nemo_gym_rows, effort_config)
 
@@ -3554,7 +3611,7 @@ def _postprocess_single_nemo_gym_group(
 
             keys = set().union(*(result.keys() for result in agent_results))
             for key in keys:
-                if key in _SHARED_GENRM_METRICS:
+                if key in _SHARED_GENRM_METRICS or key == "is_looping":
                     continue
                 values = [
                     float(r[key])
@@ -3641,6 +3698,8 @@ def _postprocess_single_nemo_gym_group(
             ),
         }
     )
+    final_batch["is_looping"] = [r["full_result"].get("is_looping") for r in results]
+    final_batch["verifier_reward"] = verifier_rewards
     # Carry the raw env/agent flag downstream; the advantage stage composes it
     # into sample_mask. env.should_mask_flagged_samples=false skips this.
     if mask_env_flagged_samples:
