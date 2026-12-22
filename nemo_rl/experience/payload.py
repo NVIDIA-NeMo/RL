@@ -14,8 +14,8 @@
 
 """Producer-side payload helpers for the async-RL TQ path."""
 
-from collections.abc import Collection, Mapping
-from typing import Any, cast
+from collections.abc import Collection, Mapping, Sequence
+from typing import Any, Optional, cast
 
 import numpy as np
 import torch
@@ -34,11 +34,12 @@ from nemo_rl.data_plane.schema import (
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
     PROMPT_IDX_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROUTED_EXPERTS_FIELD,
     TRUNCATED,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
+from nemo_rl.experience.interfaces import PromptGroupRecord
 
 VIOLATION_TAG_KEYS = (
     "num_invalid_tool_calls",
@@ -96,13 +97,14 @@ def _add_message_violation_masks(
             )
 
 
-def _reward_component_columns(
-    completions: list[Completion],
+def reward_component_columns(
+    reward_components: Sequence[Optional[dict[str, float]]],
 ) -> dict[str, torch.Tensor]:
     """Return one ``[N]`` column per reward component of a multi-reward prompt group.
 
     Args:
-        completions: The prompt group's completions.
+        reward_components: ``Completion.reward_components`` of each of the
+            prompt group's completions, in row order.
 
     Returns:
         A float32 column per component name, or an empty dict for a
@@ -113,9 +115,9 @@ def _reward_component_columns(
             name lacks the ``reward/`` prefix that keeps it apart from the
             other payload fields.
     """
-    if all(c.reward_components is None for c in completions):
+    if all(c is None for c in reward_components):
         return {}
-    components = [c.reward_components or {} for c in completions]
+    components = [c or {} for c in reward_components]
     names = sorted(components[0])
     if any(sorted(c) != names for c in components):
         raise ValueError(
@@ -233,7 +235,7 @@ def record_to_train_batch(
         TRUNCATED: truncated,
         "total_reward": total_reward,
         _VIOLATION_COUNTS_KEY: violation_counts,
-        **_reward_component_columns(completions),
+        **reward_component_columns([c.reward_components for c in completions]),
     }
     if ROUTED_EXPERTS_FIELD in flat:
         train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
@@ -250,6 +252,7 @@ def pack_payload(
     weight_version: int,
     group_id: str,
     prompt_idx: int,
+    rollout_category: str | None = None,
 ) -> tuple[list[str], TensorDict, list[dict[str, Any]]]:
     """Pack a producer batch into (sample_ids, fields, tags) for put_samples.
 
@@ -259,6 +262,7 @@ def pack_payload(
         group_id: Per-group identifier used as the sample_id prefix and stamped
             on every row's tag; the caller owns uniqueness.
         prompt_idx: Stable dataset prompt index stamped on every row's tag.
+        rollout_category: Optional telemetry category stamped on every row.
 
     Returns:
         Sample IDs of the form ``{group_id}_g{i}``, a jagged-packed TensorDict
@@ -300,4 +304,7 @@ def pack_payload(
         }
         for i in range(n)
     ]
+    if rollout_category is not None:
+        for tag in tags:
+            tag[ROLLOUT_CATEGORY_TAG] = rollout_category
     return sample_ids, fields_td, tags

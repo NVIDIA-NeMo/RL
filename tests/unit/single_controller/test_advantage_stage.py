@@ -29,6 +29,7 @@ from tensordict import TensorDict
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
+    GDPOAdvantageEstimator,
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
     create_advantage_estimator,
@@ -627,6 +628,69 @@ def _pool_meta() -> KVBatchMeta:
     )
 
 
+@pytest.mark.parametrize("scaling", [False, True])
+def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
+    rows = _rows()
+    for i, row in enumerate(rows.values()):
+        row["reward/a"] = torch.tensor(float(i % 3))
+        row["reward/b"] = torch.tensor(float(i % 4) / 3)
+        row["total_reward"] = row["reward/a"] + row["reward/b"]
+    store = _RowStore(rows)
+    algo = GRPOConfig(
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(
+            name="gdpo", reward_weights={"a": 0.5, "b": 2.0}
+        ),
+        reward_scaling=RewardScalingConfig(
+            enabled=scaling,
+            source_min=0.0,
+            source_max=1.0,
+            target_min=-1.0,
+            target_max=1.0,
+        ),
+    )
+    estimator = GDPOAdvantageEstimator(algo.adv_estimator, ClippedPGLossConfig())
+    meta = _pool_meta().with_fields(["reward/b", "reward/a"])
+    batch = {
+        key: torch.stack([row[key] for row in rows.values()])
+        for key in ("total_reward", "reward/a", "reward/b")
+    }
+    if scaling:
+        batch = {key: value.clamp(0, 1) * 2 - 1 for key, value in batch.items()}
+    expected = estimator.compute_advantage(
+        prompt_ids=torch.arange(NUM_GROUPS).repeat_interleave(GROUP_SIZE).unsqueeze(-1),
+        rewards=batch["total_reward"],
+        mask=torch.ones(NUM_GROUPS * GROUP_SIZE, SEQ),
+        repeated_batch=batch,
+        valid_mask=torch.ones(NUM_GROUPS * GROUP_SIZE),
+    )
+    computer = AdvantageComputer(
+        store,
+        config=_config(algo=algo, shardable=False),
+        advantage_estimator=estimator,
+    )
+    asyncio.run(computer.run(AdvantageRequest(meta=meta)))
+    actual = torch.stack([row["advantages"] for row in rows.values()])
+    torch.testing.assert_close(actual, expected)
+    assert rows["s2"]["reward/a"].item() == 2.0
+
+
+def test_gdpo_rejects_a_single_reward_payload() -> None:
+    algo = GRPOConfig(
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(name="gdpo"),
+    )
+    computer = AdvantageComputer(
+        _RowStore(_rows()),
+        config=_config(algo=algo, shardable=False),
+        advantage_estimator=GDPOAdvantageEstimator(
+            algo.adv_estimator, ClippedPGLossConfig()
+        ),
+    )
+    with pytest.raises(ValueError, match="multiple reward/<name> columns"):
+        asyncio.run(computer.run(AdvantageRequest(meta=_pool_meta())))
+
+
 class _InlineActor:
     """Stands in for an AdvantageActor handle: ``run.remote`` returns an awaitable.
 
@@ -649,6 +713,7 @@ class _InlineActor:
             return outcome
 
         self.run = SimpleNamespace(remote=_run)
+        self.dump_row_outputs = SimpleNamespace(remote=computer.dump_row_outputs)
         self.computer = computer
 
 
@@ -717,6 +782,9 @@ def _controller(
     ctrl._train_data_dump = JsonDebugWriter(dump_dir) if dump_dir is not None else None
     ctrl._timer = Timer()
     ctrl._train_data_dump_receipts = []
+    ctrl._loss_fn = SimpleNamespace(
+        row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+    )
     ctrl._train_steps = 0
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_actors = [
@@ -1113,6 +1181,100 @@ def test_training_dump_is_complete_however_the_stage_was_split(
     # The serialization is timed wherever it ran, and reported back as a
     # number so the controller's metric survives the move onto the pool.
     assert len(ctrl._timer.get_elapsed("train_data_dump")) == max(num_actors, 1)
+
+
+@pytest.mark.parametrize("trained", [True, False])
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_training_dump_adds_each_rows_loss_outputs_after_training(
+    tmp_path: Path, num_actors: int, trained: bool
+) -> None:
+    """Rows are dumped before training; their training-forward outputs join them after.
+
+    A chunk consumed without a training forward has no outputs to add, so its
+    rows get an empty per-token column and a null per-sample value instead of
+    a failed read.
+    """
+    store = _RowStore(_rows())
+    ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
+    asyncio.run(ctrl._advantage_stage(_pool_meta()))
+    untrained = set() if trained else set(_pool_meta().sample_ids)
+    if trained:
+        # What the policy workers write back after the step trains.
+        for sid, row in store.rows.items():
+            row["curr_logprobs"] = -torch.arange(SEQ, dtype=torch.float32) - int(
+                sid[1:]
+            )
+            row["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
+    late_receipts = asyncio.run(ctrl._dump_row_outputs(untrained))
+    computers = [ctrl._advantage_computer] + [
+        actor.computer for actor in ctrl._advantage_actors
+    ]
+    for computer in computers:
+        computer.flush_train_data_dump()
+    ctrl._train_data_dump.finish_step(0, ctrl._train_data_dump_receipts, late_receipts)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == NUM_GROUPS * GROUP_SIZE
+    for row in rows:
+        if not trained:
+            assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
+            continue
+        stored = store.rows[row["sample_id"][0]]
+        torch.testing.assert_close(
+            torch.tensor(row["curr_logprobs"][0]), stored["curr_logprobs"]
+        )
+        assert row["seq_logprob_error"] == [stored["seq_logprob_error"].item()]
+    # A second call has nothing left to add: the rows were handed over once.
+    assert asyncio.run(ctrl._dump_row_outputs(set())) == []
+
+
+def _half(meta, first: bool):
+    cut = NUM_GROUPS // 2 * GROUP_SIZE
+    sl = slice(0, cut) if first else slice(cut, None)
+    return replace(meta, sample_ids=meta.sample_ids[sl], tags=meta.tags[sl])
+
+
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_one_step_mixes_trained_and_untrained_chunks(
+    tmp_path: Path, num_actors: int
+) -> None:
+    """Two chunks in one step: the trained one gets its logprobs, the other an empty column."""
+    store = _RowStore(_rows())
+    ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
+    trained, untrained = _half(_pool_meta(), True), _half(_pool_meta(), False)
+    asyncio.run(ctrl._advantage_stage(trained))
+    asyncio.run(ctrl._advantage_stage(untrained))
+    for sid in trained.sample_ids:
+        store.rows[sid]["curr_logprobs"] = -torch.arange(
+            SEQ, dtype=torch.float32
+        ) - int(sid[1:])
+        store.rows[sid]["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
+    late = asyncio.run(ctrl._dump_row_outputs(set(untrained.sample_ids)))
+    for computer in [ctrl._advantage_computer] + [
+        a.computer for a in ctrl._advantage_actors
+    ]:
+        computer.flush_train_data_dump()
+    ctrl._train_data_dump.finish_step(0, ctrl._train_data_dump_receipts, late)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == NUM_GROUPS * GROUP_SIZE
+    for row in rows:
+        sid = row["sample_id"][0]
+        if sid in untrained.sample_ids:
+            assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
+        else:
+            torch.testing.assert_close(
+                torch.tensor(row["curr_logprobs"][0]), store.rows[sid]["curr_logprobs"]
+            )
+            assert row["seq_logprob_error"] == [1.5 + int(sid[1:])]
 
 
 class _JaggedRowStore(_RowStore):

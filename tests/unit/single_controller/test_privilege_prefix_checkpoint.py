@@ -47,7 +47,7 @@ def _restorer(checkpoint_path: Path, store: Any, metas: list[Any]) -> Any:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._privilege_store = store
-    ctrl._buffer = SimpleNamespace(meta_list=metas)
+    ctrl._buffer = SimpleNamespace(meta_list=metas, queue_recycle_enabled=False)
     ctrl._resume = ResumeSource(path=str(checkpoint_path))
     attach_rollout_checkpointing(ctrl)
     return ctrl._rollout_restorer
@@ -67,7 +67,7 @@ def _group_meta(group_id: str, prompt_idx: int) -> KVBatchMeta:
 
 def _captured(privilege_state: dict[str, Any] | None) -> CapturedRolloutState:
     state: dict[str, Any] = {field.name: None for field in fields(CapturedRolloutState)}
-    state.update(dataloader_state={}, privilege_state=privilege_state)
+    state.update(dataloader_states_by_suffix={"": {}}, privilege_state=privilege_state)
     return CapturedRolloutState(**state)
 
 

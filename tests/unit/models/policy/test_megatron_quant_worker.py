@@ -498,6 +498,19 @@ def test_real_quant_config_rejects_quantizers_the_export_drops():
     from modelopt.torch.quantization.nn import TensorQuantizer
 
     worker = _make_real_quant_worker()
+    worker.model.output_quantizer = TensorQuantizer()
+
+    with pytest.raises(RuntimeError, match="output_quantizer"):
+        worker.get_real_quantization_config()
+    assert worker.megatron_bridge.calls == []
+
+
+@requires_weight_folding
+def test_real_quant_config_rejects_kv_cache_quantizers():
+    """Bridge exports KV-cache scales, but real-quant refit cannot sync them to vLLM."""
+    from modelopt.torch.quantization.nn import TensorQuantizer
+
+    worker = _make_real_quant_worker()
     worker.model.k_bmm_quantizer = TensorQuantizer()
 
     with pytest.raises(RuntimeError, match="k_bmm_quantizer"):

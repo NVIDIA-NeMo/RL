@@ -30,10 +30,9 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import ray
 import torch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt
 from tensordict import TensorDict
 
-from nemo_rl.algorithms.loss.utils import skips_policy_logprob_pass
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane.interfaces import DataPlaneClient, KVBatchMeta
 from nemo_rl.data_plane.schema import (
@@ -136,7 +135,7 @@ class OnPolicyDistillationFullConfig(BaseModel, extra="allow"):
     payload_dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     # Sequence-dimension chunk for the distributed divergence kernels, bounding
     # the live fp32 vocabulary working set. None processes the sequence at once.
-    chunk_size: Optional[int] = None
+    chunk_size: PositiveInt | None = None
     # Student-side cache policy for the teacher LM-head shard (hidden path only).
     #   none    -- keep resident on GPU for the whole run
     #   offload -- park on CPU between train steps, stage back in per step
@@ -145,15 +144,6 @@ class OnPolicyDistillationFullConfig(BaseModel, extra="allow"):
     # Report the entropy/cross-entropy residual against the reverse KL. Roughly
     # doubles the divergence cost; diagnostics only.
     validate_decomposition: bool = False
-
-    @model_validator(mode="after")
-    def validate_positive_sizes(self) -> "OnPolicyDistillationFullConfig":
-        """Reject a chunk size that would make the divergence kernels useless."""
-        if self.chunk_size is not None and self.chunk_size < 1:
-            raise ValueError(
-                f"on_policy_distillation.full.chunk_size must be >= 1, got {self.chunk_size}."
-            )
-        return self
 
 
 class OnPolicyDistillationConfig(BaseModel, extra="allow"):
@@ -273,54 +263,6 @@ def opd_full_teacher_checkpoints_by_index(
 
     teacher_configs = create_teacher_configs_from_opd_config(_opd_cfg(master_config))
     return [cfg.model_name for cfg in teacher_configs_by_index(teacher_configs)]
-
-
-def _skip_prev_logprobs(master_config: Any) -> bool:
-    """Whether the training loop will zero ``prev_logprobs`` instead of computing it.
-
-    ``force_on_policy_ratio`` with no ``seq_logprob_error_threshold`` skips the
-    student logprob pass. GRPO can also evaluate that threshold in the training
-    loss without this pass.
-    """
-    return skips_policy_logprob_pass(
-        master_config.loss_fn, master_config.grpo.seq_logprob_error_threshold
-    )
-
-
-def assert_prev_logprobs_available(master_config: Any) -> None:
-    """Raise if OPD is enabled but the config would zero ``prev_logprobs``.
-
-    OPD's advantage is ``teacher_logprobs - prev_logprobs``, so it needs a real
-    student logprob.
-    """
-    if is_opd_enabled(master_config) and _skip_prev_logprobs(master_config):
-        raise ValueError(
-            "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
-            "(loss_fn.force_on_policy_ratio=True with either "
-            "grpo.seq_logprob_error_threshold unset or loss_fn.seq_logprob_error_in_loss=True). "
-            "Set seq_logprob_error_threshold and disable seq_logprob_error_in_loss, "
-            "or disable force_on_policy_ratio."
-        )
-
-
-def assert_trust_region_supported(master_config: Any) -> None:
-    """Raise if TROPD knobs are set on a path that never reads the advantage.
-
-    Full-vocabulary MOPD replaces the policy-gradient objective with an exact
-    reverse KL and ignores ``advantages``, so a proximal teacher or a global
-    baseline would be silently dropped there.
-    """
-    adv_cfg = master_config.grpo.adv_estimator
-    if adv_cfg.proximal_teacher_alpha == 1.0 and not adv_cfg.subtract_global_baseline:
-        return
-    if get_opd_full_config(master_config) is not None:
-        raise ValueError(
-            "grpo.adv_estimator.proximal_teacher_alpha < 1 and "
-            "grpo.adv_estimator.subtract_global_baseline have no effect with "
-            "on_policy_distillation.full.enabled=true: the full-vocabulary loss "
-            "ignores advantages. Set proximal_teacher_alpha=1.0 and "
-            "subtract_global_baseline=false."
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -706,22 +648,6 @@ def teacher_seq_pad_multiple(
     return policy_make_seq_div_by
 
 
-def _validate_default_teacher_alias(opd_cfg: dict[str, Any]) -> None:
-    """Validate the fallback teacher alias before reserving resources."""
-    teacher_model_by_agent_name = dict(opd_cfg.get("teacher_model_by_agent_name", {}))
-    default_teacher_alias = opd_cfg.get("default_teacher_alias")
-    if (
-        not opd_cfg.get("strict_agent_name_match", False)
-        and default_teacher_alias is not None
-        and default_teacher_alias not in teacher_model_by_agent_name
-    ):
-        raise ValueError(
-            f"default_teacher_alias '{default_teacher_alias}' is not a key in "
-            f"teacher_model_by_agent_name (available: "
-            f"{sorted(teacher_model_by_agent_name.keys())})."
-        )
-
-
 def reserve_teacher_clusters(
     master_config: Any,
     *,
@@ -758,7 +684,6 @@ def reserve_teacher_clusters(
     )
 
     opd_cfg = _opd_cfg(master_config)
-    _validate_default_teacher_alias(opd_cfg)
     teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
 
     # Running topology of still-free nodes; each teacher consumes a segment and
@@ -858,7 +783,6 @@ def create_teacher_worker_groups(
 
     opd_cfg = _opd_cfg(master_config)
     teacher_model_by_agent_name = dict(opd_cfg.get("teacher_model_by_agent_name", {}))
-    _validate_default_teacher_alias(opd_cfg)
 
     teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
     expected_aliases = {teacher_config.alias for teacher_config in teacher_configs}
