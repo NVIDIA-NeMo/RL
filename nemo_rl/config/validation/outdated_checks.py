@@ -404,11 +404,9 @@ def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
 def reject_outdated_checkpoint_engine(config: dict[str, Any]) -> None:
     """Reject the former checkpoint-engine block before schema validation."""
     policy = config.get("policy")
-    generation = (
-        policy.get("generation")
-        if isinstance(policy, dict)
-        else config.get("generation")
-    )
+    if not isinstance(policy, dict):
+        return
+    generation = policy.get("generation")
     if not isinstance(generation, dict):
         return
     if generation.get("checkpoint_engine") is not None:
@@ -421,34 +419,29 @@ def reject_outdated_checkpoint_engine(config: dict[str, Any]) -> None:
 def reject_outdated_vllm_fp32_lm_head(config: dict[str, Any]) -> None:
     """Reject the old vLLM environment override before schema validation."""
     policy = config.get("policy")
-    for path, generation in (
-        (
-            "policy.generation",
-            policy.get("generation") if isinstance(policy, dict) else None,
-        ),
-        ("generation", config.get("generation")),
-    ):
-        if not isinstance(generation, dict):
-            continue
-        vllm = generation.get("vllm_cfg")
-        if not isinstance(vllm, dict):
-            continue
-        env_vars = vllm.get("env_vars")
-        if isinstance(env_vars, dict) and LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
-            raise ValueError(
-                f"{path}.vllm_cfg.env_vars.{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read. "
-                f"Set {path}.vllm_cfg.fp32_lm_head instead."
-            )
+    if not isinstance(policy, dict):
+        return
+    generation = policy.get("generation")
+    if not isinstance(generation, dict):
+        return
+    vllm = generation.get("vllm_cfg")
+    if not isinstance(vllm, dict):
+        return
+    env_vars = vllm.get("env_vars")
+    if isinstance(env_vars, dict) and LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
+        raise ValueError(
+            f"policy.generation.vllm_cfg.env_vars.{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read. "
+            "Set policy.generation.vllm_cfg.fp32_lm_head instead."
+        )
 
 
 def check_outdated_config(config: dict[str, Any]) -> None:
-    """Fail fast on config the code no longer accepts, naming the migration to apply.
+    """Reject outdated settings in training YAML files and explain how to migrate.
 
-    validate_config runs this before building the model. Schema validation rejects
-    a missing required key on its own terms, so a check that runs after it can
-    never explain a removal that changed such a key's shape. Add a check here when
-    a previously supported key is removed or its accepted shape changes. Spellings
-    or shapes introduced and replaced within the same unmerged PR need no check.
+    validate_config runs this check only for training YAML files, before schema
+    validation can report a missing key without explaining the migration. Add a
+    check when a previously supported key is removed or its accepted shape changes.
+    Spellings or shapes introduced and replaced within the same unmerged PR need no check.
 
     Args:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.

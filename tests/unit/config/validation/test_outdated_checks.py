@@ -575,16 +575,13 @@ def test_accepts_current_checkpoint_fields(config):
 # ============================================================================
 
 
-@pytest.mark.parametrize(
-    "config",
-    [
-        {"policy": {"generation": {"checkpoint_engine": {}}}},
-        {"generation": {"checkpoint_engine": {}}},
-    ],
-)
-def test_removed_checkpoint_engine_is_rejected(config):
+def test_removed_checkpoint_engine_is_rejected():
     with pytest.raises(ValueError, match="refit_transport='nixl'"):
-        check_outdated_config(config)
+        check_outdated_config({"policy": {"generation": {"checkpoint_engine": {}}}})
+
+
+def test_top_level_checkpoint_engine_is_ignored():
+    check_outdated_config({"generation": {"checkpoint_engine": {}}})
 
 
 @pytest.mark.parametrize(
@@ -593,7 +590,6 @@ def test_removed_checkpoint_engine_is_rejected(config):
 )
 def test_current_or_absent_checkpoint_engine_passes(generation):
     check_outdated_config({"policy": {"generation": generation}})
-    check_outdated_config({"generation": generation})
 
 
 # ============================================================================
@@ -601,18 +597,18 @@ def test_current_or_absent_checkpoint_engine_passes(generation):
 # ============================================================================
 
 
-@pytest.mark.parametrize("path", ["policy.generation", "generation"])
-def test_removed_vllm_fp32_lm_head_env_var_is_rejected(path):
+def test_removed_vllm_fp32_lm_head_env_var_is_rejected():
     generation = {"vllm_cfg": {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}}}
-    config = {"generation": generation}
-    if path == "policy.generation":
-        config = {"policy": config}
     with pytest.raises(ValueError, match="no longer read") as error:
-        check_outdated_config(config)
-    assert f"Set {path}.vllm_cfg.fp32_lm_head instead" in str(error.value)
+        check_outdated_config({"policy": {"generation": generation}})
+    assert "Set policy.generation.vllm_cfg.fp32_lm_head instead" in str(error.value)
+
+
+def test_top_level_vllm_fp32_lm_head_env_var_is_ignored():
+    generation = {"vllm_cfg": {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}}}
+    check_outdated_config({"generation": generation})
 
 
 @pytest.mark.parametrize("vllm", [{"fp32_lm_head": True}, {"env_vars": {}}, {}])
 def test_current_or_absent_vllm_fp32_lm_head_passes(vllm):
     check_outdated_config({"policy": {"generation": {"vllm_cfg": vllm}}})
-    check_outdated_config({"generation": {"vllm_cfg": vllm}})
