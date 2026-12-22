@@ -155,7 +155,7 @@ The mask check covers the halo for this reason. A dependent row gets no next-tok
 
 NeMo-RL writes the padded boundaries into `cu_seqlens_q`, as it does for any pack, so a segment spans its stored row and the padding after it. When the model has MTP layers, the position ids of a row start at its held count.
 
-In the forward, a dependent row attends to its head in the holder row and then to its own tokens. Megatron-LM reads the three fields through `get_shared_prefix_plan` in [`megatron/core/shared_prefix/plan.py`](https://github.com/NVIDIA/Megatron-LM/blob/905417cf8d344cad96cef04306f83c1c89f870cb/megatron/core/shared_prefix/plan.py).
+In the forward, a dependent row attends to its head in the holder row and then to its own tokens. Megatron-LM reads the three fields through `get_shared_prefix_plan` in [`megatron/core/shared_prefix/plan.py`](https://github.com/NVIDIA/Megatron-LM/blob/72f55ba4a9ef9a2c51d98cda1f400a8d3c356989/megatron/core/shared_prefix/plan.py).
 
 ### 5. Log probabilities are shifted back and the loss runs as before
 
@@ -251,7 +251,7 @@ Two more rules run in the microbatch iterator, on every microbatch that has a de
 - A model that packs its own sequences raises `NotImplementedError`.
 - A dependent row that has no holder row before it, whose head differs from its holder row, or whose `token_mask` is nonzero on its prompt, raises `ValueError`. So does a dependent row when `router_excluded_rows` is set on it or on its holder row (see [Forest training](#forest-training)).
 
-NeMo-RL repeats one of Megatron-LM's checks at startup, the one for `policy.megatron_cfg.batch_invariant_mode`. It does not repeat Megatron-LM's other checks of its own layers and settings. Megatron-LM refuses a layer or a setting that it cannot run with the fields in the first forward that carries them: a layer that does not handle the fields raises through `require_flat` in [`megatron/core/packed_seq_params.py`](https://github.com/NVIDIA/Megatron-LM/blob/905417cf8d344cad96cef04306f83c1c89f870cb/megatron/core/packed_seq_params.py), and a layer that handles them checks its own settings. Such a run fails at the first microbatch that has a dependent row, after the first rollouts, not at setup.
+NeMo-RL repeats one of Megatron-LM's checks at startup, the one for `policy.megatron_cfg.batch_invariant_mode`. It does not repeat Megatron-LM's other checks of its own layers and settings. Megatron-LM refuses a layer or a setting that it cannot run with the fields in the first forward that carries them. That forward runs `check_shared_prefix_support` in [`megatron/core/shared_prefix/plan.py`](https://github.com/NVIDIA/Megatron-LM/blob/72f55ba4a9ef9a2c51d98cda1f400a8d3c356989/megatron/core/shared_prefix/plan.py) on the model. The list `_classes_without_support` in that file names module classes of `megatron/core` that do not handle the fields. The check raises for a model that holds a module of a listed class. It also raises for the settings that the modules of the model state in `shared_prefix_unsupported`. Such a run fails at the first microbatch that has a dependent row, after the first rollouts, not at setup. NeMo-RL does not call `check_shared_prefix_support` at setup.
 
 The shared path of Megatron-LM's attention needs Transformer Engine 2.15 or newer. The Megatron backend installs the Transformer Engine that Megatron-LM pins. `pyproject.toml` records that version under `[[tool.uv.dependency-metadata]]`, and it is newer than 2.15.
 
