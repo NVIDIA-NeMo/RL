@@ -103,6 +103,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.utils import get_required_env_names
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -112,7 +113,6 @@ from nemo_rl.data.multimodal_utils import (
     per_token_multimodal_schema,
 )
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     setup_response_data,
 )
@@ -651,7 +651,7 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
     no native environments, so they reserve nothing.
     """
-    env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
+    env_names = get_required_env_names(master_config.data)
     if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]

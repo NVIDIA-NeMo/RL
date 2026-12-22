@@ -119,16 +119,6 @@ class ObjectiveReduction:
         """Prepare declared fields while final masks and complete groups coexist."""
         return {}
 
-    def validate_setup(
-        self,
-        *,
-        trainer: Literal["single_controller", "grpo", "ppo"],
-        algorithm: Literal["grpo", "ppo"],
-        megatron_enabled: bool,
-        on_policy_distillation: bool,
-    ) -> None:
-        """Validate the execution path before model construction."""
-
     def validate_loss_options(
         self,
         *,
@@ -388,29 +378,6 @@ class GroupTokenMeanReduction(ObjectiveReduction):
     requires_explicit_denominator: ClassVar[bool] = True
     token_normalized: ClassVar[bool] = False
     extra_fields: ClassVar[tuple[str, ...]] = (GROUP_TOKEN_MEAN_WEIGHT,)
-
-    def validate_setup(
-        self,
-        *,
-        trainer: Literal["single_controller", "grpo", "ppo"],
-        algorithm: Literal["grpo", "ppo"],
-        megatron_enabled: bool,
-        on_policy_distillation: bool,
-    ) -> None:
-        """Accept only SingleController GRPO on Megatron without OPD.
-
-        The synchronous train() path never supplies the group denominator.
-        """
-        if (
-            trainer != "single_controller"
-            or algorithm != "grpo"
-            or not megatron_enabled
-            or on_policy_distillation
-        ):
-            raise ValueError(
-                "group_token_mean requires SingleController GRPO with "
-                "on_policy_distillation.enabled=false and policy.megatron_cfg.enabled=true."
-            )
 
     def validate_loss_options(
         self,

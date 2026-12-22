@@ -190,7 +190,8 @@ class ResourcesConfig(TypedDict):
 
 
 class OptionalResourcesConfig(TypedDict):
-    # Same as ResourcesConfig, but fields can be null and are validated in grpo.py
+    """Allow null resource counts before validation."""
+
     gpus_per_node: int | None
     num_nodes: int | None
 

@@ -21,7 +21,8 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
+With `PP=1`, dynamic batching supports both full-batch and streaming execution. Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches.
+Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
 Explicit unsupported settings fail at setup.
@@ -88,7 +89,7 @@ Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
 `train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
 
-Streaming retains the full-batch restrictions above.
+Streaming retains the full-batch restrictions above and requires `policy.automodel_cfg.pipeline_parallel_size: 1`.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
@@ -706,7 +707,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - [Training-time validation](#training-time-validation) is supported for GRPO with direct, non-colocated vLLM (native environments or NeMo Gym) or non-colocated SGLang (native environments).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
-  - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration rejects non-finite bounds and requires `source_min < source_max`.
+  - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration requires `source_min < source_max`.
   - `reward_shaping` — supported, both the DAPO overlong penalty and the `stop_properly_penalty_coef` truncation penalty. Applied after `reward_scaling`, as v1 orders them: the overlong penalty is subtracted from the reward, so its magnitude is only meaningful against the scaled range. Response length comes from `token_mask`, which the stage already fetches, so nothing is added to the rollout schema. Setup rejects an enabled DAPO block missing any of `overlong_buffer_length` / `overlong_buffer_penalty` / `max_response_length`, one whose `overlong_buffer_length` is not positive, or one whose `overlong_buffer_penalty` is negative or non-finite; `stop_properly_penalty_coef` needs none of them and must be in `[0, 1]`. Setup warns when `max_response_length <= overlong_buffer_length`. Not supported under `token_capture.forest.enabled`, which rejects it at setup.
   - `overlong_filtering` — supported. Truncated completions are excluded from the loss through `sample_mask`.
   - `grpo.agent_overrides` — supported with token capture: per-environment `overlong_filtering` and `adv_estimator.normalize_rewards`. See [Per-Environment Settings](/guides/grpo#per-environment-settings).

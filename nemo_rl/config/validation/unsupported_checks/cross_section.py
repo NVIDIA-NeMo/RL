@@ -25,6 +25,7 @@ from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_configs,
+    is_validation_sampling_overridden,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -35,46 +36,18 @@ if TYPE_CHECKING:
 
 
 def _check_validation_sampling(
-    config: BaseModel,
     generation: GenerationConfig | None,
     env: dict[str, Any] | None,
     *,
     entrypoint: EntryPoint,
 ) -> None:
-    """Reject validation sampling overrides that are unused or unsupported."""
-    if generation is None:
-        return
-
-    val_sampling_overridden = (
-        generation["val_temperature"] != generation["temperature"]
-        or generation["val_top_p"] != generation["top_p"]
-        or generation["val_top_k"] != generation["top_k"]
-    )
-    if not val_sampling_overridden:
+    """Reject validation sampling overrides that the selected backend cannot support."""
+    if generation is None or not is_validation_sampling_overridden(generation):
         return
 
     # resolve config
     backend = generation["backend"]
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-    grpo = getattr(config, "grpo", None)
-    validation_enabled = (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and grpo is not None
-        and getattr(config, "ppo", None) is None
-        and (grpo.val_period > 0 or grpo.val_at_start or grpo.val_at_end)
-    )
-
-    # unused validation sampling overrides
-    if not validation_enabled:
-        if entrypoint == EntryPoint.EVAL:
-            path = "generation"
-        else:
-            path = "policy.generation"
-        raise_unsupported_feature(
-            feature=f"overriding {path}.val_temperature, val_top_p or val_top_k",
-            condition="this run does not use validation sampling settings",
-            suggestion="set them equal to temperature, top_p and top_k, respectively.",
-        )
 
     # native singlecontroller validation supports validation sampling
     if (
@@ -95,9 +68,12 @@ def _check_validation_sampling(
 
     # val_top_k
     # Gym servers use temperature and top_p to select the top_k profile.
-    if (
-        generation["val_temperature"] == generation["temperature"]
-        and generation["val_top_p"] == generation["top_p"]
+    if not any(
+        val_key in generation and generation.get(val_key) != generation.get(key)
+        for val_key, key in (
+            ("val_temperature", "temperature"),
+            ("val_top_p", "top_p"),
+        )
     ):
         raise_unsupported_feature(
             feature="generation.val_top_k overrides",
@@ -142,5 +118,5 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
 
     # dispatch checks
-    _check_validation_sampling(config, generation, env, entrypoint=entrypoint)
+    _check_validation_sampling(generation, env, entrypoint=entrypoint)
     _check_draft_refit(config)

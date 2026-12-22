@@ -104,6 +104,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -1157,7 +1158,7 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         update=tropd_override
     )
     with pytest.raises(ValueError, match="ignores advantages"):
-        validate_single_controller_config(config)
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1552,6 +1553,7 @@ class TestSetup:
                 "train_micro_batch_size": 1,
                 "automodel_cfg": {
                     "enabled": True,
+                    "pipeline_parallel_size": 1,
                     "lora_cfg": {"enabled": True, "dim": 16, "alpha": 64},
                 },
             }
@@ -1595,34 +1597,28 @@ class TestSetup:
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
 
+    def test_accepts_null_legacy_async_grpo(self):
+        mc = _make_master_config(megatron_enabled=True)
+        mc.grpo.async_grpo = None
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)
 
-    def test_reward_penalties_require_gym_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config()
+    def test_reward_penalties_require_gym(self):
+        mc = _make_master_config(megatron_enabled=True)
         mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
 
         with pytest.raises(ValueError, match="reward_penalties require the NeMo-Gym"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-
-    def test_invalid_reward_penalty_config_fails_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config(env={"should_use_nemo_gym": True})
-        mc.reward_penalties = RewardPenaltyConfig.model_construct(
-            penalize_unwanted_tokens=True
+    def test_unwanted_token_penalty_requires_explicit_ids(self):
+        mc = _make_master_config(
+            megatron_enabled=True, env={"should_use_nemo_gym": True}
         )
-
+        mc.reward_penalties = RewardPenaltyConfig(penalize_unwanted_tokens=True)
         with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_token_capture_rejects_message_level_advantage_penalties(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
@@ -1702,18 +1698,17 @@ class TestSetup:
         with pytest.raises(ValueError, match="data_plane.enabled=True"):
             setup_single_controller(mc, MagicMock())
 
-    def test_nonzero_kl_rejects_skipping_reference_logprobs(self, patched_factories):
+    def test_nonzero_kl_rejects_skipping_reference_logprobs(self):
         mc = _make_master_config(
-            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01)
+            megatron_enabled=True,
+            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01),
         )
         mc.grpo.skip_reference_policy_logprobs_calculation = True
 
-        with pytest.raises(ValueError, match="requires reference_policy_logprobs"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-        patched_factories["_build_trainer"].assert_not_called()
+        with pytest.raises(
+            ValueError, match="requires loss_fn.reference_policy_kl_penalty=0"
+        ):
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_reward_kl_rejects_skipping_policy_logprobs(self, patched_factories):
         mc = _make_master_config(
@@ -6623,10 +6618,11 @@ def test_master_config_reports_the_reward_scaling_field_path(
         "source_max": 1.0,
     }
 
-    with pytest.raises(ValidationError) as error:
-        MasterConfig(**config)
-
-    assert error.value.errors()[0]["loc"] == (algorithm, "reward_scaling")
+    master_config = MasterConfig(**config)
+    with pytest.raises(ValueError, match=rf"{algorithm}\.reward_scaling\.source_min"):
+        check_incompatible_config(
+            master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize(
@@ -6965,11 +6961,10 @@ def test_forest_startup_accepts_ppo_with_gae(forest_config):
 @pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
 def test_forest_ppo_requires_one_critic_backend(forest_config, enabled):
     mc = _forest_ppo_config(forest_config)
-    mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
     mc.value["megatron_cfg"]["enabled"] = enabled
     mc.value["automodel_cfg"] = {"enabled": enabled}
     with pytest.raises(ValueError, match="Exactly one of value.megatron_cfg.enabled"):
-        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_forest_startup_rejects_split_value_training(forest_config):

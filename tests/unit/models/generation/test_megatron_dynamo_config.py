@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.models.generation import (
     configure_generation_config,
     resolve_generation_class,
@@ -31,7 +33,6 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     engine_widths,
     plan_megatron_engines,
-    reject_megatron_dynamo_outside_single_controller,
     role_overrides,
     validate_megatron_dynamo_generation,
 )
@@ -640,14 +641,17 @@ def test_megatron_generation_refuses_role_layouts_without_dynamo(role_key) -> No
 
 
 @pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
-def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(role_key) -> None:
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
+def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
+    role_key, entrypoint
+) -> None:
     """Legacy entrypoints never run ``validate_settings``; without this check the
     per-role layouts would be dropped and the run would use the shared layout."""
     generation = _megatron_config(
         dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
     )
     with pytest.raises(ValueError, match="ignored without it"):
-        reject_megatron_dynamo_outside_single_controller(generation)
+        check_generation(_master_config(generation), entrypoint=entrypoint)
 
 
 def test_dynamo_cfg_is_the_shared_dynamo_schema() -> None:

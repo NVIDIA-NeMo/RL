@@ -17,3 +17,9 @@ BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
+
+# vLLM KV caches with separately refittable scales
+REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
+
+# SFT v2 policy worker
+SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
