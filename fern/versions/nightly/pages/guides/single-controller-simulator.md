@@ -7,7 +7,7 @@ Only the `rollout_only` mode is implemented: generation, the environments (NeMo-
 
 ## Run a Rollout-Only Simulation
 
-The launcher takes two YAML files. `--config` is an SC recipe, loaded as `run_grpo_single_controller.py` loads it. `--simulator-config` describes the stand-ins and defaults to [`examples/configs/simulator/rollout_only.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/simulator/rollout_only.yaml). Hydra-style overrides apply to the recipe, or to the simulator config when prefixed with `simulator.`.
+The launcher takes two YAML files. `--config` is an SC recipe, loaded as `run_single_controller.py` loads it. `--simulator-config` describes the stand-ins and defaults to [`examples/configs/simulator/rollout_only.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/simulator/rollout_only.yaml). Hydra-style overrides apply to the recipe, or to the simulator config when prefixed with `simulator.`.
 
 ```bash
 uv run examples/run_single_controller_simulator.py \
@@ -40,7 +40,7 @@ The recipe is used as-is and must be an SC recipe (`data_plane.enabled: true`, `
 - `data.validation` is dropped.
 - `vllm_cfg.load_format` defaults to `auto`, so the engine loads the real checkpoint instead of dummy weights plus a first refit. An explicit `dummy` is rejected.
 
-Everything else about the engine is configured exactly as `run_grpo_single_controller.py` configures it, including the `skip_tokenizer_init` rule, so it does the same per-token work as an engine beside a trainer.
+Everything else about the engine is configured exactly as `run_single_controller.py` configures it, including the `skip_tokenizer_init` rule, so it does the same per-token work as an engine beside a trainer.
 
 ## What the Stand-Ins Do
 
@@ -85,7 +85,7 @@ Without a dedicated head, the Ray head node has GPUs and hosts a vLLM rank next 
 - Generation backends other than vLLM. Megatron generation serves the trainer's own weights; TRT-LLM and SGLang are not validated under the SC refit lifecycle.
 - Dynamo serving (`policy.generation.dynamo: true`), which is not validated under the simulator's refit lifecycle yet.
 - Checkpointing and on-policy distillation.
-- Trainer-side initial weights: `checkpointing.pretrained_checkpoint`, `policy.pretrained_checkpoint` and `megatron_cfg.peft.restore_from`. The engine serves `policy.model_name`, so point it at an HF-exported checkpoint.
+- Trainer-side initial weights: `checkpointing.pretrained_checkpoint`, `policy.pretrained_checkpoint`, `policy.megatron_cfg.peft.restore_from`, and `policy.automodel_cfg.lora_cfg.restore_from`. The engine serves `policy.model_name`, so point it at an HF-exported checkpoint with any adapter already merged.
 - `async_rl.log_full_train_data`, `async_rl.refit_actor.enabled` and `async_rl.trainer_warmup.enabled`.
 - `token_capture.defer_routed_experts_to_policy` and `token_capture.forest.enabled`.
 - Refittable fp8 KV caches and adaptive-ppo-clip.

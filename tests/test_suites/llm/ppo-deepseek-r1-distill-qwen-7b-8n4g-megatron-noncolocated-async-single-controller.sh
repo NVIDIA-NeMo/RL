@@ -15,7 +15,7 @@ exit_if_max_steps_reached
 
 # Run the experiment
 cd $PROJECT_ROOT
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     ppo.max_num_steps=$MAX_STEPS \
     ppo.policy_training_start_step=2 \

@@ -231,6 +231,7 @@ from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.trtllm import TrtllmGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
@@ -277,7 +278,9 @@ if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
-Generation = Union[VllmGeneration, SGLangGeneration, MegatronGeneration]
+Generation = Union[
+    VllmGeneration, SGLangGeneration, MegatronGeneration, TrtllmGeneration
+]
 
 # Named `log` rather than `logger` to keep it distinct from the experiment
 # Logger this module also uses as `self._logger`.
@@ -523,12 +526,6 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
-                    generation_workers = actor_args.gen_handle.worker_group
-                    checkpoint_workers.extend(
-                        generation_workers.workers[index]
-                        for index in generation_workers.dp_leader_worker_indices
-                    )
                 checkpoint_workers.extend(actor_args.finalizer_actors)
                 checkpoint_workers.extend(actor_args.storage_units)
                 # Advantage actors write the advantages column through their own
@@ -559,19 +556,15 @@ class SingleControllerActor:
                 actor_args.rollout_checkpoint_load_metrics["tq_load_seconds"] = (
                     time.monotonic() - data_plane_load_started
                 )
-            # A restored controller already contains the partition schema.
-            # Re-warming it with float32 placeholders conflicts with restored
-            # fields such as int64 input_ids. Fresh Mooncake runs still need
-            # the warm-up before concurrent producers start.
-            if data_plane_checkpoint_metadata is None:
-                _register_single_controller_partitions(
-                    self._dp_client,
-                    master_config=master_config,
-                    partition_id=self._partition_id,
-                    include_multimodal_fields=(
-                        actor_args.partition_includes_multimodal_fields
-                    ),
-                )
+            _register_single_controller_partitions(
+                self._dp_client,
+                master_config=master_config,
+                partition_id=self._partition_id,
+                include_multimodal_fields=(
+                    actor_args.partition_includes_multimodal_fields
+                ),
+                row_output_fields=getattr(actor_args.loss_fn, "row_output_kinds", {}),
+            )
         else:
             data_plane_checkpoint_metadata = actor_args.data_plane_checkpoint_metadata
         self._gen: Generation = actor_args.gen_handle
@@ -948,6 +941,8 @@ class SingleControllerActor:
         )
         # Receipts of the chunks the stage stored this step, across every shard.
         self._train_data_dump_receipts: list[ChunkReceipt] = []
+        # Receipts of the loss's per-row outputs added to those rows.
+        self._train_data_dump_late_receipts: list[ChunkReceipt] = []
 
         # Seeded here rather than in run(): on resume _trainer_version is the
         # checkpoint's step, so a run resuming mid-warmup needs the widened
@@ -3306,7 +3301,7 @@ class SingleControllerActor:
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
-                self._gen, (VllmGeneration, MegatronGeneration)
+                self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
             ):
                 maybe_gpu_profile_step(self._gen, self._train_steps + 1)
             version_during_step = self._trainer_version
@@ -3337,6 +3332,8 @@ class SingleControllerActor:
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
             consumed_metas: list[KVBatchMeta] = []
+            # Rows of chunks consumed without a training forward.
+            untrained_sample_ids: set[str] = set()
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
             forest_padding_rows = 0
@@ -3783,6 +3780,8 @@ class SingleControllerActor:
                         logical_owners.update(chunk_owners)
 
                     step_has_valid_training_tokens |= has_valid_training_tokens
+                    if not has_valid_training_tokens:
+                        untrained_sample_ids.update(train_meta.sample_ids)
                     if self._is_ppo:
                         value_train_metas.append(train_meta)
 
@@ -4186,6 +4185,16 @@ class SingleControllerActor:
                     staleness_metrics = {"staleness/skipped": 1.0}
                 else:
                     staleness_metrics["staleness/skipped"] = 0.0
+                if (
+                    self._train_data_dump is not None
+                    and policy_result is not None
+                    and getattr(self._loss_fn, "row_output_kinds", {})
+                ):
+                    # The workers' per-row output columns are cleared with the rows.
+                    with self._timer.time("train_data_dump"):
+                        self._train_data_dump_late_receipts = (
+                            await self._dump_row_outputs(untrained_sample_ids)
+                        )
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
@@ -4305,8 +4314,10 @@ class SingleControllerActor:
                             self._train_data_dump.finish_step,
                             self._train_steps,
                             self._train_data_dump_receipts,
+                            self._train_data_dump_late_receipts,
                         )
                     self._train_data_dump_receipts = []
+                    self._train_data_dump_late_receipts = []
 
                 completed_step = self._train_steps + 1
                 is_last_step = completed_step >= self._algo_cfg.max_num_steps or (
@@ -4661,6 +4672,7 @@ class SingleControllerActor:
         max_num_steps = self._algo_cfg.max_num_steps
         last_progress = (-1, -1, -1)
         last_progress_at = time.monotonic()
+        gym_failures: dict[str, int] = {}  # failed checks in a row, by instance label
 
         while True:
             await asyncio.sleep(watchdog_cfg.interval_s)
@@ -4708,12 +4720,28 @@ class SingleControllerActor:
                 # routed through stall_action so "warn" means warn -- see
                 # _check_env_health.
                 problems = await self._check_env_health(watchdog_cfg.interval_s)
+                # One count per actor: an actor whose check passes starts from zero.
+                gym_failures = {
+                    label: gym_failures.get(label, 0) + 1 for label in problems
+                }
                 if problems:
-                    detail = "; ".join(problems)
+                    detail = "; ".join(problems.values())
                     if watchdog_cfg.stall_action == "abort":
-                        raise RuntimeError(
-                            f"environment health check failed -- {detail}"
+                        threshold = watchdog_cfg.gym_unhealthy_threshold
+                        reached = max(gym_failures.values()) >= threshold
+                        # Each count follows its own actor's problem. Below the
+                        # threshold a failed check only reports.
+                        ends = "" if reached else "run ends at "
+                        detail = "; ".join(
+                            f"{problem} (consecutive failed checks: "
+                            f"{gym_failures[label]}, {ends}"
+                            f"gym_unhealthy_threshold={threshold})"
+                            for label, problem in problems.items()
                         )
+                        if reached:
+                            raise RuntimeError(
+                                f"environment health check failed -- {detail}"
+                            )
                     print(f"WARNING: environment health -- {detail}", flush=True)
 
             if self._gen_fleet is not None and not self._recovering_from_refit:
@@ -5200,12 +5228,13 @@ class SingleControllerActor:
                     health.dp_shard_idx, weight_version=self._trainer_version
                 )
 
-    async def _check_env_health(self, timeout_s: float) -> list[str]:
+    async def _check_env_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every NeMo-Gym actor whether its servers are alive.
 
-        Returns the problems found, empty when everything is well. It *reports* rather
-        than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does.
+        Returns the problem of each failing actor, keyed by its instance label, and an
+        empty mapping when everything is well. It *reports* rather than raises so the
+        caller can route the verdict through ``stall_action``, the same way the stall
+        path does.
 
         Each probe is bounded. A probe that does not answer within one tick IS the
         unhealthy signal; it is not a reason to stop watching.
@@ -5217,7 +5246,7 @@ class SingleControllerActor:
         """
         nemo_gym = self._env_handles.get("nemo_gym")
         if nemo_gym is None:
-            return []
+            return {}
         return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:
@@ -6207,6 +6236,25 @@ class SingleControllerActor:
         await asyncio.gather(
             *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
         )
+
+    async def _dump_row_outputs(
+        self, untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        """Add this step's per-row loss outputs to every writer's dumped rows."""
+        kinds = dict(getattr(self._loss_fn, "row_output_kinds", {}))
+        if not self._advantage_actors:
+            return await self._advantage_computer.dump_row_outputs(
+                self._train_steps, kinds, untrained_sample_ids
+            )
+        per_actor = await asyncio.gather(
+            *(
+                actor.dump_row_outputs.remote(
+                    self._train_steps, kinds, untrained_sample_ids
+                )
+                for actor in self._advantage_actors
+            )
+        )
+        return [receipt for receipts in per_actor for receipt in receipts]
 
     async def _run_advantage_stage(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one advantage stage on the pool, or in-process without one."""
