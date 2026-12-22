@@ -196,12 +196,12 @@ env:
         config_paths:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
           - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
-      - name: math
+      - name: mcqa
         port_range_low: 5500
         port_range_high: 5999
         config_paths:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
-          - resources_servers/math_with_judge/configs/math_with_judge.yaml
+          - resources_servers/mcqa/configs/mcqa.yaml
     common_inherited_overlays:
       - policy_model
     allowed_duplicate_entries:
@@ -227,6 +227,7 @@ env:
 `PACK` validates configuration, routing, and teardown on one machine, but it does not provide node-level capacity isolation. The other supported Ray strategies are `SPREAD` and `STRICT_PACK`. Shards with `replicas > 1` require the default `STRICT_SPREAD`; replicas share one merged configuration and port range, so any other strategy could place them on the same node.
 
 See `examples/nemo_gym/grpo_sharded_gym_smoke.yaml` for a complete manual smoke configuration.
+To use `math_with_judge` instead of `mcqa`, include both the math resource config and a sandbox provider that enforces `no_network` in that shard's `config_paths`. Gym checks the provider at startup even if no row routes to that shard.
 
 ### Version Requirements
 
