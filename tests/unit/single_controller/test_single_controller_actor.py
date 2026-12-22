@@ -89,6 +89,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
+    ChunkReceipt,
     DebugWriterConfig,
     JsonDebugWriter,
     TrainChunk,
@@ -214,6 +215,7 @@ def _checkpointing_config(tmp_path) -> CheckpointingConfig:
 def _grpo_master_config(tmp_path) -> MasterConfig:
     """A minimal GRPO MasterConfig the real __init__ accepts."""
     return MasterConfig.model_construct(
+        data={"max_input_seq_length": None, "shuffle": False, "train": []},
         data_plane=_data_plane_config(),
         policy={
             "train_global_batch_size": 8,
@@ -771,7 +773,7 @@ def _stamp_advantage_stage_config(
     ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
 
 
-def test_resumed_mooncake_init_restores_without_partition_registration(
+def test_resumed_mooncake_init_restores_then_registers_partition(
     monkeypatch, tmp_path
 ) -> None:
     monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
@@ -799,21 +801,35 @@ def test_resumed_mooncake_init_restores_without_partition_registration(
         clock.return_value = 15.0
         return metadata
 
+    calls: list[str] = []
     dp_client = MagicMock(name="dp_client")
-    dp_client.load_checkpoint.side_effect = load_checkpoint
+
+    def load_and_record(path: object) -> dict[str, Any]:
+        calls.append("load_checkpoint")
+        return load_checkpoint(path)
+
+    dp_client.load_checkpoint.side_effect = load_and_record
+    dp_client.register_partition.side_effect = lambda **_: calls.append(
+        "register_partition"
+    )
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
     actor_args = _actor_args_for_init(
         dp_client=dp_client,
         last_checkpoint_path=str(checkpoint_path),
         rollout_checkpoint_load_metrics={"snapshot_resolution_seconds": 1.0},
+        loss_fn=SimpleNamespace(
+            row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+        ),
     )
 
     controller = _init_controller(master_config, actor_args)
 
     dp_client.load_checkpoint.assert_called_once_with(data_plane_path)
     single_controller.configure_checkpoint_workers.assert_called_once_with([])
-    dp_client.register_partition.assert_not_called()
+    assert calls == ["load_checkpoint", "register_partition"]
+    fields = dp_client.register_partition.call_args.kwargs["fields"]
+    assert {"curr_logprobs", "seq_logprob_error"} <= set(fields)
     assert controller._rollout_restorer._resume.data_plane_metadata == metadata
     assert controller._rollout_restorer._resume.rollout_checkpoint_load_metrics == {
         "snapshot_resolution_seconds": 1.0,
@@ -887,31 +903,54 @@ def test_fresh_mooncake_init_preserves_token_capture_and_multimodal_partitions(
 
 
 @pytest.mark.parametrize("token_capture", [False, True])
+@pytest.mark.parametrize(
+    "row_output_fields",
+    [{}, {"curr_logprobs": "token", "seq_logprob_error": "sample"}],
+)
+def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
+    tmp_path, token_capture, row_output_fields
+) -> None:
+    """Workers write the loss's declared outputs back; TQ must know them up front."""
+    dp_client = MagicMock(name="dp_client")
+    master_config = _grpo_master_config(tmp_path)
+    master_config.token_capture.enabled = token_capture
+
+    single_controller._register_single_controller_partitions(
+        dp_client,
+        master_config=master_config,
+        partition_id="rollout_data",
+        include_multimodal_fields=False,
+        row_output_fields=row_output_fields,
+    )
+
+    fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
+    assert ({"curr_logprobs", "seq_logprob_error"} & set(fields)) == set(
+        row_output_fields
+    )
+    assert len(fields) == len(set(fields))
+
+
 def test_mooncake_checkpoint_workers_configured_before_restore(
-    monkeypatch, tmp_path, token_capture
+    monkeypatch, tmp_path
 ) -> None:
     configure = MagicMock()
     monkeypatch.setattr(single_controller, "configure_checkpoint_workers", configure)
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
-    master_config.token_capture.enabled = token_capture
+    master_config.token_capture.enabled = True
     master_config.checkpointing.enabled = True
     master_config.checkpointing.save_data_plane = True
     workers = [object() for _ in range(10)]
 
-    def group(members: list[object], leaders: tuple[int, ...] = ()) -> SimpleNamespace:
-        return SimpleNamespace(
-            worker_group=SimpleNamespace(
-                workers=members, dp_leader_worker_indices=list(leaders)
-            )
-        )
+    def group(members: list[object]) -> SimpleNamespace:
+        return SimpleNamespace(worker_group=SimpleNamespace(workers=members))
 
     actor_args = _actor_args_for_init(
         dp_client=MagicMock(),
         trainer_handle=group(workers[:2]),
         value_handle=group(workers[2:3]),
         teacher_worker_groups={"teacher": group(workers[3:4])},
-        gen_handle=group(workers[4:8], leaders=(0, 2)),
+        gen_handle=group(workers[4:8]),
         finalizer_actors=workers[8:9],
         # With storage units on they are the only memory owners, so a save
         # that dropped them would write no data-plane payload.
@@ -919,7 +958,7 @@ def test_mooncake_checkpoint_workers_configured_before_restore(
     )
 
     def stop_after_restore(**kwargs):
-        expected = workers[:4] + (workers[4:8:2] if token_capture else []) + workers[8:]
+        expected = workers[:4] + workers[8:]
         configure.assert_called_once_with(expected)
         raise RuntimeError("stop after checkpoint worker configuration")
 
@@ -2940,6 +2979,7 @@ def _train_pump_controller(*, sampler) -> object:
         pop_mask_rule_metrics=lambda: {},
     )
     ctrl._loss_fn = None
+    ctrl._train_data_dump_late_receipts = []
     ctrl._dp_client = _NoOpDataPlane()
     ctrl._timer = Timer()
     ctrl._trainer_version = 0
@@ -6313,6 +6353,7 @@ def test_train_pump_logs_dump_timing_after_optimizer_step(
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
     final = tmp_path / "train_data_step1.jsonl"
     if dump_enabled:
+        ctrl._loss_fn = SimpleNamespace(row_output_kinds={})
         ctrl._train_data_dump = JsonDebugWriter(str(tmp_path))
         receipt = ctrl._train_data_dump.add_chunk(
             TrainChunk(
@@ -6381,6 +6422,7 @@ def test_train_pump_flushes_every_writer_before_publishing(
             raise RuntimeError("flush failed")
         events.append(name)
 
+    ctrl._loss_fn = SimpleNamespace(row_output_kinds={})
     ctrl._train_data_dump = MagicMock()
     ctrl._train_data_dump_receipts = []
     ctrl._train_data_dump.finish_step.side_effect = lambda *_: events.append("publish")
@@ -6416,6 +6458,64 @@ def test_train_pump_flushes_every_writer_before_publishing(
         assert {"flush-last"} <= set(events)
         if pooled:
             assert {"flush-first", "flush-last"} <= set(events[:-1])
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_train_pump_adds_curr_logprobs_before_clearing_the_trained_rows(
+    monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0", "sample-1"],
+        fields=[],
+        sequence_lengths=[1, 1],
+        tags=_one_group_tags(2),
+    )
+    ctrl = _train_pump_controller(sampler=_FullStepSampler(meta))
+    ctrl._logger = MagicMock()
+    ctrl._sync_weights = AsyncMock(return_value=1)
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    events: list[str] = []
+    late = [ChunkReceipt(shard_id="0", rows=2, ref="late-0")]
+
+    async def dump_row_outputs(
+        step: int, kinds: dict[str, str], untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        assert step == 0 and untrained_sample_ids == set()
+        assert kinds == {"curr_logprobs": "token"}
+        events.append("curr_logprobs")
+        return late
+
+    cleanup = ctrl._cleanup_consumed_metas_unlocked
+
+    async def record_cleanup(*args, **kwargs):
+        events.append("cleanup")
+        return await cleanup(*args, **kwargs)
+
+    ctrl._cleanup_consumed_metas_unlocked = record_cleanup
+    ctrl._loss_fn = SimpleNamespace(row_output_kinds={"curr_logprobs": "token"})
+    ctrl._train_data_dump = MagicMock()
+    ctrl._train_data_dump_receipts = []
+    if pooled:
+        ctrl._advantage_actors = [
+            SimpleNamespace(
+                flush_train_data_dump=SimpleNamespace(remote=AsyncMock()),
+                dump_row_outputs=SimpleNamespace(remote=dump_row_outputs),
+            )
+        ]
+    else:
+        ctrl._advantage_actors = []
+        ctrl._advantage_computer = SimpleNamespace(
+            flush_train_data_dump=lambda: None,
+            dump_row_outputs=dump_row_outputs,
+        )
+    ctrl._trainer.finish_train_step = MagicMock(return_value={})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=5.0))
+    assert events[:2] == ["curr_logprobs", "cleanup"]
+    ctrl._train_data_dump.finish_step.assert_called_once_with(0, [], late)
+    assert ctrl._train_data_dump_late_receipts == []
 
 
 @pytest.mark.parametrize("log_full_result_tables", [False, True])

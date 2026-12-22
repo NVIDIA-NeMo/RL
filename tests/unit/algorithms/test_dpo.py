@@ -26,7 +26,6 @@ from nemo_rl.algorithms.dpo import (
     _initial_dpo_save_state,
     add_ref_logprobs_to_data,
     dpo_train,
-    setup,
 )
 from nemo_rl.algorithms.loss import PreferenceLossFn
 from nemo_rl.algorithms.metric_utils import (
@@ -34,11 +33,24 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.timer import Timer
+
+
+def test_dpo_rejects_stop_after_final_step():
+    config = MasterConfig.model_construct(
+        dpo=DPOConfig(max_num_steps=10, stop_after_step=11)
+    )
+    with pytest.raises(
+        ValueError, match="dpo.stop_after_step must not exceed dpo.max_num_steps"
+    ):
+        check_incompatible_config(config, entrypoint=EntryPoint.DPO)
 
 
 def test_get_dpo_save_state_handles_legacy_checkpoint_and_filters_metrics():
@@ -514,21 +526,52 @@ def test_ft_save_period_triggers_periodic_saves(mock_dpo_components):
     assert saved_steps == [2, 4, 5]
 
 
-def test_setup_rejects_automodel_pipeline_parallel(mock_dpo_components):
+@pytest.mark.parametrize("entrypoint", [EntryPoint.DPO, EntryPoint.MPO])
+def test_preference_policy_rejects_dynamic_batching(mock_dpo_components, entrypoint):
     master_config = mock_dpo_components["master_config"]
-    master_config.data = {}
-    master_config.logger = {}
     master_config.policy["automodel_cfg"] = {
         "enabled": True,
+        "context_parallel_size": 1,
+    }
+    master_config.policy["dynamic_batching"] = {"enabled": True}
+
+    with pytest.raises(ValueError, match="dynamic batching"):
+        check_policy(master_config, entrypoint=entrypoint)
+
+
+def test_preference_policy_sequence_packing(mock_dpo_components):
+    master_config = mock_dpo_components["master_config"]
+    master_config.policy["sequence_packing"] = {"enabled": True}
+    master_config.policy["automodel_cfg"] = {
+        "enabled": True,
+        "context_parallel_size": 1,
+    }
+    with pytest.raises(ValueError, match="sequence packing without Megatron"):
+        check_policy(master_config, entrypoint=EntryPoint.MPO)
+
+    master_config.policy["automodel_cfg"]["enabled"] = False
+    master_config.policy["megatron_cfg"] = {
+        "enabled": True,
+        "pipeline_model_parallel_size": 1,
+    }
+    check_policy(master_config, entrypoint=EntryPoint.MPO)
+    with pytest.raises(ValueError, match="sequence packing"):
+        check_policy(master_config, entrypoint=EntryPoint.DPO)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.DPO, EntryPoint.MPO])
+def test_preference_policy_rejects_automodel_pipeline_parallel(
+    mock_dpo_components, entrypoint
+):
+    master_config = mock_dpo_components["master_config"]
+    master_config.policy["automodel_cfg"] = {
+        "enabled": True,
+        "context_parallel_size": 1,
         "pipeline_parallel_size": 2,
     }
 
-    with patch(
-        "nemo_rl.algorithms.dpo.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="DPO does not support"):
-            setup(master_config, mock_dpo_components["tokenizer"], MagicMock(), {})
+    with pytest.raises(ValueError, match="policy.automodel_cfg.pipeline_parallel_size"):
+        check_policy(master_config, entrypoint=entrypoint)
 
 
 def test_dpo_train_logs_the_flop_rates_over_the_policy_training_timer(

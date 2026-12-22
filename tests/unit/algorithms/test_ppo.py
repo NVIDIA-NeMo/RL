@@ -34,10 +34,15 @@ from nemo_rl.algorithms.loss.loss_functions import (
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
+from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
 from nemo_rl.utils.logger import LoggerConfig
 
@@ -690,18 +695,8 @@ def test_ppo_config_accepts_independent_actor_and_critic_epoch_counts():
     assert config.critic_ppo_epochs == 1
 
 
-def test_ppo_config_rejects_zero_ppo_epochs():
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError, match="ppo_epochs must be at least 1"):
-        PPOConfig(ppo_epochs=0)
-
-
-def test_ppo_config_rejects_zero_critic_ppo_epochs():
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError, match="critic_ppo_epochs must be at least 1"):
-        PPOConfig(critic_ppo_epochs=0)
+def test_critic_epochs_default_to_actor_epochs():
+    assert PPOConfig(ppo_epochs=3).critic_ppo_epochs == 3
 
 
 def test_create_advantage_estimator_rejects_unsupported_name():
@@ -1768,51 +1763,18 @@ def _run_noncolocated_setup(monkeypatch, config):
     )
 
 
-@pytest.mark.parametrize(
-    ("refit_transport", "error_match"),
-    [
-        (
-            "vllm_s3_sparse",
-            "Remote sparse refit is currently supported only by GRPO",
-        ),
-        (
-            "nixl",
-            "PPO refits over the default collective path.*Set "
-            "policy.generation.refit_transport=null",
-        ),
-    ],
-)
-def test_ppo_rejects_explicit_vllm_refit_transport_before_cluster_creation(
-    monkeypatch,
-    refit_transport,
-    error_match,
-):
-    """PPO uses its default collective refit path for both cluster layouts."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config()
+@pytest.mark.parametrize("refit_transport", ["vllm_s3_sparse", "nixl"])
+def test_ppo_rejects_explicit_vllm_refit_transport(refit_transport):
+    config = _make_ppo_validation_config()
     config.policy["generation"]["refit_transport"] = refit_transport
-
-    with pytest.raises(ValueError, match=error_match):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(
+        ValueError, match="refit_transport=.*legacy PPO.*refit_transport=null"
+    ):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize("colocated", [False, True])
-def test_ppo_rejects_real_quant_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch, colocated: bool
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    generation_cls = MagicMock(
-        side_effect=AssertionError("must reject before generation construction")
-    )
-    monkeypatch.setattr(ppo_mod, "VllmGeneration", generation_cls)
+def test_ppo_rejects_real_quant(colocated: bool) -> None:
     config = _make_noncolocated_setup_config()
     config.policy["megatron_cfg"]["enabled"] = True
     config.policy["automodel_cfg"]["enabled"] = False
@@ -1820,67 +1782,53 @@ def test_ppo_rejects_real_quant_before_cluster_creation(
     config.policy["generation"].update(quant_cfg=None, real_quant=True)
     config.policy["generation"]["colocated"]["enabled"] = colocated
 
-    with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+    with pytest.raises(
+        ValueError, match="real-quant.*legacy PPO.*run_single_controller"
+    ):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
-    cluster_cls.assert_not_called()
-    generation_cls.assert_not_called()
 
-
-def test_ppo_rejects_in_loss_filter_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+def test_ppo_rejects_in_loss_filter() -> None:
     config = _make_noncolocated_setup_config()
+    config.policy["automodel_cfg"]["context_parallel_size"] = 1
+    config.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    config.policy["generation"].update(
+        temperature=1.0,
+        val_temperature=1.0,
+        top_p=1.0,
+        val_top_p=1.0,
+        top_k=None,
+        val_top_k=None,
+    )
+    config.checkpointing.checkpoint_dir = "results"
     config.loss_fn.seq_logprob_error_in_loss = True
 
-    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*PPO"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*legacy PPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
-def test_ppo_rejects_sampler_support_replay_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ppo_rejects_sampler_support_replay() -> None:
     """Replay reads the captured sampler head, which only SingleController stages."""
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
     config = _make_noncolocated_setup_config()
     config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(enabled=True)
 
-    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO trainer"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
-def test_ppo_forced_ratio_requires_one_policy_epoch(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config()
-    config.loss_fn = config.loss_fn.model_copy(update={"force_on_policy_ratio": True})
-    config.ppo = config.ppo.model_copy(update={"ppo_epochs": 4})
+def test_ppo_forced_ratio_requires_one_policy_epoch():
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo.enabled = False
+    config.loss_fn.force_on_policy_ratio = True
+    config.ppo.ppo_epochs = 4
 
-    with pytest.raises(AssertionError, match="requires ppo.ppo_epochs=1"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
-def test_ppo_rejects_adaptive_ppo_clip_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config()
+def test_ppo_rejects_adaptive_ppo_clip():
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo.enabled = False
     config.loss_fn = config.loss_fn.model_copy(
         update={
             "use_importance_sampling_correction": True,
@@ -1892,194 +1840,37 @@ def test_ppo_rejects_adaptive_ppo_clip_before_cluster_creation(
     )
 
     with pytest.raises(ValueError, match="adaptive-ppo-clip.*legacy PPO trainer"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
-def test_noncolocated_sglang_is_rejected_before_cluster_creation(monkeypatch):
-    """SGLang has no cross-cluster refit path, so setup must reject it early."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+def test_ppo_rejects_noncolocated_sglang():
+    """SGLang has no cross-cluster refit path."""
     config = _make_noncolocated_setup_config(backend="sglang")
 
-    with pytest.raises(
-        NotImplementedError,
-        match="Non-colocated PPO generation currently supports only vLLM",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="non-colocated generation.*PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
-def test_noncolocated_inference_must_leave_training_gpus_single_node(monkeypatch):
-    """A single-node split must reserve at least one GPU for policy and value."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+@pytest.mark.parametrize(
+    "nodes, inference_nodes, inference_gpus, message",
+    [
+        (1, None, 8, "Not enough GPUs for training"),
+        (1, None, None, "gpus_per_node must be explicitly set"),
+        (1, 2, 2, "num_nodes must be 1 or set to null"),
+        (2, None, 8, "num_nodes must be > 0"),
+        (2, 1, None, "gpus_per_node must be explicitly set"),
+        (2, 1, 4, "equal to cluster.gpus_per_node"),
+        (2, 2, 8, "requires both training and inference resources"),
+    ],
+)
+def test_ppo_noncolocated_resources(nodes, inference_nodes, inference_gpus, message):
     config = _make_noncolocated_setup_config(
-        total_gpus_per_node=8,
-        inference_gpus_per_node=8,
+        total_nodes=nodes,
+        inference_nodes=inference_nodes,
+        inference_gpus_per_node=inference_gpus,
     )
-
-    with pytest.raises(
-        AssertionError,
-        match="Not enough GPUs for PPO training after reserving",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node(
-    monkeypatch,
-):
-    """A single-node split cannot infer how many GPUs belong to rollout."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(inference_gpus_per_node=None)
-
-    with pytest.raises(
-        AssertionError,
-        match=(
-            "policy.generation.colocated.resources.gpus_per_node must be explicitly set"
-        ),
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_rejects_multiple_nodes_single_node(monkeypatch):
-    """A single-node split cannot allocate multiple rollout nodes."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(
-        total_nodes=1,
-        total_gpus_per_node=8,
-        inference_nodes=2,
-        inference_gpus_per_node=2,
-    )
-
-    with pytest.raises(
-        AssertionError,
-        match="policy.generation.colocated.resources.num_nodes must be 1 or set to null",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_requires_explicit_num_nodes_multi_node(monkeypatch):
-    """A multi-node split must state how many full nodes belong to rollout."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(
-        total_nodes=2,
-        inference_nodes=None,
-        inference_gpus_per_node=8,
-    )
-
-    with pytest.raises(
-        AssertionError,
-        match=(
-            "policy.generation.colocated.resources.num_nodes must be > 0 "
-            "when cluster.num_nodes > 1"
-        ),
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node(
-    monkeypatch,
-):
-    """A multi-node split requires full-node GPU allocation for rollout."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(
-        total_nodes=2,
-        inference_nodes=1,
-        inference_gpus_per_node=None,
-    )
-
-    with pytest.raises(
-        AssertionError,
-        match=(
-            "policy.generation.colocated.resources.gpus_per_node must be "
-            "explicitly set and equal to cluster.gpus_per_node"
-        ),
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_requires_full_node_gpus_multi_node(monkeypatch):
-    """A multi-node rollout allocation cannot reserve a partial physical node."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(
-        total_nodes=2,
-        total_gpus_per_node=8,
-        inference_nodes=1,
-        inference_gpus_per_node=4,
-    )
-
-    with pytest.raises(
-        AssertionError,
-        match=(
-            "policy.generation.colocated.resources.gpus_per_node must be "
-            "explicitly set and equal to cluster.gpus_per_node"
-        ),
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-
-
-def test_noncolocated_inference_must_leave_training_nodes_multi_node(monkeypatch):
-    """A multi-node split must leave at least one node for policy and value."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    config = _make_noncolocated_setup_config(
-        total_nodes=2,
-        total_gpus_per_node=8,
-        inference_nodes=2,
-        inference_gpus_per_node=8,
-    )
-
-    with pytest.raises(
-        AssertionError,
-        match="Non-colocated PPO requires both training and inference resources",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match=message):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 def test_noncolocated_topology_requires_enough_alive_nodes(monkeypatch):
@@ -2411,20 +2202,13 @@ def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
     assert value_kwargs["optimizer_path"] is None
 
 
-def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
-    config = ppo_mod.MasterConfig.model_construct(
-        policy={"generation": None},
-        value={},
-        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
-    )
-    with (
-        patch.object(ppo_mod, "Logger") as logger,
-        patch.object(ppo_mod, "RayVirtualCluster") as cluster,
-    ):
-        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
-            ppo_mod.setup(config, MagicMock(), MagicMock(), None)
-        logger.assert_not_called()
-        cluster.assert_not_called()
+def test_ppo_rejects_mask_sample_rules():
+    config = _make_ppo_validation_config()
+    config.env["mask_sample_rules"] = [
+        {"field": "evaluation_completed", "equals": False}
+    ]
+    with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
@@ -2579,51 +2363,27 @@ def _make_async_ppo_config() -> SimpleNamespace:
     )
 
 
-def _call_async_ppo_until_guard(
-    master_config: SimpleNamespace, *, requires_kv_scale_sync: bool = False
-) -> None:
-    from nemo_rl.algorithms.ppo import async_ppo_train
-
-    generation = MagicMock()
-    generation.requires_kv_scale_sync = requires_kv_scale_sync
-    async_ppo_train(
-        policy=MagicMock(),
-        policy_generation=generation,
-        value_model=MagicMock(),
-        dataloader=MagicMock(),
-        val_dataloader=None,
-        tokenizer=MagicMock(),
-        loss_fn=MagicMock(),
-        value_loss_fn=MagicMock(),
-        task_to_env={},
-        val_task_to_env=None,
-        logger=MagicMock(),
-        checkpointer=MagicMock(),
-        ppo_save_state=MagicMock(),
-        master_config=master_config,
-    )
+def _make_ppo_validation_config():
+    config = _make_noncolocated_setup_config()
+    config.policy["automodel_cfg"]["context_parallel_size"] = 1
+    config.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    config.checkpointing.checkpoint_dir = "results"
+    config.policy["generation"]["vllm_cfg"]["async_engine"] = True
+    config.ppo.async_ppo = ppo_mod.AsyncPPOConfig(enabled=True)
+    config.ppo.max_num_epochs = -1
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    config.loss_fn.use_importance_sampling_correction = True
+    return config
 
 
-def _validate_async_ppo_entry_config(
-    master_config: SimpleNamespace, *, requires_kv_scale_sync: bool = False
-) -> None:
-    from examples.run_ppo import _validate_async_ppo_config
-
-    generation = MagicMock()
-    generation.requires_kv_scale_sync = requires_kv_scale_sync
-    _validate_async_ppo_config(master_config, generation)
-
-
-def test_ppo_include_masked_rewards_requires_whitening() -> None:
-    with pytest.raises(ValueError, match="normalize_advantages=true"):
-        PPOConfig(
-            masked_reward_policy="include",
-            adv_estimator=GAEConfig(normalize_advantages=False),
-        )
-    with pytest.raises(ValueError, match="requires GAE"):
-        PPOConfig(
-            masked_reward_policy="include", adv_estimator=GAEConfig(name="raw_reward")
-        )
+@pytest.mark.parametrize(
+    "estimator", [GAEConfig(normalize_advantages=False), GAEConfig(name="raw_reward")]
+)
+def test_ppo_include_masked_rewards_requires_whitening(estimator) -> None:
+    config = _make_ppo_validation_config()
+    config.ppo = PPOConfig(masked_reward_policy="include", adv_estimator=estimator)
+    with pytest.raises(ValueError, match="requires GAE with normalize_advantages=true"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize(
@@ -2634,50 +2394,43 @@ def test_ppo_include_masked_rewards_requires_whitening() -> None:
     ],
 )
 def test_legacy_ppo_entrypoint_rejects_single_controller_options(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    policy: str,
-    message: str,
+    mode: str, policy: str, message: str
 ) -> None:
-    from examples import run_ppo
-
-    init_ray = MagicMock()
-    monkeypatch.setattr(run_ppo, "register_omegaconf_resolvers", MagicMock())
-    monkeypatch.setattr(
-        run_ppo,
-        "parse_args",
-        lambda: (SimpleNamespace(config="test.yaml"), []),
-    )
-    monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
-    monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(run_ppo, "check_outdated_config", MagicMock())
-    monkeypatch.setattr(
-        run_ppo,
-        "MasterConfig",
-        SimpleNamespace(
-            model_validate=lambda _: SimpleNamespace(
-                ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
-            )
-        ),
-    )
-    monkeypatch.setattr(run_ppo, "init_ray", init_ray)
-
+    config = _make_ppo_validation_config()
+    config.ppo = PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
     with pytest.raises(ValueError, match=message):
-        run_ppo.main()
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
-    init_ray.assert_not_called()
+
+def test_legacy_ppo_rejects_privileged_value():
+    config = _make_ppo_validation_config()
+    config.value["privileged_value"] = PrivilegedValueConfig(
+        enabled=True, max_total_tokens=128, prefix_builder_fqn="test.build_prefix"
+    )
+    with pytest.raises(ValueError, match="value.privileged_value.*SingleController"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
+
+
+def test_legacy_ppo_requires_async_ppo_block():
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo = None
+    with pytest.raises(ValueError, match="requires ppo.async_ppo"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
+
+
+def test_async_ppo_dynamo_enables_async_engine_during_setup():
+    config = _make_ppo_validation_config()
+    config.policy["generation"]["dynamo"] = True
+    config.policy["generation"]["vllm_cfg"]["async_engine"] = False
+    check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
         (
-            lambda cfg: cfg.policy["generation"].update(backend="sglang"),
-            "backend=vllm.*async_engine=true",
-        ),
-        (
             lambda cfg: cfg.policy["generation"]["vllm_cfg"].update(async_engine=False),
-            "backend=vllm.*async_engine=true",
+            "async_engine=true",
         ),
         (
             lambda cfg: setattr(
@@ -2689,45 +2442,51 @@ def test_legacy_ppo_entrypoint_rejects_single_controller_options(
             lambda cfg: setattr(cfg.loss_fn, "force_on_policy_ratio", True),
             "force_on_policy_ratio",
         ),
-        (
-            lambda cfg: cfg.policy["generation"]["colocated"].update(enabled=True),
-            "non-colocated",
-        ),
     ],
 )
-def test_async_ppo_launcher_entry_guards(mutate, message):
-    config = _make_async_ppo_config()
+def test_async_ppo_requires_compatible_settings(mutate, message):
+    config = _make_ppo_validation_config()
     mutate(config)
     with pytest.raises(ValueError, match=message):
-        _validate_async_ppo_entry_config(config)
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
-def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_penalty():
-    config = _make_async_ppo_config()
+@pytest.mark.parametrize("async_enabled", [False, True])
+def test_ppo_rejects_skipped_reference_logprobs_with_kl_penalty(async_enabled):
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo.enabled = async_enabled
     config.ppo.skip_reference_policy_logprobs_calculation = True
     config.loss_fn.reference_policy_kl_penalty = 0.1
-    with pytest.raises(ValueError, match="Skipping reference logprobs"):
-        _call_async_ppo_until_guard(config)
+    with pytest.raises(ValueError, match="reference_policy_kl_penalty"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
         (
+            lambda cfg: cfg.policy["generation"].update(backend="sglang"),
+            "sglang generation.*async PPO",
+        ),
+        (
+            lambda cfg: cfg.policy["generation"]["colocated"].update(enabled=True),
+            "colocated generation.*async PPO",
+        ),
+        (
             lambda cfg: setattr(cfg.ppo, "use_dynamic_sampling", True),
-            "Dynamic sampling",
+            "ppo.use_dynamic_sampling",
         ),
         (
             lambda cfg: setattr(cfg.ppo.reward_scaling, "enabled", True),
-            "Reward scaling",
+            "ppo.reward_scaling",
         ),
         (
             lambda cfg: setattr(cfg.ppo.reward_shaping, "enabled", True),
-            "Reward shaping",
+            "ppo.reward_shaping",
         ),
         (
             lambda cfg: cfg.data.update(use_multiple_dataloader=True),
-            "Multiple dataloaders",
+            "data.use_multiple_dataloader",
         ),
         (
             lambda cfg: cfg.env.update(should_use_nemo_gym=True),
@@ -2740,16 +2499,18 @@ def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_pena
     ],
 )
 def test_async_ppo_rejects_unsupported_features(mutate, message):
-    config = _make_async_ppo_config()
+    config = _make_ppo_validation_config()
     mutate(config)
-    with pytest.raises(NotImplementedError, match=message):
-        _validate_async_ppo_entry_config(config)
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
-def test_async_ppo_rejects_fp8_kv_scale_sync():
-    config = _make_async_ppo_config()
-    with pytest.raises(NotImplementedError, match="FP8 KV-scale"):
-        _validate_async_ppo_entry_config(config, requires_kv_scale_sync=True)
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
+def test_async_ppo_rejects_fp8_kv_scale_sync(dtype):
+    config = _make_ppo_validation_config()
+    config.policy["generation"]["vllm_cfg"]["kv_cache_dtype"] = dtype
+    with pytest.raises(ValueError, match="FP8 KV-scale.*async PPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 def test_async_ppo_config_warmup_lead_defaults_to_training_age():
@@ -2761,40 +2522,27 @@ def test_async_ppo_config_warmup_lead_defaults_to_training_age():
 
 
 def test_async_ppo_config_rejects_warmup_lead_below_training_age():
-    from pydantic import ValidationError
-
-    from nemo_rl.algorithms.ppo import AsyncPPOConfig
-
-    with pytest.raises(ValidationError, match="warmup_generation_lead_steps"):
-        AsyncPPOConfig(
-            max_trajectory_age_steps=2,
-            warmup_generation_lead_steps=1,
-        )
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo = ppo_mod.AsyncPPOConfig(
+        max_trajectory_age_steps=2,
+        warmup_generation_lead_steps=1,
+    )
+    with pytest.raises(ValueError, match="warmup_generation_lead_steps"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 def test_ppo_config_rejects_warmup_lead_without_critic_warmup():
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError, match="policy_training_start_step > 0"):
-        PPOConfig(
-            policy_training_start_step=0,
-            async_ppo={
-                "enabled": True,
-                "warmup_generation_lead_steps": 2,
-            },
-        )
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo.warmup_generation_lead_steps = 2
+    with pytest.raises(ValueError, match="policy_training_start_step > 0"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 def test_ppo_config_allows_warmup_lead_with_critic_warmup():
-    config = PPOConfig(
-        policy_training_start_step=1,
-        async_ppo={
-            "enabled": True,
-            "warmup_generation_lead_steps": 2,
-        },
-    )
-
-    assert config.async_ppo.warmup_generation_lead_steps == 2
+    config = _make_ppo_validation_config()
+    config.ppo.policy_training_start_step = 1
+    config.ppo.async_ppo.warmup_generation_lead_steps = 2
+    check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize(
