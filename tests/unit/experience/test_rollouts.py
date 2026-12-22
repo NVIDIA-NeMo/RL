@@ -3653,6 +3653,8 @@ def test_run_async_nemo_gym_rollout(
             "loss_multiplier": torch.tensor([1.0, 1.0]),
             "mask_sample": torch.tensor([False, False]),
             "total_reward": torch.tensor([0.0, 0.0]),
+            "verifier_reward": torch.tensor([0.0, 0.0], dtype=torch.float64),
+            "is_looping": [None, None],
             "truncated": torch.tensor([False, False]),
         },
         "rollout_metrics": {
@@ -3771,6 +3773,7 @@ def test_run_async_nemo_gym_rollout(
         final_batch = d["final_batch"].copy()
         final_batch.pop("message_log", None)
         final_batch["total_reward"] = final_batch["total_reward"].tolist()
+        final_batch["verifier_reward"] = final_batch["verifier_reward"].tolist()
         final_batch["loss_multiplier"] = final_batch["loss_multiplier"].tolist()
         final_batch["length"] = final_batch["length"].tolist()
         # truncated depends on exact generation output which is not reproducible,

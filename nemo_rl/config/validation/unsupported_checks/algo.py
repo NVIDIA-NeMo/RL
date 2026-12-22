@@ -102,7 +102,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     ),
                     (
                         f"{path}.reward_shaping.looping_rewards",
-                        async_ppo_enabled and algo.reward_shaping.looping_rewards.enabled,
+                        async_ppo_enabled
+                        and algo.reward_shaping.looping_rewards.enabled,
                     ),
                 )
                 if enabled

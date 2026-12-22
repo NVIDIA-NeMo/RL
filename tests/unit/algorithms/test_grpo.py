@@ -1631,20 +1631,21 @@ def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
 
 
 def test_async_grpo_accepts_loop_zeroing_but_rejects_length_shaping(
-    mock_grpo_components,
+    grpo_validation_config,
 ) -> None:
-    config = mock_grpo_components["master_config"]
+    config = grpo_validation_config
     config.grpo.async_grpo.enabled = True
+    config.policy["generation"]["colocated"]["enabled"] = False
     config.grpo.reward_shaping = RewardShapingConfig(
         looping_rewards=LoopingRewardConfig(enabled=True)
     )
-    check_grpo(config)
+    check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
     config.grpo.reward_shaping.length_rewards = LengthRewardConfig(
         enabled=True, stop_properly_penalty_coef=0.5
     )
     with pytest.raises(ValueError, match=r"grpo\.reward_shaping\.length_rewards"):
-        check_grpo(config)
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(

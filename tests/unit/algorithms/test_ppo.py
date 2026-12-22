@@ -2485,7 +2485,9 @@ def test_ppo_rejects_skipped_reference_logprobs_with_kl_penalty(async_enabled):
             "ppo.reward_shaping.length_rewards",
         ),
         (
-            lambda cfg: setattr(cfg.ppo.reward_shaping.looping_rewards, "enabled", True),
+            lambda cfg: setattr(
+                cfg.ppo.reward_shaping.looping_rewards, "enabled", True
+            ),
             "ppo.reward_shaping.looping_rewards",
         ),
         (
