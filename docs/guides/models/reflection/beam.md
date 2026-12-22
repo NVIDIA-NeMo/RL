@@ -381,6 +381,25 @@ for the same metric and update use the latest exported value. Missing values
 are omitted. Repeated evaluation on these 30 problems does not establish
 performance on unseen problems.
 
+### SWE Mirror with windowed GRPO on 48 H200 GPUs
+
+The [Beam Mirror recipe](../../../../examples/nemo_gym/beam_mirror/README.md) uses NeMo Gym and a separate OpenEnv session for every attempt.
+Follow the recipe’s runtime setup first. The measured run used a newer SingleController and Gym revision than this integration branch.
+Megatron updates rank-16 LoRA adapters on 16 GPUs. Two TP16 vLLM engines handle generation and validation on the other 32 GPUs.
+
+The run recorded 8,691 complete Ray samples from the end of the initial validation through update 38, a window of 25 h 10 min including periodic evaluations.
+We averaged utilization across the GPUs assigned to each role at each timestamp, then summarized those samples over time.
+
+| Role | H200 GPUs | Mean utilization | Median utilization | Mean memory per GPU |
+| --- | ---: | ---: | ---: | ---: |
+| Megatron training and log probabilities | 16 | 19.7% | 0.0% | 96.8 GiB |
+| vLLM generation and validation | 32 | 87.4% | 95.4% | 115.0 GiB |
+
+![GPU utilization over time for Megatron training and vLLM inference on the first 38 Mirror updates](../../../assets/beam/grpo-mirror-gpu-utilization.png)
+
+The training pool reported zero GPU activity in 79.9% of samples. The trainer waits for groups with varied rewards and for validation every five updates.
+The chart uses three-minute averages. The table uses the original samples, taken about every 10.4 seconds. GPU activity measures busy time and does not estimate model FLOP utilization.
+
 ### GRPO on 64 B300 GPUs
 
 The [B300 recipe](../../../../examples/configs/recipes/llm/grpo-beam-501b-8n8g-b300-fsdp2ep64-automodel-sglang.yaml)
