@@ -17,8 +17,10 @@ from typing import Any
 
 import torch
 
-from nemo_rl.models.generation.sglang import mxfp8_quantization_core as mxfp8_core
-from nemo_rl.models.generation.sglang.quantization_utils import (
+from nemo_rl.models.generation.sglang.quantization import (
+    mxfp8_quantization_core as mxfp8_core,
+)
+from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     build_dynamic_skip_substrings,
 )
 

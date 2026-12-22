@@ -17,7 +17,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 results=$(mktemp -d "${TMPDIR:-/tmp}/sglang-gb200-mxfp8.XXXXXX")
-echo "Saving MXFP8 metrics under $results"
+trap 'rm -rf -- "$results"' EXIT
 recipe=examples/configs/grpo_math_1B_sglang.yaml
 shared=(
     --config "$recipe"

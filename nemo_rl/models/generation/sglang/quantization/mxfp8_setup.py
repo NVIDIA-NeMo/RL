@@ -34,7 +34,7 @@ from typing import Any
 import torch
 
 from nemo_rl.models.generation.sglang.config import SglangQuantizationConfig
-from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+from nemo_rl.models.generation.sglang.quantization.mxfp8_quantization_core import (
     MXFP8_QUANTIZATION_CONFIG,
     MXFP8_SCALE_KEY_SUFFIX,
     SKIP_WEIGHT_SUBSTRINGS,
@@ -44,7 +44,7 @@ from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
     should_quantize,
     strip_weight_suffix,
 )
-from nemo_rl.models.generation.sglang.quantization_utils import (
+from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     _optional_string_tuple,
     build_dynamic_skip_substrings,
     expand_sglang_atomic_high_precision_substrings,

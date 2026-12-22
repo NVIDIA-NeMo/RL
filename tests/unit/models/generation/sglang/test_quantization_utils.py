@@ -14,8 +14,8 @@
 
 import pytest
 
-from nemo_rl.models.generation.sglang import quantization_utils
-from nemo_rl.models.generation.sglang.quantization_utils import (
+from nemo_rl.models.generation.sglang.quantization import quantization_utils
+from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     expand_sglang_atomic_high_precision_substrings,
     get_dynamic_high_precision_substrings,
     get_sglang_quantization_scheme,
@@ -152,15 +152,11 @@ def test_quantized_refit_requires_megatron_backend() -> None:
     validate_sglang_quantized_refit_backend(scheme="mxfp8", use_megatron=True)
 
 
-def test_quantized_refit_rejects_a_non_megatron_backend() -> None:
-    """The rejecting branch is the only reason the guard exists.
-
-    Without this, neutering ``validate_sglang_quantized_refit_backend`` to a
-    bare ``return`` leaves the whole suite green -- and that guard is what
-    stops a DTensor/FSDP policy from booting SGLang off a quantized checkpoint
-    it can only ever refit in BF16.
-    """
-    with pytest.raises(NotImplementedError, match="requires a Megatron policy"):
+def test_quantized_refit_rejects_automodel() -> None:
+    """Automodel can only refit SGLang weights in BF16."""
+    with pytest.raises(
+        NotImplementedError, match="requires a Megatron policy.*Automodel"
+    ):
         validate_sglang_quantized_refit_backend(scheme="mxfp8", use_megatron=False)
 
 

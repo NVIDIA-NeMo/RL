@@ -93,13 +93,13 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
     _configure_inference_optimized_layer_spec,
 )
 from nemo_rl.models.generation.sglang.config import get_sglang_quantization_scheme
-from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+from nemo_rl.models.generation.sglang.quantization.mxfp8_quantization_core import (
     SKIP_WEIGHT_SUBSTRINGS as MXFP8_SKIP_WEIGHT_SUBSTRINGS,
 )
-from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+from nemo_rl.models.generation.sglang.quantization.mxfp8_quantization_core import (
     iter_mxfp8_quantized_tensor_groups,
 )
-from nemo_rl.models.generation.sglang.quantization_utils import (
+from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     build_dynamic_skip_substrings,
 )
 from nemo_rl.models.generation.vllm.config import (

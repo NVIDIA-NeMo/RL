@@ -16,13 +16,13 @@
 
 import ast
 import concurrent.futures
-import os
 import shutil
 import threading
 import time
 from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -307,10 +307,9 @@ def test_fp8_patcher_cannot_write_back_content_read_before_another_patch(
     assert "Restore canonical MXFP8 MoE scales before hot reload." in final
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
 def test_already_patched_read_only_install_needs_no_write_access(
-    tmp_path: Path, monkeypatch
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A patched install on a read-only filesystem must still start workers."""
     package = tmp_path / "sglang"
     package.mkdir()
@@ -327,15 +326,18 @@ def test_already_patched_read_only_install_needs_no_write_access(
         lock.unlink()
     patched = source.read_text()
 
-    source.chmod(0o444)
-    package.chmod(0o555)
-    try:
+    # Simulate a read-only install even when CI runs as root.
+    with (
+        patch.object(patches.os, "open", side_effect=PermissionError) as open_lock,
+        patch.object(
+            patches, "_write_and_verify", side_effect=PermissionError
+        ) as write,
+    ):
         for patcher in patchers:
             patcher()
-    finally:
-        package.chmod(0o755)
-        source.chmod(0o644)
 
+    open_lock.assert_not_called()
+    write.assert_not_called()
     assert source.read_text() == patched
     assert not list(package.glob("*.lock"))
 

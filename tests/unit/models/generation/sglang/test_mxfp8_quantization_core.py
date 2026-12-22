@@ -23,7 +23,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+from nemo_rl.models.generation.sglang.quantization.mxfp8_quantization_core import (
     quantize_mxfp8,
     should_quantize,
     strip_weight_suffix,
@@ -60,10 +60,7 @@ def test_quantization_rejects_pre_blackwell_cuda() -> None:
 @pytest.mark.parametrize(
     "name",
     [
-        # Every MoE router spelling in use across the model families this repo
-        # runs. Routers drive a top-k argmax, so quantizing one shifts expert
-        # selection rather than raising -- see ``DEFAULT_NVFP4_IGNORE`` in
-        # ``nemo_rl/modelopt/utils.py``, which excludes the same names.
+        # MoE routers use different names across model families.
         "model.layers.0.mlp.gate.weight",  # Qwen3-MoE, DeepSeek
         "model.layers.0.mlp.router.weight",  # GPT-OSS
         "model.layers.0.feed_forward.router.weight",  # Llama-4

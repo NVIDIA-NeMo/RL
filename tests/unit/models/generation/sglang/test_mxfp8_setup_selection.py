@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from nemo_rl.models.generation.sglang.mxfp8_setup import (
+from nemo_rl.models.generation.sglang.quantization.mxfp8_setup import (
     ensure_mxfp8_checkpoint,
     mxfp8_cache_path,
 )

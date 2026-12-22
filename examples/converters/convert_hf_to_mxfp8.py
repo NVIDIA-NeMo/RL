@@ -26,7 +26,10 @@ from nemo_rl.models.generation.sglang.config import (
     SglangQuantizationConfig,
     get_sglang_quantization_scheme,
 )
-from nemo_rl.models.generation.sglang.mxfp8_setup import convert_mxfp8, mxfp8_cache_path
+from nemo_rl.models.generation.sglang.quantization.mxfp8_setup import (
+    convert_mxfp8,
+    mxfp8_cache_path,
+)
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,

@@ -62,7 +62,8 @@ def ensure_sglang_quantized_checkpoint(
     if scheme == "bf16":
         return model_path
 
-    from nemo_rl.models.generation.sglang.mxfp8_setup import (
+    # mxfp8_setup imports the precision selection helpers from this module.
+    from nemo_rl.models.generation.sglang.quantization.mxfp8_setup import (
         ensure_mxfp8_checkpoint,
     )
 
@@ -81,7 +82,7 @@ def validate_sglang_quantized_refit_backend(
     if scheme != "bf16" and not use_megatron:
         raise NotImplementedError(
             f"SGLang {scheme} weight refit requires a Megatron policy because "
-            "the DTensor/FSDP refit path only supports BF16."
+            "the Automodel refit path only supports BF16."
         )
 
 

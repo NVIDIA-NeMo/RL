@@ -16,6 +16,10 @@ policy:
     sglang_cfg:
       quantization:
         scheme: bf16
+        extra_high_precision_layers_hf: []
+        num_layers_at_start_in_bf16: 0
+        num_layers_at_end_in_bf16: 0
+        modules_to_not_convert: []
       model_path: ${policy.model_name}
       dtype: ${policy.precision}
       context_length: 512

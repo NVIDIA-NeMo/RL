@@ -143,7 +143,7 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
-from nemo_rl.models.generation.sglang.quantization_utils import (
+from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     prepare_sglang_quantized_generation,
 )
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration

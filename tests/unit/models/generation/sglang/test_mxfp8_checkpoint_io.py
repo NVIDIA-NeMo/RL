@@ -24,8 +24,8 @@ import safetensors.torch
 import torch
 
 from examples.converters import convert_hf_to_mxfp8
-from nemo_rl.models.generation.sglang import mxfp8_setup
-from nemo_rl.models.generation.sglang.mxfp8_quantization_core import (
+from nemo_rl.models.generation.sglang.quantization import mxfp8_setup
+from nemo_rl.models.generation.sglang.quantization.mxfp8_quantization_core import (
     is_bf16_source_checkpoint,
     quantize_mxfp8,
 )
