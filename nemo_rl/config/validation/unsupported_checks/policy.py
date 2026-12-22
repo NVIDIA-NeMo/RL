@@ -62,14 +62,6 @@ def _check_automodel(
         hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
     )
 
-    # only the Megatron critic implements setup_data_plane via TQWorkerMixin
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "value":
-        raise_unsupported_feature(
-            feature="an Automodel critic",
-            condition="using SingleController PPO",
-            suggestion="set value.automodel_cfg.enabled=false and value.megatron_cfg.enabled=true.",
-        )
-
     # deterministic training
     if path == "value" and automodel.get("deterministic"):
         raise_unsupported_feature(
@@ -95,56 +87,19 @@ def _check_automodel(
                 suggestion=f"disable {path}.router_replay or use unpacked sequences with sequence parallelism disabled.",
             )
 
-    # single controller policy
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
-        if (
-            lora_enabled
-            and generation is not None
-            and generation.get("lora_refit_mode") != "merged"
-        ):
-            raise_unsupported_feature(
-                feature="native LoRA refit",
-                condition="using an Automodel policy with SingleController",
-                suggestion="set policy.generation.lora_refit_mode=merged.",
-            )
-        unsupported = {
-            "policy.sequence_packing.enabled": packing_enabled,
-            "policy.automodel_cfg.tensor_parallel_size": (
-                automodel["tensor_parallel_size"] != 1
-            ),
-            "policy.automodel_cfg.dp_replicate_size": (
-                automodel.get("dp_replicate_size") not in (None, 1)
-            ),
-            "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
-            "policy.automodel_cfg.custom_parallel_plan": (
-                automodel.get("custom_parallel_plan") is not None
-            ),
-            "policy.automodel_cfg.sequence_parallel": sp_enabled,
-            "policy.automodel_cfg.lora_cfg.use_dora": (
-                lora_enabled and lora.get("use_dora")
-            ),
-            "policy.automodel_cfg.lora_cfg.expert_weight_format": (
-                lora is not None
-                and lora["enabled"]
-                and "expert_weight_format" in lora
-                and lora.get("expert_weight_format") != "unquantized"
-            ),
-            "policy.is_vlm": policy.get("is_vlm"),
-            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
-            "policy.draft.enabled": draft is not None and draft.enabled,
-            "policy.quant_cfg": policy.get("quant_cfg") is not None,
-            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
-        }
-        enabled = [name for name, active in unsupported.items() if active]
-        if enabled:
-            raise_unsupported_feature(
-                feature=", ".join(enabled),
-                condition="using an Automodel policy with SingleController",
-                suggestion=(
-                    "use full-parameter or LoRA text training in bf16 or fp32 with TP=1. "
-                    "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized."
-                ),
-            )
+    # single controller lora refit
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and path == "policy"
+        and lora_enabled
+        and generation is not None
+        and generation.get("lora_refit_mode") != "merged"
+    ):
+        raise_unsupported_feature(
+            feature="native LoRA refit",
+            condition="using an Automodel policy with SingleController",
+            suggestion="set policy.generation.lora_refit_mode=merged.",
+        )
 
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":

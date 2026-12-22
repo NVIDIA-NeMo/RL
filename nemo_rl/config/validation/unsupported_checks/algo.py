@@ -408,6 +408,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     policy = config.policy
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
+    value = config.value
+    value_automodel = value.get("automodel_cfg") if value else None
+    value_automodel_enabled = is_automodel_enabled(value_automodel)
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
@@ -418,16 +421,63 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
 
+    # only the Megatron critic implements setup_data_plane via TQWorkerMixin
+    if value_automodel_enabled:
+        raise_unsupported_feature(
+            feature="an Automodel critic",
+            condition="using SingleController PPO",
+            suggestion="set value.automodel_cfg.enabled=false and value.megatron_cfg.enabled=true.",
+        )
+
     # automodel training
     if automodel_enabled:
-        if grpo is not None and streaming and automodel["pipeline_parallel_size"] > 1:
+        # resolve config
+        pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
+        sp_enabled = automodel.get("sequence_parallel", False)
+        packing = policy.get("sequence_packing")
+        packing_enabled = bool(packing and packing["enabled"])
+        lora = automodel.get("lora_cfg")
+        lora_enabled = bool(lora and lora["enabled"])
+        draft = get_draft_config(policy)
+        dapo = grpo is not None and grpo.use_dynamic_sampling
+
+        # streaming training
+        if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",
                 suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
             )
-        dapo = grpo is not None and grpo.use_dynamic_sampling
+
         unsupported = {
+            # policy
+            "policy.sequence_packing.enabled": packing_enabled,
+            "policy.automodel_cfg.tensor_parallel_size": (
+                automodel["tensor_parallel_size"] != 1
+            ),
+            "policy.automodel_cfg.dp_replicate_size": (
+                automodel.get("dp_replicate_size") not in (None, 1)
+            ),
+            "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
+            "policy.automodel_cfg.custom_parallel_plan": (
+                automodel.get("custom_parallel_plan") is not None
+            ),
+            "policy.automodel_cfg.sequence_parallel": sp_enabled,
+            "policy.automodel_cfg.lora_cfg.use_dora": (
+                lora_enabled and lora.get("use_dora")
+            ),
+            "policy.automodel_cfg.lora_cfg.expert_weight_format": (
+                lora is not None
+                and lora["enabled"]
+                and "expert_weight_format" in lora
+                and lora.get("expert_weight_format") != "unquantized"
+            ),
+            "policy.is_vlm": policy.get("is_vlm"),
+            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.draft.enabled": draft is not None and draft.enabled,
+            "policy.quant_cfg": policy.get("quant_cfg") is not None,
+            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+            # algorithm and rollouts
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
                 config.loss_fn.positive_example_nll_weight != 0
@@ -453,7 +503,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature=", ".join(enabled),
                 condition="using SingleController with Automodel",
                 suggestion=(
-                    "use GRPO with in_order sampling and no prompt drops, or switch to Megatron. "
+                    "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
+                    "in_order sampling and no prompt drops, or switch to Megatron. "
+                    "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),
             )
