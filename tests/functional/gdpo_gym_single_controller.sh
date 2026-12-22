@@ -82,6 +82,7 @@ if [[ "$*" == *token_capture.enabled=true* ]]; then
     EXTRA_CHECKS+=('max(data["train/finalize/total_ms"]) > 0')
 fi
 if [[ "$*" == *token_capture.forest.enabled=true* ]]; then
+    EXTRA_CHECKS+=('set(data["train/finalize/valid_logical_owner_count"]) == set(data["train/loss"])')
     EXTRA_CHECKS+=('min(data["train/finalize/valid_logical_owner_count"]) > 0')
 fi
 uv run "${REPO_ROOT}/tests/check_metrics.py" "${RUN_DIR}/metrics.json" \

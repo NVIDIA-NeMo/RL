@@ -873,12 +873,7 @@ class AdvantageComputer:
                 rewards=rewards[rows],
                 mask=owner_batch.valid_mask.unsqueeze(-1),
                 valid_mask=owner_participation,
-                repeated_batch=BatchedDataDict(
-                    {
-                        name: repeated_batch[name][rows]
-                        for name in ("total_reward", *component_fields)
-                    }
-                ),
+                repeated_batch=repeated_batch.select_indices(rows),
                 **owner_kwargs,
             )
             if (

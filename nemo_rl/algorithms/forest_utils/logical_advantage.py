@@ -176,6 +176,7 @@ def build_logical_owner_batch(
                 row = (~finite).nonzero()[0].item()
                 raise ValueError(
                     f"Forest reward component {name} is non-finite at row {row}"
+                    f" (sample_id={meta.sample_ids[row]!r}, value={values[row].item()})"
                 )
     representatives, validity, group_ids = [], [], []
     row_owner = torch.full((meta.size,), -1, dtype=torch.long, device=rewards.device)
@@ -184,9 +185,11 @@ def build_logical_owner_batch(
             first = rows[0]
             for name, values in (reward_components or {}).items():
                 if not torch.equal(values[rows], values[first].expand(len(rows))):
+                    other = next(r for r in rows[1:] if values[r] != values[first])
                     raise ValueError(
                         f"Forest owner rows disagree on reward components: {name} "
                         f"in group {group}, slot {slot}, rows {rows}"
+                        f" (row {first}={values[first].item()}, row {other}={values[other].item()})"
                     )
             if any(
                 rewards[row] != rewards[first]
