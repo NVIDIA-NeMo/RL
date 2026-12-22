@@ -580,26 +580,6 @@ def is_blockwise_fp8_param_storage(fp8_cfg: Optional[dict[str, Any]]) -> bool:
     )
 
 
-def _speculative_config_carries_draft_weights(speculative_config: Any) -> bool:
-    """Whether a vLLM speculative_config enables a co-trained draft speculator.
-
-    A ``model`` without ``method`` counts: vLLM can infer the method from the
-    draft checkpoint. ``num_speculative_tokens == 0`` disables speculation.
-    """
-    # Lazy: the vllm package __init__ imports the generation workers.
-    from nemo_rl.models.generation.vllm.speculator_runtime import SPECULATOR_TYPES
-
-    if not isinstance(speculative_config, dict):
-        return False
-    num_tokens = speculative_config.get("num_speculative_tokens")
-    if num_tokens is not None and num_tokens <= 0:
-        return False
-    method = speculative_config.get("method")
-    if method is None:
-        return speculative_config.get("model") is not None
-    return method in SPECULATOR_TYPES
-
-
 def check_trtllm_nccl_reshard_bulk_params(refit_info: dict[str, Any]) -> None:
     """Reject a refit plan whose bulk params TRT-LLM cannot receive.
 

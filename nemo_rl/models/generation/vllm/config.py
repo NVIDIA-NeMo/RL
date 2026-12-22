@@ -604,17 +604,6 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
         )
 
 
-def _requested_linear_backend(config: VllmConfig) -> str | None:
-    vllm_kwargs = config.get("vllm_kwargs") or {}
-    kernel_config = vllm_kwargs.get("kernel_config") or {}
-    backend = vllm_kwargs.get("linear_backend")
-    if isinstance(backend, str):
-        backend = backend.lower().replace("-", "_")
-    if backend in (None, "auto") and isinstance(kernel_config, Mapping):
-        backend = kernel_config.get("linear_backend") or backend
-    return backend.lower().replace("-", "_") if isinstance(backend, str) else None
-
-
 def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
     """Resolve transport-scoped defaults for downstream refit consumers."""
     if config.get("refit_transport") in (None, "nccl_reshard"):

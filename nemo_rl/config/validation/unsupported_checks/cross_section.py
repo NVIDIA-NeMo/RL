@@ -19,7 +19,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+from nemo_rl.config.constants import (
+    NATIVE_LORA_DTYPE_BY_PRECISION,
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+)
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
@@ -30,6 +33,7 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_lora_enabled,
     is_megatron_enabled,
+    is_speculator_type,
     is_validation_sampling_overridden,
     uses_async_rollouts,
 )
@@ -37,9 +41,6 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
-from nemo_rl.weight_sync.nccl_reshard_utils import (
-    _speculative_config_carries_draft_weights,
-)
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -166,7 +167,7 @@ def _check_lora_refit(
             )
 
         # training precision
-        if policy["precision"] not in ("bfloat16", "bf16", "float16", "fp16"):
+        if policy["precision"] not in NATIVE_LORA_DTYPE_BY_PRECISION:
             raise_unsupported_feature(
                 feature="native LoRA refit",
                 condition=f"using policy.precision={policy['precision']}",
@@ -360,12 +361,19 @@ def _check_nccl_reshard_refit(
         )
 
     # refit finalizes only the target model
-    if _speculative_config_carries_draft_weights(speculative):
-        raise_unsupported_feature(
-            feature="co-trained draft weights",
-            condition="using nccl_reshard refit",
-            suggestion="set policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=0 or use collective refit.",
+    if isinstance(speculative, dict):
+        # vLLM can infer the method from the draft checkpoint
+        method = speculative.get("method")
+        num_tokens = speculative.get("num_speculative_tokens")
+        carries_draft_weights = is_speculator_type(method) or (
+            method is None and speculative.get("model") is not None
         )
+        if carries_draft_weights and (num_tokens is None or num_tokens > 0):
+            raise_unsupported_feature(
+                feature="co-trained draft weights",
+                condition="using nccl_reshard refit",
+                suggestion="set policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=0 or use collective refit.",
+            )
 
     # bulk transfers bypass the modelopt weight loaders
     if generation.get("real_quant"):

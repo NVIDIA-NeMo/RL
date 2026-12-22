@@ -39,10 +39,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
-from nemo_rl.models.generation.vllm.config import (
-    _requested_linear_backend,
-    parse_nvfp4_pertoken_rollout,
-)
+from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -265,13 +262,22 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and vllm.get("precision") == "fp8"
         and vllm.get("is_mx") is True
     ):
-        linear_backend = _requested_linear_backend(generation)
-        if linear_backend in NATIVE_MXFP8_LINEAR_KERNELS:
-            raise_unsupported_feature(
-                feature=f"native MXFP8 linear kernels (linear_backend={linear_backend!r})",
-                condition=f"using refit_transport={refit_transport!r}",
-                suggestion="set refit_transport=null or use a non-native linear backend.",
-            )
+        # resolve config
+        linear_backend = vllm_kwargs.get("linear_backend")
+        kernel_config = vllm_kwargs.get("kernel_config")
+        if isinstance(linear_backend, str):
+            linear_backend = linear_backend.lower()
+        if linear_backend in (None, "auto") and isinstance(kernel_config, Mapping):
+            linear_backend = kernel_config.get("linear_backend")
+
+        if isinstance(linear_backend, str):
+            linear_backend = linear_backend.lower().replace("-", "_")
+            if linear_backend in NATIVE_MXFP8_LINEAR_KERNELS:
+                raise_unsupported_feature(
+                    feature=f"native MXFP8 linear kernels (linear_backend={linear_backend!r})",
+                    condition=f"using refit_transport={refit_transport!r}",
+                    suggestion="set refit_transport=null or use a non-native linear backend.",
+                )
 
     # encoder cache reset
     if refit_transport not in (None, "nccl_reshard") and vllm.get(

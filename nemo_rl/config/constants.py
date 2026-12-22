@@ -15,6 +15,9 @@
 # Automodel block drafters
 BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
+# vLLM draft speculators
+SPECULATOR_TYPES = ("eagle3", "dflash", "dspark")
+
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
 
@@ -25,6 +28,14 @@ REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 NATIVE_MXFP8_LINEAR_KERNELS = {
     "flashinfer_cutedsl": "FlashInferCutedslMxfp8LinearKernel",
     "flashinfer_trtllm": "FlashInferTrtllmMxfp8LinearKernel",
+}
+
+# Native vLLM LoRA refit
+NATIVE_LORA_DTYPE_BY_PRECISION = {
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "float16": "float16",
+    "fp16": "float16",
 }
 
 # Removed vLLM fp32 LM head override

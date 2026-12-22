@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
@@ -243,17 +244,11 @@ def _check_lora_refit(
 
         # adapter precision
         precision = policy["precision"]
-        lora_dtype_by_precision = {
-            "bfloat16": "bfloat16",
-            "bf16": "bfloat16",
-            "float16": "float16",
-            "fp16": "float16",
-        }
-        lora_dtype = lora_dtype_by_precision.get(precision)
+        lora_dtype = NATIVE_LORA_DTYPE_BY_PRECISION.get(precision)
         rollout_precision = vllm.get("precision")
         if lora_dtype is not None and (
             not isinstance(rollout_precision, str)
-            or lora_dtype_by_precision.get(rollout_precision) != lora_dtype
+            or NATIVE_LORA_DTYPE_BY_PRECISION.get(rollout_precision) != lora_dtype
         ):
             raise ValueError(
                 "Native LoRA refit requires matching policy and vLLM precision, got "

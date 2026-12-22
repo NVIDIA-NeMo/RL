@@ -756,6 +756,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     if full is not None and full.enabled:
         # resolve config
         loss_fn = config.loss_fn
+        megatron = config.policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+
+        # fused linear logprobs
+        if megatron_enabled and megatron.get("use_fused_linear_logprobs"):
+            raise ValueError(
+                "opd_full requires raw logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false."
+            )
 
         # full OPD computes reverse KL directly, bypassing PPO ratios and importance sampling
         if not loss_fn.disable_ppo_ratio:

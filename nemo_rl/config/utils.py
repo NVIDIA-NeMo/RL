@@ -14,10 +14,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
+from typing import TYPE_CHECKING, Any, Iterator, TypeGuard, TypeIs, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import SPECULATOR_TYPES
 from nemo_rl.config.interfaces import EntryPoint
 
 if TYPE_CHECKING:
@@ -259,3 +260,8 @@ def is_lora_enabled(policy: PolicyConfig) -> bool:
     lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
     peft = megatron.get("peft") if is_megatron_enabled(megatron) else None
     return bool((lora and lora["enabled"]) or (peft and peft["enabled"]))
+
+
+def is_speculator_type(value: object) -> TypeGuard[str]:
+    """Return whether the value names a supported draft speculator."""
+    return value in SPECULATOR_TYPES

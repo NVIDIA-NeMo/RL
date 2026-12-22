@@ -18,6 +18,8 @@ from typing import Any, Literal
 
 import torch
 
+from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
+
 LoraRefitMode = Literal["native", "merged"]
 
 NATIVE_LORA_ADAPTER_ID = 1
@@ -56,13 +58,7 @@ def configure_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
     rank = int(lora_config["dim"])
     alpha = int(lora_config["alpha"])
 
-    precision = policy_config["precision"]
-    lora_dtype = {
-        "bfloat16": "bfloat16",
-        "bf16": "bfloat16",
-        "float16": "float16",
-        "fp16": "float16",
-    }[precision]
+    lora_dtype = NATIVE_LORA_DTYPE_BY_PRECISION[policy_config["precision"]]
 
     vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
     vllm_kwargs["enable_lora"] = True
