@@ -20,12 +20,14 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-import yaml
 from beam_mirror.prepare import SPLIT_PATH, gym_rows, membership
 from fastapi.testclient import TestClient
 from nemo_gym.client import ServerClient
+from nemo_gym.core.failure_kinds import SESSION_EXPIRED
 from nemo_gym.server_runtime import ResourcesSessionLostError
+from omegaconf import OmegaConf
 from resources_servers.openenv_exec.app import (
     OpenEnvExecConfig,
     OpenEnvExecServer,
@@ -75,9 +77,7 @@ def test_invalid_catalog(error: str) -> None:
 
 
 def _server() -> tuple[OpenEnvExecServer, AsyncMock]:
-    gym = yaml.safe_load(Path(__file__).with_name("grpo.yaml").read_text())["env"][
-        "nemo_gym"
-    ]
+    gym = OmegaConf.load(Path(__file__).with_name("grpo.yaml"))["env"]["nemo_gym"]
     config = gym["mirror_tools"]["resources_servers"]["openenv_exec"]
     config.update(
         env_class="unittest.mock.AsyncMock",
@@ -109,6 +109,18 @@ def _verify_body(row: dict) -> dict:
             "tools": [],
         },
     }
+
+
+def _attempt() -> tuple[OpenEnvExecServer, AsyncMock, dict]:
+    server, env = _server()
+    row = gym_rows(_catalog())["train"][0]
+    env.reset.return_value = SimpleNamespace(
+        observation=SimpleNamespace(success=True, task_id=row["task_id"]), done=False
+    )
+    env.step.return_value = SimpleNamespace(
+        observation=SimpleNamespace(success=True, output="ok"), done=False
+    )
+    return server, env, row
 
 
 @pytest.mark.parametrize(
@@ -147,6 +159,9 @@ def test_task_routing_and_retained_verdict(
         SimpleNamespace(
             observation=SimpleNamespace(success=True, output=""), done=False
         ),
+        SimpleNamespace(
+            observation=SimpleNamespace(success=True, output="again"), done=False
+        ),
         TimeoutError() if status == "timeout" else grade,
     ]
     with TestClient(server.setup_webserver()) as client:
@@ -161,6 +176,7 @@ def test_task_routing_and_retained_verdict(
             )
         assert client.post("/bash", json={"command": "pwd"}).text == "ok"
         assert client.post("/step", json={"command": "true"}).text == "(no output)"
+        assert client.post("/bash", json={"command": "true"}).text == "again"
         for _ in range(2):
             response = (
                 client.post("/verify", json=_verify_body(row)).raise_for_status().json()
@@ -169,10 +185,11 @@ def test_task_routing_and_retained_verdict(
             assert response["reward"] == (0 if masked else score)
     assert not server._sessions
     env.close.assert_awaited_once()
-    assert [a.args[0].action_type for a in env.step.await_args_list] == [
-        "exec",
-        "exec",
-        "evaluate",
+    assert [a.args[0] for a in env.step.await_args_list] == [
+        SimpleNamespace(action_type="exec", command="pwd"),
+        SimpleNamespace(action_type="exec", command="true"),
+        SimpleNamespace(action_type="exec", command="true"),
+        SimpleNamespace(action_type="evaluate"),
     ]
 
 
@@ -192,11 +209,7 @@ def test_failed_seed_closes_session(timeout: bool) -> None:
 
 
 def test_interrupted_command_is_not_replayed_or_graded() -> None:
-    server, env = _server()
-    row = gym_rows(_catalog())["train"][0]
-    env.reset.return_value = SimpleNamespace(
-        observation=SimpleNamespace(success=True, task_id=row["task_id"]), done=False
-    )
+    server, env, row = _attempt()
     env.step.side_effect = TimeoutError()
     with TestClient(server.setup_webserver()) as client:
         client.post("/seed_session", json=row).raise_for_status()
@@ -206,5 +219,155 @@ def test_interrupted_command_is_not_replayed_or_graded() -> None:
             client.post("/verify", json=_verify_body(row)).raise_for_status().json()
         )
         assert verdict["mask_sample"]
+    env.step.assert_awaited_once()
+    env.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fail_first_close", [False, True])
+def test_abandoned_session_expires_without_another_request(
+    fail_first_close: bool,
+) -> None:
+    server, env, row = _attempt()
+    server.config.session_ttl_s = 0.01
+    if fail_first_close:
+        env.close.side_effect = [TimeoutError(), None]
+
+    async def abandon() -> None:
+        transport = httpx.ASGITransport(app=server.setup_webserver())
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            (await client.post("/seed_session", json=row)).raise_for_status()
+            session_id, session = next(iter(server._sessions.items()))
+            await asyncio.wait_for(session.expiry, timeout=5)
+            assert not server._sessions
+            assert not server.session_release_pending(session_id)
+            assert (await client.post("/bash", json={"command": "pwd"})).is_error
+            verdict = (
+                (await client.post("/verify", json=_verify_body(row)))
+                .raise_for_status()
+                .json()
+            )
+            assert verdict["mask_sample"] and verdict["failure_kind"] == SESSION_EXPIRED
+
+    asyncio.run(abandon())
+    env.step.assert_not_awaited()
+    assert env.close.await_count == (2 if fail_first_close else 1)
+
+
+def test_shutdown_closes_unverified_attempt_and_cancels_expiry() -> None:
+    server, env, row = _attempt()
+    with TestClient(server.setup_webserver()) as client:
+        client.post("/seed_session", json=row).raise_for_status()
+        expiry = next(iter(server._sessions.values())).expiry
+    assert expiry.cancelled()
+    assert not server._sessions
+    env.close.assert_awaited_once()
+    env.step.assert_not_awaited()
+
+
+def test_lost_reply_cannot_replay_or_grade_command() -> None:
+    server, env, row = _attempt()
+    command = {"command": "echo x >> file"}
+    with TestClient(server.setup_webserver()) as client:
+        client.post("/seed_session", json=row).raise_for_status()
+        reply = client.post("/bash", json=command).raise_for_status()
+        # Gym retries a disconnected request with the cookie it sent before the reply.
+        stale = {"cookie": reply.request.headers["cookie"]}
+        assert client.post("/bash", json=command, headers=stale).is_error
+        verdict = client.post("/verify", json=_verify_body(row), headers=stale)
+        assert verdict.raise_for_status().json()["mask_sample"]
+    env.step.assert_awaited_once()
+    env.close.assert_awaited_once()
+
+
+def test_reseed_rejects_previous_attempt_cookie() -> None:
+    server, env, row = _attempt()
+    replacement = AsyncMock()
+    replacement.reset.return_value = env.reset.return_value
+    replacement.step.side_effect = [
+        env.step.return_value,
+        SimpleNamespace(
+            observation=SimpleNamespace(
+                success=True,
+                info={"evaluation_status": "graded", "harness": "tests/test.sh"},
+            ),
+            done=True,
+            reward=1,
+        ),
+    ]
+    server._env_class.side_effect = [env, replacement]
+    command = {"command": "pwd"}
+
+    async def reseed() -> None:
+        closing, resume = asyncio.Event(), asyncio.Event()
+
+        async def delay_close() -> None:
+            closing.set()
+            await resume.wait()
+
+        env.close.side_effect = delay_close
+        transport = httpx.ASGITransport(app=server.setup_webserver())
+        async with (
+            httpx.AsyncClient(transport=transport, base_url="http://test") as old,
+            httpx.AsyncClient(transport=transport, base_url="http://test") as current,
+        ):
+            (await old.post("/seed_session", json=row)).raise_for_status()
+            current.cookies.update(old.cookies)
+            seed = asyncio.create_task(current.post("/seed_session", json=row))
+            await asyncio.wait_for(closing.wait(), timeout=5)
+            # Queue verification while the original attempt still holds the lock.
+            verify = asyncio.create_task(old.post("/verify", json=_verify_body(row)))
+            await asyncio.sleep(0)
+            resume.set()
+            (await seed).raise_for_status()
+            assert (await verify).raise_for_status().json()["mask_sample"]
+            assert (await old.post("/bash", json=command)).is_error
+            result = await current.post("/bash", json=command)
+            assert result.raise_for_status().text == "ok"
+            response = await current.post("/verify", json=_verify_body(row))
+            verdict = response.raise_for_status().json()
+            assert not verdict["mask_sample"] and verdict["reward"] == 1
+            retry = await old.post("/verify", json=_verify_body(row))
+            assert retry.raise_for_status().json()["mask_sample"]
+
+    asyncio.run(reseed())
+    env.step.assert_not_awaited()
+    env.close.assert_awaited_once()
+    assert [a.args[0].action_type for a in replacement.step.await_args_list] == [
+        "exec",
+        "evaluate",
+    ]
+    replacement.close.assert_awaited_once()
+
+
+def test_cancelled_command_is_not_replayed_or_graded() -> None:
+    server, env, row = _attempt()
+
+    async def cancel_in_flight() -> None:
+        started = asyncio.Event()
+
+        async def run_command(action: SimpleNamespace) -> None:
+            started.set()
+            await asyncio.Future()
+
+        env.step.side_effect = run_command
+        transport = httpx.ASGITransport(app=server.setup_webserver())
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as client:
+            (await client.post("/seed_session", json=row)).raise_for_status()
+            command = {"command": "pwd"}
+            task = asyncio.create_task(client.post("/bash", json=command))
+            await asyncio.wait_for(started.wait(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            env.step.side_effect = None
+            assert (await client.post("/step", json=command)).is_error
+            verdict = await client.post("/verify", json=_verify_body(row))
+            assert verdict.raise_for_status().json()["mask_sample"]
+
+    asyncio.run(cancel_in_flight())
     env.step.assert_awaited_once()
     env.close.assert_awaited_once()

@@ -80,8 +80,13 @@ Check that the endpoint supports these operations before training.
 | `exec` | A successful, nonterminal observation with command output. A nonzero shell exit code is still a successful tool invocation. |
 | `evaluate` | A successful terminal response with a binary reward, `info.evaluation_status="graded"` and `info.harness="tests/test.sh"`. The service should apply the agent’s diff to a clean checkout before running the verifier. |
 
-An interrupted command is never replayed. Gym masks a missing or invalid grade and retains the first verdict for verification retries.
-The adapter limits tool output to 20,000 characters, waits up to 2,100 seconds per message and allows 5,400 seconds per episode.
+Use the latest session cookie from each successful response, as SimpleAgent does.
+The signed cookie identifies the attempt and the last acknowledged step. If Gym resends a command after losing the reply, the adapter rejects the stale cookie before executing the command again.
+An interrupted command or an unacknowledged step makes the attempt ineligible for grading. Gym masks a missing or invalid grade and retains the first verdict for verification retries.
+
+The adapter limits tool output to 20,000 characters and waits up to 2,100 seconds per message.
+The environment server sets a 5,400-second episode deadline. The adapter uses that same duration for `session_ttl_s`, the lifetime of a seeded session in seconds.
+If the agent exits before verification, the adapter closes the abandoned client when that lifetime expires and retries failed closes.
 
 ## Run training
 

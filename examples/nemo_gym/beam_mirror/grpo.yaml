@@ -164,6 +164,7 @@ env:
           action_class: tbench2_env.Tbench2Action
           base_url: ${oc.env:OPENENV_URL}
           message_timeout_s: 2100
+          session_ttl_s: ${env.nemo_gym.mirror_environment.environment_servers.legacy_agent.default_episode_timeout_seconds}
           max_output_chars: 20000
           required_grade_info:
             evaluation_status: graded
