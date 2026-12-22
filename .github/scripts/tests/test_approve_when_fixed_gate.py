@@ -630,16 +630,44 @@ class RoutingTests(unittest.TestCase):
         )
         gh.open_prs.assert_not_called()
 
-    def test_pr_payload_head_is_not_replaced_by_live_head(self) -> None:
+    def test_pr_event_head_is_not_replaced_by_live_head(self) -> None:
         gh = Mock()
+        gh.pull.return_value = pull_request(head=HEAD)
         gh.open_prs.return_value = [pull_request(head=HEAD)]
         self.assertEqual(
             GATE.event_heads(
-                "pull_request_target", {"pull_request": pull_request(head=OLD_HEAD)}, gh
+                "workflow_dispatch", {}, gh, pr_number=42, head_sha=OLD_HEAD
             ),
             [OLD_HEAD],
         )
+        gh.pull.assert_called_once_with(42)
         gh.open_prs.assert_not_called()
+
+    def test_pr_event_without_head_uses_the_pr_head(self) -> None:
+        gh = Mock()
+        gh.pull.return_value = pull_request(head=OLD_HEAD)
+        self.assertEqual(
+            GATE.event_heads("workflow_dispatch", {}, gh, pr_number=42), [OLD_HEAD]
+        )
+        gh.open_prs.assert_not_called()
+
+    def test_dispatch_inputs_are_validated_without_echo(self) -> None:
+        self.assertEqual(GATE.dispatch_inputs({}), (None, ""))
+        self.assertEqual(
+            GATE.dispatch_inputs({"PR_NUMBER": "42", "HEAD_SHA": HEAD}), (42, HEAD)
+        )
+        for env in (
+            {"PR_NUMBER": "0"},
+            {"PR_NUMBER": "42; rm -rf /"},
+            {"PR_NUMBER": "1" * 19},
+            {"PR_NUMBER": "42", "HEAD_SHA": "A" * 40},
+            {"PR_NUMBER": "42", "HEAD_SHA": HEAD[:39]},
+        ):
+            with self.subTest(env=env):
+                with self.assertRaises(ValueError) as raised:
+                    GATE.dispatch_inputs(env)
+                for value in env.values():
+                    self.assertNotIn(value, str(raised.exception))
 
     def test_manual_refresh_covers_distinct_open_heads(self) -> None:
         gh = Mock()
@@ -694,25 +722,27 @@ class RoutingTests(unittest.TestCase):
         self.assertNotEqual(set(first), set(second))
 
     def test_invalid_event_head_fails(self) -> None:
+        gh = Mock()
+        gh.pull.return_value = pull_request(head="invalid")
         with self.assertRaises(ValueError):
-            GATE.event_heads(
-                "pull_request_target",
-                {"pull_request": pull_request(head="invalid")},
-                Mock(),
-            )
+            GATE.event_heads("workflow_dispatch", {}, gh, pr_number=42)
 
     def test_event_paths_never_draw_from_the_sweep_rng(self) -> None:
         rng = Mock()
         gh = Mock()
+        gh.pull.return_value = pull_request()
         gh.open_prs.return_value = [pull_request()]
-        for event_name, event in (
-            ("pull_request_target", {"pull_request": pull_request()}),
-            ("check_run", {"check_run": session_row()}),
-            ("workflow_dispatch", {}),
+        for event_name, event, pr_number in (
+            ("workflow_dispatch", {}, 42),
+            ("check_run", {"check_run": session_row()}, None),
+            ("workflow_dispatch", {}, None),
         ):
-            with self.subTest(event_name=event_name):
+            with self.subTest(event_name=event_name, pr_number=pr_number):
                 self.assertEqual(
-                    GATE.event_heads(event_name, event, gh, rng=rng), [HEAD]
+                    GATE.event_heads(
+                        event_name, event, gh, pr_number=pr_number, rng=rng
+                    ),
+                    [HEAD],
                 )
         self.assertEqual(rng.mock_calls, [])
         gh.open_pr_gates.assert_not_called()
@@ -797,26 +827,57 @@ class RoutingTests(unittest.TestCase):
                 )
                 self.assertEqual(set(repo.scheduled_run(rng)), set(held))
 
-    def test_prepare_writes_only_validated_json_heads(self) -> None:
+    def prepare(self, inputs: dict[str, str]) -> tuple[int, str, Mock]:
+        """Run the prepare step for a dispatch; return its exit code, output and PR read."""
         with tempfile.TemporaryDirectory() as directory:
             event = Path(directory) / "event.json"
             output = Path(directory) / "output"
-            event.write_text(json.dumps({"pull_request": pull_request()}))
+            event.write_text(json.dumps({"inputs": inputs}))
+            output.touch()
             with (
                 patch.dict(
                     os.environ,
                     {
                         "GITHUB_EVENT_PATH": str(event),
-                        "GITHUB_EVENT_NAME": "pull_request_target",
+                        "GITHUB_EVENT_NAME": "workflow_dispatch",
                         "GITHUB_OUTPUT": str(output),
                         "REPO": "owner/repo",
                         "GITHUB_TOKEN": "unused",
+                        "PR_NUMBER": inputs.get("pr_number", ""),
+                        "HEAD_SHA": inputs.get("head_sha", ""),
                     },
                 ),
                 patch("sys.argv", ["gate", "--heads"]),
+                patch.object(
+                    GATE.GitHub, "pull", return_value=pull_request(head=OLD_HEAD)
+                ) as pull,
             ):
-                self.assertEqual(GATE.main(), 0)
-            self.assertEqual(output.read_text(), f'heads=["{HEAD}"]\n')
+                code = GATE.main()
+            return code, output.read_text(), pull
+
+    def test_prepare_writes_only_validated_json_heads(self) -> None:
+        code, output, pull = self.prepare(
+            {"pr_number": "42", "action": "synchronize", "head_sha": HEAD}
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(output, f'heads=["{HEAD}"]\n')
+        pull.assert_called_once_with(42)
+
+    def test_prepare_rejects_invalid_inputs_before_any_read(self) -> None:
+        for inputs in (
+            {"pr_number": "42abc", "head_sha": HEAD},
+            {"pr_number": "42", "head_sha": "$(id)"},
+        ):
+            with self.subTest(inputs=inputs):
+                with patch("builtins.print") as printed:
+                    code, output, pull = self.prepare(inputs)
+                self.assertEqual(code, 1)
+                self.assertEqual(output, "")
+                pull.assert_not_called()
+                message = printed.call_args.args[0]
+                self.assertTrue(message.startswith("::error::"))
+                for value in inputs.values():
+                    self.assertNotIn(value, message)
 
     def test_workflow_trust_and_serialization_boundaries(self) -> None:
         root = SCRIPT.parents[2]
@@ -830,11 +891,14 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", workflow)
         self.assertIn("pull-requests: read\n  statuses: read\n", workflow)
         self.assertIn(
-            "RECONCILE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
+            "RECONCILE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_number) }}",
             workflow,
         )
         self.assertIn('--head "$HEAD" --if-changed', workflow)
-        self.assertNotIn("github.event.pull_request.head.sha", workflow)
+        self.assertIn("PR_NUMBER: ${{ inputs.pr_number }}", workflow)
+        self.assertIn("HEAD_SHA: ${{ inputs.head_sha }}", workflow)
+        self.assertNotIn("github.event.pull_request", workflow)
+        self.assertNotIn("pull_request_target", workflow)
         tests = (root / ".github/workflows/approve-when-fixed-tests.yml").read_text()
         self.assertIn("contents: read", tests)
         self.assertNotIn("statuses: write", tests)

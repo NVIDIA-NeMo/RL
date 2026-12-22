@@ -20,6 +20,7 @@ import torch
 from nemo_rl.algorithms.loss.interfaces import LossType
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data_plane import KVBatchMeta
+from nemo_rl.data_plane.codec import stack_or_nest
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -697,17 +698,21 @@ class TestMakeProcessedMicrobatchIterator:
                     assert torch.all(routes[:length] == row)
                     assert torch.all(routes[length:] == -1)
 
-    def test_pads_jagged_routed_experts_per_microbatch(self, mock_tokenizer):
-        """Jagged routes from the data plane are padded with -1 to input_ids' width."""
-        rows = [torch.randint(0, 8, (n, 2, 4)) for n in (5, 3)]
+    @pytest.mark.parametrize("lengths", [(5, 3), (5, 5)], ids=["jagged", "dense"])
+    def test_pads_routed_experts_per_microbatch(
+        self, mock_tokenizer: MagicMock, lengths: tuple[int, int]
+    ) -> None:
+        """Deferred routes are padded with -1 to input_ids' width."""
+        rows = [torch.full((n, 2, 4), i) for i, n in enumerate(lengths)]
         batch = BatchedDataDict(
             {
                 "input_ids": torch.randint(0, 1000, (2, 6)),
-                "input_lengths": torch.tensor([5, 3]),
+                "input_lengths": torch.tensor(lengths),
                 "sample_mask": torch.ones(2, dtype=torch.bool),
-                "routed_experts": torch.nested.nested_tensor(rows, layout=torch.jagged),
+                "routed_experts": stack_or_nest(rows),
             }
         )
+        assert check_sequence_dim(batch) == (1, 6)
         cfg = {
             "sequence_packing": {"enabled": False},
             "automodel_cfg": {"sequence_parallel": False},
@@ -720,9 +725,9 @@ class TestMakeProcessedMicrobatchIterator:
         routes = processed_mb.data_dict["routed_experts"]
         assert not routes.is_nested
         assert routes.shape == (2, 6, 2, 4)
-        assert torch.equal(routes[0, :5], rows[0])
-        assert torch.equal(routes[1, :3], rows[1])
-        assert (routes[0, 5:] == -1).all() and (routes[1, 3:] == -1).all()
+        for route, row in zip(routes, rows):
+            assert torch.equal(route[: len(row)], row)
+            assert (route[len(row) :] == -1).all()
 
     def test_basic_iteration(self, mock_tokenizer):
         """Test basic iteration over microbatches."""
@@ -1365,13 +1370,12 @@ class TestIntegrationScenarios:
 
 
 @pytest.mark.automodel
-def test_check_sequence_dim_skips_jagged_routed_experts():
+@pytest.mark.parametrize("route_width", [3, 7])
+def test_check_sequence_dim_rejects_invalid_route_width(route_width: int) -> None:
     data = BatchedDataDict(
-        {
-            "input_ids": torch.randint(0, 1000, (2, 6)),
-            "routed_experts": torch.nested.nested_tensor(
-                [torch.zeros(5, 2, 4), torch.zeros(3, 2, 4)], layout=torch.jagged
-            ),
-        }
+        input_ids=torch.zeros(1, 6, dtype=torch.long),
+        input_lengths=torch.tensor([4]),
+        routed_experts=torch.zeros(1, route_width, 2, 4, dtype=torch.int16),
     )
-    assert check_sequence_dim(data) == (1, 6)
+    with pytest.raises(AssertionError, match="must cover every real token"):
+        check_sequence_dim(data)

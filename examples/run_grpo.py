@@ -122,9 +122,6 @@ def main() -> None:
             # setup tokenizer
             with rl_init_timer.time("tokenizer"), setup_span("tokenizer"):
                 tokenizer = get_tokenizer(config.policy["tokenizer"])
-                assert config.policy["generation"] is not None, (
-                    "A generation config is required for GRPO"
-                )
                 has_refit_draft_weights = draft_refit_enabled(
                     config.policy.get("draft")
                 )
