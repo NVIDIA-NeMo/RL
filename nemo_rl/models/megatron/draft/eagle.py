@@ -149,6 +149,8 @@ class EagleModel(MegatronModule):
         bootstrap_hidden_states: bool = True,
         packed_seq_params: Optional[PackedSeqParams] = None,
     ) -> list[Tensor]:
+        # TODO: Unify the forward paths once TTT supports packed THD inputs.
+        # Single-pass training relies on TE to isolate packed documents.
         if self.ttt_steps > 1:
             return self.forward_ttt(hidden_states, input_embeds)
         if bootstrap_hidden_states:
