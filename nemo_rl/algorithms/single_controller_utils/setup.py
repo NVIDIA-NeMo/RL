@@ -103,6 +103,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.utils import get_required_env_names
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -112,7 +113,6 @@ from nemo_rl.data.multimodal_utils import (
     per_token_multimodal_schema,
 )
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     setup_response_data,
 )
@@ -653,7 +653,7 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
     no native environments, so they reserve nothing.
     """
-    env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
+    env_names = get_required_env_names(master_config.data)
     if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]
@@ -1633,6 +1633,25 @@ def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
     )
 
 
+def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
+    """Build the policy loss of a SingleController run from its config.
+
+    The SingleController check of tests/unit/test_config_validation.py calls it too, so the
+    check builds the loss as training does.
+    """
+    algo_cfg = algo_config(master_config)
+    opd_full = opd_module.get_opd_full_config(master_config)
+    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
+    return ClippedPGLossFn(
+        master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
+        opd_full=opd_full,
+        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+        return_curr_logprobs=dump_loss_outputs,
+        return_seq_logprob_error=dump_loss_outputs,
+    )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -2475,6 +2494,7 @@ def setup_single_controller(
                     master_config.async_rl.min_groups_for_streaming_train
                     < algo_cfg.num_prompts_per_step
                     or master_config.policy["dynamic_batching"]["enabled"]
+                    or algo_cfg.use_dynamic_sampling
                 )
             ):
                 trainer.run_all_workers_single_data("validate_sc_moe_gates")
@@ -2720,16 +2740,7 @@ def setup_single_controller(
             build_tasks["trainer"] = trainer_factory
 
     dataset_agent_names = None
-    opd_full = opd_module.get_opd_full_config(master_config)
-    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
-    loss_fn = ClippedPGLossFn(
-        master_config.loss_fn,
-        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
-        opd_full=opd_full,
-        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
-        return_curr_logprobs=dump_loss_outputs,
-        return_seq_logprob_error=dump_loss_outputs,
-    )
+    loss_fn = _build_loss_fn(master_config)
     _restore_adaptive_loss_state(loss_fn, save_state)
 
     # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.

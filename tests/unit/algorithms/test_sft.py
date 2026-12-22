@@ -36,6 +36,7 @@ from nemo_rl.algorithms.sft import (
     validate,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -421,32 +422,24 @@ def test_sft_rejects_unsupported_context_parallelism(policy, message):
 
 
 @pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])
-def test_setup_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
+def test_sft_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
     mock_components, val_micro_batch_size, raises
 ):
-    master_config = mock_components["master_config"]
-    master_config.sft.val_micro_batch_size = val_micro_batch_size
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy.update(
+    config = mock_components["master_config"]
+    config.sft.val_micro_batch_size = val_micro_batch_size
+    config.data = {"train": {}}
+    config.policy.update(
         {
             "automodel_cfg": {"enabled": True, "pipeline_parallel_size": 2},
             "train_micro_batch_size": 2,
         }
     )
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        if raises:
-            ctx = pytest.raises(ValueError, match=r"sft\.val_micro_batch_size to equal")
-        else:
-            ctx = pytest.raises(
-                AssertionError, match="setup continued into logger initialization"
-            )
-        with ctx:
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+    if raises:
+        with pytest.raises(ValueError, match=r"sft\.val_micro_batch_size to equal"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SFT)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT)
 
 
 @pytest.mark.parametrize(
