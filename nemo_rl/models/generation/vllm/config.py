@@ -65,6 +65,11 @@ class VllmSpecificArgs(TypedDict):
     # Additional arguments for vLLM inserted by nemo rl based on the context of when vllm is used
     skip_tokenizer_init: bool
     async_engine: bool
+    # Serve the token-in/token-out route from caller-supplied token IDs. See fern/versions/nightly/pages/guides/tito-interface.md.
+    tito_interface: NotRequired[bool]
+    # Gym root reasons that fail a call rather than starting a new root.
+    # Requires tito_interface; first_call cannot be rejected.
+    tito_reject_root_reasons: NotRequired[list[str]]
     # Release colocated vLLM weights during sleep in legacy synchronous GRPO,
     # which refits the full weights before the next generation.
     discard_weights_on_sleep: NotRequired[bool]
@@ -456,6 +461,26 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
     vllm_cfg = config.get("vllm_cfg")
     if vllm_cfg is None:
         return
+    if vllm_cfg.get("tito_interface"):
+        if config.get("dynamo"):
+            raise ValueError(
+                "vllm_cfg.tito_interface requires the native server, not Dynamo"
+            )
+        if not (vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")):
+            raise ValueError(
+                "vllm_cfg.tito_interface requires async_engine and expose_http_server"
+            )
+    reject_root_reasons = vllm_cfg.get("tito_reject_root_reasons")
+    if reject_root_reasons:
+        if not vllm_cfg.get("tito_interface"):
+            raise ValueError(
+                "vllm_cfg.tito_reject_root_reasons requires vllm_cfg.tito_interface"
+            )
+        if "first_call" in reject_root_reasons:
+            raise ValueError(
+                "vllm_cfg.tito_reject_root_reasons cannot contain first_call: every "
+                "rollout starts with one"
+            )
     api_server_count = vllm_cfg.get("http_api_server_count", 1)
     if api_server_count < 1:
         raise ValueError("http_api_server_count must be a positive integer")
