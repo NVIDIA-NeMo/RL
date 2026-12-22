@@ -341,6 +341,15 @@ def test_teacher_worker_group_clears_student_freeze_params_regex(monkeypatch):
     assert policy_config["megatron_cfg"]["freeze_params_regex"] == r"^mtp\."
 
 
+def test_teacher_worker_group_rejects_manual_gc_on_a_teacher(monkeypatch):
+    with pytest.raises(ValueError, match="manual_gc is not supported on teachers"):
+        _build_teacher_cfg(
+            monkeypatch,
+            _student_policy_config_with_manual_gc(),
+            megatron_cfg_overrides={"manual_gc": True},
+        )
+
+
 def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatch):
     """Left in, the teacher would load the student's weights and distill itself.
 

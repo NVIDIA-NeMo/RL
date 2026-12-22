@@ -124,29 +124,13 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             teachers is not None
             and teachers.enabled
             and opd.teacher_model_by_agent_name
+            and automodel_enabled
         ):
-            if automodel_enabled:
-                raise_unsupported_feature(
-                    feature="non-colocated OPD teachers",
-                    condition="using Automodel",
-                    suggestion="use a Megatron policy.",
-                )
-
-            # teacher_worker_group imports the policy schema through the loss modules
-            from nemo_rl.models.policy.teacher_worker_group import (
-                create_teacher_configs_from_opd_config,
+            raise_unsupported_feature(
+                feature="non-colocated OPD teachers",
+                condition="using Automodel",
+                suggestion="use a Megatron policy.",
             )
-
-            # teacher garbage collection
-            for teacher in create_teacher_configs_from_opd_config(
-                opd.model_dump(exclude_none=True)
-            ):
-                if teacher.megatron_cfg_overrides.get("manual_gc"):
-                    raise_unsupported_feature(
-                        feature="manual_gc",
-                        condition=f"running non-colocated OPD teacher '{teacher.alias}'",
-                        suggestion="disable manual_gc for this teacher.",
-                    )
 
         # in-loss filtering
         if loss_fn.seq_logprob_error_in_loss:
