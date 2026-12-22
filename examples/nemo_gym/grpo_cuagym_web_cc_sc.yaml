@@ -5,6 +5,7 @@
 # CUAGYM_CC_DATA_PATH (training JSONL) and CC_RUN_ROOT (writable run directory).
 # Export CUA_GYM_HUB_URL without a port (e.g. http://hub) and set
 # CUA_GYM_HUB_BASE_PORT (default 8000). Each browser node must reach all app ports.
+# Start CUA-Gym-Hub with `LC_ALL=C ./deploy-all.sh` so app ports match Gym.
 #
 # Slurm: export CONTAINER, MOUNTS (shared repo and paths above) and SETUP_COMMAND.
 # Each node must finish setup before starting Ray locally. Export CC_RAY_BIN
@@ -54,15 +55,14 @@ checkpointing:
   save_period: 10
   keep_top_k: 20
   metric_name: null
-  checkpoint_must_save_by: "00:03:45:00"
+  checkpoint_must_save_by: "00:03:45:00"  # Stops the run even without saves; set null to use only the step limit.
   save_data_plane: true             # SC requirement whenever checkpointing is enabled
 
 policy:
   model_name: ${oc.env:NANO_OMNI_MODEL_NAME}
   is_vlm: true
   tokenizer:
-    name: ${oc.env:NANO_OMNI_MODEL_NAME}
-    chat_template: ${oc.env:NANO_OMNI_MODEL_NAME}/chat_template.jinja
+    chat_template: ${policy.model_name}/chat_template.jinja
     chat_template_kwargs:
       enable_thinking: true
       truncate_history_thinking: false
@@ -130,7 +130,7 @@ policy:
         tool_parser: qwen3_coder
         reasoning_parser: qwen3
         chat_template_content_format: string
-        chat_template: ${oc.env:NANO_OMNI_MODEL_NAME}/chat_template.jinja
+        chat_template: ${policy.tokenizer.chat_template}
         default_chat_template_kwargs:
           enable_thinking: true
           truncate_history_thinking: false
@@ -175,6 +175,9 @@ env:
       responses_api_models:
         vllm_model:
           uses_reasoning_parser: true   # serving runs the qwen3 reasoning parser
+          # Gym's HTTP chat requests bypass the native sampler settings.
+          extra_body:
+            bad_words: ${policy.generation.bad_words}
 
 token_capture:
   enabled: true

@@ -590,39 +590,44 @@ def _gym_http_failure(
     status: int, body: object, message: object
 ) -> GymTransportError | RolloutDataFailure:
     """Apply the same HTTP retry policy to direct exceptions and sidecar rows."""
-    if _is_transient_webarena_seed_failure(status, body):
-        # The nested exception's repr can include request and response headers.
-        return GymTransportError(
-            f"NeMo-Gym /run failed with HTTP {status}: WebArena seed failed"
-        )
-    detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
+    prefix = f"NeMo-Gym /run failed with HTTP {status}"
+    if status == 422:
+        # A nested exception or task output can include headers. Only expose
+        # recognized reasons, including for failures returned in sidecar rows.
+        detail = _gym_validation_detail(body)
+        if isinstance(detail, Mapping):
+            code = detail.get("code")
+            if code == "webarena_initial_setup_failed":
+                return RolloutDataFailure(f"{prefix}: webarena_initial_setup_failed")
+            if code == "webarena_seed_unavailable":
+                return GymTransportError(f"{prefix}: WebArena seed failed")
+        elif isinstance(detail, str) and _is_legacy_webarena_seed_outage(detail):
+            return GymTransportError(f"{prefix}: WebArena seed failed")
+        return RolloutDataFailure(prefix)
+    detail_message = f"{prefix}: {message}"
     if http_status_is_infra(status):
-        return GymTransportError(detail)
-    return RolloutDataFailure(detail)
+        return GymTransportError(detail_message)
+    return RolloutDataFailure(detail_message)
 
 
-_WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
-
-
-def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
-    """Route WebArena seed outages, but not task setup failures, to infra retries."""
-    if status != 422 or not isinstance(body, (str, bytes)):
-        return False
+def _gym_validation_detail(body: object) -> object:
+    """Unwrap structured HTTP 422 details without flattening schema errors to text."""
+    if not isinstance(body, (str, bytes)):
+        return None
     if isinstance(body, bytes):
         body = body.decode(errors="replace")
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
-        payload = body
-    detail = payload.get("detail") if isinstance(payload, Mapping) else payload
-    if isinstance(detail, Mapping):
-        # The code is authoritative even if task output mentions an outage.
-        # webarena_initial_setup_failed and other 422s stay data failures.
-        return detail.get("code") == "webarena_seed_unavailable"
-    if not isinstance(detail, str):
-        return False
-    # Older Gym versions return repr(exc) and lose the inner HTTP body.
-    # Only these unstructured replies need the best-effort text fallback.
+        return body
+    return payload.get("detail") if isinstance(payload, Mapping) else payload
+
+
+_WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
+
+
+def _is_legacy_webarena_seed_outage(detail: str) -> bool:
+    """Older Gym versions only report repr(exc) and lose the inner HTTP body."""
     text = detail.lower()
     if "webarena seed failed" not in text or "initial_setup failed" in text:
         return False
