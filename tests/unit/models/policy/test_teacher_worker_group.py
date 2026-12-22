@@ -259,6 +259,66 @@ def _student_policy_config_with_manual_gc():
     }
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"context_parallel_size": 2}, "context parallelism requires"),
+        (
+            {
+                "transformer_impl": "inference_optimized",
+                "tensor_model_parallel_size": 2,
+                "sequence_parallel": False,
+            },
+            "requires sequence parallelism",
+        ),
+        (
+            {"model_overrides": {"tensor_model_parallel_size": 2}},
+            "model_overrides.tensor_model_parallel_size conflicts",
+        ),
+        (
+            {"fp4_cfg": {"enabled": True, "fp4": "e2m1"}, "fp8_cfg": {"enabled": True}},
+            "fp8_cfg and fp4_cfg cannot both be enabled",
+        ),
+        (
+            {
+                "moe_flex_dispatcher_backend": "hybridep",
+                "moe_hybridep_prepad_packed_inputs": True,
+                "moe_token_dispatcher_type": "alltoall",
+            },
+            "moe_token_dispatcher_type=flex",
+        ),
+        (
+            {"fine_grained_activation_offloading": True},
+            "offload_modules must be a non-empty list",
+        ),
+    ],
+)
+def test_teacher_rejects_invalid_megatron_overrides(monkeypatch, overrides, message):
+    policy_config = _student_policy_config_with_manual_gc()
+
+    with pytest.raises(ValueError, match=message) as error:
+        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+
+    assert "OPD teacher 'teacher'" in str(error.value)
+
+
+def test_teacher_rejects_hybridep_prepadding_with_pipeline_parallelism(monkeypatch):
+    policy_config = _student_policy_config_with_manual_gc()
+    policy_config["sequence_packing"]["enabled"] = True
+    overrides = {
+        "moe_flex_dispatcher_backend": "hybridep",
+        "moe_hybridep_prepad_packed_inputs": True,
+        "moe_token_dispatcher_type": "flex",
+        "pipeline_model_parallel_size": 2,
+    }
+
+    with pytest.raises(
+        ValueError,
+        match="HybridEP input prepadding is not supported when using pipeline parallelism",
+    ):
+        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+
+
 def test_teacher_worker_group_turns_off_the_student_manual_gc(monkeypatch):
     """A teacher never trains, so it would never collect with GC disabled."""
     policy_config = _student_policy_config_with_manual_gc()

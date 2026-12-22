@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
@@ -155,40 +158,70 @@ def _check_automodel(
         )
 
 
-def _check_megatron(
-    config: BaseModel,
-    policy: policy_schema.PolicyConfig,
-    *,
-    path: str,
-    entrypoint: EntryPoint,
-) -> None:
-    """Check Megatron training settings before building the model."""
-    megatron = policy["megatron_cfg"]
-    assert is_megatron_enabled(megatron)
+def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
+    """Check model overrides and precision for training and inference models.
 
+    TODO: Remove the call in merged_inference_megatron_cfg once startup
+    resolves generation overrides.
+    Temporary WAR until startup applies overrides before validation. Once it
+    does, inline these checks in _check_megatron and remove this helper.
+    Do not copy this pattern. Follow the contributing skill and add checks
+    to the existing backend function without creating standalone helpers.
+    """
     # resolve config
-    tp_enabled = megatron.get("tensor_model_parallel_size", 1) > 1
-    cp_enabled = megatron.get("context_parallel_size", 1) > 1
-    packing = policy.get("sequence_packing")
-    packing_enabled = bool(packing and packing["enabled"])
     overrides = megatron.get("model_overrides")
-    rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
-    optimizer = megatron.get("optimizer")
-    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
-    chunk_size = policy.get("logprob_chunk_size")
-    chunking_enabled = chunk_size is not None and chunk_size > 0
-    generation = policy.get("generation")
-    peft = megatron.get("peft")
     fp8 = megatron.get("fp8_cfg")
     fp4 = megatron.get("fp4_cfg")
     if isinstance(fp4, dict):
         fp4 = policy_schema.Fp4Config.model_validate(fp4)
+
+    # model overrides
+    if overrides:
+        first_class_fields = (
+            set(policy_schema.MegatronConfig.__annotations__) | set(megatron)
+        ) - {"model_overrides"}
+        conflicts = sorted(set(overrides) & first_class_fields)
+        if conflicts:
+            conflict_paths = ", ".join(
+                f"{path}.model_overrides.{name} conflicts with {path}.{name}"
+                for name in conflicts
+            )
+            raise ValueError(
+                f"{conflict_paths}. Set the first-class field directly instead."
+            )
+
+    # low precision
+    if fp4 and fp4.enabled:
+        if fp8 and fp8["enabled"]:
+            raise ValueError(f"{path}.fp8_cfg and fp4_cfg cannot both be enabled.")
+        if fp4.fp4 is None:
+            raise ValueError(f"Set {path}.fp4_cfg.fp4 when FP4 is enabled.")
+
+
+def check_megatron_settings(
+    megatron: policy_schema.MegatronConfig, *, path: str, packing_enabled: bool
+) -> None:
+    """Check Megatron settings shared by policies and non-colocated teachers.
+
+    TODO: Remove the check_megatron_settings call in TeacherWorkerGroup
+    once startup resolves teacher overrides.
+    Temporary WAR until startup applies overrides before validation. Once it
+    does, inline these checks in _check_megatron and remove this helper.
+    Do not copy this pattern. Follow the contributing skill and add checks
+    to the existing backend function without creating standalone helpers.
+    """
+    # resolve config
+    tp_enabled = megatron.get("tensor_model_parallel_size", 1) > 1
+    cp_enabled = megatron.get("context_parallel_size", 1) > 1
     offload_modules = megatron.get("offload_modules")
     hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
 
+    # dispatch checks
+    check_megatron_model(megatron, path=f"{path}.megatron_cfg")
+
     # hybridep input prepadding
     if hybridep_prepadding_enabled:
-        if megatron["moe_token_dispatcher_type"] != "flex":
+        if megatron.get("moe_token_dispatcher_type") != "flex":
             raise ValueError(
                 f"HybridEP input prepadding requires {path}.megatron_cfg.moe_token_dispatcher_type=flex."
             )
@@ -207,28 +240,47 @@ def _check_megatron(
     if (
         megatron.get("transformer_impl") == "inference_optimized"
         and tp_enabled
-        and not megatron["sequence_parallel"]
+        and not megatron.get("sequence_parallel")
     ):
         raise ValueError(
             "transformer_impl=inference_optimized requires sequence parallelism "
             f"with TP>1. Set {path}.megatron_cfg.sequence_parallel=true."
         )
 
-    # model overrides
-    if overrides:
-        first_class_fields = (
-            set(policy_schema.MegatronConfig.__annotations__) | set(megatron)
-        ) - {"model_overrides"}
-        conflicts = sorted(set(overrides) & first_class_fields)
-        if conflicts:
-            conflict_paths = ", ".join(
-                f"{path}.megatron_cfg.model_overrides.{name} conflicts with "
-                f"{path}.megatron_cfg.{name}"
-                for name in conflicts
-            )
-            raise ValueError(
-                f"{conflict_paths}. Set the first-class field directly instead."
-            )
+    # activation offloading
+    if megatron.get("fine_grained_activation_offloading") and (
+        not isinstance(offload_modules, list) or not offload_modules
+    ):
+        raise ValueError(
+            f"{path}.megatron_cfg.offload_modules must be a non-empty list when "
+            "fine_grained_activation_offloading is true."
+        )
+
+
+def _check_megatron(
+    config: BaseModel,
+    policy: policy_schema.PolicyConfig,
+    *,
+    path: str,
+    entrypoint: EntryPoint,
+) -> None:
+    """Check Megatron training settings before building the model."""
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
+    # resolve config
+    packing = policy.get("sequence_packing")
+    rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
+    optimizer = megatron.get("optimizer")
+    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
+    chunk_size = policy.get("logprob_chunk_size")
+    chunking_enabled = chunk_size is not None and chunk_size > 0
+    generation = policy.get("generation")
+    peft = megatron.get("peft")
+    # dispatch checks
+    check_megatron_settings(
+        megatron, path=path, packing_enabled=bool(packing and packing["enabled"])
+    )
 
     # yarn
     if rope_scaling.get("rope_type") == "yarn":
@@ -263,26 +315,6 @@ def _check_megatron(
             f"{path}.megatron_cfg.fp32_lm_head has no effect with "
             "use_fused_linear_logprobs=true because the fused kernel bypasses "
             "the output layer. Disable one of them."
-        )
-
-    # low precision training
-    if fp4 and fp4.enabled:
-        if fp8 and fp8["enabled"]:
-            raise ValueError(
-                f"{path}.megatron_cfg.fp8_cfg and fp4_cfg cannot both be enabled."
-            )
-        if fp4.fp4 is None:
-            raise ValueError(
-                f"Set {path}.megatron_cfg.fp4_cfg.fp4 when FP4 is enabled."
-            )
-
-    # activation offloading
-    if megatron.get("fine_grained_activation_offloading") and (
-        not isinstance(offload_modules, list) or not offload_modules
-    ):
-        raise ValueError(
-            f"{path}.megatron_cfg.offload_modules must be a non-empty list when "
-            "fine_grained_activation_offloading is true."
         )
 
     # optimizer cpu offloading

@@ -30,6 +30,10 @@ import ray
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.opd import TeacherResourceConfig
+from nemo_rl.config.validation.incompatible_checks.policy import check_megatron_settings
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_hybridep_prepadding,
+)
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane import DataPlaneConfig, KVBatchMeta
 from nemo_rl.data_plane.column_io import round_up
@@ -224,6 +228,16 @@ class TeacherWorkerGroup:
         # Teachers always use the plain Megatron worker, not the student's
         # explicitly configured (or automatically filled) extension class.
         cfg.pop("worker_extension_cls_fqn", None)
+
+        # TODO: remove these calls once startup validation sees resolved teacher overrides
+        path = f"OPD teacher '{self.alias}'"
+        packing = cfg.get("sequence_packing")
+        check_megatron_settings(
+            cfg["megatron_cfg"],
+            path=path,
+            packing_enabled=bool(packing and packing["enabled"]),
+        )
+        check_hybridep_prepadding(cfg["megatron_cfg"], path=path)
 
         tp = teacher_cfg.tensor_model_parallel_size
         pp = teacher_cfg.pipeline_model_parallel_size

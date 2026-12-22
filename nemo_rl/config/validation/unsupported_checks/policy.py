@@ -298,25 +298,21 @@ def _check_automodel(
             )
 
 
-def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
-    """Reject unsupported Megatron training configurations."""
-    megatron = policy["megatron_cfg"]
-    assert is_megatron_enabled(megatron)
+def check_hybridep_prepadding(
+    megatron: policy_schema.MegatronConfig, *, path: str
+) -> None:
+    """Check HybridEP input prepadding support for policies and teachers.
 
+    TODO: Remove the check_hybridep_prepadding call in TeacherWorkerGroup
+    once startup resolves teacher overrides.
+    Temporary WAR until startup applies overrides before validation. Once it
+    does, inline these checks in _check_megatron and remove this helper.
+    Do not copy this pattern. Follow the contributing skill and add checks
+    to the existing backend function without creating standalone helpers.
+    """
     # resolve config
-    packing = policy.get("sequence_packing")
-    generation = policy.get("generation")
-    draft = get_draft_config(policy)
-    ddp = megatron.get("distributed_data_parallel_config")
-    pp_enabled = megatron["pipeline_model_parallel_size"] > 1
-    packing_enabled = bool(packing and packing["enabled"])
-    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
-    reward_model = policy.get("reward_model_cfg")
-    router_replay = policy.get("router_replay")
+    pp_enabled = megatron.get("pipeline_model_parallel_size", 1) > 1
     hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
-    fp4 = megatron.get("fp4_cfg")
-    if isinstance(fp4, dict):
-        fp4 = policy_schema.Fp4Config.model_validate(fp4)
 
     # hybridep input prepadding
     if hybridep_prepadding_enabled:
@@ -332,6 +328,29 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 condition="using MTP",
                 suggestion=f"set {path}.megatron_cfg.mtp_num_layers=0.",
             )
+
+
+def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
+    """Reject unsupported Megatron training configurations."""
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
+    # resolve config
+    packing = policy.get("sequence_packing")
+    generation = policy.get("generation")
+    draft = get_draft_config(policy)
+    ddp = megatron.get("distributed_data_parallel_config")
+    pp_enabled = megatron["pipeline_model_parallel_size"] > 1
+    packing_enabled = bool(packing and packing["enabled"])
+    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
+    reward_model = policy.get("reward_model_cfg")
+    router_replay = policy.get("router_replay")
+    fp4 = megatron.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
+
+    # dispatch checks
+    check_hybridep_prepadding(megatron, path=path)
 
     # the Megatron critic builds its own regression head
     if path != "value" and reward_model and reward_model["enabled"]:

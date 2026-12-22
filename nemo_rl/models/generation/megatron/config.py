@@ -25,6 +25,7 @@ from typing import (
 
 from pydantic import BaseModel, ConfigDict, PositiveInt
 
+from nemo_rl.config.validation.incompatible_checks.policy import check_megatron_model
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy import Fp8Config, PolicyConfig
 from nemo_rl.utils.packed_tensor import get_target_packed_tensor_size
@@ -280,6 +281,9 @@ def merged_inference_megatron_cfg(
     # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
     if merged.get("transformer_impl") == "inference_optimized":
         merged["expert_tensor_parallel_size"] = 1
+
+    # TODO: remove this call once startup validation sees resolved generation overrides
+    check_megatron_model(merged, path="policy.generation.mcore_generation_config")
     return merged
 
 

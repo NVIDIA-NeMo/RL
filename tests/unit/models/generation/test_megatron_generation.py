@@ -40,7 +40,7 @@ from nemo_rl.models.generation.megatron.utils import (
     build_prompt_and_multimodal_data,
     sample_vision_tensors,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import Fp4Config, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.weight_sync.megatron_weight_synchronizer import (
@@ -282,6 +282,29 @@ def test_inference_optimized_pins_generation_etp_to_one() -> None:
     assert merged["expert_tensor_parallel_size"] == 1
     # TP>1 is preserved -- the pin narrows ETP only.
     assert merged["tensor_model_parallel_size"] == 2
+
+
+@pytest.mark.mcore
+def test_merged_inference_rejects_conflicting_model_overrides() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["generation"]["mcore_generation_config"]["model_overrides"] = {
+        "tensor_model_parallel_size": 2
+    }
+
+    with pytest.raises(
+        ValueError, match="model_overrides.tensor_model_parallel_size conflicts"
+    ):
+        merged_inference_megatron_cfg(config)
+
+
+@pytest.mark.mcore
+def test_merged_inference_rejects_fp8_with_inherited_fp4() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["megatron_cfg"]["fp4_cfg"] = Fp4Config(enabled=True, fp4="e2m1")
+    config["generation"]["mcore_generation_config"]["fp8_cfg"] = {"enabled": True}
+
+    with pytest.raises(ValueError, match="fp8_cfg and fp4_cfg cannot both be enabled"):
+        merged_inference_megatron_cfg(config)
 
 
 @pytest.mark.mcore
