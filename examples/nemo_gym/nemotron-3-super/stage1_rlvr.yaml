@@ -516,12 +516,11 @@ env:
           judge_responses_create_params:
             max_output_tokens: 8192
           should_use_judge: true
-    code_gen:
-      resources_servers:
-        code_gen:
-          num_processes: 1024
-          unit_test_timeout_secs: 10
-          debug: false
+    code_gen_environment_server:
+      environment_servers:
+        single_agent_turn_legacy:
+          # One slot covers generation and grading, not just the verifier.
+          max_concurrent_episodes: 1024
 
     # NeMo-RL-side effort shaping; NemoGym._spinup strips it before forwarding Gym config.
     effort_levels:

@@ -14,6 +14,7 @@
 
 import json
 import math
+import os
 from copy import deepcopy
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -524,37 +525,22 @@ def scripted_openai_base_url():
 
 @pytest.fixture(scope="module")
 def l0_nemo_gym(scripted_openai_base_url):
-    """Start all acceptance environments in one real Gym actor."""
-    config_paths = [_POLICY_MODEL_CONFIG] + [case["config_path"] for case in _L0_CASES]
+    """Start all seven environments with a real, network-isolated verifier.
+
+    Set CODE_GEN_SANDBOX_IMAGE to the image built from Gym's resources_servers/code_gen/sandbox.
+    Use a local Docker daemon or set OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    """
+    provider = "opensandbox" if os.environ.get("OPENSANDBOX_DOMAIN") else "docker"
+    config_paths = [
+        _POLICY_MODEL_CONFIG,
+        f"nemo_gym/sandbox/providers/{provider}/configs/{provider}.yaml",
+        *[case["config_path"] for case in _L0_CASES],
+    ]
     tokenizer = ByT5Tokenizer()
     env = spinup_nemo_gym_actor(
         {
             "nemo_gym": {
                 "config_paths": config_paths,
-                "code_gen": {
-                    "resources_servers": {
-                        "code_gen": {
-                            # GitHub CI has no sandbox service. Gym's local provider runs the
-                            # checker as a host subprocess and ignores the image.
-                            "sandbox_provider": {"local": {}},
-                            "sandbox_config": {"image": "local"},
-                        }
-                    }
-                },
-                # The bundled code_gen Environment Server grades in a no-network sandbox
-                # group, which the local provider cannot apply. legacy_agent starts no group.
-                "code_gen_environment_server": {
-                    "environment_servers": {
-                        "_delete_key": "single_agent_turn_legacy",
-                        "legacy_agent": {
-                            "entrypoint": "app.py",
-                            "agent_server": {
-                                "type": "responses_api_agents",
-                                "name": "code_gen_simple_agent",
-                            },
-                        },
-                    }
-                },
                 "skip_venv_if_present": True,
             }
         },

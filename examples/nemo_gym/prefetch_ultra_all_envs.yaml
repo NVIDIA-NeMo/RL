@@ -6,18 +6,13 @@
 # Only env.nemo_gym is read (dry-run NemoGym._spinup); the dummy values below satisfy the bundled
 # configs' interpolations during the dry run. swerl_gen is omitted because it is disabled in the
 # Ultra recipes.
-defaults: legacy_environment_servers/ultra_rlvr.yaml
+defaults:
+  - legacy_environment_servers/ultra_rlvr.yaml
+  - legacy_environment_servers/prefetch_verifiers.yaml
 
 env:
   should_use_nemo_gym: true
   nemo_gym:
-    # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
-    # sandbox, so any string works here.
-    code_gen:
-      resources_servers:
-        code_gen:
-          sandbox_config:
-            image: prefetch-placeholder
     swe_pivot_environment_server:
       environment_servers:
         _delete_key: single_agent_turn_legacy

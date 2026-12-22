@@ -1,22 +1,7 @@
 # Explicit legacy Environment Servers shared by the Super RLVR recipes and prefetch config.
 env:
   nemo_gym:
-    math_with_judge_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: math_with_judge_simple_agent
-    code_gen_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: code_gen_simple_agent
+    # Keep Gym's math and code adapters: they lend isolated sandboxes to the verifiers.
     workplace_assistant_environment_server:
       environment_servers:
         legacy_agent:

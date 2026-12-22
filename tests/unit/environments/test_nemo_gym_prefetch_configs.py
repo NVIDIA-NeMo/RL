@@ -157,23 +157,10 @@ def _container_repo_paths(value):
     "config_path", PREFETCH_CONFIGS, ids=[os.path.basename(p) for p in PREFETCH_CONFIGS]
 )
 def test_prefetch_config_composes_with_gym_parser(config_path, monkeypatch):
-    """Every prefetch config must compose through Gym's own config parser.
+    """Check the image dry run's merged Gym config without opening ports.
 
-    This is the static half of the image build's dry run: every ``config_paths``
-    entry resolves (nested includes and moved-path aliases too), every server
-    reference and ``_inherit_from`` source exists, no mandatory ``???`` value is
-    left unset, and every agent has a declared environment server. ``offline``
-    keeps the parse from probing ports or exporting environment variables.
-
-    The parser does not resolve a server's ``sandbox_provider`` name; Gym does
-    that only when the server starts. So this also resolves each one against
-    the merged config, the same way server startup does.
-
-    Two more startup checks run on the merged config, because the dry run stops
-    on them: ``competitive_coding_challenges`` validates its own config (it
-    requires ``sandbox_config.image``), and every environment server checks that
-    its sandbox provider can do what the server asks of it. ``CCC_SANDBOX_IMAGE``
-    is unset so a value in the developer's shell cannot stand in for the config.
+    Gym checks sandbox names and capabilities at startup, not during parsing.
+    The prefetch config must supply its own CCC image without help from the shell.
     """
     pytest.importorskip("nemo_gym")
     monkeypatch.delenv("CCC_SANDBOX_IMAGE", raising=False)

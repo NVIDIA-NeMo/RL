@@ -55,15 +55,8 @@ env:
         config_paths:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
           - resources_servers/math_with_judge/configs/math_with_judge.yaml
-        overrides:
-          math_with_judge_environment_server:
-            environment_servers:
-              _delete_key: single_agent_turn_legacy
-              legacy_agent:
-                entrypoint: app.py
-                agent_server:
-                  type: responses_api_agents
-                  name: math_with_judge_simple_agent
+          # Only the math shard needs OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+          - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
 
         # `replicas: N` makes N identical instances of a shard.
         # Each instance runs on one node.

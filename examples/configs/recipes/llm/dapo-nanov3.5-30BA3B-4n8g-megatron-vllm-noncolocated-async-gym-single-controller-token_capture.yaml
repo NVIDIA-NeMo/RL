@@ -28,6 +28,8 @@ env:
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
+    # Math-Verify needs OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     math_with_judge:
       resources_servers:
         math_with_judge:

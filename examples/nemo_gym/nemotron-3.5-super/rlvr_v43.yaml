@@ -80,7 +80,6 @@ env:
       resources_servers:
         code_gen:
           debug: false
-          num_processes: 2048
           unit_test_timeout_secs: 10
     code_gen_environment_server:
       environment_servers:
