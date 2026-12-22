@@ -349,3 +349,74 @@ def test_router_replay_requires_prefix_caching(
             check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(
+    config: dict[str, Any], cp_size: int
+) -> None:
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = cp_size
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match=r"async_rl\.min_groups_for_streaming_train"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(pipeline_parallel_size=0),
+            r"pipeline_parallel_size must be >= 1",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("pipeline"),
+            r"pipeline\.microbatches_per_step",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(
+                pipeline={"microbatches_per_step": 1}
+            ),
+            r"microbatches_per_step=1 must be >= pipeline_parallel_size=2",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("defer_fsdp_grad_sync"),
+            r"defer_fsdp_grad_sync",
+        ),
+        (
+            lambda c: c["policy"].update(logprob_batch_size=8),
+            r"logprob_batch_size",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(clear_cache_every_n_steps=1),
+            r"clear_cache_every_n_steps",
+        ),
+        (
+            lambda c: c["policy"].update(router_replay={"enabled": True}),
+            r"router_replay\.enabled",
+        ),
+        (
+            lambda c: c["policy"]["generation"].update(
+                refit_transport="checkpoint_engine"
+            ),
+            r"generation\.refit_transport",
+        ),
+    ],
+)
+def test_pipeline_parallel_preallocation_checks(config, mutate, match):
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    mutate(config)
+    master = MasterConfig(**config)
+    with pytest.raises(ValueError, match=match):
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(master)

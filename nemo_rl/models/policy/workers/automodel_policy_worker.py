@@ -1209,6 +1209,16 @@ class AutomodelPolicyWorkerImpl(
                 f"GBS and MBS must be positive and GBS must be divisible by {divisor}, "
                 f"got gbs={batch_size}, mbs={micro_batch_size}, dp_size={self.dp_size}"
             )
+        if (
+            self.pipeline is not None
+            and micro_batch_size != self.pipeline.pp_microbatch_size
+        ):
+            raise ValueError(
+                "Pipeline parallelism runs microbatches of "
+                f"{self.pipeline.pp_microbatch_size} samples "
+                "(policy.train_micro_batch_size), but this step requested "
+                f"mbs={micro_batch_size}."
+            )
         state = _TrainStepState(
             loss_fn=loss_fn,
             gbs=batch_size,
@@ -1285,8 +1295,12 @@ class AutomodelPolicyWorkerImpl(
             )
         if not state.dispatched:
             state.deferred_normalization = minimum < local_gbs
-            if state.deferred_normalization and not dynamic:
-                _validate_sc_moe_gates((gate for gate, _ in state.gates), dynamic=False)
+            if state.deferred_normalization:
+                self._raise_if_pipeline_parallel("SingleController streaming training")
+                if not dynamic:
+                    _validate_sc_moe_gates(
+                        (gate for gate, _ in state.gates), dynamic=False
+                    )
         state.dispatched = True
         with self.timer.time("train"):
             sequence_dim, _ = check_sequence_dim(data)
@@ -1328,24 +1342,47 @@ class AutomodelPolicyWorkerImpl(
             global_valid_toks = gb_result["global_valid_toks"]
             if global_valid_seqs <= 0 or global_valid_toks <= 0:
                 raise ValueError("AutoModel SC step has no valid response tokens")
-            processed_iterator, iterator_len = get_microbatch_iterator(
-                gb_result["batch"],
-                cast(dict[str, Any], self.cfg),
-                state.mbs,
-                self.dp_mesh,
-                tokenizer=self.tokenizer,
-            )
-            mb_results = self._forward_backward(
-                processed_iterator,
-                loss_post_processor,
-                forward_only=False,
-                global_valid_seqs=global_valid_seqs,
-                global_valid_toks=global_valid_toks,
-                sequence_dim=sequence_dim,
-                num_global_batches=1,
-                num_valid_microbatches=iterator_len,
-                on_microbatch_start=on_microbatch_start,
-            )
+            if self.pipeline is not None:
+                execution_batches = self._plan_execution_batches(
+                    gb_result["batch"], state.mbs
+                )
+                mb_results = pipeline_forward_backward(
+                    self.pipeline,
+                    execution_batches,
+                    loss_post_processor,
+                    autocast_context_factory=self._autocast_context,
+                    forward_only=False,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    sampling_params=self.sampling_params,
+                    sequence_dim=sequence_dim,
+                    dp_size=self.dp_size,
+                    cp_size=self.cp_size,
+                    num_global_batches=1,
+                )
+                iterator_len = sum(
+                    execution_batch.num_real_microbatches
+                    for execution_batch in execution_batches
+                )
+            else:
+                processed_iterator, iterator_len = get_microbatch_iterator(
+                    gb_result["batch"],
+                    cast(dict[str, Any], self.cfg),
+                    state.mbs,
+                    self.dp_mesh,
+                    tokenizer=self.tokenizer,
+                )
+                mb_results = self._forward_backward(
+                    processed_iterator,
+                    loss_post_processor,
+                    forward_only=False,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    sequence_dim=sequence_dim,
+                    num_global_batches=1,
+                    num_valid_microbatches=iterator_len,
+                    on_microbatch_start=on_microbatch_start,
+                )
             mb_losses = []
             all_mb_metrics = []
             row_outputs: dict[str, list[Any]] = {}
@@ -1366,8 +1403,16 @@ class AutomodelPolicyWorkerImpl(
                 state.all_mb_metrics.extend(all_mb_metrics)
                 release_moe_dispatcher_state(self.model)
             else:
+                step_losses = [torch.tensor(mb_losses).sum().item()]
+                if self.pipeline is not None:
+                    # Only the last stage computes row outputs, but PP rank 0 writes them to TQ.
+                    step_losses, all_mb_metrics, row_outputs = (
+                        broadcast_object_from_last_stage(
+                            self.pipeline, (step_losses, all_mb_metrics, row_outputs)
+                        )
+                    )
                 state.metrics = aggregate_training_statistics(
-                    losses=[torch.tensor(mb_losses).sum().item()],
+                    losses=step_losses,
                     all_mb_metrics=all_mb_metrics,
                     grad_norm=None,
                     dp_group=self.dp_mesh.get_group(),
@@ -1456,6 +1501,8 @@ class AutomodelPolicyWorkerImpl(
         for gate, cumulative_load in state.gates:
             gate._cumulative_expert_load = cumulative_load
         self.optimizer.zero_grad()
+        if self.pipeline is not None:
+            release_pipeline_runtime_state(self.pipeline)
         release_moe_dispatcher_state(self.model)
         self._train_step_state = None
 
@@ -1484,7 +1531,7 @@ class AutomodelPolicyWorkerImpl(
         logprob_batch_size = (
             micro_batch_size
             if micro_batch_size is not None
-            else self.cfg["logprob_batch_size"]
+            else self.cfg.get("logprob_batch_size", self.cfg["train_micro_batch_size"])
         )
 
         # Validate sequence dimension
