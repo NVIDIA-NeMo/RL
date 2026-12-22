@@ -64,7 +64,8 @@ if [[ " ${*,,} " == *"use_fault_tolerance=true"* ]]; then
         echo "FT check failed: the controller actor's monitor did not stop at teardown"
         exit 1
     fi
-    if grep -qE 'Error stopping generation fault tolerance|Health check failed for rollout engine' <<< "$FT_LOG"; then
+    # A refit's liveness check kills an engine without logging "Health check failed".
+    if grep -qE 'Error stopping generation fault tolerance|Health check failed for rollout engine|SingleControllerActor.*Killing server group' <<< "$FT_LOG"; then
         echo "FT check failed: the monitor did not stop cleanly or killed an engine"
         exit 1
     fi
