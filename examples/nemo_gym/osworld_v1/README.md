@@ -152,12 +152,14 @@ uv run --no-sync examples/run_single_controller.py \
 
 Use these files in `examples/nemo_gym/`:
 
-- `osworld_nano_omni_30ba3b_opensandbox_smoke.yaml`: one prompt, two generations and one optimizer step.
+- `osworld_nano_omni_30ba3b_opensandbox_smoke.yaml`: one prompt, two generations and one optimizer step. Gym can retry action parsing within each generation. If parsing fails on every attempt, the training profiles keep the final scored call; earlier rejected calls are not loss targets.
 - `osworld_nano_omni_30ba3b_opensandbox.yaml`: four-node B=8/N=8/K=8 training without checkpointing or a save deadline. Allocate enough time to finish all steps.
 - `osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`: the same training with checkpointing and resume. Set `OSWORLD_CHECKPOINT_MUST_SAVE_BY` (`DD:HH:MM:SS`, default `00:03:40:00`) below the job time limit, leaving time for the current step and checkpoint write. For a second job, reuse the checkpoint directory and set `grpo.max_num_steps` above the saved step.
 
 For multi-node runs, pass the command as `COMMAND` to `ray.sub` inside
 the allocated cluster.
+
+The recipes pass `OSWORLD_VLLM_ATTENTION_BACKEND`, `OSWORLD_VLLM_MM_ENCODER_ATTN_BACKEND` and `OSWORLD_VLLM_GDN_PREFILL_BACKEND` to the vLLM engine as `attention_backend`, `mm_encoder_attn_backend` and `gdn_prefill_backend`. The defaults are `TRITON_ATTN`, `TORCH_SDPA` and `triton`, respectively.
 
 ## 5. Evaluate the SFT model or a trained checkpoint
 
@@ -178,8 +180,7 @@ rollouts; pass@4 counts tasks solved at least once.
 Both evaluators keep only the two most recent images in the prompt. When a
 later prompt no longer extends the previous token sequence, the legacy runner
 keeps only the contiguous prefix for token logging. Token lengths may therefore
-undercount the episode. Accuracy and pass@4 use the full episode reward already
-returned by Gym. Router replay stays enabled for training only.
+undercount the episode. If Gym completes evaluation at the context limit without a token trace, its score still counts in the original group of four, including a score of zero. The evaluator omits average response length in that case. Accuracy and pass@4 use the full episode reward returned by Gym. Router replay stays enabled for training only.
 
 The SFT evaluator uses `grpo.resume_mode: never` so a previous training run
 in the same results directory cannot change the evaluated model. The checkpoint

@@ -8264,6 +8264,86 @@ class TestValidateFunction:
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
+    @pytest.mark.parametrize("log_tables", [True, False])
+    def test_gym_validation_keeps_scored_context_stops_in_order(
+        self, mock_grpo_components, monkeypatch, log_tables
+    ):
+        from nemo_rl.environments.nemo_gym import NemoGym
+        from nemo_rl.experience import rollouts
+
+        config = mock_grpo_components["master_config"]
+        config.grpo.val_batch_size = config.grpo.max_val_samples = 2
+        config.grpo.val_num_generations_per_prompt = 4
+        config.policy["generation"].update(
+            max_new_tokens=128, stop_strings=[], stop_token_ids=[]
+        )
+        config.logger.wandb_enabled = False
+        config.logger.wandb = WandbConfig.model_construct()
+        agent = {"type": "responses_api_agents", "name": "desktop"}
+        batch = BatchedDataDict(
+            {
+                "extra_env_info": [{"agent_ref": agent} for _ in range(2)],
+                "message_log": [[], []],
+                "loss_multiplier": torch.ones(2),
+            }
+        )
+        env = object.__new__(NemoGym.__ray_metadata__.modified_class)
+        rewards = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+        async def stream(buckets, *_args):
+            [(label, _, rows)] = buckets
+            for i in (0, 4, 5, 6, 1, 7, 2, 3):
+                if i == 4:
+                    result = env._postprocess_nemo_gym_to_nemo_rl_result(
+                        rows[i],
+                        {
+                            "reward": rewards[i],
+                            "response": {"output": [{"type": "message"}]},
+                            "responses_create_params": {"input": []},
+                            "verifier_metadata": {
+                                "osworld_termination_reason": "context_limit_reached"
+                            },
+                            "evaluation_completed": True,
+                            "runtime_eligible": True,
+                        },
+                        None,
+                    )
+                else:
+                    prompt = {"role": "user", "token_ids": [1]}
+                    result = {
+                        "input_message_log": [prompt],
+                        "message_log": [
+                            prompt,
+                            {"role": "assistant", "token_ids": [2]},
+                        ],
+                        "full_result": {
+                            "reward": rewards[i],
+                            "response": {"output": []},
+                        },
+                    }
+                yield i, agent, result, None, label
+
+        monkeypatch.setattr(rollouts, "_merge_nemo_gym_instance_streams", stream)
+        monkeypatch.setattr(grpo_mod, "should_use_nemo_gym", lambda _: True)
+        monkeypatch.setattr(
+            grpo_mod, "should_log_nemo_gym_full_result_tables", lambda **_: log_tables
+        )
+        logger = MagicMock()
+        metrics, _ = validate(
+            SimpleNamespace(cfg={"max_total_sequence_length": 2048}),
+            [batch],
+            mock_grpo_components["tokenizer"],
+            {"nemo_gym": env},
+            step=7,
+            master_config=config,
+            logger=logger,
+        )
+        assert logger.log_batched_dict_as_jsonl.call_args.args[0]["rewards"] == rewards
+        assert metrics["accuracy"] == 0.25
+        assert metrics["pass_k"] == 0.5
+        assert "avg_length" not in metrics
+        assert ("desktop/full_result" in metrics) is log_tables
+
     @pytest.fixture
     def sampling_config(self, mock_grpo_components) -> MasterConfig:
         config = mock_grpo_components["master_config"]

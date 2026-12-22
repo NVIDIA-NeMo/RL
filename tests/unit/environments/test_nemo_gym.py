@@ -2457,6 +2457,35 @@ def test_nemo_gym_postprocess_no_generation_data_raises():
     assert "['reasoning', 'function_call']" in msg
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"runtime_eligible": False},
+        {"evaluation_completed": False},
+        {"verifier_metadata": {}},
+        {"reward": float("nan")},
+        {"reward": False},
+    ],
+)
+def test_scored_context_limit_requires_valid_evidence_and_validation(change):
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
+    actor = NemoGym.__ray_metadata__.modified_class
+    env = object.__new__(actor)
+    reply = {
+        "response": {"output": [{"type": "message"}]},
+        "responses_create_params": {"input": []},
+        "runtime_eligible": True,
+        "evaluation_completed": True,
+        "reward": 0.0,
+        "verifier_metadata": {"osworld_termination_reason": "context_limit_reached"},
+    }
+    row = {NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True}
+    for request, result in (({}, reply), (row, reply | change)):
+        with pytest.raises(ValueError, match="no generation data"):
+            env._postprocess_nemo_gym_to_nemo_rl_result(request, result, None)
+
+
 def test_nemo_gym_postprocess_no_generation_data_chat_template_failure():
     """If apply_chat_template itself fails while building the error message, the
     postprocess should still raise the original 'no generation data' ValueError with

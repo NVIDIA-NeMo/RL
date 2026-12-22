@@ -365,6 +365,8 @@ class AgentOverrideConfig(BaseModel, extra="forbid"):
 
 
 class GRPOConfig(BaseModel, extra="allow"):
+    """Configure GRPO sampling, advantage estimation, training and validation."""
+
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
     # None trains until max_num_steps, cycling the dataset as needed.
@@ -4647,7 +4649,7 @@ def validate(
 
         total_rewards = []
         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
-        total_length_tokens = 0.0
+        total_length_tokens: float | None = 0.0
         all_message_logs = []  # Collect all message logs
         additional_metrics_to_report: dict[str, Any] = {}
 
@@ -4750,9 +4752,11 @@ def validate(
 
             batch_rewards = val_batch["total_reward"].tolist()
             total_rewards.extend(batch_rewards)
-            total_length_tokens += gen_metrics["mean_gen_tokens_per_sample"] * len(
-                batch_rewards
-            )
+            mean_length = gen_metrics.get("mean_gen_tokens_per_sample")
+            if mean_length is None:
+                total_length_tokens = None
+            elif total_length_tokens is not None:
+                total_length_tokens += mean_length * len(batch_rewards)
 
             # Collect message logs for later display
             to_env = [
@@ -4768,9 +4772,11 @@ def validate(
             total_rewards, total_length_tokens, val_num_generations_per_prompt
         )
         accuracy = val_metrics[VALIDATION_ACCURACY_KEY]
-        avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
+        avg_length = val_metrics.get(VALIDATION_AVG_LENGTH_KEY)
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
+        if avg_length is None:
+            val_metrics.pop("mean_gen_tokens_per_sample", None)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
@@ -4796,7 +4802,8 @@ def validate(
     # Print summary of validation results
     print("\n📊 Validation Results:")
     print(f"    • Accuracy: {accuracy:.4f}")
-    print(f"    • Average response length: {avg_length:.1f} tokens")
+    if avg_length is not None:
+        print(f"    • Average response length: {avg_length:.1f} tokens")
     print(f"    • Samples processed: {len(total_rewards)}", flush=True)
 
     # Print timing information

@@ -232,6 +232,8 @@ Recovery saves raw rewards and three Boolean checks per unfinished rollout, and 
 Penalty rates and final reward statistics use valid finalized rows. Reward mean, standard deviation, minimum, maximum, exact median and histogram are pooled from individual final rewards for the groups consumed by each training step. Agent reward statistics use those same final values. When full-result table logging is enabled, agent results retain their context and sample identity with the final reward substituted after shaping and penalties. This retains one reward observation per valid row, plus optional table data, in pending checkpoint state.
 Existing low/high effort means and exact length medians are preserved; `mean_reward_low` measures the shaped reward before penalties. Pending statistics survive recovery and are consumed once. Message-level advantage overrides remain unsupported with capture and fail at setup.
 
+`train/<namespace>/episode_end_<kind>` averages the numeric flags reported by valid observations consumed in that step. A zero counts toward the denominator; a missing flag does not. If no row reports the flag, the metric is absent. The namespace is the agent for flat rows, the taskset for materialized tasks, or `taskset/agent` for multi-harness tasksets. These flags are retained for metrics even with full-result tables off.
+
 ## Masking incomplete rollouts
 
 An environment drops a sample from the loss by setting `instance_config.mask_sample` in its response. With NeMo-Gym, `env.mask_sample_rules` derives the same flag from fields the Gym response already carries, so no environment change is needed:

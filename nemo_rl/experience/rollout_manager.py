@@ -52,9 +52,13 @@ from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    _NG_ROLLOUT_ID_BODY_KEY,
     as_nemo_gym_shard_set,
     build_reward_component_columns,
     extract_reward_components,
+    osworld_task_id,
+    refresh_osworld_trajectory_identity,
+    stamp_osworld_trajectory_identity,
 )
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
@@ -169,86 +173,10 @@ from nemo_rl.utils.timer import Timer
 TokenizerType = PreTrainedTokenizerBase
 RolloutCompletionCallback = Callable[[int, Completion], Awaitable[None]]
 
-# Follow Gym's osworld_agent/trajectory.py (the resolver and its caller fields)
-# when updating the Gym pin; keep the dataset preparation cleanup list in sync too.
-_OSWORLD_LEGACY_IDENTITY_FIELDS = (
-    "context_compaction_contract_version",
-    "context_compaction_rollout_id",
-    "context_compaction_group_id",
-    "context_compaction_task_id",
-    "context_compaction_rollout_index",
-    "context_compaction_attempt_index",
-)
-
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import RolloutRecoveryConfig
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
-
-
-def _osworld_task_id(row: Mapping[str, Any]) -> Optional[str]:
-    """Return a consistent OSWorld task id, or ``None`` for another route."""
-    agent_ref = row.get("agent_ref")
-    agent_name = agent_ref.get("name") if isinstance(agent_ref, Mapping) else None
-    metadata = row.get("verifier_metadata")
-    nested_task = (
-        metadata.get("osworld_task") if isinstance(metadata, Mapping) else None
-    )
-    legacy_task_id = row.get("context_compaction_task_id")
-    is_osworld = (
-        isinstance(nested_task, Mapping)
-        or legacy_task_id is not None
-        or (isinstance(agent_name, str) and "osworld" in agent_name.lower())
-    )
-    if not is_osworld:
-        return None
-
-    candidates = [
-        legacy_task_id,
-        metadata.get("task_id") if isinstance(metadata, Mapping) else None,
-        nested_task.get("id") if isinstance(nested_task, Mapping) else None,
-        metadata.get("id") if isinstance(metadata, Mapping) else None,
-    ]
-    task_ids = {value for value in candidates if isinstance(value, str) and value}
-    if len(task_ids) != 1:
-        raise ValueError(
-            "OSWorld trajectory identity requires one consistent non-empty task id"
-        )
-    return task_ids.pop()
-
-
-def _stamp_osworld_trajectory_identity(row: dict[str, Any]) -> None:
-    """Give an OSWorld capture row the caller-owned identity Gym records.
-
-    Partial legacy context-compaction coordinates in dataset rows are removed so
-    Gym does not read dataset provenance as its legacy identity contract.
-    """
-    task_id = _osworld_task_id(row)
-    if task_id is None:
-        return
-    if row.get("trajectory_identity") is not None:
-        raise ValueError(
-            "OSWorld trajectory_identity is runtime-owned and must not be present in dataset rows"
-        )
-    for field_name in _OSWORLD_LEGACY_IDENTITY_FIELDS:
-        row.pop(field_name, None)
-    row["trajectory_identity"] = {
-        "schema_version": 1,
-        "rollout_id": row["_ng_rollout_id"],
-        "group_id": row[NEMO_GYM_GROUP_ID_KEY],
-        "task_id": task_id,
-        "rollout_index": row[NEMO_GYM_ROLLOUT_INDEX_KEY],
-        "attempt_index": row[NEMO_GYM_GROUP_ATTEMPT_KEY],
-    }
-
-
-def _refresh_osworld_trajectory_identity(row: dict[str, Any]) -> None:
-    """Keep a stamped identity on the row's current rollout id and attempt."""
-    identity = row.get("trajectory_identity")
-    if identity is None:
-        return
-    identity["rollout_id"] = row["_ng_rollout_id"]
-    identity["attempt_index"] = row[NEMO_GYM_GROUP_ATTEMPT_KEY]
 
 
 def _contains_post_write_enrichment_error(error: BaseException) -> bool:
@@ -1360,7 +1288,7 @@ class AsyncNemoGymRolloutImpl:
             timer_prefix,
             owns_osworld_identity=rollout_ids is not None
             and source is not None
-            and _osworld_task_id(source) is not None,
+            and osworld_task_id(source) is not None,
             on_completion=on_completion,
             recovery_granularity=recovery_granularity,
             gym_instance_id=environment_instance_id,
@@ -1598,8 +1526,8 @@ class AsyncNemoGymRolloutImpl:
                 # Opaque run-body carrier (Gym's _ng_rollout_id key): the agent
                 # derives the id from the run body and stamps /ng-rollout/<id>
                 # on every model call, so the TQ sample id IS the capture key.
-                row["_ng_rollout_id"] = rollout_ids[i]
-                _stamp_osworld_trajectory_identity(row)
+                row[_NG_ROLLOUT_ID_BODY_KEY] = rollout_ids[i]
+                stamp_osworld_trajectory_identity(row)
             rows.append(row)
         return rows
 
@@ -1932,7 +1860,7 @@ class AsyncNemoGymRolloutImpl:
         if replaced is None:
             return
         for row in unreturned:
-            row["_ng_rollout_id"] = replaced.rollout_ids[row["_rowidx"]]
+            row[_NG_ROLLOUT_ID_BODY_KEY] = replaced.rollout_ids[row["_rowidx"]]
         if len(pending) == len(results) and all(result is None for result in results):
             # No row of the cohort came back, so the whole cohort is replaced.
             # GenRM keeps failed group attempts, so new rollout IDs alone would
@@ -2028,7 +1956,7 @@ class AsyncNemoGymRolloutImpl:
                     if attempt > 1:
                         if owns_osworld_identity:
                             for row in pending:
-                                _refresh_osworld_trajectory_identity(row)
+                                refresh_osworld_trajectory_identity(row)
                         print(
                             f"NeMo-Gym: re-dispatching {len(pending)}/{total_rows} "
                             f"row(s) (attempt {attempt}/{max_row_attempts})",

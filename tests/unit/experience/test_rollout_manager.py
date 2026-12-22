@@ -75,7 +75,6 @@ from nemo_rl.experience.reward_penalties import (
     aggregate_capture_reward_metrics,
 )
 from nemo_rl.experience.rollout_manager import (
-    _OSWORLD_LEGACY_IDENTITY_FIELDS,
     AsyncNemoGymRolloutImpl,
     AsyncRolloutImpl,
     RolloutManager,
@@ -2580,6 +2579,8 @@ def _osworld_sample() -> dict:
 
 
 def test_nemo_gym_build_inputs_stamps_osworld_trajectory_identity() -> None:
+    from nemo_rl.environments.nemo_gym import _OSWORLD_LEGACY_IDENTITY_FIELDS
+
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
     sample = _osworld_sample()
@@ -2621,6 +2622,32 @@ def test_nemo_gym_build_inputs_leaves_osworld_rows_without_capture_unstamped():
     rows = impl._build_inputs(_osworld_sample(), task_index=0)
 
     assert all("trajectory_identity" not in row for row in rows)
+
+
+def test_trajectory_routing_uses_the_task_not_the_agent_alias():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 1
+    sample = _osworld_sample()
+    info = sample["extra_env_info"]
+    del info["context_compaction_task_id"]
+    info["agent_ref"]["name"] = "non_osworld_math"
+    info["verifier_metadata"] = {"task_id": "math"}
+    [row] = impl._build_inputs(sample, task_index=0, rollout_ids=["owner"])
+    assert "trajectory_identity" not in row
+
+    info["agent_ref"]["name"] = "desktop"
+    info["verifier_metadata"] = {}
+    info["osworld_task"] = {"id": "task-7"}
+    [row] = impl._build_inputs(sample, task_index=0, rollout_ids=["owner"])
+    assert row["trajectory_identity"]["task_id"] == "task-7"
+
+    info["verifier_metadata"]["task_id"] = "task-8"
+    with pytest.raises(ValueError, match=r"owner.*task_id='task-8'.*id='task-7'"):
+        impl._build_inputs(sample, task_index=0, rollout_ids=["owner"])
+    info["verifier_metadata"] = {}
+    info["osworld_task"] = {}
+    with pytest.raises(ValueError, match=r"owner.*missing.*task id"):
+        impl._build_inputs(sample, task_index=0, rollout_ids=["owner"])
 
 
 def test_nemo_gym_build_inputs_rejects_dataset_trajectory_identity():

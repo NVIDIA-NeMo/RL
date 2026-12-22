@@ -67,8 +67,8 @@ def _osworld_gym_environment(monkeypatch):
 
 
 def _resolve_gym_config(config):
-    # Only cross-repo profile checks need Gym; RL schema tests must still run
-    # when the optional Gym package isn't installed.
+    # With -m nemo_gym, schema checks can run without the optional Gym package.
+    # Only cross-repo profile checks need this import.
     gym_config = pytest.importorskip("nemo_gym.config.global_config")
     return gym_config.GlobalConfigDictParser().parse(
         gym_config.GlobalConfigDictParserConfig(
