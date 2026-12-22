@@ -39,5 +39,6 @@ To use a local checkpoint, append `policy.model_name=/path/to/checkpoint`.
 
 ## Known Limitations
 
-- **Long-run convergence.** In this 44-node setup, the GPUs on the 36 training nodes sit idle for most of each step while the 8 vLLM nodes generate rollouts. The cost of keeping those GPUs idle has limited testing to short runs, so long-run convergence remains unverified. The three-step [smoke test](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/llm/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-single-controller-full-batch.sh) runs on demand.
-- **Checkpointing.** Checkpoint saving is disabled by default. Enable it before launching if you need to resume an interrupted run.
+- **Long-run convergence.** We limited testing to short runs because of the high cost of idle training GPUs. Long-run convergence remains unverified.
+- **Rollout performance.** The recipe has not been tuned for throughput. Generating rollouts takes most of each step, and SingleController waits for the full batch before starting the policy update.
+- **Earlier experiments.** See the [reference training curves](https://github.com/NVIDIA-NeMo/RL/blob/8265987e69fc7ccf62e200eafb02a6310e38b379/docs/guides/models/muse/muse-spark.md#reference-training-curves) for 30 steps of GRPO with colocated training on H100 and asynchronous training on GB200. Both runs used different configurations from this SingleController recipe.
