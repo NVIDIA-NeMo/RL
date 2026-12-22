@@ -571,15 +571,6 @@ def _extract_layer_name(param_name: str) -> str:
     return param_name.split(".")[0]
 
 
-def is_blockwise_fp8_param_storage(fp8_cfg: Optional[dict[str, Any]]) -> bool:
-    """Whether training stores TE blockwise FP8 weights for physical FP8 export."""
-    return bool(
-        fp8_cfg
-        and fp8_cfg.get("fp8_param", False)
-        and fp8_cfg.get("fp8_recipe") == "blockwise"
-    )
-
-
 def check_trtllm_nccl_reshard_bulk_params(refit_info: dict[str, Any]) -> None:
     """Reject a refit plan whose bulk params TRT-LLM cannot receive.
 

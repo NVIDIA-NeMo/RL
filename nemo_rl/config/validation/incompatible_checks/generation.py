@@ -41,7 +41,10 @@ from nemo_rl.models.generation.trtllm.config import (
     resolve_role_overrides,
     role_engine_config,
 )
-from nemo_rl.models.generation.trtllm.quantization.fp8 import build_quant_config
+from nemo_rl.models.generation.trtllm.quantization.fp8 import (
+    build_quant_config,
+    supported_fp8_moe_backends,
+)
 from nemo_rl.models.generation.vllm.config import (
     VllmCheckpointEnginePluginConfig,
     VllmRefitConfig,
@@ -638,7 +641,7 @@ def _check_trtllm(config: BaseModel) -> None:
             # fp8 moe backend
             moe = kwargs.get("moe_config")
             if moe is not None:
-                allowed = ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
+                allowed = supported_fp8_moe_backends(is_mx)
                 if isinstance(moe, dict):
                     backend = moe.get("backend", allowed[0])
                 else:

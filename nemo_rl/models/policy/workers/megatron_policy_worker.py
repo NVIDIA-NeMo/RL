@@ -76,6 +76,7 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -206,7 +207,6 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     _extract_layer_name,
     _extract_layer_prefix,
     build_nccl_reshard_refit_info,
-    is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
 )
 

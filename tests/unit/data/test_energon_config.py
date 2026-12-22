@@ -18,6 +18,7 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.sft_v2 import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.other import check_other
@@ -210,7 +211,8 @@ def test_component_selection_preserves_error_messages(
 def _check_loader(options: dict) -> None:
     loader = EnergonLoaderConfig.model_validate({"model_family": "qwen", **options})
     config = MasterConfig.model_construct(
-        data={"backend": "energon", "shuffle": True, "energon": loader}
+        data={"backend": "energon", "shuffle": True, "energon": loader},
+        sft=SFTConfig(),
     )
     check_other(config, entrypoint=EntryPoint.SFT_V2)
 

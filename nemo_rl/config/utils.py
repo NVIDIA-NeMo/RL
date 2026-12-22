@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from nemo_rl.models.policy import (
         AutomodelConfig,
         AutomodelConfigDisabled,
+        Fp8Config,
         MegatronConfig,
         MegatronConfigDisabled,
         PolicyConfig,
@@ -265,3 +266,10 @@ def is_lora_enabled(policy: PolicyConfig) -> bool:
 def is_speculator_type(value: object) -> TypeGuard[str]:
     """Return whether the value names a supported draft speculator."""
     return value in SPECULATOR_TYPES
+
+
+def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
+    """Return whether training stores blockwise FP8 weights for physical FP8 export."""
+    return bool(
+        fp8 and fp8.get("fp8_param", False) and fp8.get("fp8_recipe") == "blockwise"
+    )

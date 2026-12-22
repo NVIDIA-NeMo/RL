@@ -253,11 +253,16 @@ def configure_fp8_llm_kwargs(
     llm_kwargs["use_cute_dsl_blockscaling_mm"] = True
 
 
+def supported_fp8_moe_backends(is_mx: bool) -> tuple[str, ...]:
+    """Return supported FP8 MoE backends with the default first."""
+    return ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
+
+
 def configure_fp8_moe_backend(
     llm_kwargs: dict[str, Any], moe_config_type: type[Any], *, is_mx: bool = False
 ) -> None:
     """Build the TRT-LLM MoE config with the default backend for the scale format."""
-    default = "CUTLASS" if is_mx else "TRTLLM"
+    default = supported_fp8_moe_backends(is_mx)[0]
     moe_config = llm_kwargs.get("moe_config")
     if moe_config is None:
         llm_kwargs["moe_config"] = moe_config_type(backend=default)

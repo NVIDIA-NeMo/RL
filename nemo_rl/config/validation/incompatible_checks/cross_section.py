@@ -25,6 +25,7 @@ from nemo_rl.config.utils import (
     get_policy_config,
     get_required_env_names,
     is_automodel_enabled,
+    is_blockwise_fp8_param_storage,
     is_lora_enabled,
     is_megatron_enabled,
     is_validation_enabled,
@@ -38,7 +39,6 @@ from nemo_rl.models.generation.trtllm.config import (
     role_engine_config,
 )
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
-from nemo_rl.weight_sync.nccl_reshard_utils import is_blockwise_fp8_param_storage
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
-    from nemo_rl.models.policy import PolicyConfig
+    from nemo_rl.models.policy import Fp8Config, PolicyConfig
 
 
 def _check_validation_sampling(
@@ -429,7 +429,7 @@ def _check_nccl_reshard_refit(
                 )
 
             # blockwise fp8 weights and scales
-            if is_blockwise_fp8_param_storage(dict(fp8)) and (
+            if is_blockwise_fp8_param_storage(cast("Fp8Config", fp8)) and (
                 gen_precision != "fp8" or vllm.get("is_mx", False)
             ):
                 raise ValueError(
