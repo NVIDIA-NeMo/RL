@@ -187,7 +187,7 @@ def _check_lora_refit(
         if uses_async_rollouts(config, generation):
             raise_unsupported_feature(
                 feature="native LoRA refit",
-                condition="using vllm_cfg.async_engine=true",
+                condition="using async rollouts",
                 suggestion="use synchronous generation or merged refit.",
             )
 

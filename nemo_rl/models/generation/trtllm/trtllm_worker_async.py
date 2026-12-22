@@ -12,17 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ray actor wrapping ``tensorrt_llm._torch.async_llm.AsyncLLM``.
+"""Ray actor for TRT-LLM generation with AsyncLLM.
 
-The sole TRT-LLM generation worker (the synchronous engine path was removed;
-see :class:`TrtllmGeneration`, which asserts ``trtllm_cfg.async_engine=true``).
-Every method that calls into ``AsyncLLM`` is exposed as ``async def`` with the
-``_async`` suffix, so Ray's actor runtime runs them on the actor's own asyncio
-loop; process-lifecycle / helper methods (e.g. ``shutdown``,
-``configure_worker``) stay sync.
-
-Weight updates flow through ``NcclExtension`` inside TRT-LLM's internal
-``RayGPUWorker``, invoked via ``llm.collective_rpc()``.
+Startup validation requires trtllm_cfg.async_engine=true. Ray runs async methods
+on the actor's event loop. configure_worker and shutdown are synchronous.
+Weight updates use llm.collective_rpc() to call NcclExtension on each RayGPUWorker.
 """
 
 import asyncio

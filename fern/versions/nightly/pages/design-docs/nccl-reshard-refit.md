@@ -16,7 +16,7 @@ uv run ./examples/run_grpo.py \
   policy.generation.refit_transport=nccl_reshard
 ```
 
-At startup, configuration validation reports all NCCL reshard refit violations in a single `ValueError`. The current requirements are:
+At startup, validation raises `ValueError` on the first violation of the following NCCL reshard refit requirements.
 
 * **Non-colocated only** — `policy.generation.colocated.enabled=false`. The colocated path uses IPC and is unaffected by this feature.
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).

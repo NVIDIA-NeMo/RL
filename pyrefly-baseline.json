@@ -3747,20 +3747,6 @@
       "severity": "error"
     },
     {
-      "column": 24,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 24,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
       "column": 34,
       "path": "nemo_rl/models/automodel/setup.py",
       "name": "invalid-argument",
@@ -5133,13 +5119,6 @@
       "severity": "error"
     },
     {
-      "column": 47,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `optimizer`",
-      "severity": "error"
-    },
-    {
       "column": 51,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-typed-dict-key",
@@ -5235,20 +5214,6 @@
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `freeze_moe_router`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 39,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `object`",
       "severity": "error"
     },
     {
@@ -5459,20 +5424,6 @@
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `bool | object` is not assignable to parameter `overwrite` with type `bool` in function `nemo_rl.models.megatron.community_import.import_model_from_hf_name`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 39,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `object`",
       "severity": "error"
     },
     {

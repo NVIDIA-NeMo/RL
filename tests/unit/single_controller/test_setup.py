@@ -107,6 +107,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -391,13 +394,11 @@ def test_nccl_reshard_requires_non_colocated_generation() -> None:
     generation = config.policy["generation"]
     generation["refit_transport"] = "nccl_reshard"
 
-    with pytest.raises(
-        ValueError, match=r"policy\.generation\.colocated\.enabled must be False"
-    ):
-        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match=r"nccl_reshard refit.*colocated generation"):
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     generation["colocated"]["enabled"] = False
-    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_generation_passes_sglang_config():

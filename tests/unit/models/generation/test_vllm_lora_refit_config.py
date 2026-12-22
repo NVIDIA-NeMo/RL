@@ -260,7 +260,7 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
         ),
         (
             lambda cfg: cfg["generation"]["vllm_cfg"].update({"async_engine": True}),
-            "async_engine=true",
+            "async rollouts",
         ),
         (
             lambda cfg: cfg["generation"]["vllm_cfg"].update(
