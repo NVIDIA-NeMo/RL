@@ -9,14 +9,15 @@
 # directory and skipped when already present, so this file can be combined with
 # prefetch_ultra_all_envs.yaml (adds swe_agents) at no extra cost for the shared servers.
 # terminal_pivot is omitted (absent at our Gym pin).
+defaults: legacy_environment_servers/prefetch_verifiers.yaml
+
 env:
   should_use_nemo_gym: true
   nemo_gym:
-    # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
-    # sandbox, so any string works here.
-    code_gen:
+    # The dry run validates the verifier image without starting a sandbox.
+    competitive_coding_challenges_resources_server:
       resources_servers:
-        code_gen:
+        competitive_coding_challenges:
           sandbox_config:
             image: prefetch-placeholder
     skip_venv_if_present: true
@@ -67,9 +68,7 @@ env:
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
     - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
     - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
-    - resources_servers/ns_tools/configs/ns_tools.yaml
     - resources_servers/aviary/configs/bbh_hypotest_opensandbox.yaml
-    - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
     - resources_servers/jailbreak_detection/configs/jailbreak_detection_nemotron_combined_reward_tp8.yaml
     - resources_servers/over_refusal_detection/configs/over_refusal_detection_nemotron_tp8.yaml
     - resources_servers/multichallenge/configs/multichallenge.yaml

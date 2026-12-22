@@ -6,18 +6,13 @@
 # Only env.nemo_gym is read (dry-run NemoGym._spinup); the dummy values below satisfy the bundled
 # configs' interpolations during the dry run. swerl_gen is omitted because it is disabled in the
 # Ultra recipes.
-defaults: legacy_environment_servers/ultra_rlvr.yaml
+defaults:
+  - legacy_environment_servers/ultra_rlvr.yaml
+  - legacy_environment_servers/prefetch_verifiers.yaml
 
 env:
   should_use_nemo_gym: true
   nemo_gym:
-    # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
-    # sandbox, so any string works here.
-    code_gen:
-      resources_servers:
-        code_gen:
-          sandbox_config:
-            image: prefetch-placeholder
     swe_pivot_environment_server:
       environment_servers:
         _delete_key: single_agent_turn_legacy
@@ -123,8 +118,6 @@ env:
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
     - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
     - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
-    - resources_servers/ns_tools/configs/ns_tools.yaml
-    - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
     - resources_servers/multichallenge/configs/multichallenge.yaml
     - resources_servers/inverse_if/configs/inverse_if.yaml
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/search_pivot_single_step_tool_use_with_argument_comparison.yaml

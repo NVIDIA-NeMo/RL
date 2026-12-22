@@ -1,11 +1,11 @@
-# OSWorld OpenSandbox inference-only benchmark with the 361-task, four-rollout
+# OSWorld v1 OpenSandbox inference-only benchmark with the 361-task, four-rollout
 # layout of the NeMo RL v1 comparison, but different rollout settings.
 #
 # This deliberately uses the legacy validation runner rather than
 # SingleController: SC has no validation loop yet. Training remains on
 # SingleController + TransferQueue; this config is only the external evaluator.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_cc.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox_smoke.yaml
 
 grpo:
   num_prompts_per_step: 2
@@ -45,7 +45,7 @@ policy:
     context_parallel_size: 8
     scheduler:
       # The policy worker is still constructed for an eval-only run. Keep the
-      # one-step scheduler sentinel used by the canonical v1 evaluator.
+      # one-step scheduler sentinel used by the NeMo RL v1 evaluator.
       lr_decay_iters: 1
   generation:
     max_new_tokens: 16384
@@ -107,7 +107,7 @@ env:
         vllm_model:
           # The legacy validation postprocessor still consumes complete token
           # metadata even though this evaluator does not persist CC receipts.
-          # This matches the v1 vllm_model_for_training evaluator contract.
+          # This matches the NeMo RL v1 vllm_model_for_training evaluator contract.
           return_token_id_information: true
     osworld_nano_omni_agent:
       responses_api_agents:
@@ -140,12 +140,12 @@ data_plane:
   enabled: false
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v2-inference-v1-parity}
+  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-opensandbox-eval}
   wandb_enabled: false
   tensorboard_enabled: true
   monitor_gpus: true
   wandb:
-    name: osworld-v2-inference-v1-parity
+    name: osworld-v1-opensandbox-eval
 
 cluster:
   gpus_per_node: 8

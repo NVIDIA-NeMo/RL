@@ -1,0 +1,25 @@
+# Image prefetch only. The dry run starts no episodes or verifier sandboxes.
+# Training must keep Gym's adapters, which lend an isolated sandbox for grading.
+env:
+  nemo_gym:
+    code_gen:
+      resources_servers:
+        code_gen:
+          sandbox_config:
+            image: prefetch-placeholder
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
+    math_with_judge_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: math_with_judge_simple_agent
