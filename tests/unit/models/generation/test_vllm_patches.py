@@ -12,41 +12,37 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Guards for vLLM source patches and scoped runtime workarounds.
+"""Tests for the vLLM helpers that stay in nemo_rl/models/generation/vllm/patches.py.
 
-The two port patches ship their own suites. This module covers the other
-source-sensitive compatibility patches:
+NeMo RL's changes to vLLM's code live in its vLLM plugin and are tested in
+tests/unit/nemo_rl_vllm_plugin/. This module covers the rest:
 
-* ``_patch_vllm_glm_decoder_sequence_parallel_moe`` restores the vLLM 0.24
-  decoder boundary for GLM-5.1/5.2 while leaving MoE-local SP enabled.
-* the ``VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`` merge replaced the old
-  ``ADDITIONAL_ENV_VARS`` file patch and is what now carries
+* the ``VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`` merge is what carries
   ``RAY_ENABLE_UV_RUN_RUNTIME_ENV`` and every user ``extra_env_vars`` to the
-  Ray workers. Being additive rather than clobbering is the whole point of the
-  rewrite, and it is pure string handling, so it is cheap to pin.
+  Ray workers. It must add to what the caller set, not replace it, and it is
+  plain string handling, so it is cheap to pin.
 * ``modelopt_moe_amax_aliases`` adapts nested ModelOpt buffers to vLLM's
   MoE refit loader. Its lifecycle and installed-loader compatibility are
-  checked here, alongside the source patches.
+  checked here.
+* the RADIO identity check and checkpoint-index prefetch decide whether a
+  refit may fill omitted LayerScales.
 * ``install_output_loop_yield`` patches AsyncLLM's output loops at runtime. Its
   yield and reader-budget behavior is checked against a stand-in client, and a
   canary fails if the pinned vLLM moves the calls it relies on.
 """
 
-import ast
 import asyncio
 import gc
 import inspect
 import json
 import logging
 import os
-import shutil
 import sys
 import types
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -61,17 +57,6 @@ from nemo_rl.models.generation.score_centering import (
 from nemo_rl.models.generation.vllm import patches
 from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
 from nemo_rl.models.generation.vllm.utils import extract_generation_logprobs
-from tests.unit.models.generation.vllm_patch_source_utils import (
-    patch_snippets,
-    write_unpatched_copy,
-)
-
-_RADIO_SOURCE = "model_executor/models/radio.py"
-_RADIO_PATCH_FN = "_patch_vllm_radio_layerscale_loader"
-_RADIO_MARKER = "and not ls_param.is_meta"
-_GLM_DSA_SOURCE = "model_executor/models/deepseek_v2.py"
-_GLM_DSA_PATCH_FN = "_patch_vllm_glm_decoder_sequence_parallel_moe"
-_GLM_DSA_MARKER = 'getattr(config, "model_type", None) != "glm_moe_dsa"'
 
 
 @pytest.mark.vllm
@@ -294,131 +279,6 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
     assert not hasattr(experts, "w2_input_quantizer._amax")
 
 
-@pytest.fixture
-def patched_radio_source(tmp_path, monkeypatch):
-    """The installed vLLM RADIO loader, unpatched then patched in tmp."""
-    copied = write_unpatched_copy(_RADIO_SOURCE, _RADIO_PATCH_FN, tmp_path / "radio.py")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    return copied
-
-
-@pytest.fixture
-def patched_glm_dsa_source(tmp_path, monkeypatch):
-    """The installed GLM/DeepSeek model source, unpatched then patched in tmp."""
-    copied = write_unpatched_copy(
-        _GLM_DSA_SOURCE, _GLM_DSA_PATCH_FN, tmp_path / "deepseek_v2.py"
-    )
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    patches._patch_vllm_glm_decoder_sequence_parallel_moe(logging.getLogger(__name__))
-    return copied
-
-
-@pytest.mark.vllm
-def test_radio_layerscale_patch_anchor_still_matches_installed_vllm(
-    patched_radio_source,
-):
-    """Pin the RADIO loader shape used by the source patch."""
-    content = patched_radio_source.read_text()
-    assert _RADIO_MARKER in content
-    ast.parse(content)
-
-
-@pytest.mark.vllm
-def test_radio_layerscale_patch_initializes_folded_weights(
-    patched_radio_source,
-):
-    content = patched_radio_source.read_text()
-    assert "loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)" in content
-    assert 'ls_name.endswith(".lambda1")' in content
-    assert "and not ls_param.is_meta" in content
-    assert "loaded.add(ls_name)" in content
-
-
-@pytest.mark.vllm
-def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
-    patched_radio_source,
-):
-    """Refit calls load_weights once per batch; a later batch must not reset LayerScale."""
-    from collections.abc import Iterable
-
-    from vllm.model_executor.models.radio import RadioModel
-    from vllm.model_executor.models.utils import AutoWeightsLoader
-
-    tree = ast.parse(patched_radio_source.read_text())
-    radio_model = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and node.name == "RadioModel"
-    )
-    load_weights = next(
-        node
-        for node in radio_model.body
-        if isinstance(node, ast.FunctionDef) and node.name == "load_weights"
-    )
-    namespace = {
-        "AutoWeightsLoader": AutoWeightsLoader,
-        "Iterable": Iterable,
-        "logger": logging.getLogger(__name__),
-        "torch": torch,
-    }
-    exec(
-        compile(ast.Module(body=[load_weights], type_ignores=[]), "<radio>", "exec"),
-        namespace,
-    )
-
-    class _LayerScale(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.lambda1 = torch.nn.Parameter(torch.full((4,), float("nan")))
-
-    class _Layer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layer_scale1 = _LayerScale()
-            self.layer_scale2 = _LayerScale()
-
-    class _Encoder(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.layer = torch.nn.ModuleList([_Layer()])
-
-    class _Radio(torch.nn.Module):
-        hf_to_vllm_mapper = RadioModel.hf_to_vllm_mapper
-
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(layerscale_value=1.0)
-            self.encoder = _Encoder()
-
-    model = _Radio()
-    layer = model.encoder.layer[0]
-    with torch.no_grad():
-        namespace["load_weights"](
-            model, [("radio_model.model.blocks.0.ls1", torch.full((4,), 0.1))]
-        )
-        assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
-
-        # A later batch carrying no vision weights (e.g. LLM-only) must not
-        # reset the explicitly loaded scale back to layerscale_value.
-        namespace["load_weights"](model, [])
-    assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
-
-
-@pytest.mark.vllm
-def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch):
-    before = patched_radio_source.read_text()
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda _relative: str(patched_radio_source)
-    )
-
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-
-    assert patched_radio_source.read_text() == before
-
-
 @pytest.mark.vllm
 def test_refit_finish_fills_vllms_radio_layerscale(monkeypatch):
     """A refit that omits LayerScales fills vLLM's own RadioLayerScale params.
@@ -561,282 +421,10 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
         assert "RADIO refits that omit LayerScales will fail" in caplog.text
 
 
-@pytest.mark.vllm
-def test_vision_loader_patches_upgrade_existing_outputs(tmp_path, monkeypatch):
-    import vllm
-
-    model_file = tmp_path / "nano_nemotron_vl.py"
-    source = Path(vllm.__file__).parent / "model_executor/models/nano_nemotron_vl.py"
-    model_file.write_text(source.read_text())
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda relative: str(model_file))
-    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    previous, current = patch_snippets(
-        "_patch_vllm_radio_final_layernorm", "previous_loader", "hook_loader"
-    )
-    model_file.write_text(model_file.read_text().replace(current, previous, 1))
-    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    patches._patch_vllm_nano_vl_projector_loader(logging.getLogger(__name__))
-    final = model_file.read_text()
-    patches._patch_vllm_radio_final_layernorm(logging.getLogger(__name__))
-    patches._patch_vllm_nano_vl_projector_loader(logging.getLogger(__name__))
-    assert model_file.read_text() == final
-
-
-def test_radio_layerscale_patch_raises_on_unknown_source(monkeypatch, tmp_path):
-    radio_source = tmp_path / "radio.py"
-    radio_source.write_text("class RadioModel:\n    pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(radio_source))
-
-    with pytest.raises(RuntimeError, match="load_weights tail anchor was not found"):
-        patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-
-    assert radio_source.read_text() == "class RadioModel:\n    pass\n"
-
-
-@pytest.mark.vllm
-def test_glm_decoder_sp_moe_patch_anchor_still_matches_installed_vllm(
-    patched_glm_dsa_source,
-):
-    """Pin the vLLM 0.35 decoder-level SP-MoE source shape."""
-    content = patched_glm_dsa_source.read_text()
-    assert _GLM_DSA_MARKER in content
-    ast.parse(content)
-
-
-@pytest.mark.vllm
-@pytest.mark.parametrize(
-    "relative_source", ["compilation/decorators.py", "compilation/backends.py"]
-)
-def test_compile_cache_per_device_patch_anchor_still_matches_installed_vllm(
-    tmp_path, monkeypatch, relative_source
-):
-    """If vLLM renames its per-rank cache folders, the patch must fail here, not in a job."""
-    copied = write_unpatched_copy(
-        relative_source, "_patch_vllm_compile_cache_per_device", tmp_path / "src.py"
-    )
-    # The patch visits both files; the second visit sees the copy already patched.
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
-    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
-    content = copied.read_text()
-    assert "_dev{torch.cuda.current_device()}" in content
-    ast.parse(content)
-
-
-def test_compile_cache_per_device_patch_edits_each_file_once(tmp_path, monkeypatch):
-    # One stand-in per vLLM file, so dropping either path from the patch fails here.
-    source = '"""vLLM stand-in."""\nimport torch\n\nfolder = f"rank_{rank}_{dp_rank}"\n'
-    files = {}
-
-    def stand_in(relative):
-        if relative not in files:
-            files[relative] = tmp_path / relative.replace("/", "_")
-            files[relative].write_text(source)
-        return str(files[relative])
-
-    monkeypatch.setattr(patches, "_get_vllm_file", stand_in)
-    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
-    assert sorted(files) == ["compilation/backends.py", "compilation/decorators.py"]
-    patched = {rel: path.read_text() for rel, path in files.items()}
-    for content in patched.values():
-        assert 'f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"' in content
-
-    patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
-    assert {rel: path.read_text() for rel, path in files.items()} == patched
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        # vLLM renamed the folder
-        '"""x"""\nimport torch\n\nfolder = f"rank_{rank}"\n',
-        # no module-level torch import for the new f-string to use
-        'folder = f"rank_{rank}_{dp_rank}"\n',
-        # two matches: the patch cannot tell which one names the folder
-        '"""x"""\nimport torch\n\na = f"rank_{rank}_{dp_rank}"\nb = f"rank_{rank}_{dp_rank}"\n',
-    ],
-)
-def test_compile_cache_per_device_patch_fails_closed_when_vllm_changed(
-    monkeypatch, tmp_path, source
-):
-    path = tmp_path / "decorators.py"
-    path.write_text(source)
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(path))
-    with pytest.raises(
-        RuntimeError, match="per-device cache folder patch does not match"
-    ):
-        patches._patch_vllm_compile_cache_per_device(logging.getLogger(__name__))
-    assert path.read_text() == source
-
-
-@pytest.mark.vllm
-def test_glm_decoder_sp_moe_patch_is_idempotent(patched_glm_dsa_source, monkeypatch):
-    before = patched_glm_dsa_source.read_text()
-    monkeypatch.setattr(
-        patches, "_get_vllm_file", lambda _relative: str(patched_glm_dsa_source)
-    )
-
-    patches._patch_vllm_glm_decoder_sequence_parallel_moe(logging.getLogger(__name__))
-
-    assert patched_glm_dsa_source.read_text() == before
-
-
-def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
-    monkeypatch, tmp_path, caplog
-):
-    model_source = tmp_path / "deepseek_v2.py"
-    model_source.write_text("class DeepseekV2DecoderLayer:\n    pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(model_source))
-
-    with caplog.at_level(logging.WARNING):
-        patches._patch_vllm_glm_decoder_sequence_parallel_moe(
-            logging.getLogger(__name__)
-        )
-
-    assert model_source.read_text() == "class DeepseekV2DecoderLayer:\n    pass\n"
-    assert "vLLM 0.35 source shape was not found" in caplog.text
-
-
 @pytest.fixture
 def isolated_auto_config(monkeypatch: pytest.MonkeyPatch) -> None:
     # AutoConfig has no unregister API; keep worker registrations local to each test.
     monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
-
-
-@pytest.mark.vllm
-@pytest.mark.usefixtures("isolated_auto_config")
-def test_every_vllm_source_patch_applies_to_installed_vllm(
-    monkeypatch, tmp_path, caplog
-):
-    """Run the worker's patch entry point on copies of the installed vLLM files.
-
-    Most source patches only log a warning when their anchor is gone, so a vLLM
-    bump can drop one without failing anything until a GPU job hits it. This
-    turns every such warning into a test failure, so a new vLLM pin is checked
-    against every patch at once.
-    """
-    installed = patches._get_vllm_file
-    copies: dict[str, str] = {}
-
-    def copy_of_installed(relative_path: str) -> str:
-        # Patch a copy, so the test never edits site-packages.
-        if relative_path not in copies:
-            copy = tmp_path / "vllm" / relative_path
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(installed(relative_path), copy)
-            copies[relative_path] = str(copy)
-        return copies[relative_path]
-
-    monkeypatch.setattr(patches, "_get_vllm_file", copy_of_installed)
-    from vllm.sampling_params import SamplingParams
-
-    # The stop-set patch also wraps the already-imported class; restore it afterwards.
-    monkeypatch.setattr(
-        SamplingParams,
-        "update_from_generation_config",
-        SamplingParams.update_from_generation_config,
-    )
-    # _apply_vllm_patches extends this env var; setenv restores it afterwards.
-    monkeypatch.setenv(
-        "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
-        os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", ""),
-    )
-    patch_logger = logging.getLogger("vllm_patch")
-    patch_logger.addHandler(caplog.handler)
-    try:
-        with caplog.at_level(logging.WARNING, logger="vllm_patch"):
-            patches._apply_vllm_patches()
-    finally:
-        patch_logger.removeHandler(caplog.handler)
-
-    misses = sorted(
-        {
-            record.getMessage()
-            for record in caplog.records
-            if record.name == "vllm_patch" and record.levelno >= logging.WARNING
-        }
-    )
-    assert not misses, "vLLM source patches did not apply:\n" + "\n".join(misses)
-    assert copies, "no vLLM file was patched"
-    for path in copies.values():
-        with open(path) as f:
-            ast.parse(f.read(), filename=path)
-
-
-@pytest.mark.vllm
-def test_generation_config_eos_joins_the_stop_set(monkeypatch, tmp_path):
-    """An EOS id only in generation_config.json must stop generation.
-
-    The scheduler checks ``stop_token_ids_set``; without the patch, the ids
-    ``update_from_generation_config`` merges never reach it (vLLM #69815).
-    """
-    from vllm.sampling_params import SamplingParams
-
-    source = tmp_path / "sampling_params.py"
-    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
-    # The patch also wraps the already-imported class; restore it afterwards.
-    monkeypatch.setattr(
-        SamplingParams,
-        "update_from_generation_config",
-        SamplingParams.update_from_generation_config,
-    )
-
-    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
-    patched = source.read_text()
-    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
-    assert source.read_text() == patched
-    ast.parse(patched)
-
-    params = SamplingParams(max_tokens=4, stop_token_ids=[3])
-    params.update_from_generation_config({"eos_token_id": [7, 9]}, None)
-    assert {3, 7, 9} <= params.stop_token_ids_set
-
-
-@pytest.mark.vllm
-def test_patched_sampling_params_source_refreshes_the_stop_set(monkeypatch, tmp_path):
-    """The file edit alone, without the in-process wrapper, fixes the stop set.
-
-    A vLLM process started after the patch (EngineCore, a new server) only gets
-    the edited ``sampling_params.py``, so run the method from that file.
-    """
-    source = tmp_path / "sampling_params.py"
-    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
-    from vllm.sampling_params import SamplingParams
-
-    # The stop-set patch also wraps the already-imported class; restore it afterwards.
-    monkeypatch.setattr(
-        SamplingParams,
-        "update_from_generation_config",
-        SamplingParams.update_from_generation_config,
-    )
-
-    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
-
-    cls = next(
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.ClassDef) and node.name == "SamplingParams"
-    )
-    method = next(
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == "update_from_generation_config"
-    )
-    namespace: dict[str, Any] = {"Any": Any}
-    exec(
-        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
-        namespace,
-    )
-    params = SimpleNamespace(
-        ignore_eos=False,
-        _all_stop_token_ids={3},
-        stop_token_ids=[3],
-        _stop_token_ids_set=frozenset({3}),
-    )
-    namespace["update_from_generation_config"](params, {"eos_token_id": [7, 9]}, None)
-    assert {3, 7, 9} <= params._stop_token_ids_set
 
 
 def _install_fake_vllm_modules(monkeypatch):
@@ -861,17 +449,6 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_forward_env_vars_to_ray_workers",
         lambda extra: captured_extra_env_vars.append(extra),
     )
-    for patch_name in (
-        "_patch_vllm_llama_eagle3_own_lm_head",
-        "_patch_vllm_ray_executor_v2_tcpstore_port",
-        "_patch_vllm_shm_broadcast_bind_retry",
-        "_patch_vllm_generation_config_stop_set",
-        "_patch_vllm_radio_layerscale_loader",
-        "_patch_vllm_radio_final_layernorm",
-        "_patch_vllm_nano_vl_projector_loader",
-        "_patch_vllm_glm_decoder_sequence_parallel_moe",
-    ):
-        monkeypatch.setattr(patches, patch_name, lambda _logger: None)
 
 
 @pytest.mark.vllm
@@ -908,7 +485,7 @@ def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
     assert captured_extra_env_vars == [["USER_VAR"]]
 
 
-def test_vllm_worker_forwards_extra_env_vars_to_source_patches(monkeypatch):
+def test_vllm_worker_forwards_extra_env_vars_to_vllm_patches(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_worker
 
     patch_calls = []

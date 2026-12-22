@@ -18,11 +18,6 @@ parser.add_argument("model", type=str, nargs="?", default="ibm-ai-platform/Bamba
 args = parser.parse_args()
 
 
-from nemo_rl.models.generation.vllm.patches import ensure_vllm_source_compat
-
-# Must run before vLLM imports the model files these patches edit.
-ensure_vllm_source_compat()
-
 from vllm import LLM, SamplingParams  # noqa: E402
 
 llm = LLM(
