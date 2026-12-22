@@ -374,9 +374,9 @@ def _normalize_nemo_gym_episode_result(
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
-    Replies to flat rows and successful flat compatibility-server replies are
-    opaque and must not be unwrapped just because a verifier returns a field
-    called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Replies to flat rows and flat compatibility-server replies are opaque and
+    must not be unwrapped just because a verifier returns a field called
+    ``result``. Reported episode failures are exceptions, never scored rollouts.
     Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
@@ -669,10 +669,9 @@ def _gym_failure_row_error(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    # An environment server's failed episode: its own class, any class without a
-    # reward, or a flat reply without an HTTP status that states whether it is
-    # terminal. An environment server states the episode's failure kind as the
-    # class, which the message keeps.
+    # A reply that reports a failed episode: the class environment_server_failed, a
+    # class outside Gym's no-result classes, or _ng_failure_terminal without an HTTP
+    # status.
     if (
         failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS
         or failure_class not in _NO_RESULT_FAILURE_CLASSES
