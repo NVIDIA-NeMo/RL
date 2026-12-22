@@ -482,11 +482,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # token capture
     if token_capture.enabled and algo is not None:
         # generation backend
-        if backend not in ("vllm", "megatron"):
+        if backend not in ("vllm", "megatron", "trtllm"):
             raise_unsupported_feature(
                 feature="token capture",
                 condition=f"using {backend} generation",
-                suggestion="use vLLM or Megatron generation.",
+                suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
         # deferred routed experts

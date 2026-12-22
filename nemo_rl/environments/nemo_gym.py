@@ -877,7 +877,9 @@ def validate_rewritten_history_compaction(
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
     """Map the setup-derived generation backend to Gym's capture backend."""
     generation_backend = token_capture.get("generation_backend")
-    if generation_backend == "vllm":
+    # The TRT-LLM PD frontends host capture over the vLLM-worker wire
+    # (trtllm/token_capture.py).
+    if generation_backend in ("vllm", "trtllm"):
         return "vllm_worker"
     if generation_backend == "megatron":
         return "megatron_worker"
@@ -885,7 +887,7 @@ def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
         return "dynamo_worker"
     raise ValueError(
         "token_capture.enabled requires setup-derived generation_backend to be "
-        f"'vllm', 'megatron' or 'dynamo'; got {generation_backend!r}"
+        f"'vllm', 'megatron', 'dynamo' or 'trtllm'; got {generation_backend!r}"
     )
 
 
@@ -1536,7 +1538,7 @@ Depending on your data shape, you may want to change these values."""
             }
             if (
                 self._forest_training
-                and _external_staging_backend(token_capture) == "vllm_worker"
+                and token_capture.get("generation_backend") == "vllm"
             ):
                 initial_global_config_dict["token_id_capture"][
                     "allow_system_suffix"
