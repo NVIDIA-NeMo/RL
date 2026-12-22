@@ -35,11 +35,13 @@ uv run --no-sync bash -x ./tests/run_unit.sh "unit/" "${IGNORE[@]}" "${EXCLUDED_
 
 # Skip research tests in fast mode
 if [[ "${FAST:-0}" != "1" ]]; then
+    # `--locked` overrides UV_FROZEN, so pass `--frozen` when UV_FROZEN is set (as in the CI shards).
+    case "${UV_FROZEN:-}" in 1|true|yes|on) LOCK_FLAG=--frozen ;; *) LOCK_FLAG=--locked ;; esac
     for i in research/*/tests/unit; do
         [[ -d "$i" ]] || continue
         project_dir=$(dirname "$(dirname "$i")")
         pushd "$project_dir"
-        uv sync ${NRL_UV_LOCK_FLAG:---locked} --group test
+        uv sync $LOCK_FLAG --group test
         uv run --no-sync pytest tests/unit
         popd
     done

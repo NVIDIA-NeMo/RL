@@ -24,9 +24,9 @@ import pytest
 
 @pytest.mark.parametrize("kind", ["unit", "functional"])
 @pytest.mark.parametrize("fail_sync", [False, True])
-@pytest.mark.parametrize("lock_flag", ["--locked", "--frozen"])
+@pytest.mark.parametrize("uv_frozen", [None, "1"])
 def test_research_runners_sync_before_tests(
-    tmp_path: Path, kind: str, fail_sync: bool, lock_flag: str
+    tmp_path: Path, kind: str, fail_sync: bool, uv_frozen: str | None
 ) -> None:
     root = Path(__file__).resolve().parents[2]
     runner = (
@@ -58,16 +58,20 @@ def test_research_runners_sync_before_tests(
     )
     uv.chmod(0o755)
     log = tmp_path / "calls.log"
+    env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ['PATH']}",
+        "CALL_LOG": str(log),
+        "FAIL_SYNC": str(int(fail_sync)),
+        "FAST": "0",
+    }
+    env.pop("UV_FROZEN", None)
+    if uv_frozen is not None:
+        env["UV_FROZEN"] = uv_frozen
+    lock_flag = "--frozen" if uv_frozen else "--locked"
     result = subprocess.run(
         ["bash", str(tmp_path / runner)],
-        env={
-            **os.environ,
-            "PATH": f"{mock_bin}:{os.environ['PATH']}",
-            "CALL_LOG": str(log),
-            "FAIL_SYNC": str(int(fail_sync)),
-            "FAST": "0",
-            "NRL_UV_LOCK_FLAG": lock_flag,
-        },
+        env=env,
         capture_output=True,
         text=True,
     )

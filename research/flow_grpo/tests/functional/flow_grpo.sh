@@ -13,8 +13,10 @@ set -euo pipefail
 PROJECT_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NEMO_RL_ROOT=$(realpath "$PROJECT_ROOT/../..")
 cd "$PROJECT_ROOT"
-uv sync ${NRL_UV_LOCK_FLAG:---locked} --inexact --group test
-PY=${NRL_PYTHON:-uv run ${NRL_UV_LOCK_FLAG:---locked} --no-sync python}
+# `--locked` overrides UV_FROZEN, so pass `--frozen` when UV_FROZEN is set (as in the CI shards).
+case "${UV_FROZEN:-}" in 1|true|yes|on) LOCK_FLAG=--frozen ;; *) LOCK_FLAG=--locked ;; esac
+uv sync $LOCK_FLAG --inexact --group test
+PY=${NRL_PYTHON:-uv run $LOCK_FLAG --no-sync python}
 
 LOG_DIR="${LOG_DIR:-results/flow_grpo/$(date +%Y%m%d_%H%M%S)}"
 # Timestamped per run: a reused checkpoint dir would auto-resume at step 5

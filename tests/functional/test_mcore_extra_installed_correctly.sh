@@ -50,8 +50,10 @@ print("[Megatron-Core/Megatron-Bridge imports successful]")
 EOF
 
 # Sync just to return the environment to the original base state
-uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --no-install-project
-uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --extra vllm --no-install-project
-uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --extra mcore --no-install-project
-uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --all-groups --no-install-project
+# `--locked` overrides UV_FROZEN, so pass `--frozen` when UV_FROZEN is set (as in the CI shards).
+case "${UV_FROZEN:-}" in 1|true|yes|on) LOCK_FLAG=--frozen ;; *) LOCK_FLAG=--locked ;; esac
+uv sync --link-mode symlink $LOCK_FLAG --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --extra vllm --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --extra mcore --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --all-groups --no-install-project
 echo Success
