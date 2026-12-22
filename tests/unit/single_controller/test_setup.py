@@ -8035,6 +8035,33 @@ def test_sparse_refit_resume_check_allows_other_runs(
     sc_setup_mod._reject_sparse_refit_resume(generation_config, checkpoint_path)
 
 
+def test_sparse_refit_resume_fails_before_any_cluster_is_built(
+    tmp_path, patched_factories
+):
+    """A sparse-refit resume must stop setup before it reserves GPUs or starts vLLM."""
+    mc = _make_master_config(megatron_enabled=True)
+    generation = mc.policy["generation"]
+    generation["refit_transport"] = "vllm_zmq_sparse"
+    generation["vllm_cfg"].update(
+        precision="bfloat16",
+        kv_cache_dtype="auto",
+        async_engine=True,
+        expose_http_server=True,
+    )
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = str(tmp_path / "step_3")
+    checkpointer.load_training_info.return_value = vars(_save_state())
+    checkpointer.get_resume_paths.return_value = (None, None)
+
+    with (
+        patch.object(sc_setup_mod, "CheckpointManager", return_value=checkpointer),
+        pytest.raises(ValueError, match="cannot resume from a checkpoint"),
+    ):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+
+
 def _sc_sparse_refit_recipe(overrides: list[str]) -> dict:
     """The SC delta-weight nightly recipe, resolved with CLI-style overrides."""
     register_omegaconf_resolvers()

@@ -15,9 +15,11 @@ Remote sparse refit requires:
 - `refit_transport: vllm_s3_sparse` or `vllm_zmq_sparse`.
 
 Validation rejects `quant_cfg`, `real_quant`, colocated or non-Megatron deployments, FP8 rollout weights, and FP8 KV-cache scales. The codec and overwrite apply path retain FP8 bit patterns, but they do not generate block scales or KV-cache scales, so that alone is not end-to-end FP8 support.
-Synchronous and asynchronous vLLM engines are supported, but the weight-version transition remains synchronous: generation pauses until every payload is applied and the global flush completes.
+Synchronous and asynchronous vLLM engines are supported, but the weight-version transition remains synchronous: generation pauses until every payload is applied and the global flush completes. The asynchronous engine serves the refit endpoints on its HTTP server, so it also needs `vllm_cfg.expose_http_server: true`; NeMo-Gym runs turn it on automatically.
 
-The coordinator is currently integrated only with GRPO. PPO and distillation reject `refit_transport` during setup; extending them is tracked in [#3275](https://github.com/NVIDIA-NeMo/RL/issues/3275).
+The coordinator is integrated with legacy GRPO (`examples/run_grpo.py`) and with GRPO on the Single-Controller path (`examples/run_single_controller.py`). Legacy PPO and distillation reject `refit_transport` during setup; extending them is tracked in [#3275](https://github.com/NVIDIA-NeMo/RL/issues/3275).
+
+The Single-Controller path refuses to resume a sparse-refit run from a checkpoint: vLLM restarts from `policy.model_name`, while the deltas would be computed against the restored trainer weights. Start a fresh run, or resume with `refit_transport: null`. When the policy starts from a Megatron checkpoint (`policy.pretrained_checkpoint` or `checkpointing.pretrained_checkpoint`), `policy.model_name` must be the HF export of that same checkpoint.
 
 ## Architecture
 
@@ -333,7 +335,7 @@ policy:
     colocated:
       enabled: false
     vllm_cfg:
-      async_engine: false  # true is also supported
+      async_engine: false  # true also needs expose_http_server: true
       precision: bfloat16
       kv_cache_dtype: auto
       http_refit_api_key_env_var: NRL_REFIT_API_KEY
@@ -360,6 +362,13 @@ uv run python examples/run_grpo.py \
   --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated.yaml
 ```
 
+The nightly runs the Single-Controller version of this recipe; the legacy recipe is disabled in nightly to stay within the GPU-hour budget:
+
+```bash
+uv run python examples/run_single_controller.py \
+  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller.yaml
+```
+
 For a diagnostic run, enable bounded transmitted-delta sampling through the logged config:
 
 ```bash
@@ -383,7 +392,7 @@ uv run python examples/run_grpo.py \
 
 `total_s` is producer wall time. Stage fields such as `encode_s`, `s3_put_s`, and `zmq_send_s` are sums across concurrent tasks and can exceed `total_s`; do not add them as serial phases. Receiver responses also expose node decode/staging, worker deserialization, and native-loader apply time. These are concurrent sums as well, so compare them with receiver wall time rather than adding them. `refit/transfer/relay_flush_s` is the coordinator's ZeroMQ flush wall time; `fanout_service_s` is an aggregate concurrent service sum.
 
-Chunk counts include every canonical export chunk; changed and total elements include only the chunks assigned to that producer. Synchronizer metrics appear under `refit/delta/*`, `refit/delta_verify/*`, and `refit/transfer/*` in W&B and other configured loggers. End-to-end latency is `timing/train/prepare_for_generation/transfer_and_update_weights`.
+Chunk counts include every canonical export chunk; changed and total elements include only the chunks assigned to that producer. Synchronizer metrics appear under `refit/delta/*`, `refit/delta_verify/*`, and `refit/transfer/*` in W&B and other configured loggers. End-to-end latency is `timing/train/prepare_for_generation/transfer_and_update_weights` on legacy GRPO and `timing/train/weight_sync` on the Single-Controller path.
 
 Nsight ranges cover baseline creation, policy streaming, and vLLM sparse apply.
 Relevant thread names start with `nrl-refit-`, `nrl-zmq-`, or `nrl-vllm-sparse-refit`.

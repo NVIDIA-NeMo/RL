@@ -479,6 +479,12 @@ def test_train_pump_drives_mcore_training_step(
             if kind == "metrics" and p["prefix"] == "refit"
         ]
         assert refit_logs == [({"delta/changed_pct": 1.5}, False)] * train_steps
+        # ...and before that step's committing timing/train log, in every step.
+        assert [
+            p["prefix"]
+            for kind, p in entries
+            if kind == "metrics" and p["prefix"] in ("refit", "timing/train")
+        ] == ["refit", "timing/train"] * train_steps
 
     finally:
         trainer.shutdown()
