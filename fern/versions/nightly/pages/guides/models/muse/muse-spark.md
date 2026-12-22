@@ -32,7 +32,7 @@ To use a local checkpoint, append `policy.model_name=/path/to/checkpoint`.
 | --- | --- |
 | Training dataset | DAPO-Math-17K |
 | Global batch | 32 prompts × 16 completions = 512 sequences |
-| Context length | Up to 1,024 prompt tokens and 2,048 generated tokens (3,072 total) |
+| Context length | Fewer than 1,024 prompt tokens after chat formatting and up to 2,048 generated tokens within a 3,072-token context window |
 | Pipeline microbatches | 16 microbatches of one sequence per data-parallel rank (DP32) |
 | Optimizer | FusedAdam with FP32 moments and `1e-6` peak learning rate |
 | Memory management | Activation checkpointing and optimizer offload during log-probability computation |
