@@ -130,18 +130,21 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
             )
 
-        # grpo
-        if entrypoint == EntryPoint.GRPO and (
+        # grpo and single controller
+        # SingleController allows an FP8 KV cache with BF16 weights, and the sparse
+        # synchronizer does not send KV scales, so check the KV cache dtype too.
+        if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER) and (
             generation["colocated"]["enabled"]
             or not megatron_enabled
             or vllm.get("precision") == "fp8"
+            or kv_cache_dtype.startswith("fp8")
             or generation.get("quant_cfg")
             or generation.get("real_quant")
         ):
             raise_unsupported_feature(
                 feature=f"policy.generation.refit_transport={refit_transport}",
-                condition="using colocated generation, a non-Megatron policy or quantized vLLM rollouts",
-                suggestion="use non-colocated BF16/FP16 vLLM without quantization and a Megatron policy, or set policy.generation.refit_transport=null.",
+                condition="using colocated generation, a non-Megatron policy, an FP8 KV cache or quantized vLLM rollouts",
+                suggestion="use non-colocated BF16/FP16 vLLM without quantization or an FP8 KV cache and a Megatron policy, or set policy.generation.refit_transport=null.",
             )
 
     # ppo refit

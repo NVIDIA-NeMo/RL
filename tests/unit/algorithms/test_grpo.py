@@ -1589,6 +1589,9 @@ def test_sparse_refit_requires_bucket_and_non_colocated_generation(
     config = grpo_validation_config
     generation = config.policy["generation"]
     generation["refit_transport"] = "vllm_s3_sparse"
+    # The fixture runs the async engine, which serves the refit endpoints on its
+    # HTTP server.
+    generation["vllm_cfg"]["expose_http_server"] = True
     with pytest.raises(ValueError, match="s3_bucket"):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
