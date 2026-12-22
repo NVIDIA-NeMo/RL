@@ -510,7 +510,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         ):
             raise_unsupported_feature(
                 feature="async_rl.rollout_failure.on_dropped_prompt='replace' with a nonzero drop budget",
-                condition="using token capture, whose dispatch closes the step short for every prompt it gives up on",
+                condition="using token capture, where the controller substitutes no spare for a prompt that the dispatch gives up on",
                 suggestion="set on_dropped_prompt='shrink', or set max_skipped_prompts and max_consecutive_dropped_prompts to 0.",
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4073",
             )

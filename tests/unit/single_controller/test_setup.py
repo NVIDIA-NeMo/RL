@@ -1633,19 +1633,24 @@ class TestSetup:
     def test_token_capture_rejects_replacing_a_dropped_prompt(self, budget):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
         mc.token_capture.enabled = True
-        mc.async_rl.rollout_failure = mc.async_rl.rollout_failure.model_copy(
-            update={"on_dropped_prompt": "replace", budget: 1}
-        )
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        setattr(mc.async_rl.rollout_failure, budget, 1)
 
         with pytest.raises(ValueError, match="on_dropped_prompt='replace'"):
             check_single_controller(mc)
 
+    def test_replace_with_a_drop_budget_passes_without_token_capture(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.max_consecutive_dropped_prompts = 1
+
+        check_single_controller(mc)
+
     def test_token_capture_allows_replace_without_a_drop_budget(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
         mc.token_capture.enabled = True
-        mc.async_rl.rollout_failure = mc.async_rl.rollout_failure.model_copy(
-            update={"on_dropped_prompt": "replace"}
-        )
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
 
         check_single_controller(mc)
 
@@ -1656,9 +1661,8 @@ class TestSetup:
         mc = _make_master_config()
         mc.env["should_use_nemo_gym"] = True
         mc.token_capture.enabled = token_capture
-        mc.async_rl.rollout_failure = mc.async_rl.rollout_failure.model_copy(
-            update={"max_skipped_prompts": 1, "min_step_batch_fraction": 1.0}
-        )
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.min_step_batch_fraction = 1.0
 
         with pytest.warns(UserWarning, match="gives a floor of") as record:
             validate_single_controller_config(mc)

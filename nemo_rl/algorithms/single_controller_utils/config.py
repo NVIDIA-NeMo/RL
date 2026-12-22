@@ -170,8 +170,9 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     the training step it is charged to (the step it was stamped for, or the step being
     assembled when the sampler stamps none): train the step on fewer groups, or
     substitute a fresh prompt so the step keeps its configured batch size. Under token
-    capture, ``generate_for_finalization`` always trains the step on fewer groups, so
-    setup rejects ``"replace"`` with a nonzero drop budget there.
+    capture, the controller substitutes no spare for a prompt that
+    ``generate_for_finalization`` gives up on, so setup rejects ``"replace"`` with a
+    nonzero drop budget there.
     """
 
     # ── shared: consumed by generate_and_push (above the impl split) and generate_for_finalization ──
@@ -241,10 +242,10 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     # back to shrinking when either runs out; without that fallback a step whose
     # replacements keep failing would never close at all.
     #
-    # Under token capture, a prompt that the dispatch gives up on always shrinks its
-    # step, so setup rejects "replace" with a nonzero drop budget there. With both
-    # budgets at 0, "replace" still substitutes for a group that the finalizer drops
-    # below min_valid_fraction_per_group.
+    # Under token capture, the controller substitutes no spare for a prompt that the
+    # dispatch gives up on, so setup rejects "replace" with a nonzero drop budget
+    # there. With both budgets at 0, "replace" still substitutes for a group that the
+    # finalizer drops below min_valid_fraction_per_group.
     #
     # Where the fresh prompt is *sent* is an optimization, not a knob. If a later step
     # already has a finished group, that group is re-stamped into the step that was
