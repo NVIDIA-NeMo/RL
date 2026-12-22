@@ -335,7 +335,7 @@ The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements [`Gene
 - **Shard-to-shard (`nccl_reshard`) weight refit**: Direct EP-local routed-expert transfer across PP stages with direct MoE module loading for both aggregated and disaggregated deployments (see [Weight Refit: Choosing a Transport](/guides/refit) and [NCCL Reshard Refit](/design-docs/nccl-reshard-refit)).
 - **Online FP8 / MXFP8 routed-expert refit**: BF16 training with online 128x128 block-FP8 (`precision: fp8`) and MXFP8 (`is_mx: true`) local-expert-only conversion during refit, plus `load_format: dummy` fast startup (see [TensorRT-LLM Routed-Expert FP8](/guides/refit#tensorrt-llm-routed-expert-fp8)).
 - **End-to-end Agentic RL & multi-turn serving**: NeMo-Gym and SWE-bench integration (`expose_http_server: true`), tool-calling (`qwen3`, `qwen3_coder`) and reasoning (`deepseek-r1`) parsers, prefix token splicing, per-token logprobs, and exact token IDs.
-- **Container builds**: The release container builds TensorRT-LLM with UCX and NIXL by default (`SKIP_TRTLLM_BUILD=1` skips it; `BUILD_CUSTOM_TRTLLM_ARCH` in `tools/build-custom-trtllm.sh` defaults to `90-real;100-real` and can be set to e.g. `100-real;103-real` for GB200/GB300; see [Build Docker Images](/containers/docker)).
+- **Container builds**: The release container builds TensorRT-LLM with UCX and NIXL by default (`SKIP_TRTLLM_BUILD=1` skips it; `BUILD_CUSTOM_TRTLLM_ARCH` in `tools/build-custom-trtllm.sh` defaults to `90-real;100-real;103-real` for H100/GB200/GB300 and can be overridden for other SKUs; see [Build Docker Images](/containers/docker)).
 
 ### Configuration
 
