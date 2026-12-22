@@ -520,6 +520,17 @@ def trace_cp_routed_experts(
     )
 
 
+def trace_train_replay_coverage(replayed_token_layers: int) -> None:
+    """Record one rank's training coverage independently of sampled tensor traces."""
+    _write_record(
+        {
+            "event": "router_replay_coverage",
+            "stage": "train",
+            "replayed_token_layers": replayed_token_layers,
+        }
+    )
+
+
 def trace_router_replay_assignment(
     *,
     layer_number: int,

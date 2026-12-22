@@ -1226,6 +1226,7 @@ def _apply_vllm_patches(
     # Keep the generation environment's dependencies out of worker module imports.
     from transformers import CONFIG_MAPPING, AutoConfig
     from vllm.logger import init_logger
+    from vllm.transformers_utils import configs
 
     patch_logger = init_logger("vllm_patch")
 
@@ -1239,11 +1240,12 @@ def _apply_vllm_patches(
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
-    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
-    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
-    if "flint" not in CONFIG_MAPPING:
-        from vllm.transformers_utils import configs
-
-        # External Gym pools can use older vLLM images without Flint support.
-        if hasattr(configs, "FlintConfig"):
-            AutoConfig.register("flint", configs.FlintConfig)
+    # ModelFlag reads configs before vLLM registers them. Remove these patches
+    # when the vLLM environment uses Transformers >= 5.21.0.
+    # Muse Spark: huggingface/transformers#49644 (5.20.0)
+    # Flint: huggingface/transformers#49824 (5.21.0)
+    # External Gym pools can use older vLLM images that lack these config classes.
+    if "flint" not in CONFIG_MAPPING and hasattr(configs, "FlintConfig"):
+        AutoConfig.register("flint", configs.FlintConfig)
+    if "muse_spark" not in CONFIG_MAPPING and hasattr(configs, "MuseSparkConfig"):
+        AutoConfig.register("muse_spark", configs.MuseSparkConfig)

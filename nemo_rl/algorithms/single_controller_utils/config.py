@@ -46,10 +46,8 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     sampler_uses_queue_recycling,
 )
 from nemo_rl.algorithms.grpo import (
-    _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
-    _validate_seq_logprob_error_in_loss,
     uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
@@ -59,7 +57,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
-from nemo_rl.algorithms.loss.utils import skips_policy_logprob_pass
 from nemo_rl.algorithms.metric_utils import (
     VALIDATION_ACCURACY_KEY,
     VALIDATION_AVG_LENGTH_KEY,
@@ -71,6 +68,7 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config.utils import skips_policy_logprob_pass
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -84,7 +82,6 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
 from nemo_rl.environments.nemo_gym import (
-    reject_turn_priority_without_nemo_gym,
     should_use_nemo_gym,
     validate_rewritten_history_compaction,
 )
@@ -104,7 +101,8 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+from nemo_rl.models.policy import DynamicBatchingConfig, MegatronConfig, PolicyConfig
+from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -151,7 +149,8 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     """Fault tolerance for a rollout that fails.
 
     The budgets at the top level are consumed by ``generate_and_push``, which sits above
-    the native/NeMo-Gym split, so they govern **both** paths. Everything path-specific
+    the native/NeMo-Gym split, so they govern **both** paths, and by
+    ``generate_for_finalization``, the dispatch under token capture. Everything path-specific
     lives in the ``native`` and ``nemo_gym`` sub-blocks, so the structure itself says
     which knob applies where -- these used to dangle on ``async_rl`` among unrelated
     pump and buffer settings, where a native-path operator could set the most
@@ -171,10 +170,13 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     Once a prompt has been given up on, ``on_dropped_prompt`` decides what happens to
     the training step it is charged to (the step it was stamped for, or the step being
     assembled when the sampler stamps none): train the step on fewer groups, or
-    substitute a fresh prompt so the step keeps its configured batch size.
+    substitute a fresh prompt so the step keeps its configured batch size. Under token
+    capture, the controller substitutes no spare for a prompt that
+    ``generate_for_finalization`` gives up on, so setup rejects ``"replace"`` with a
+    nonzero drop budget there.
     """
 
-    # ── shared: consumed by generate_and_push, above the impl split ──
+    # ── shared: consumed by generate_and_push (above the impl split) and generate_for_finalization ──
     # Attempts for infrastructure failures (timeout, dead shard, transport). Each retry
     # re-enters shard selection, so it lands elsewhere. Exhausting this means the fleet
     # is broken rather than the prompt; whether that ends the run is then decided by
@@ -240,6 +242,11 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     # It is bounded by max_replacement_attempts and by the spare pool below, and falls
     # back to shrinking when either runs out; without that fallback a step whose
     # replacements keep failing would never close at all.
+    #
+    # Under token capture, the controller substitutes no spare for a prompt that the
+    # dispatch gives up on, so setup rejects "replace" with a nonzero drop budget
+    # there. With both budgets at 0, "replace" still substitutes for a group that the
+    # finalizer drops below min_valid_fraction_per_group.
     #
     # Where the fresh prompt is *sent* is an optimization, not a knob. If a later step
     # already has a finished group, that group is re-stamped into the step that was
@@ -568,6 +575,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
+    # Validation may need more prompts to saturate generation when it samples fewer completions per prompt.
+    max_inflight_val_prompts: Optional[PositiveInt] = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -821,7 +830,7 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # (policy.generation.dynamo): same workers and capture code, but Gym's
     # dynamo_worker handler sends capture fields in nvext, because the frontend
     # carries only OpenAI fields plus nvext.
-    generation_backend: Optional[Literal["vllm", "megatron", "dynamo"]] = None
+    generation_backend: Optional[Literal["vllm", "megatron", "dynamo", "trtllm"]] = None
     # Keep routed_experts out of canonical rows and assemble them on policy
     # workers from strict staged-fragment plans.
     defer_routed_experts_to_policy: bool = False
@@ -1442,6 +1451,8 @@ def _validate_opd_full_config(
 def _validate_failure_settings(
     async_config: AsyncRLConfig,
     num_prompts_per_step: int,
+    *,
+    token_capture_enabled: bool,
 ) -> None:
     """Check rollout_failure settings that cannot do what they were set for.
 
@@ -1452,7 +1463,9 @@ def _validate_failure_settings(
     Most checks warn rather than raise: strict full batches, per-experiment sampler
     overrides, and deep spare pools can be intentional. A nonzero drop budget
     requires a boolean class declaration of the sampler's single-weight requirement
-    and rejects policies that need a complete single-weight batch.
+    and rejects policies that need a complete single-weight batch. Under token
+    capture, the floor warning does not advise ``on_dropped_prompt="replace"``,
+    which setup rejects there with a nonzero drop budget.
     """
     failure_config = async_config.rollout_failure
     drop_budget = (
@@ -1498,8 +1511,12 @@ def _validate_failure_settings(
             f"{failure_config.max_skipped_prompts} / max_consecutive_dropped_prompts="
             f"{failure_config.max_consecutive_dropped_prompts} permit drops, and the "
             "first one will fail the run mid-training rather than shrinking the step. "
-            "Lower min_step_batch_fraction to buy the tolerance the budgets promise, "
-            "or set on_dropped_prompt='replace' to hold the batch size instead.",
+            "Lower min_step_batch_fraction to buy the tolerance the budgets promise"
+            + (
+                "."
+                if token_capture_enabled
+                else ", or set on_dropped_prompt='replace' to hold the batch size instead."
+            ),
             stacklevel=2,
         )
 
@@ -1700,17 +1717,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
 
     if (
         master_config.grpo is not None
-        and master_config.grpo.length_penalty is not None
-        and not should_use_nemo_gym(master_config)
-    ):
-        raise ValueError(
-            "grpo.length_penalty requires env.should_use_nemo_gym=true on SingleController"
-        )
-
-    reject_turn_priority_without_nemo_gym(master_config)
-
-    if (
-        master_config.grpo is not None
         and master_config.grpo.agent_overrides is not None
         and not master_config.token_capture.enabled
     ):
@@ -1747,8 +1753,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "grpo.length_penalty to use GDPO."
         )
 
-    if algo_cfg.adv_estimator.name == "gdpo" and any(
-        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and master_config.reward_penalties.any_enabled
     ):
         raise NotImplementedError(
             "reward_penalties zero only the scalar reward, which GDPO does not "
@@ -1806,8 +1813,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "variance does not imply zero PPO advantage. This filtering rule "
                 "is GRPO-only."
             )
-        # Reached only for GRPO (PPO is rejected above); name the key accordingly.
-        algo_prefix = "grpo"
         if sampler_requires_single_weight_batch(async_config.sampler):
             raise ValueError(
                 "grpo.use_dynamic_sampling cannot be combined with "
@@ -1828,16 +1833,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                     f"grpo.use_dynamic_sampling requires grpo.{key} to be 0 or null: "
                     "nonzero message-level overrides can train constant-reward groups."
                 )
-        if grpo_cfg.dynamic_sampling_max_gen_batches < 1:
-            raise ValueError(
-                f"{algo_prefix}.dynamic_sampling_max_gen_batches must be >= 1 when "
-                f"{algo_prefix}.use_dynamic_sampling is set (got "
-                f"{grpo_cfg.dynamic_sampling_max_gen_batches}): a step needs at least "
-                "the batch it was admitted with."
-            )
         if algo_cfg.num_generations_per_prompt < 2:
             raise ValueError(
-                f"{algo_prefix}.use_dynamic_sampling requires "
+                "grpo.use_dynamic_sampling requires "
                 "num_generations_per_prompt >= 2: a single generation has no "
                 "within-group spread, so every group would be filtered "
                 f"(got {algo_cfg.num_generations_per_prompt})."
@@ -1908,15 +1906,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "gradients across policy/value model switches."
             )
 
-    # A forced ratio equals the true one only on the first optimizer step taken
-    # on a batch; later epochs would train without any trust region.
-    if master_config.loss_fn.force_on_policy_ratio and algo_cfg.ppo_epochs != 1:
-        raise ValueError(
-            "loss_fn.force_on_policy_ratio=true requires ppo.ppo_epochs=1, got "
-            f"ppo.ppo_epochs={algo_cfg.ppo_epochs}. Set "
-            "loss_fn.force_on_policy_ratio=false to run multiple policy epochs."
-        )
-
     failure_config = async_config.rollout_failure
     drop_budget = (
         failure_config.max_skipped_prompts
@@ -1961,22 +1950,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "cluster.num_nodes must leave at least one full policy node after "
                 "reserving generation and dedicated value nodes"
             )
-    if (
-        getattr(algo_cfg, "policy_training_start_step", 0) > 0
-        and master_config.checkpointing.enabled
-        and master_config.checkpointing.save_optimizer
-        and policy_megatron_cfg is not None
-        and policy_megatron_cfg.get("enabled")
-        and cast(MegatronConfig, policy_megatron_cfg)
-        .get("checkpoint", {})
-        .get("ckpt_assume_constant_structure")
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
-            "is incompatible with PPO critic warmup when optimizer checkpointing "
-            "is enabled. Set ckpt_assume_constant_structure=false, "
-            "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
-        )
 
     _validate_privileged_value(master_config)
 
@@ -2204,7 +2177,7 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
 def validate_automodel_grpo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int
 ) -> None:
-    """Reject a static AutoModel streaming floor that aligns to the whole step."""
+    """Reject an AutoModel streaming floor that aligns to the whole step."""
     policy = master_config.policy
     automodel = policy.get("automodel_cfg")
     grpo = master_config.grpo
@@ -2227,6 +2200,41 @@ def validate_automodel_grpo_chunk_alignment(
         )
 
 
+def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
+    """Check token budgets against the longest padded sample before allocating workers."""
+    policy = master_config.policy
+    dynamic = policy["dynamic_batching"]
+    if not dynamic["enabled"]:
+        return
+    dynamic = cast(DynamicBatchingConfig, dynamic)
+    sequence_round = dynamic["sequence_length_round"]
+    alignment = policy["make_sequence_length_divisible_by"]
+    if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
+        raise ValueError(
+            "AutoModel SC dynamic sequence_length_round must be positive and "
+            "divisible by make_sequence_length_divisible_by, got "
+            f"sequence_length_round={sequence_round} and "
+            f"make_sequence_length_divisible_by={alignment}"
+        )
+    padded_max = (
+        math.ceil(policy["max_total_sequence_length"] / sequence_round) * sequence_round
+    )
+    for budget_key in ("train_mb_tokens", "logprob_mb_tokens"):
+        if budget_key == "logprob_mb_tokens" and not any(
+            logprob_passes_required(master_config, algo_config(master_config))
+        ):
+            continue
+        if (
+            budget_key not in dynamic
+            or dynamic[budget_key] <= 0
+            or dynamic[budget_key] < padded_max
+        ):
+            raise ValueError(
+                f"AutoModel SC dynamic {budget_key} must fit the padded "
+                f"max_total_sequence_length ({padded_max}), got {dynamic.get(budget_key)}"
+            )
+
+
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
     gym = master_config.env.get("nemo_gym")
@@ -2247,17 +2255,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    if master_config.loss_fn.seq_logprob_error_in_loss:
-        _validate_seq_logprob_error_in_loss(master_config)
-    megatron_cfg = master_config.policy.get("megatron_cfg")
     loss_config = master_config.loss_fn
     reduction = make_objective_reduction(loss_config.resolved_normalization)
-    reduction.validate_setup(
-        trainer="single_controller",
-        algorithm="ppo" if is_ppo_run(master_config) else "grpo",
-        megatron_enabled=megatron_cfg is not None and megatron_cfg["enabled"],
-        on_policy_distillation=opd_module.is_opd_enabled(master_config),
-    )
     # Also checked in ClippedPGLossFn.__init__; here it fails before the cluster starts.
     reduction.validate_loss_options(
         sequence_level_importance_ratios=loss_config.sequence_level_importance_ratios,
@@ -2267,6 +2266,43 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     )
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
+
+    if master_config.data.get("use_multiple_dataloader"):
+        data_config = master_config.data
+        if algo_cfg.max_num_steps <= 0:
+            raise ValueError(
+                "SingleController multiple dataloaders require a positive max_num_steps."
+            )
+        prompts_per_source = data_config.get("num_prompts_per_dataloader")
+        if (
+            prompts_per_source is None
+            or prompts_per_source <= 0
+            or algo_cfg.num_prompts_per_step % prompts_per_source
+        ):
+            raise ValueError(
+                "SingleController multiple dataloaders require a positive "
+                "num_prompts_per_dataloader that divides num_prompts_per_step."
+            )
+        custom_dataloader = data_config.get("custom_dataloader")
+        if not custom_dataloader:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.custom_dataloader."
+            )
+        train_configs = data_config["train"]
+        if not isinstance(train_configs, list) or len(train_configs) < 2:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.train to list "
+                "exactly two task sources."
+            )
+        if (
+            custom_dataloader
+            == "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            and algo_cfg.num_prompts_per_step != len(train_configs) * prompts_per_source
+        ):
+            raise ValueError(
+                "example_custom_dataloader takes one batch from each task; set "
+                "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
+            )
 
     uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
     if uses_queue_recycling:
@@ -2353,15 +2389,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "snapshots need each step's policy checkpoint published before the "
                 "next optimizer step, and a deferred finalize publishes it later."
             )
-
-    reward_penalties_enabled = any(
-        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
-    )
-    if reward_penalties_enabled and not master_config.env.get("should_use_nemo_gym"):
-        raise ValueError(
-            "reward_penalties require the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true) on SingleController"
-        )
 
     generation_cfg = master_config.policy["generation"]
     if (
@@ -2456,13 +2483,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
 
     automodel = master_config.policy.get("automodel_cfg")
-    if (
-        automodel
-        and automodel["enabled"]
-        and async_config.min_groups_for_streaming_train < 1
-    ):
-        raise ValueError(
-            "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
+    if automodel and automodel["enabled"]:
+        if async_config.min_groups_for_streaming_train < 1:
+            raise ValueError(
+                "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
+            )
+        _validate_automodel_dynamic_batching(master_config)
+        validate_automodel_pipeline_policy_config(
+            master_config.policy,
+            is_vlm=bool(
+                master_config.policy.get("is_vlm")
+                or master_config.policy["tokenizer"].get("use_processor")
+            ),
         )
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
@@ -2636,23 +2668,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "async_rl.max_buffered_rollouts; excess finalizer actors cannot be busy",
             stacklevel=2,
         )
-    if (
-        token_capture_config.enabled
-        and async_config.rollout_failure.max_skipped_prompts
-    ):
-        warnings.warn(
-            "async_rl.rollout_failure.max_skipped_prompts does nothing with "
-            "token_capture.enabled=true: the capture dispatch path re-raises a "
-            "deterministic failure instead of skipping the prompt, so the run "
-            "ends on the first prompt that exhausts max_data_attempts.",
-            stacklevel=2,
-        )
 
-    # A non-zero reference-policy KL penalty makes the loss read
-    # ``reference_policy_logprobs``, but the SC train pump only computes them
-    # when ``skip_reference_policy_logprobs_calculation`` is false (see
-    # SingleControllerActor._reference_logprobs_required). Catch the
-    # inconsistent pair at setup instead of a mid-training KeyError.
     reference_policy_kl_penalty = getattr(
         master_config.loss_fn, "reference_policy_kl_penalty", 0
     )
@@ -2662,19 +2678,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "loss_fn.reference_policy_kl_penalty="
             f"{reference_policy_kl_penalty} must not be negative; "
             "use 0 to disable the KL penalty."
-        )
-
-    if (
-        reference_policy_kl_penalty
-        and algo_cfg.skip_reference_policy_logprobs_calculation
-    ):
-        raise ValueError(
-            "loss_fn.reference_policy_kl_penalty="
-            f"{reference_policy_kl_penalty} requires reference_policy_logprobs, "
-            "but skip_reference_policy_logprobs_calculation=true skips "
-            "computing them on the SingleController path. Set "
-            "skip_reference_policy_logprobs_calculation=false, or set "
-            "loss_fn.reference_policy_kl_penalty=0."
         )
 
     if (
@@ -2695,17 +2698,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # ``env`` is required in production configs, but model_construct-based unit
     # configs can omit it. Only apply rollout-path validation when it is present.
     env_config = getattr(master_config, "env", None)
-
-    penalties_enabled = (
-        algo_cfg.invalid_tool_call_advantage is not None
-        or algo_cfg.malformed_thinking_advantage is not None
-    )
-    if penalties_enabled and not should_use_nemo_gym(master_config):
-        raise ValueError(
-            "invalid_tool_call_advantage and malformed_thinking_advantage on the "
-            "active algorithm block require the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true) on SingleController."
-        )
 
     opd_enabled = opd_module.is_opd_enabled(master_config)
     if opd_enabled and is_ppo_run(master_config):
@@ -2742,8 +2734,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "on_policy_distillation.teacher_model_by_agent_name must contain "
                 "at least one teacher mapping."
             )
-        opd_module.assert_prev_logprobs_available(master_config)
-        opd_module.assert_trust_region_supported(master_config)
         _validate_opd_full_config(master_config, opd_config)
 
     if (
@@ -2756,7 +2746,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "model was initialized."
         )
 
-    _validate_failure_settings(async_config, algo_cfg.num_prompts_per_step)
+    _validate_failure_settings(
+        async_config,
+        algo_cfg.num_prompts_per_step,
+        token_capture_enabled=token_capture_config.enabled,
+    )
 
     # Nesting says which knob applies to which path, but nothing stops an operator
     # filling in the block for the path this run is not taking -- and a populated

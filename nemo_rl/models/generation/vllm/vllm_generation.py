@@ -36,6 +36,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
@@ -61,7 +62,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VllmConfig,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
@@ -453,6 +453,10 @@ class VllmGeneration(GenerationInterface):
         # See https://github.com/NVIDIA-NeMo/RL/issues/564 for more details.
         if not self.cfg["colocated"]["enabled"]:
             env_vars["NCCL_CUMEM_ENABLE"] = "1"
+
+        # torch 2.15 made the eager NCCL backend the default. It picks its GPU from LOCAL_RANK,
+        # which every worker of one engine inherits from the actor, so they all pick the same GPU.
+        env_vars.setdefault("TORCH_DIST_USE_NCCL2", "0")
 
         if needs_cross_node_parallelism:
             # When using cross-node model parallelism with non-colocated inference,

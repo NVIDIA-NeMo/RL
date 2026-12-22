@@ -43,6 +43,8 @@ async_rl:
   max_groups_for_streaming_train: null
   # Cap on in-flight generate_and_push calls in the rollout pump.
   max_inflight_prompts: ${grpo.num_prompts_per_step}
+  # Concurrent validation prompts across batches. Null inherits max_inflight_prompts.
+  max_inflight_val_prompts: null
   # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
   max_buffered_rollouts: 64
   # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -139,6 +141,7 @@ async_rl:
     stall_timeout_s: 600.0
     stall_action: warn                # warn | abort
     gym_subprocess_check: true        # polls NeMo-Gym's RunHelper for dead servers
+    gym_unhealthy_threshold: 1        # failed checks in a row of one Gym actor before abort ends the run
 
   # Per-shard liveness for the generation fleet. Off by default, in which case shard
   # selection keeps its historical health-blind round-robin. On, a shard that fails
