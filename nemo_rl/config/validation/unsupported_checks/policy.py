@@ -209,8 +209,6 @@ def _check_automodel(
             "router_replay.enabled": is_router_replay_enabled,
             "reward_model_cfg.enabled": reward_model and reward_model["enabled"],
             "quant_cfg": policy.get("quant_cfg") is not None,
-            "generation.colocated.enabled=false": generation is not None
-            and not generation["colocated"]["enabled"],
             "generation.refit_transport": generation is not None
             and generation.get("refit_transport") is not None,
         }

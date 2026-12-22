@@ -216,7 +216,7 @@ class AutomodelConfig(TypedDict):
     # data_parallel_size is derived from world_size / (pp * tp * cp)
     tensor_parallel_size: int
     context_parallel_size: int
-    # See docs/design-docs/automodel-pipeline-parallel.md.
+    # See fern/versions/nightly/pages/design-docs/automodel-pipeline-parallel.md.
     pipeline_parallel_size: int
     pipeline: NotRequired[AutomodelPipelineConfig]
     expert_parallel_size: NotRequired[int]

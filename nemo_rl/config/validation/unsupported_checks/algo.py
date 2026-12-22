@@ -421,6 +421,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # automodel training
     if automodel_enabled:
+        if grpo is not None and streaming and automodel["pipeline_parallel_size"] > 1:
+            raise_unsupported_feature(
+                feature="streaming training with Automodel pipeline parallelism",
+                condition="using SingleController",
+                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+            )
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (

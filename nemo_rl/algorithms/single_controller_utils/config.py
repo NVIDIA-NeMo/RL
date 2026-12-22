@@ -103,6 +103,7 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.policy import DynamicBatchingConfig, MegatronConfig, PolicyConfig
 from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_config
+from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2471,6 +2472,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
             )
         _validate_automodel_dynamic_batching(master_config)
+        validate_automodel_pipeline_policy_config(
+            master_config.policy,
+            is_vlm=bool(
+                master_config.policy.get("is_vlm")
+                or master_config.policy["tokenizer"].get("use_processor")
+            ),
+        )
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
             f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
