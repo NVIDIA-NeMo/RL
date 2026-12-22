@@ -30,6 +30,7 @@ import torch
 
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config.utils import uses_vllm_reward_model
+from nemo_rl.config.validation.unsupported_checks.other import check_vllm_reward_model
 from nemo_rl.data.interfaces import LLMMessageLogType, TaskDataSpec
 from nemo_rl.data.llm_message_utils import (
     batched_message_log_to_flat_message,
@@ -133,7 +134,10 @@ class RewardModelEnvironment(EnvironmentInterface):
             "Sequence packing is currently not supported with reward model environment."
         )
         use_vllm = uses_vllm_reward_model(config)
-        if not use_vllm:
+        if use_vllm:
+            # A caller can also construct the Ray actor directly.
+            check_vllm_reward_model(config)
+        else:
             assert (self.config.get("automodel_cfg") or {}).get("enabled"), (
                 "Enable automodel_cfg.enabled or set env.reward_model.backend=vllm."
             )
@@ -179,6 +183,7 @@ class RewardModelEnvironment(EnvironmentInterface):
                 model=config["model_name"],
                 precision=config["precision"],
                 max_model_len=config["max_model_len"],
+                tokenizer_pad_token_id=self.tokenizer.pad_token_id,
             )
         else:
             self.reward_model_policy = Policy(

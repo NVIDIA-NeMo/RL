@@ -19,6 +19,7 @@ import pytest
 import ray
 import torch
 
+from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.environments import utils as env_utils
@@ -266,6 +267,61 @@ def test_reward_model_rejects_unknown_backend():
         env_utils.create_env("reward_model", {"backend": "vlllm"})
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "checkpoint_path",
+        "tensor_parallel_size",
+        "context_parallel_size",
+        "pipeline_parallel_size",
+    ],
+)
+def test_vllm_rejects_ignored_settings_before_actor_creation(
+    monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    actor = Mock()
+    monkeypatch.setattr(env_utils, "get_object", lambda _: actor)
+    override = (
+        {"checkpoint_path": "step_1"}
+        if key == "checkpoint_path"
+        else {"automodel_cfg": {key: 2}}
+    )
+    with pytest.raises(ValueError, match=key):
+        env_utils.create_env("reward_model", {"backend": "vllm", **override})
+    actor.options.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pooling", "model_pad", "tokenizer_pad", "expected"),
+    [
+        ("LAST", 0, 9, [1, 0, 9]),
+        ("LAST", None, 0, [1, 0, 9]),
+        ("LAST", 9, 0, [1, 0, 9, 0, 0]),
+        ("MEAN", 0, 0, [1, 0, 9, 0, 0]),
+    ],
+)
+def test_pooling_preserves_interior_tokens_and_distinct_eos(
+    pooling: str, model_pad: int | None, tokenizer_pad: int, expected: list[int]
+) -> None:
+    model = Mock()
+    model.pooler_config.get_seq_pooling_type.return_value = pooling
+    model.hf_text_config.pad_token_id = model_pad
+    assert (
+        vllm_rm._pooling_token_ids(
+            [1, 0, 9, 0, 0], model_config=model, tokenizer_pad_token_id=tokenizer_pad
+        )
+        == expected
+    )
+
+
+def test_last_pooling_rejects_all_padding() -> None:
+    model = Mock()
+    model.pooler_config.get_seq_pooling_type.return_value = "LAST"
+    model.hf_text_config.pad_token_id = 0
+    with pytest.raises(ValueError, match="non-padding token"):
+        vllm_rm._pooling_token_ids([0, 0], model_config=model, tokenizer_pad_token_id=0)
+
+
 def test_vllm_routes_unpadded_rows_across_calls(monkeypatch):
     group = Mock(workers=[Mock(), Mock()])
     monkeypatch.setattr(vllm_rm, "RayWorkerGroup", lambda **kwargs: group)
@@ -276,6 +332,7 @@ def test_vllm_routes_unpadded_rows_across_calls(monkeypatch):
         model=REWARD_MODEL_NAME,
         precision="bfloat16",
         max_model_len=MAX_MODEL_LEN,
+        tokenizer_pad_token_id=0,
     )
     first, second = group.workers
     first.score.remote.side_effect = [2.5, 0.0]
@@ -304,7 +361,8 @@ def test_vllm_routes_unpadded_rows_across_calls(monkeypatch):
 
 
 @pytest.mark.gpu
-def test_vllm_concurrent_scores_match_automodel():
+@pytest.mark.parametrize("shared_pad_eos", [False, True], ids=["default", "pad_is_eos"])
+def test_vllm_concurrent_scores_match_automodel(shared_pad_eos: bool) -> None:
     """Compare raw logits at higher precision to isolate padding and ordering errors."""
     conversations = [
         [
@@ -318,12 +376,31 @@ def test_vllm_concurrent_scores_match_automodel():
         )
     ]
     config = {**basic_env_config, "precision": "float32"}
+    if shared_pad_eos:
+        # End each turn with the model's PAD token, including the final answer.
+        tokenizer = get_tokenizer(config["tokenizer"])
+        config["tokenizer"] = {
+            "name": config["model_name"],
+            "tokenizer_kwargs": {"eos_token": tokenizer.pad_token},
+            "chat_template": (
+                "{% for message in messages %}"
+                "{{ '<|im_start|>' + message['role'] + '\\n' + message['content'] + eos_token }}"
+                "{% endfor %}"
+            ),
+        }
     baseline = env_utils.create_env("reward_model", config)
     try:
+        if shared_pad_eos:
+            data = ray.get(baseline.preprocess_data.remote(conversations))
+            last = data["input_ids"][
+                torch.arange(len(conversations)), data["input_lengths"] - 1
+            ]
+            assert (last == tokenizer.pad_token_id).all()
         expected = ray.get(baseline.step.remote(conversations, [])).rewards
-        torch.testing.assert_close(
-            expected[1:], FRANCE_FP32_SCORES, rtol=0.005, atol=0.02
-        )
+        if not shared_pad_eos:
+            torch.testing.assert_close(
+                expected[1:], FRANCE_FP32_SCORES, rtol=0.005, atol=0.02
+            )
     finally:
         env_utils.shutdown_environments({"reward_model": baseline})
 

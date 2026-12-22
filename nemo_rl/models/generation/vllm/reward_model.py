@@ -16,6 +16,7 @@
 
 import logging
 from itertools import cycle
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import ray
@@ -28,18 +29,53 @@ from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
 from nemo_rl.models.policy.interfaces import ScoreOutputSpec
 
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+
 LOGGER = logging.getLogger(__name__)
+
+
+def _pooling_token_ids(
+    token_ids: list[int],
+    *,
+    model_config: "ModelConfig",
+    tokenizer_pad_token_id: int | None,
+) -> list[int]:
+    """Match the HF classifier's last non-padding position when PAD is also EOS."""
+    pooler = model_config.pooler_config
+    if pooler is None or pooler.get_seq_pooling_type() != "LAST":
+        return token_ids
+
+    # AutoModel fills a missing model PAD from the tokenizer. Zero is a valid ID.
+    pad_id = getattr(model_config.hf_text_config, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = tokenizer_pad_token_id
+
+    end = len(token_ids)
+    while end and token_ids[end - 1] == pad_id:
+        end -= 1
+    if not end:
+        raise ValueError("Reward scoring requires at least one non-padding token.")
+    return token_ids if end == len(token_ids) else token_ids[:end]
 
 
 @ray.remote  # pragma: no cover
 class VllmRewardModelWorker:
     """One independent pooling engine per GPU, shared by concurrent score calls."""
 
-    async def initialize(self, model: str, precision: str, max_model_len: int) -> None:
+    async def initialize(
+        self,
+        *,
+        model: str,
+        precision: str,
+        max_model_len: int,
+        tokenizer_pad_token_id: int | None,
+    ) -> None:
         # Only the worker runs in the vLLM environment.
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.v1.engine.async_llm import AsyncLLM
 
+        self.tokenizer_pad_token_id = tokenizer_pad_token_id
         self.engine = AsyncLLM.from_engine_args(
             AsyncEngineArgs(
                 model=model,
@@ -62,6 +98,11 @@ class VllmRewardModelWorker:
         from vllm import PoolingParams
         from vllm.outputs import ScoringOutput
 
+        token_ids = _pooling_token_ids(
+            token_ids,
+            model_config=self.engine.model_config,
+            tokenizer_pad_token_id=self.tokenizer_pad_token_id,
+        )
         # Bradley-Terry rewards are raw logits. The default activation would
         # change their scale and hence the relative advantages within a group.
         async for result in self.engine.encode(
@@ -88,6 +129,7 @@ class VllmRewardModel:
         model: str,
         precision: str,
         max_model_len: int,
+        tokenizer_pad_token_id: int | None,
     ) -> None:
         self.worker_group = RayWorkerGroup(
             cluster=cluster,
@@ -106,6 +148,7 @@ class VllmRewardModel:
                     model=model,
                     precision=precision,
                     max_model_len=max_model_len,
+                    tokenizer_pad_token_id=tokenizer_pad_token_id,
                 )
             )
         except Exception:

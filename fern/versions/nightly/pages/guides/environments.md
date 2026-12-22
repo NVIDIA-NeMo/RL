@@ -140,7 +140,9 @@ uv run examples/run_single_controller.py \
   env.reward_model.backend=vllm
 ```
 
-Both backends apply the reward tokenizer's chat template in the environment. vLLM receives the same token IDs with right padding removed and returns raw scores without a sigmoid. Set `env.reward_model.max_model_len` to cover the full formatted conversation. Use a Hugging Face sequence classifier with one label in `env.reward_model.model_name`. The vLLM backend does not load a separate `checkpoint_path`.
+Both backends apply the reward tokenizer's chat template and return raw scores without a sigmoid. For classifiers with `LAST` pooling, vLLM scores the last non-padding token even when the template ends in a shared PAD/EOS token. EOS tokens between turns are preserved.
+
+Set `env.reward_model.max_model_len` to cover the full formatted conversation. Point `env.reward_model.model_name` to a Hugging Face sequence classifier with one label or a local directory containing the model. Leave `checkpoint_path` unset or null. The vLLM backend rejects a separate checkpoint and parallel sizes other than 1, including when using `create_env` directly.
 
 ### Resource Allocation in GRPO Training
 
