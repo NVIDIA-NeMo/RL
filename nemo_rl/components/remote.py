@@ -44,12 +44,17 @@ def validate_remote_generation(config: Any) -> None:
     """
     if remote_generation_config(config) is None:
         return
+    # Lazily: the components package stays free of the config package's imports.
+    from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+
     generation = config.policy["generation"]
     vllm_cfg = generation.get("vllm_cfg") or {}
     unsupported = {
         "generation.colocated.enabled": generation["colocated"]["enabled"],
-        "refit_transport other than collective": generation.get("refit_transport")
-        is not None,
+        "refit_transport other than collective or sparse delta": generation.get(
+            "refit_transport"
+        )
+        not in (None, *VLLM_SPARSE_REFIT_TRANSPORTS),
         "async_rl.generation_fleet_health": (
             config.async_rl.generation_fleet_health.enabled
         ),
@@ -94,7 +99,12 @@ def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
     client: ComponentClient[GeneratorAPI] = ComponentClient(GeneratorAPI, transport)
     info = client.info
     generation = config.policy["generation"]
-    required = {"collective_weights"}
+    # A sparse (delta) refit sets the receivers up through the generator's API; the
+    # collective one joins its weight group.
+    from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+
+    sparse = generation.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
+    required = {"delta_weights" if sparse else "collective_weights"}
     if config.token_capture.enabled:
         required.add("token_capture")
     problems = []

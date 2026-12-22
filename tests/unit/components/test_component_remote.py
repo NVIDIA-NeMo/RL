@@ -66,6 +66,11 @@ def test_supported_remote_recipe_passes() -> None:
     validate_remote_generation(_config())
 
 
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "vllm_s3_sparse"])
+def test_a_sparse_delta_refit_is_supported(transport: str) -> None:
+    validate_remote_generation(_config(generation={"refit_transport": transport}))
+
+
 @pytest.mark.parametrize(
     ("changes", "named"),
     [
@@ -168,6 +173,26 @@ def test_connect_rejects_a_mismatched_host(
     backend.info = dataclasses.replace(backend.info, **info_changes)
     with pytest.raises(ValueError, match=problem):
         connect_remote_generator(_remote_config(url))
+
+
+def test_a_sparse_delta_refit_needs_delta_weights(served) -> None:
+    """Delta refit sets the receivers up through the API, so the host must offer it."""
+    import dataclasses
+
+    backend, url, _ = served
+    config = _config(
+        generation={
+            "remote": {"endpoint": url, "run_id": "run-1"},
+            "refit_transport": "vllm_zmq_sparse",
+        }
+    )
+    with pytest.raises(ValueError, match="delta_weights"):
+        connect_remote_generator(config)
+
+    backend.info = dataclasses.replace(
+        backend.info, capabilities=("delta_weights", "token_capture")
+    )
+    connect_remote_generator(config).close()
 
 
 def test_shutting_the_backend_down_stops_its_host(served) -> None:
