@@ -58,7 +58,7 @@ validated run used 128 sandboxes with 16 prompt groups in flight).
 ## 1. Prerequisites and dependencies
 
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
-- Four homogeneous 8-GPU nodes for the full OpenSandbox recipe (one 8-GPU node for the smoke config or evaluation profiles).
+- Four homogeneous 8-GPU nodes for full OpenSandbox training, two 8-GPU nodes for the smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
 - An OpenSandbox deployment with a live API credential (`OPENSANDBOX_BASE_URL` and, when enabled, `OPENSANDBOX_API_KEY`), a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
 - The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles with Ray `>=2.58`.
@@ -127,9 +127,11 @@ Set these variables before launching a recipe:
 - `NANO_OMNI_CHAT_TEMPLATE`: path to `chat_template.jinja`
 - `OSWORLD_GRPO_TRAIN_DATA`: path to prepared `train-5x.jsonl` (training)
 - `OSWORLD_GRPO_VAL_DATA`: path to prepared `eval-361.jsonl` or a disjoint shard (evaluation)
+- `OSWORLD_CACHE_ROOT`: writable directory visible to Gym for the shared `osworld-assets` cache
+- `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
 - `OPENSANDBOX_BASE_URL` (and `OPENSANDBOX_API_KEY` if enabled), plus `OSWORLD_POOL_REF` (default `osworld-kvm`)
-- `OSWORLD_RESULTS_DIR`: output directory for logs and checkpoints (optional; defaults to recipe `logs/...`)
+- `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
 
 ## 4. Launch training
 

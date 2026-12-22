@@ -25,6 +25,9 @@ from nemo_rl.algorithms.grpo import GRPOConfig, _apply_async_sample_masks
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     agent_override_rows,
 )
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 GRADED = "rubric_judge_agent"
@@ -59,14 +62,30 @@ def test_agent_override_leaves_unset_fields_to_the_run():
     assert cfg.agent_override_value(GRADED, "normalize_rewards", False) is False
 
 
+def _check_agent_overrides(**kwargs):
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(**kwargs),
+        policy={
+            "megatron_cfg": {"enabled": True},
+            "generation": {"backend": "vllm", "vllm_cfg": {}},
+        },
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_agent_overrides_reject_empty_key():
+    with pytest.raises(ValueError, match="non-empty attribution keys"):
+        _check_agent_overrides(agent_overrides={"": {"normalize_rewards": True}})
+
+
 def test_agent_overrides_reject_empty_mapping():
-    with pytest.raises(ValidationError, match="at least one attribution key"):
-        GRPOConfig(agent_overrides={})
+    with pytest.raises(ValueError, match="at least one attribution key"):
+        _check_agent_overrides(agent_overrides={})
 
 
 def test_agent_overrides_reject_an_override_that_sets_nothing():
-    with pytest.raises(ValidationError, match="sets nothing"):
-        GRPOConfig(agent_overrides={GRADED: {}})
+    with pytest.raises(ValueError, match="sets nothing"):
+        _check_agent_overrides(agent_overrides={GRADED: {}})
 
 
 def test_agent_overrides_reject_unknown_fields():
@@ -75,8 +94,8 @@ def test_agent_overrides_reject_unknown_fields():
 
 
 def test_agent_overrides_normalize_needs_grpo_estimator():
-    with pytest.raises(ValidationError, match="adv_estimator.name 'grpo'"):
-        GRPOConfig(
+    with pytest.raises(ValueError, match="adv_estimator.name 'grpo'"):
+        _check_agent_overrides(
             adv_estimator={"name": "gdpo"},
             agent_overrides={GRADED: {"normalize_rewards": False}},
         )
@@ -86,8 +105,8 @@ def test_agent_overrides_normalize_needs_grpo_estimator():
 def test_agent_overrides_reject_a_differing_overlong_flag_under_exclude_dynamic_sampling(
     run_wide,
 ):
-    with pytest.raises(ValidationError, match="masked_reward_policy 'exclude'"):
-        GRPOConfig(
+    with pytest.raises(ValueError, match="masked_reward_policy 'exclude'"):
+        _check_agent_overrides(
             overlong_filtering=run_wide,
             use_dynamic_sampling=True,
             masked_reward_policy="exclude",
@@ -97,14 +116,14 @@ def test_agent_overrides_reject_a_differing_overlong_flag_under_exclude_dynamic_
 
 def test_agent_overrides_allow_the_run_wide_overlong_flag_or_include_policy():
     # Repeating the run-wide value is harmless under exclude.
-    GRPOConfig(
+    _check_agent_overrides(
         overlong_filtering=True,
         use_dynamic_sampling=True,
         masked_reward_policy="exclude",
         agent_overrides={GRADED: {"overlong_filtering": True}},
     )
     # Under include neither side drops truncated rows from the vote.
-    GRPOConfig(
+    _check_agent_overrides(
         overlong_filtering=False,
         use_dynamic_sampling=True,
         masked_reward_policy="include",
