@@ -1388,6 +1388,25 @@ class TestFactory:
         assert sync._request_timeout_s == 42.0
         assert sync._api_key_env_var == "REFIT_KEY"
 
+    def test_sparse_transport_is_read_from_the_recipe_for_a_client(self):
+        """A remote generator is a role-API client, which has no ``cfg``: the
+        transport and its settings come from the recipe's generation config."""
+        policy = _mock_policy(cfg={"megatron_cfg": {"enabled": True}})
+
+        sync = create_weight_synchronizer(
+            policy=policy,
+            generation=object(),
+            generation_backend=VLLM_BACKEND,
+            colocated=False,
+            train_cluster=_mock_cluster(),
+            inference_cluster=_mock_cluster(),
+            generation_config=self._sparse_generation().cfg,
+        )
+
+        assert isinstance(sync, VllmRemoteSparseWeightSynchronizer)
+        assert sync._transport == "zmq"
+        assert sync._request_timeout_s == 42.0
+
     def test_non_colocated_vllm_returns_collective(self):
         policy = _mock_policy()
         gen = _mock_generation()
