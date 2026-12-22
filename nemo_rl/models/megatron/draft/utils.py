@@ -1377,9 +1377,17 @@ def build_draft_model(
     config.use_last_layernorm = hf_config.get("use_last_layernorm", True)
     config.use_aux_hidden_state = hf_config.get("use_aux_hidden_state", True)
     if model_name is not None:
-        config.eagle_aux_hidden_state_layer_ids = hf_config.get(
-            "eagle_aux_hidden_state_layer_ids", []
-        )
+        # vLLM numbers hidden states from the embedding (0), then appends
+        # each selected layer output once in execution order.
+        ids = hf_config.get("eagle_aux_hidden_state_layer_ids") or []
+        if any(
+            type(i) is not int or not 1 <= i <= model_provider.num_layers for i in ids
+        ):
+            raise ValueError(
+                f"eagle_aux_hidden_state_layer_ids must select layer outputs in [1, {model_provider.num_layers}]. "
+                "ID 0 selects the embedding, which is unsupported as an auxiliary state."
+            )
+        config.eagle_aux_hidden_state_layer_ids = sorted({i - 1 for i in ids})
     else:
         config.eagle_aux_hidden_state_layer_ids = draft_config.aux_layer_indices or []
     if (
