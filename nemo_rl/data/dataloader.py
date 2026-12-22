@@ -102,13 +102,22 @@ def _detach_arrow_cache(dataset: Any) -> Any:
     if not isinstance(dataset, Dataset) or not dataset.cache_files:
         return dataset
     formatting = dataset.format
-    in_memory = dataset.with_format("arrow").map(
-        batched=True,
-        keep_in_memory=True,
-        load_from_cache_file=False,
-        features=dataset.features,
-        desc="Preparing async GRPO Arrow data",
-    )
+    if len(dataset) == 0:
+        # HF map skips empty inputs without removing their backing-file references.
+        in_memory = Dataset.from_dict(
+            {name: [] for name in dataset.column_names},
+            features=dataset.features,
+            info=dataset.info,
+            split=dataset.split,
+        )
+    else:
+        in_memory = dataset.with_format("arrow").map(
+            batched=True,
+            keep_in_memory=True,
+            load_from_cache_file=False,
+            features=dataset.features,
+            desc="Preparing async GRPO Arrow data",
+        )
     return in_memory.with_format(
         type=formatting["type"],
         columns=formatting["columns"],

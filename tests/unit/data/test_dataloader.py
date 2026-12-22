@@ -122,6 +122,27 @@ def test_async_grpo_dataloader_spec_detaches_arrow_files(tmp_path, layout):
     torch.testing.assert_close(next(batches)["idx"], expected)
 
 
+def test_async_grpo_dataloader_spec_detaches_empty_cached_child(tmp_path):
+    data_path = tmp_path / "dataset"
+    Dataset.from_dict({"idx": [0, 1]}).save_to_disk(data_path)
+    empty_child = load_from_disk(data_path).select([])
+    cache_paths = [Path(entry["filename"]) for entry in empty_child.cache_files]
+    assert len(empty_child) == 0
+    assert cache_paths
+
+    dataset = merge_datasets([empty_child, PreservingDataset([{"idx": 4}, {"idx": 5}])])
+    dataloader = StatefulDataLoader(dataset, batch_size=2)
+    spec = AsyncGRPODataloaderSpec.from_dataloader(
+        dataloader, shuffle=False, checkpoint_path=None
+    )
+    payload = ray.cloudpickle.dumps(spec)
+    for cache_path in cache_paths:
+        cache_path.unlink()
+
+    restored = ray.cloudpickle.loads(payload)
+    assert next(iter(restored.build()))["idx"].tolist() == [4, 5]
+
+
 @pytest.mark.parametrize("task", ["audiomcq", "avqa", "daily-omni"])
 def test_async_grpo_dataloader_spec_detaches_preprocessor_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, task: str
