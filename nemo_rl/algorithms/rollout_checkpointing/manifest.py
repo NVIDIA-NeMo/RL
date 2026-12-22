@@ -394,6 +394,11 @@ def bootstrap_compatibility_identity(
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)
     async_rl.pop("max_inflight_val_prompts", None)
+    capture = dumped.get("token_capture")
+    if capture is not None:
+        forest = capture.get("forest")
+        if forest is not None and forest.get("invalidate_rewritten_history") is False:
+            forest.pop("invalidate_rewritten_history")
     grpo = dumped.get("grpo")
     if grpo is not None:
         # Older SC anchors predate these legacy evaluator options.
@@ -401,11 +406,6 @@ def bootstrap_compatibility_identity(
             grpo.pop("val_at_resume")
         if grpo.get("resume_mode") == "auto":
             grpo.pop("resume_mode")
-    capture = dumped.get("token_capture")
-    if capture is not None:
-        forest = capture.get("forest")
-        if forest is not None and forest.get("invalidate_rewritten_history") is False:
-            forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
