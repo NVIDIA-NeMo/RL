@@ -264,11 +264,11 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         # resolve config
         linear_backend = vllm_kwargs.get("linear_backend")
-        kernel_config = vllm_kwargs.get("kernel_config")
+        kernel = vllm_kwargs.get("kernel_config")
         if isinstance(linear_backend, str):
             linear_backend = linear_backend.lower()
-        if linear_backend in (None, "auto") and isinstance(kernel_config, Mapping):
-            linear_backend = kernel_config.get("linear_backend")
+        if linear_backend in (None, "auto") and isinstance(kernel, Mapping):
+            linear_backend = kernel.get("linear_backend")
 
         if isinstance(linear_backend, str):
             linear_backend = linear_backend.lower().replace("-", "_")

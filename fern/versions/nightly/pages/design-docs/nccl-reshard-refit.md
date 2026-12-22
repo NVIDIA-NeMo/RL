@@ -152,7 +152,7 @@ To facilitate backend extension, the implementation cleanly separates backend-ag
 
 **Backend-agnostic** (no knowledge of Megatron or vLLM):
 
-* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, the config validator, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
+* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
 * `nemo_rl/weight_sync/xferdtensor.py` — the transfer entry point and its transport dispatch (see below).
 * `nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py` and the factory routing — the lifecycle orchestration.
 
