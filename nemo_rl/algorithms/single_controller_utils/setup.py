@@ -105,6 +105,7 @@ from nemo_rl.components.remote import (
     remote_generation_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_algo_config,
     get_inference_resources,
@@ -1483,6 +1484,30 @@ def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
     )
 
 
+def _reject_sparse_refit_resume(
+    generation_config: Any, trainer_checkpoint_path: Optional[str]
+) -> None:
+    """Fail a resume that a sparse vLLM refit would silently get wrong.
+
+    vLLM loads policy.model_name, while the sparse baseline is the trainer's restored
+    weights. Deltas against that baseline land on the wrong weights, and the
+    synchronizer reports itself current, so no full refit ever corrects them.
+    """
+    transport = generation_config.get("refit_transport")
+    if (
+        trainer_checkpoint_path is None
+        or generation_config["backend"] != "vllm"
+        or transport not in VLLM_SPARSE_REFIT_TRANSPORTS
+    ):
+        return
+    raise ValueError(
+        f"policy.generation.refit_transport={transport!r} cannot resume from a "
+        f"checkpoint ({trainer_checkpoint_path}) on the SingleController path: the "
+        "rollout engine starts from policy.model_name, not the restored weights. "
+        "Start a fresh run, or resume with refit_transport=null."
+    )
+
+
 def finish_generation_config(master_config: MasterConfig) -> None:
     """Derive the generation settings the recipe implies, in place.
 
@@ -1796,6 +1821,7 @@ def setup_single_controller(
     weights_path, optimizer_path = checkpointer.get_resume_paths(
         trainer_checkpoint_path
     )
+    _reject_sparse_refit_resume(generation_config, trainer_checkpoint_path)
     if is_ppo_run(master_config):
         # Only a fresh run reads this; a resume ignores it and restores the critic
         # from its own checkpoint, so the key can stay in the config.
