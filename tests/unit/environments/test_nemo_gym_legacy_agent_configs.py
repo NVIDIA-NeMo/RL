@@ -1,0 +1,209 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Check shipped RL configs for incompatible Gym legacy_agent -> simple_agent wiring.
+
+Gym's ``simple_agent`` rejects legacy ``/run`` requests with HTTP 500 whenever
+``execute_tools: false`` or ``resources_server`` is unset/null; such agents must
+be served through ``single_agent_turn_legacy`` instead of ``legacy_agent``.
+"""
+
+import glob
+import os
+from collections.abc import Mapping
+from copy import deepcopy
+from pathlib import Path
+from typing import Any
+
+import pytest
+from omegaconf import OmegaConf
+from omegaconf.errors import InterpolationResolutionError
+
+from nemo_rl.environments.nemo_gym_shards import apply_shard_overlay, parse_shard_plan
+from nemo_rl.utils.config import (
+    load_config_with_inheritance,
+    register_omegaconf_resolvers,
+)
+
+pytestmark = pytest.mark.nemo_gym
+
+register_omegaconf_resolvers()
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+SHIPPED_CONFIG_PATHS = sorted(
+    {
+        str(Path(path).resolve())
+        for subdir in ("examples/configs", "examples/nemo_gym", "research")
+        for path in glob.glob(str(REPO_ROOT / subdir / "**/*.yaml"), recursive=True)
+    }
+)
+
+
+def _find_legacy_agent_incompatibilities(
+    nemo_gym_config: Mapping[str, Any],
+) -> list[str]:
+    """Compose ``nemo_gym_config`` with Gym's parser and flag broken legacy_agent relays."""
+    from nemo_gym.config.global_config import (
+        GlobalConfigDictParser,
+        GlobalConfigDictParserConfig,
+    )
+
+    cfg = deepcopy(dict(nemo_gym_config))
+    cfg.setdefault("policy_base_url", "http://127.0.0.1:8000/v1")
+    cfg.setdefault("policy_api_key", "dummy")
+    cfg.setdefault("policy_model_name", "dummy-model")
+    cfg.pop("nemo_gym_log_dir", None)
+    cfg.pop("uv_venv_dir", None)
+
+    merged = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(cfg),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    merged_dict = OmegaConf.to_container(merged, resolve=False)
+    assert isinstance(merged_dict, Mapping)
+
+    violations: list[str] = []
+    for env_server_name, env_entry in merged_dict.items():
+        if not isinstance(env_entry, Mapping):
+            continue
+        env_servers = env_entry.get("environment_servers")
+        if not isinstance(env_servers, Mapping):
+            continue
+        legacy_cfg = env_servers.get("legacy_agent")
+        if not isinstance(legacy_cfg, Mapping):
+            continue
+        agent_ref = legacy_cfg.get("agent_server")
+        if not isinstance(agent_ref, Mapping):
+            continue
+        agent_name = agent_ref.get("name")
+        agent_entry = (
+            merged_dict.get(agent_name) if isinstance(agent_name, str) else None
+        )
+        if not isinstance(agent_entry, Mapping):
+            continue
+        agents = agent_entry.get("responses_api_agents")
+        if not isinstance(agents, Mapping) or "simple_agent" not in agents:
+            continue
+        simple_cfg = agents["simple_agent"]
+        if not isinstance(simple_cfg, Mapping):
+            continue
+        reasons: list[str] = []
+        if simple_cfg.get("execute_tools") is False:
+            reasons.append("execute_tools=False")
+        if "resources_server" in simple_cfg and simple_cfg["resources_server"] is None:
+            reasons.append("resources_server=None")
+        if reasons:
+            violations.append(
+                f"environment server '{env_server_name}' uses legacy_agent for "
+                f"simple_agent '{agent_name}' ({', '.join(reasons)})"
+            )
+    return violations
+
+
+def _iter_nemo_gym_configs(config_path: str) -> list[tuple[str, Mapping[str, Any]]]:
+    """Load an RL YAML config and return ``(label, env.nemo_gym dict)`` variants."""
+    try:
+        raw = load_config_with_inheritance(config_path)
+    except InterpolationResolutionError:
+        return []
+    if not isinstance(raw, Mapping) or "env" not in raw:
+        return []
+    env_node = raw.get("env")
+    if not isinstance(env_node, Mapping) or "nemo_gym" not in env_node:
+        return []
+    ng_node = env_node.get("nemo_gym")
+    if not isinstance(ng_node, Mapping):
+        return []
+    for rl_only_key in ("uv_venv_dir", "nemo_gym_log_dir"):
+        if rl_only_key in ng_node:
+            del ng_node[rl_only_key]
+    try:
+        ng = OmegaConf.to_container(ng_node, resolve=True)
+    except Exception:
+        ng = OmegaConf.to_container(ng_node, resolve=False)
+    if not isinstance(ng, Mapping):
+        return []
+
+    rel = os.path.relpath(config_path, REPO_ROOT)
+    plan = parse_shard_plan(ng)
+    if plan is not None:
+        return [
+            (f"{rel}[shard={shard.name}]", apply_shard_overlay(dict(ng), plan, shard))
+            for shard in plan.shards
+        ]
+    if "config_paths" in ng:
+        return [(rel, ng)]
+    return []
+
+
+def test_shipped_configs_no_legacy_agent_for_execute_tools_false_simple_agent(
+    monkeypatch,
+):
+    """Every shipped RL config with env.nemo_gym must not pair legacy_agent with execute_tools=false simple_agent."""
+    pytest.importorskip("nemo_gym")
+    monkeypatch.setenv("HF_HOME", "/tmp/hf_home")
+
+    checked = 0
+    all_violations: list[str] = []
+    for config_path in SHIPPED_CONFIG_PATHS:
+        for label, ng_cfg in _iter_nemo_gym_configs(config_path):
+            checked += 1
+            for violation in _find_legacy_agent_incompatibilities(ng_cfg):
+                all_violations.append(f"{label}: {violation}")
+
+    assert checked > 0, "Expected at least one shipped RL config with env.nemo_gym"
+    assert not all_violations, (
+        "Found legacy_agent environment servers targeting simple_agent instances "
+        "that reject /run (remove the legacy_agent override so Gym's "
+        "single_agent_turn_legacy server is used):\n" + "\n".join(all_violations)
+    )
+
+
+def test_legacy_agent_compatibility_check_flags_and_allows_expected_cases():
+    """Verify the check rejects execute_tools=false and allows single_agent_turn_legacy."""
+    pytest.importorskip("nemo_gym")
+
+    swe_config_path = (
+        "resources_servers/single_step_tool_use_with_argument_comparison/configs/"
+        "swe_pivot_single_step_tool_use_with_argument_comparison.yaml"
+    )
+    base_cfg: dict[str, Any] = {
+        "config_paths": [
+            "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml",
+            swe_config_path,
+        ],
+    }
+    assert _find_legacy_agent_incompatibilities(base_cfg) == []
+
+    broken_cfg = deepcopy(base_cfg)
+    broken_cfg[
+        "swe_pivot_single_step_tool_use_with_argument_comparison_environment_server"
+    ] = {
+        "environment_servers": {
+            "_delete_key": "single_agent_turn_legacy",
+            "legacy_agent": {
+                "entrypoint": "app.py",
+                "agent_server": {
+                    "type": "responses_api_agents",
+                    "name": "swe_pivot_single_step_tool_use_with_argument_comparison_agent",
+                },
+            },
+        }
+    }
+    violations = _find_legacy_agent_incompatibilities(broken_cfg)
+    assert len(violations) == 1
+    assert "execute_tools=False" in violations[0]
