@@ -73,13 +73,14 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         )
     if max_reads is not None:
         min_cap = max(
+            1,
             sequence_packing_config.get("train_mb_tokens") or 0,
             sequence_packing_config.get("logprob_mb_tokens") or 0,
         )
         if (
             isinstance(max_reads, bool)
             or not isinstance(max_reads, int)
-            or max_reads < max(1, min_cap)
+            or max_reads < min_cap
         ):
             raise ValueError(
                 f"{_OPTION}_max_reads must be an integer >= max(train_mb_tokens, "

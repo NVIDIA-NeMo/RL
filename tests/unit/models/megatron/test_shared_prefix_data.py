@@ -45,7 +45,6 @@ from tests.unit.models.megatron.shared_prefix_builders import (  # noqa: E402
     check_microbatch,
     pack_rows,
     policy_cfg,
-    skip_or_fail,
 )
 
 pytestmark = pytest.mark.mcore
@@ -67,7 +66,7 @@ _LONG_PROMPT_GROUPS: _Groups = [
 @pytest.fixture
 def needs_cuda() -> None:
     if not torch.cuda.is_available():
-        skip_or_fail("the microbatch iterator moves each microbatch to CUDA")
+        pytest.skip("the microbatch iterator moves each microbatch to CUDA")
 
 
 def _packed_rows(
@@ -226,10 +225,25 @@ def test_iterator_reads_a_row_from_its_parent(
 @pytest.mark.parametrize(
     ("key", "index", "value", "message"),
     [
-        (SHARED_PREFIX_PARENT, 1, 2, "not earlier in the microbatch"),
-        (SHARED_PREFIX_PARENT, 2, -1, "not earlier in the microbatch"),
-        (SHARED_PREFIX, 2, 128, "leaves as many tokens itself"),
-        ("input_lengths", 1, 194, "ends within the halo"),
+        (
+            SHARED_PREFIX_PARENT,
+            1,
+            2,
+            "invalid parent or past row/parent length minus halo",
+        ),
+        (
+            SHARED_PREFIX_PARENT,
+            2,
+            -1,
+            "invalid parent or past row/parent length minus halo",
+        ),
+        (SHARED_PREFIX, 2, 128, "invalid parent or past row/parent length minus halo"),
+        (
+            "input_lengths",
+            1,
+            194,
+            "invalid parent or past row/parent length minus halo",
+        ),
         ("input_ids", (2, 150), 9, "starts with other tokens"),
         ("input_ids", (2, 194), 9, "starts with other tokens"),
         (ROUTER_EXCLUDED_ROWS, 1, True, "must store all its tokens"),

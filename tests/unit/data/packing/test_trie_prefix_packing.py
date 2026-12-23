@@ -24,11 +24,6 @@ import random
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    TokenCaptureConfig,
-)
 from nemo_rl.data.packing import get_packer
 from nemo_rl.data_plane.schema import (
     PREFIX_BLOCK,
@@ -40,7 +35,6 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_reassembler import prefix_block_digests
-from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_config
 from tests.unit.data.packing.test_common_prefix_packing import _check, _common, _forest
 
 _BASE = list(range(1, 600))
@@ -404,48 +398,3 @@ def test_parent_positions_rebuild_every_row_of_a_microbatch(
                     ids[row, :length].tolist() for row, length in enumerate(lengths)
                 ]
     assert deep > 0, "some parent reads from a row itself"
-
-
-def _master_config(**packing) -> MasterConfig:
-    return MasterConfig.model_construct(
-        value=None,
-        policy={
-            "sequence_packing": {"enabled": True, "share_prefixes": True, **packing},
-            "megatron_cfg": {
-                "enabled": True,
-                "pipeline_model_parallel_size": 1,
-                "moe_token_dispatcher_type": "alltoall",
-                "moe_router_load_balancing_type": "aux_loss",
-            },
-        },
-        loss_fn=ClippedPGLossConfig(),
-        token_capture=TokenCaptureConfig(enabled=True),
-    )
-
-
-@pytest.mark.parametrize(
-    "packing, message",
-    [
-        ({}, None),
-        ({"share_prefixes_max_depth": 1}, None),
-        ({"share_prefixes_max_depth": 8, "share_prefixes_max_reads": 1 << 20}, None),
-        (
-            {"share_prefixes_max_depth": 8},
-            "requires policy.sequence_packing.share_prefixes_max_reads",
-        ),
-        ({"share_prefixes_max_depth": 0}, "an integer of at least 1"),
-    ],
-    ids=[
-        "default",
-        "one level",
-        "trie with a reads cap",
-        "trie without a reads cap",
-        "depth 0",
-    ],
-)
-def test_the_driver_checks_the_max_depth(packing: dict, message: str | None) -> None:
-    if message is None:
-        validate_shared_prefix_config(_master_config(**packing))
-        return
-    with pytest.raises(ValueError, match=message):
-        validate_shared_prefix_config(_master_config(**packing))

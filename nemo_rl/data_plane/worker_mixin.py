@@ -404,8 +404,8 @@ def _scatter_token_rows(
 
     Each row holds next-token values ``[L - 1]`` for a row the worker saw with
     width ``L``, and ``rows[i]`` belongs to batch row ``row_index[i]``. When
-    ``shifts`` is given, row ``dest`` was shifted left by ``shifts[dest]``
-    columns before packing and is placed back starting at ``1 + shifts[dest]``.
+    ``shifts`` is given, ``shifts[i]`` is the left shift applied to ``rows[i]``
+    before packing and it is placed back starting at ``1 + shifts[i]``.
     """
     indices = row_index.tolist()
     if len(rows) != len(indices) or len(indices) != seq_shape[0]:
@@ -416,8 +416,8 @@ def _scatter_token_rows(
     values = torch.zeros(seq_shape, dtype=torch.float32)
     width = seq_shape[1]
     shift_list = shifts.tolist() if shifts is not None else None
-    for index, row in zip(indices, rows):
-        shift = int(shift_list[index]) if shift_list is not None else 0
+    for pos, (index, row) in enumerate(zip(indices, rows)):
+        shift = int(shift_list[pos]) if shift_list is not None else 0
         count = min(row.numel(), max(width - 1 - shift, 0))
         if count > 0:
             values[index, 1 + shift : 1 + shift + count] = row[:count]

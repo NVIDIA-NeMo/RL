@@ -20,7 +20,6 @@ imports no Megatron-LM module at the top.
 from collections.abc import Sequence
 from typing import Any
 
-import pytest
 import torch
 
 from nemo_rl.data_plane.interfaces import KVBatchMeta
@@ -40,11 +39,6 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 Row = tuple[int, list[int], list[tuple[int, int]], float]
 # The two tags of a row: its prompt length and the digest of its prompt.
 Prompt = tuple[int, int]
-
-
-def skip_or_fail(reason: str) -> None:
-    """Skip a test when required GPUs or runtime dependencies are unavailable."""
-    pytest.skip(reason)
 
 
 def packing_args(

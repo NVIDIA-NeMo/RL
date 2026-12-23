@@ -82,6 +82,14 @@ def test_policy_passes_the_max_depth_with_the_option(max_depth: int | None) -> N
 @pytest.mark.parametrize(
     "sp_overrides, match",
     [
+        ({}, None),
+        ({"share_prefixes_max_depth": 1}, None),
+        ({"share_prefixes_max_depth": 8, "share_prefixes_max_reads": 1 << 20}, None),
+        (
+            {"share_prefixes_max_depth": 8},
+            "requires policy.sequence_packing.share_prefixes_max_reads",
+        ),
+        ({"share_prefixes_max_depth": 0}, "an integer of at least 1"),
         ({"pair_grouping_key": "pair_index"}, "pair_grouping_key"),
         ({"share_prefixes_max_depth": True}, "max_depth"),
         ({"share_prefixes_min_saving": 1.0}, "min_saving"),
@@ -91,7 +99,7 @@ def test_policy_passes_the_max_depth_with_the_option(max_depth: int | None) -> N
     ],
 )
 def test_validate_shared_prefix_config_guards(
-    sp_overrides: dict[str, Any], match: str
+    sp_overrides: dict[str, Any], match: str | None
 ) -> None:
     cfg = MasterConfig.model_construct(
         policy={
@@ -113,8 +121,11 @@ def test_validate_shared_prefix_config_guards(
         token_capture=TokenCaptureConfig.model_construct(enabled=True),
         loss_fn=ClippedPGLossConfig(),
     )
-    with pytest.raises(ValueError, match=match):
+    if match is None:
         validate_shared_prefix_config(cfg)
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_shared_prefix_config(cfg)
 
 
 def test_scatter_token_rows_unshifts_dependent_rows() -> None:
@@ -127,7 +138,7 @@ def test_scatter_token_rows_unshifts_dependent_rows() -> None:
         torch.tensor([1, 0]),
         seq_shape=(2, 6),
         name="curr_logprobs",
-        shifts=torch.tensor([3, 0]),
+        shifts=torch.tensor([0, 3]),
     )
     assert out[1].tolist() == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert out[0].tolist() == [0.0, 0.0, 0.0, 0.0, 10.0, 20.0]

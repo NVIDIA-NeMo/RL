@@ -141,7 +141,9 @@ def shard_meta_for_dp(
         sequence_packing_args is not None
         and sequence_packing_args.get("shared_prefix_halo")
         and meta.tags
-        and all(PROMPT_DIGEST_TAG in tag for tag in meta.tags)
+        and all(
+            PROMPT_LENGTH_TAG in tag and PROMPT_DIGEST_TAG in tag for tag in meta.tags
+        )
     ):
         for key in (PROMPT_LENGTH_TAG, PROMPT_DIGEST_TAG):
             skeleton[key] = torch.tensor([tag[key] for tag in meta.tags])

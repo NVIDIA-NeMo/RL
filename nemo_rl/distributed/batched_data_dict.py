@@ -123,20 +123,10 @@ class SequencePackingArgs(TypedDict):
     )
     pair_grouping_key: NotRequired[str]
     max_sequences_per_bin: NotRequired[int]
-    # Store each prompt once per microbatch; rows that leave theirs to another
-    # row keep its last shared_prefix_halo tokens. Needs the two prompt columns.
-    # With the prefix_blocks column, a row leaves its longest common prefix with
-    # an earlier row of the microbatch, not only an equal prompt.
+    # Shared-prefix packing options (set when policy.sequence_packing.share_prefixes=true).
     shared_prefix_halo: NotRequired[int]
-    # With prefix_blocks: a microbatch that saves less than this fraction of its
-    # tokens stores them all (pack_common_prefixes min_saving).
     shared_prefix_min_saving: NotRequired[float]
-    # With prefix_blocks: at most this many tokens per microbatch counted before
-    # sharing, the keys its attention reads (pack_common_prefixes max_reads).
     shared_prefix_max_reads: NotRequired[int]
-    # With prefix_blocks: above 1, a row may read from a row that reads from another,
-    # up to this many levels (pack_prefix_trie max_depth), and each row gets the
-    # position of that row in its microbatch. 1 (the default) is pack_common_prefixes.
     shared_prefix_max_depth: NotRequired[int]
 
 

@@ -401,6 +401,8 @@ def _check_shared_prefix_rows(
 ) -> None:
     """Validate parent pointers, token/halo equality, and loss/router masks before row shifting."""
     input_ids = data_dict["input_ids"]
+    if (shared_prefix < 0).any():
+        raise ValueError("shared_prefix counts must be non-negative.")
     rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
     dependent = shared_prefix > 0
     if parent is None:
@@ -422,7 +424,6 @@ def _check_shared_prefix_rows(
                     f"Rows {too_short.nonzero().flatten().tolist()} of a microbatch "
                     "leave tokens past row or holder length minus halo."
                 )
-        compared = shared_prefix
     else:
         if lengths is None:
             raise ValueError(
@@ -441,8 +442,7 @@ def _check_shared_prefix_rows(
                 f"Rows {invalid.nonzero().flatten().tolist()} of a microbatch leave "
                 "leading tokens to an invalid parent or past row/parent length minus halo."
             )
-        # An MTP depth of the parent's last held row reads the halo tokens after it.
-        compared = shared_prefix + halo
+    compared = shared_prefix + halo
     columns = torch.arange(input_ids.shape[1], device=input_ids.device)
     left = columns < torch.where(dependent, compared, 0)[:, None]
     differs = (left & (input_ids != input_ids[holds])).any(dim=1)
