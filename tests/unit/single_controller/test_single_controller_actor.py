@@ -6623,6 +6623,51 @@ def test_train_pump_consumes_recovered_penalty_and_effort_statistics_once(
     assert ctrl._rollout_runtime.finalizer_rewards_by_group == {}
 
 
+def test_train_pump_logs_capture_root_rates_instead_of_group_counts(monkeypatch):
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=[f"group-{i}_g0"],
+            fields=[],
+            sequence_lengths=[1],
+            tags=[{"weight_version": 0, GROUP_ID_TAG: f"group-{i}"}],
+        )
+        for i in range(2)
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    # The finalizer's per-group counts: 10 captured calls, all from agent "pi".
+    ctrl._rollout_runtime.finalizer_metrics_by_group = {
+        "group-0": {
+            "finalize/capture_call_count": 4.0,
+            "finalize/capture_call_count/pi": 4.0,
+            "finalize/capture_root_count/first_call": 1.0,
+            "finalize/capture_root_count/first_call/pi": 1.0,
+        },
+        "group-1": {
+            "finalize/capture_call_count": 6.0,
+            "finalize/capture_call_count/pi": 6.0,
+            "finalize/capture_root_count/first_call": 1.0,
+            "finalize/capture_root_count/first_call/pi": 1.0,
+            "finalize/capture_root_count/no_prefix_match": 3.0,
+            "finalize/capture_root_count/no_prefix_match/pi": 3.0,
+        },
+    }
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["capture_root_rate/first_call"] == 0.2
+    assert metrics["capture_root_count/no_prefix_match"] == 3.0
+    assert metrics["pi/capture_root_rate/no_prefix_match"] == 0.3
+    # Pooled into rates over the step's calls, never averaged per group.
+    assert not any(
+        name.startswith(("finalize/capture_call_count", "finalize/capture_root_count"))
+        for name in metrics
+    )
+
+
 @pytest.mark.parametrize("policy", ["exclude", "include"])
 def test_advantage_stage_statistics_participation_is_binary(policy: str) -> None:
     """A fractional data-plane sample weight votes fully; a placeholder never votes."""

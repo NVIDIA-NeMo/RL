@@ -24,6 +24,7 @@ where vLLM is installed.
 import asyncio
 import copy
 import functools
+import json
 import logging
 import secrets
 import time
@@ -60,6 +61,7 @@ from vllm.reasoning.abs_reasoning_parsers import ReasoningParserManager
 from vllm.renderers.chat_utils.chat_template import load_chat_template
 from vllm.renderers.hf import HfRenderer
 from vllm.renderers.online_renderer import OnlineRenderer
+from vllm.renderers.params import ChatParams
 from vllm.sampling_params import StructuredOutputsParams
 from vllm.tool_parsers.abstract_tool_parser import ToolParserManager
 from vllm.v1.engine.async_llm import logger as vllm_async_llm_logger
@@ -69,6 +71,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_MODEL_SAMPLING_NULL,
 )
 from nemo_rl.models.generation.capture_context import (
+    EmptyToolContentProofs,
     SystemMessageReordered,
     resolve_capture_input,
 )
@@ -113,6 +116,8 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
+# One per process, keyed by template, content format, options and whether tools are set.
+G_EMPTY_TOOL_CONTENT_PROOFS = EmptyToolContentProofs()
 
 
 class NeMoRLOpenAIChatRequestMixin:
@@ -302,6 +307,52 @@ class NeMoRLOpenAIServingMixin:
                 "as a user message or use a template that preserves message order."
             )
 
+    async def _empty_tool_content_renders_alike(
+        self, request: Any, render_kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether the call's template renders null and empty tool-call content alike.
+
+        Proven once per template, content format, template options and whether the
+        call has tools, with a probe conversation (:class:`EmptyToolContentProofs`).
+        """
+        params = request.build_chat_params(
+            render_kwargs["default_template"],
+            render_kwargs["default_template_content_format"],
+        ).with_defaults(render_kwargs["default_template_kwargs"])
+        options = params.chat_template_kwargs | {
+            "add_generation_prompt": True,
+            "continue_final_message": False,
+        }
+        tools = render_kwargs["tool_dicts"]
+        probe_params = ChatParams(
+            chat_template=params.chat_template,
+            chat_template_content_format=params.chat_template_content_format,
+            # As in vLLM's preprocess_chat: whether the call has tools picks the
+            # template (the processor's or a "tool_use" one) and the "auto" format.
+            chat_template_kwargs=options | {"tools": tools},
+        )
+
+        async def render(messages: list[dict[str, Any]]) -> object:
+            try:
+                _, prompt = await self.renderer.render_messages_async(
+                    messages, probe_params
+                )
+            except (ValueError, VLLMValidationError):
+                LOGGER.warning(
+                    "The chat template cannot render the empty tool-content probe.",
+                    exc_info=True,
+                )
+                return None
+            return prompt.get("prompt_token_ids", prompt.get("prompt"))
+
+        key = (
+            params.chat_template,
+            params.chat_template_content_format,
+            tools is None,
+            json.dumps(options, sort_keys=True, default=repr),
+        )
+        return await G_EMPTY_TOOL_CONTENT_PROOFS.check(key, render)
+
     async def _render_chat_call(
         self, request, messages, render_kwargs: dict[str, Any], *, admission
     ) -> "RenderedChat":
@@ -399,15 +450,23 @@ class NeMoRLOpenAIServingMixin:
         verify_retained_media = False
         rewritten_history = False
         if managed_capture:
+            renderer_is_hf = type(self.renderer) is HfRenderer
             decision = resolve_capture_input(
                 admission,
                 messages=messages_for_replace_prefix_tokens,
                 conversation=conversation,
-                renderer_is_hf=type(self.renderer) is HfRenderer,
+                renderer_is_hf=renderer_is_hf,
                 rendered_prefix_is_stable=(
                     bool(history_token_ids)
                     and engine_prompt["prompt_token_ids"][: len(history_token_ids)]
                     == history_token_ids
+                ),
+                empty_tool_content_proven=(
+                    renderer_is_hf
+                    and bool(admission.requires_empty_tool_content_equivalence)
+                    and await self._empty_tool_content_renders_alike(
+                        request, render_kwargs
+                    )
                 ),
             )
             admission = decision.storage

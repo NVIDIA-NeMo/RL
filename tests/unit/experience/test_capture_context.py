@@ -3,6 +3,8 @@
 
 """Source rewrites and unsupported replay must be distinguished before splice."""
 
+import asyncio
+
 import pytest
 
 pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
@@ -15,7 +17,10 @@ from nemo_gym.token_id_capture.staging.records import (
 from pydantic import ValidationError
 
 from nemo_rl.models.generation.capture_context import (
+    EmptyToolContentProofs,
     decide_capture_input,
+    empty_tool_content_probe,
+    resolve_capture_input,
     rewrites_history,
 )
 
@@ -205,6 +210,34 @@ def test_empty_tool_content_needs_renderer_proof(before, after, qualified):
     if qualified:
         assert decision.serving.required_prefix_token_ids == [10, 11, 2]
         assert decision.storage.parent_call_id == "previous"
+
+
+@pytest.mark.parametrize(
+    "renderer_is_hf,proven,mode",
+    [(True, True, "token_in"), (True, False, "text"), (False, True, "text")],
+)
+def test_structured_content_chains_on_a_proven_template(renderer_is_hf, proven, mode):
+    items = tool_history("") + [OBSERVATION]
+    admission = candidate(
+        items,
+        requires_empty_tool_content_equivalence=True,
+        candidate_replay=summarize_replay(
+            replay_context(tool_history(None), render_digest="b" * 64)
+        ),
+    )
+    # vLLM's openai content format: content is a list of parts.
+    conversation = [
+        {"role": m["role"], "content": [{"type": "text", "text": m["content"] or ""}]}
+        for m in items
+    ]
+    decision = resolve_capture_input(
+        admission,
+        messages=items,
+        conversation=conversation,
+        renderer_is_hf=renderer_is_hf,
+        empty_tool_content_proven=proven,
+    )
+    assert decision.storage.mode == mode
 
 
 @pytest.mark.parametrize("proof", [None, "false", 0])
@@ -446,3 +479,182 @@ def test_system_suffix_without_worker_proof_roots_safely() -> None:
     decision = decide_capture_input(candidate(messages), messages=messages)
     assert decision.storage.mode == "text"
     assert decision.serving is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("template", ["alike", "different", "fails"])
+async def test_worker_proves_structured_empty_tool_content_with_its_template(
+    monkeypatch, template
+):
+    import sys
+    from types import SimpleNamespace
+
+    from nemo_rl.models.generation.vllm.vllm_worker_async import (
+        VllmAsyncGenerationWorkerImpl,
+    )
+    from tests.unit.models.generation.test_vllm_chat_template_wiring import (
+        _CHAT_SERVER,
+        _build_server,
+        _OnlineRenderer,
+    )
+
+    renderer = _build_server(monkeypatch, {})[0][0]
+    # The server is built from a chat_server imported against the fake vLLM.
+    chat_server = sys.modules[_CHAT_SERVER]
+    from vllm.renderers.hf import HfRenderer  # the test's stand-in class
+
+    probes = []
+
+    # vLLM 0.35 raises every chat-template error as VLLMValidationError, which
+    # is not a ValueError; the fake vLLM's is.
+    class TemplateRejected(Exception):
+        pass
+
+    monkeypatch.setattr(chat_server, "VLLMValidationError", TemplateRejected)
+
+    async def render_messages_async(messages, params):
+        # A structured content format: null parses to no parts, "" to one
+        # empty text part. The template either ignores the part count or not.
+        probes.append(params)
+        if template == "fails":
+            raise TemplateRejected("template error")
+        parts = [
+            0 if m["content"] is None else 1
+            for m in messages
+            if m["role"] == "assistant"
+        ]
+        return [], {"prompt_token_ids": [7] if template == "alike" else parts}
+
+    renderer.renderer = HfRenderer()
+    renderer.renderer.render_messages_async = render_messages_async
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "token_capture", object(), raising=False
+    )
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl, "_capture_media", False, raising=False
+    )
+    monkeypatch.setattr(
+        chat_server, "G_EMPTY_TOOL_CONTENT_PROOFS", EmptyToolContentProofs()
+    )
+    structured = [
+        {"role": m["role"], "content": [{"type": "text", "text": m["content"]}]}
+        for m in HISTORY + [OBSERVATION]
+    ]
+
+    async def render(self, **kwargs):
+        return structured, [{"prompt_token_ids": [10, 11, 2, 12]}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", render, raising=False)
+    decided = []
+
+    class Decided(Exception):
+        pass
+
+    def resolve(admission, **kwargs):
+        decided.append(kwargs["empty_tool_content_proven"])
+        raise Decided
+
+    monkeypatch.setattr(chat_server, "resolve_capture_input", resolve)
+    params = SimpleNamespace(
+        chat_template="template",
+        chat_template_content_format="openai",
+        chat_template_kwargs={"enable_thinking": True},
+    )
+    built = []
+
+    def build_chat_params(*server_template_and_format):
+        def with_defaults(server_kwargs):
+            built.append((*server_template_and_format, server_kwargs))
+            return params
+
+        return SimpleNamespace(with_defaults=with_defaults)
+
+    request = SimpleNamespace(
+        ng_capture=candidate(requires_empty_tool_content_equivalence=True).model_dump(),
+        required_prefix_token_ids=None,
+        build_chat_params=build_chat_params,
+    )
+    request.model_copy = lambda update=None: request
+    server = ("server template", "openai", {"enable_thinking": True})
+    for _ in range(2):
+        with pytest.raises(Decided):
+            await renderer.preprocess_chat(request, HISTORY + [OBSERVATION], *server)
+    assert decided == [template == "alike"] * 2
+    # One render per form, then the answer is remembered.
+    assert len(probes) == 2
+    # The probe resolves the call's settings from the server defaults.
+    assert built == [server] * 2
+    assert probes[0].chat_template == "template"
+    assert probes[0].chat_template_content_format == "openai"
+    assert probes[0].chat_template_kwargs == {
+        "enable_thinking": True,
+        "add_generation_prompt": True,
+        "continue_final_message": False,
+        "tools": None,
+    }
+    # A call with tools is proven again with its tools, once for any tool list.
+    for tools in ([{"type": "function"}], [{"type": "function"}] * 2):
+        with pytest.raises(Decided):
+            await renderer.preprocess_chat(
+                request, HISTORY + [OBSERVATION], *server, tool_dicts=tools
+            )
+    assert len(probes) == 4
+    assert probes[2].chat_template_kwargs["tools"] == [{"type": "function"}]
+    # Other template options are proven again.
+    params.chat_template_kwargs = {"enable_thinking": False}
+    with pytest.raises(Decided):
+        await renderer.preprocess_chat(request, HISTORY + [OBSERVATION], *server)
+    assert len(probes) == 6
+
+
+def _recording(render_one):
+    calls = []
+
+    async def render(messages):
+        calls.append(messages)
+        return render_one(messages)
+
+    return render, calls
+
+
+def _assistant_contents(messages):
+    return [m["content"] for m in messages if m["role"] == "assistant"]
+
+
+def test_empty_tool_content_probe_covers_history_positions_and_reasoning():
+    probe = empty_tool_content_probe("")
+    roles = [m["role"] for m in probe]
+    assert roles.index("assistant") < len(roles) - 1 - roles[::-1].index("user")
+    assert roles[-2:] == ["assistant", "tool"]
+    assert _assistant_contents(probe) == ["", "", ""]
+    assert [m.get("reasoning") for m in probe if m["role"] == "assistant"] == [
+        None,
+        None,
+        "thought",
+    ]
+    assert all(m["tool_calls"] for m in probe if m["role"] == "assistant")
+
+
+def test_empty_tool_content_proof_renders_each_form_once_per_key():
+    # A template that renders a missing and an empty content the same way.
+    render, calls = _recording(
+        lambda messages: [(m["role"], m.get("content") or "") for m in messages]
+    )
+    proofs = EmptyToolContentProofs()
+    assert asyncio.run(proofs.check("template", render))
+    assert asyncio.run(proofs.check("template", render))
+    assert [_assistant_contents(call) for call in calls] == [[None] * 3, [""] * 3]
+    assert asyncio.run(proofs.check("other template", render))
+    assert len(calls) == 4
+
+
+def test_empty_tool_content_proof_is_withheld_when_not_shown():
+    proofs = EmptyToolContentProofs()
+    # A template that renders the two forms differently.
+    verbatim, _ = _recording(
+        lambda messages: [repr(m.get("content")) for m in messages]
+    )
+    assert not asyncio.run(proofs.check("verbatim", verbatim))
+    # A template that cannot render the probe.
+    unrendered, _ = _recording(lambda messages: None)
+    assert not asyncio.run(proofs.check("unrendered", unrendered))

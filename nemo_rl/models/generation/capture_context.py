@@ -4,6 +4,7 @@
 """Framework-owned serving-prefix decisions, independent of capture storage."""
 
 import logging
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -136,13 +137,15 @@ def resolve_capture_input(
     conversation: list[dict[str, Any]],
     renderer_is_hf: bool,
     rendered_prefix_is_stable: bool = False,
+    empty_tool_content_proven: bool = False,
 ) -> CaptureInputDecision:
     """:func:`decide_capture_input` with the rendering fact the serving host proves.
 
     Shared by every host of the Gym chat path, which calls it after rendering
     the conversation. HF/string parsing maps null and empty tool content to
-    identical template inputs; structured content and other renderers cannot
-    authorize that equivalence.
+    identical template inputs; for structured content the host proves that the
+    template renders them alike (:class:`EmptyToolContentProofs`). Other
+    renderers cannot authorize that equivalence.
 
     Args:
         admission: The call's capture admission.
@@ -150,14 +153,89 @@ def resolve_capture_input(
         conversation: The rendered conversation the template saw.
         renderer_is_hf: The host renders with vLLM's ``HfRenderer``.
         rendered_prefix_is_stable: The full render begins with its historical render.
+        empty_tool_content_proven: The call's template renders null and empty
+            assistant tool-call content alike.
     """
     return decide_capture_input(
         admission,
         messages=messages,
         rendered_prefix_is_stable=rendered_prefix_is_stable,
-        allow_empty_tool_content=(
-            renderer_is_hf
-            and bool(conversation)
-            and all(isinstance(item.get("content"), str) for item in conversation)
+        allow_empty_tool_content=renderer_is_hf
+        and (
+            empty_tool_content_proven
+            or (
+                bool(conversation)
+                and all(isinstance(item.get("content"), str) for item in conversation)
+            )
         ),
     )
+
+
+def empty_tool_content_probe(content: str | None) -> list[dict[str, Any]]:
+    """A short conversation whose assistant tool calls all carry ``content``.
+
+    The assistant turns sit before and after the last user turn, and one of
+    them also carries reasoning, so a template that renders history
+    differently by position or by reasoning is probed in each case.
+    """
+
+    def call(step: int) -> dict[str, Any]:
+        return {
+            "id": f"call_{step}",
+            "type": "function",
+            "function": {"name": "probe", "arguments": f'{{"step": {step}}}'},
+        }
+
+    def turn(step: int, **extra: Any) -> list[dict[str, Any]]:
+        return [
+            {"role": "assistant", "content": content, "tool_calls": [call(step)]}
+            | extra,
+            {"role": "tool", "tool_call_id": f"call_{step}", "content": f"{step}"},
+        ]
+
+    return [
+        {"role": "system", "content": "probe"},
+        {"role": "user", "content": "first"},
+        *turn(0),
+        {"role": "user", "content": "second"},
+        *turn(1),
+        *turn(2, reasoning="thought"),
+    ]
+
+
+class EmptyToolContentProofs:
+    """Whether a chat template renders null and empty tool-call content alike.
+
+    vLLM's structured content formats parse null to no parts and ``""`` to one
+    empty text part; :meth:`check` compares the two probe renders once per key.
+    """
+
+    def __init__(self) -> None:
+        self._proven: dict[Hashable, bool] = {}
+
+    async def check(
+        self,
+        key: Hashable,
+        render: Callable[[list[dict[str, Any]]], Awaitable[object]],
+    ) -> bool:
+        """Return the remembered answer for ``key``, rendering the probe on first use.
+
+        ``render`` returns the prompt (token ids or text) for a conversation,
+        or ``None`` when the template cannot render it; ``None`` proves nothing.
+        """
+        if key not in self._proven:
+            null_prompt = await render(empty_tool_content_probe(None))
+            empty_prompt = await render(empty_tool_content_probe(""))
+            proven = null_prompt is not None and null_prompt == empty_prompt
+            self._proven[key] = proven
+            if null_prompt is None or empty_prompt is None:
+                LOGGER.info(
+                    "The chat template cannot render the empty tool-content probe; "
+                    "calls that need the proof start a new segment."
+                )
+            else:
+                LOGGER.info(
+                    "The chat template renders null and empty assistant tool content %s.",
+                    "alike" if proven else "differently",
+                )
+        return self._proven[key]

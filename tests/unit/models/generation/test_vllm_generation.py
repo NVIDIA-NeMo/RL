@@ -1892,6 +1892,7 @@ def _install_fake_vllm_openai_modules(monkeypatch):
         OnlineRenderer=OnlineRenderer,
     )
     make_module("vllm.renderers.hf", HfRenderer=type("HfRenderer", (), {}))
+    make_module("vllm.renderers.params", ChatParams=types.SimpleNamespace)
 
     def with_cancellation(handler):
         handler.cancels_on_disconnect = True

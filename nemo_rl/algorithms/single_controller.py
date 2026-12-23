@@ -217,9 +217,12 @@ from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
+    CAPTURE_CALL_COUNT,
+    CAPTURE_ROOT_COUNT,
     FinalizedReward,
     aggregate_capture_reward_metrics,
     capture_reward_result_tables,
+    pool_capture_root_metrics,
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
@@ -4233,6 +4236,8 @@ class SingleControllerActor:
                                 "finalize/effort/",
                                 "finalize/length_penalty/",
                                 "finalize/truncated_count",
+                                CAPTURE_CALL_COUNT,
+                                CAPTURE_ROOT_COUNT,
                             )
                         )
                     }
@@ -4261,6 +4266,7 @@ class SingleControllerActor:
                         step_finalizer_metrics, step_finalizer_rewards
                     )
                 )
+                step_metrics.update(pool_capture_root_metrics(step_finalizer_metrics))
                 if self._log_full_result_tables:
                     for name, data in capture_reward_result_tables(
                         step_finalizer_rewards

@@ -212,6 +212,47 @@ def test_finalize_rollout_rejections(tq_client, partitions):
     assert (bad.rejection_reason or "").startswith("rebuild_failed:wrong_digest")
 
 
+def test_finalize_group_counts_chain_starts_per_agent(tq_client, partitions):
+    group_id = "grp_roots"
+    rollout_ids = [f"{group_id}_g{index}" for index in range(3)]
+    receipts = []
+    # Each worked example is one text root (c1) and one continuation (c2).
+    for rollout_id, root_reason in zip(rollout_ids, ("first_call", None)):
+        receipt, _ = _stage_fixture(tq_client, "worked_example", rollout_id=rollout_id)
+        receipt["capture_key"] = rollout_id
+        receipt["manifest"][0]["root_reason"] = root_reason
+        receipts.append(receipt)
+    finalized = _finalizer(tq_client).finalize_group(
+        group_id,
+        rollout_ids,
+        [*receipts, None],  # the third rollout lost its receipt
+        [1.0, 0.0, 0.0],
+        mask_sample=[False, False, False],
+        fallback_weight_version=9,
+        prompt_idx=3,
+        reward_log_contexts=[
+            RewardLogContext("a", None),
+            RewardLogContext("b", None),
+            RewardLogContext("a", None),
+        ],
+    )
+    counts = {
+        key: value
+        for key, value in finalized.metrics.items()
+        if key.startswith(("finalize/capture_call_count", "finalize/capture_root"))
+    }
+    assert counts == {
+        "finalize/capture_call_count": 4.0,
+        "finalize/capture_call_count/a": 2.0,
+        "finalize/capture_call_count/b": 2.0,
+        "finalize/capture_root_count/first_call": 1.0,
+        "finalize/capture_root_count/first_call/a": 1.0,
+        # A row from a Gym without the column.
+        "finalize/capture_root_count/unknown": 1.0,
+        "finalize/capture_root_count/unknown/b": 1.0,
+    }
+
+
 def _fetch_rows(tq_client, sample_ids):
     return tq_client.get_samples(
         sample_ids=sample_ids,
