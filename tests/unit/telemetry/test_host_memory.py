@@ -58,10 +58,12 @@ def _reset_host_memory_state():
     """Placement map, snapshot and monitor are process-global; none leaks."""
     host_memory._WORKER_GROUP_NODES.clear()
     host_memory._SNAPSHOT.clear()
+    host_memory._GPU_SNAPSHOT.clear()
     stop_host_memory_monitoring()
     yield
     host_memory._WORKER_GROUP_NODES.clear()
     host_memory._SNAPSHOT.clear()
+    host_memory._GPU_SNAPSHOT.clear()
     stop_host_memory_monitoring()
 
 
@@ -627,3 +629,59 @@ def test_the_driver_starts_the_monitor_that_the_worker_groups_register_with(
 
     shutdown_telemetry(timeout_ms=100)
     assert host_memory._MONITOR is None
+
+
+_GPU_SCRAPE = """\
+# HELP ray_node_gpus_utilization GPU utilization
+# TYPE ray_node_gpus_utilization gauge
+ray_node_gpus_utilization{GpuIndex="0",GpuDeviceName="NVIDIA H100 80GB HBM3"} 87.5
+ray_node_gpus_utilization{GpuIndex="1",GpuDeviceName="NVIDIA H100 80GB HBM3"} 42.0
+# HELP ray_node_gram_used GPU memory used in MiB
+# TYPE ray_node_gram_used gauge
+ray_node_gram_used{GpuIndex="0",GpuDeviceName="NVIDIA H100 80GB HBM3"} 1024.0
+ray_node_gram_used{GpuIndex="1",GpuDeviceName="NVIDIA H100 80GB HBM3"} 512.0
+"""
+
+
+def test_parse_gpu_samples_extracts_utilization_and_memory_in_bytes():
+    parsed = host_memory.parse_gpu_samples(_GPU_SCRAPE)
+    assert parsed == {
+        ("0", "NVIDIA H100 80GB HBM3"): {
+            host_memory.registry_key(host_memory.RL_GPU_UTILIZATION_METRIC): 87.5,
+            host_memory.registry_key(host_memory.RL_GPU_MEMORY_USED_METRIC): 1024.0
+            * 1024
+            * 1024,
+        },
+        ("1", "NVIDIA H100 80GB HBM3"): {
+            host_memory.registry_key(host_memory.RL_GPU_UTILIZATION_METRIC): 42.0,
+            host_memory.registry_key(host_memory.RL_GPU_MEMORY_USED_METRIC): 512.0
+            * 1024
+            * 1024,
+        },
+    }
+
+
+def test_collect_once_publishes_gpu_metrics_for_export(monkeypatch):
+    _fake_ray(monkeypatch, [_node("n0", hostname="gpu-node-0", address="10.0.0.1")])
+    _fake_scrape(monkeypatch, {"http://10.0.0.1:8080/metrics": _GPU_SCRAPE})
+    monkeypatch.setattr(
+        host_memory, "get_telemetry_handle", lambda: SimpleNamespace(is_exporting=True)
+    )
+    host_memory.register_worker_group_nodes("lm_policy", ["n0"])
+
+    HostMemoryMonitor(10.0).collect_once()
+
+    util_obs = host_memory._observe_gpu_utilization(None)
+    mem_obs = host_memory._observe_gpu_memory_used(None)
+    assert len(util_obs) == 2
+    assert len(mem_obs) == 2
+    by_idx = {obs.attributes[host_memory.GPU_INDEX_ATTR]: obs for obs in util_obs}
+    assert by_idx["0"].value == 87.5
+    assert by_idx["0"].attributes == {
+        host_memory.HOST_NAME_ATTR: "gpu-node-0",
+        host_memory.RL_WORKER_GROUPS_ATTR: "lm_policy",
+        host_memory.GPU_INDEX_ATTR: "0",
+        host_memory.GPU_MODEL_ATTR: "NVIDIA H100 80GB HBM3",
+    }
+    mem_by_idx = {obs.attributes[host_memory.GPU_INDEX_ATTR]: obs for obs in mem_obs}
+    assert mem_by_idx["1"].value == 512.0 * 1024 * 1024
