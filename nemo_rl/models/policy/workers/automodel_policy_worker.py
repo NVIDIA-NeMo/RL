@@ -1815,6 +1815,7 @@ class AutomodelPolicyWorkerImpl(
             tp_mesh=self.tp_mesh,
             k=k,
             enable_seq_packing=self.enable_seq_packing,
+            sampling_params=self.sampling_params,
         )
 
         with torch.no_grad():
@@ -1903,6 +1904,7 @@ class AutomodelPolicyWorkerImpl(
             cp_mesh=self.cp_mesh,
             cp_size=self.cp_size,
             enable_seq_packing=self.enable_seq_packing,
+            sampling_params=self.sampling_params,
         )
 
         tp_rank = self.tp_mesh.get_local_rank() if self.tp_mesh is not None else 0

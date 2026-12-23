@@ -59,6 +59,34 @@ def _need_top_p_filtering(top_p: float | None) -> bool:
     return top_p is not None and top_p != 1.0
 
 
+def need_temperature_scaling(
+    sampling_params: Optional[TrainingSamplingParams],
+) -> bool:
+    """Check if temperature scaling is needed (``temperature != 1.0``)."""
+    return sampling_params is not None and sampling_params.temperature != 1.0
+
+
+def apply_temperature_scaling(
+    logits: torch.Tensor,
+    sampling_params: Optional[TrainingSamplingParams],
+    *,
+    in_place: bool = False,
+) -> torch.Tensor:
+    """Apply temperature scaling to logits (``logits / temperature``).
+
+    Returns a new tensor by default so callers retaining a reference to the raw
+    logits (such as draft co-training teacher stashes) are never mutated. Pass
+    ``in_place=True`` only when the caller exclusively owns ``logits``.
+    """
+    if not need_temperature_scaling(sampling_params):
+        return logits
+    assert sampling_params is not None
+    if in_place:
+        logits.div_(sampling_params.temperature)
+        return logits
+    return logits / sampling_params.temperature
+
+
 def need_top_k_or_top_p_filtering(
     sampling_params: Optional[TrainingSamplingParams],
 ) -> bool:

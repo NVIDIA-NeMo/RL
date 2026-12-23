@@ -494,10 +494,10 @@ class TestApplyTemperatureScaling:
 
         result = apply_temperature_scaling(logits, sampling_params)
 
-        # 4.0 / 2.0 = 2.0
+        # 4.0 / 2.0 = 2.0 without mutating the caller's raw logits
         assert torch.allclose(result, torch.ones_like(result) * 2.0)
-        # Verify in-place: result is the same tensor
-        assert result.data_ptr() == logits.data_ptr()
+        assert torch.allclose(logits, torch.ones_like(logits) * 4.0)
+        assert result.data_ptr() != logits.data_ptr()
 
 
 class TestForwardWithPostProcessingFn:
@@ -699,10 +699,8 @@ class TestForwardWithPostProcessingFn:
     @patch("nemo_rl.models.megatron.train.model_parallel_is_initialized")
     @patch("nemo_rl.models.megatron.train.is_pipeline_last_stage")
     @patch("nemo_rl.models.megatron.train.model_forward")
-    @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
-    def test_forward_applies_temperature_scaling_for_loss(
+    def test_forward_passes_raw_logits_to_loss_post_processor(
         self,
-        mock_temp_scaling,
         mock_model_forward,
         mock_is_last_stage,
         mock_mp_init,
@@ -714,7 +712,7 @@ class TestForwardWithPostProcessingFn:
         is_last_stage,
         expect_scaled,
     ):
-        """Test that forward_with_post_processing_fn scales logits for LossPostProcessor only on the last PP stage."""
+        """Test that forward_with_post_processing_fn passes raw logits (scaling lives in loss_input.py)."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LossPostProcessor,
@@ -727,6 +725,7 @@ class TestForwardWithPostProcessingFn:
         mock_cp_grp.return_value = MagicMock()
 
         output_tensor = torch.randn(2, 10, 100)
+        raw_copy = output_tensor.clone()
         mock_model_forward.return_value = output_tensor
 
         processed_mb = ProcessedMicrobatch(
@@ -743,22 +742,23 @@ class TestForwardWithPostProcessingFn:
             "sequence_packing": {"enabled": False},
             "generation": {"temperature": 0.7, "top_p": 1.0, "top_k": None},
         }
-        post_processor = LossPostProcessor(loss_fn=MagicMock(), cfg=cfg)
         sampling_params = TrainingSamplingParams(
             temperature=cfg["generation"]["temperature"]
         )
+        post_processor = LossPostProcessor(
+            loss_fn=MagicMock(), cfg=cfg, sampling_params=sampling_params
+        )
 
-        forward_with_post_processing_fn(
+        returned_output, _ = forward_with_post_processing_fn(
             data_iterator=iter([processed_mb]),
             model=MagicMock(),
             post_processing_fn=post_processor,
             sampling_params=sampling_params,
         )
 
-        if expect_scaled:
-            mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
-        else:
-            mock_temp_scaling.assert_not_called()
+        # Raw logits are not mutated in forward_with_post_processing_fn;
+        # temperature scaling happens inside prepare_loss_input.
+        assert torch.equal(returned_output, raw_copy)
 
     def test_forward_with_direct_labels_routes_model_loss_without_temperature_scaling(
         self,
@@ -814,22 +814,33 @@ class TestForwardWithPostProcessingFn:
         ) == (True, True, 0)
 
     @patch("nemo_rl.models.megatron.train.model_forward")
-    @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
+    @patch("nemo_rl.models.megatron.train.from_parallel_logits_to_logprobs")
+    @patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group")
+    @patch(
+        "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0
+    )
     def test_forward_applies_temperature_scaling_for_logprobs(
-        self, mock_temp_scaling, mock_model_forward
+        self,
+        mock_tp_rank,
+        mock_tp_grp,
+        mock_from_parallel,
+        mock_model_forward,
     ):
-        """Test that forward_with_post_processing_fn applies temperature scaling for LogprobsPostProcessor."""
+        """Test that LogprobsPostProcessor scales logits by its sampling_params.temperature."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LogprobsPostProcessor,
             forward_with_post_processing_fn,
         )
 
-        output_tensor = torch.randn(2, 10, 100)
+        mock_tp_grp.return_value = MagicMock()
+        mock_from_parallel.return_value = torch.zeros(1, 2)
+        output_tensor = torch.ones(1, 3, 10) * 2.0
+        raw_copy = output_tensor.clone()
         mock_model_forward.return_value = output_tensor
 
         processed_mb = ProcessedMicrobatch(
-            data_dict=MagicMock(),
+            data_dict={"input_ids": torch.tensor([[1, 2, 3]])},
             input_ids=torch.tensor([[1, 2, 3]]),
             input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
             attention_mask=torch.ones(1, 3),
@@ -843,38 +854,53 @@ class TestForwardWithPostProcessingFn:
             "sequence_packing": {"enabled": False},
             "generation": {"temperature": 0.5, "top_p": 1.0, "top_k": None},
         }
-        post_processor = LogprobsPostProcessor(cfg=cfg)
         sampling_params = TrainingSamplingParams(
             temperature=cfg["generation"]["temperature"]
         )
+        post_processor = LogprobsPostProcessor(cfg=cfg, sampling_params=sampling_params)
 
-        with patch.object(post_processor, "__call__", return_value=MagicMock()):
-            forward_with_post_processing_fn(
-                data_iterator=iter([processed_mb]),
-                model=MagicMock(),
-                post_processing_fn=post_processor,
-                sampling_params=sampling_params,
-            )
-
-        mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
+        out, wrapped_fn = forward_with_post_processing_fn(
+            data_iterator=iter([processed_mb]),
+            model=MagicMock(),
+            post_processing_fn=post_processor,
+            sampling_params=sampling_params,
+        )
+        assert torch.equal(out, raw_copy)
+        wrapped_fn(out)
+        scaled_arg = mock_from_parallel.call_args.args[0]
+        assert torch.allclose(scaled_arg, raw_copy / 0.5)
 
     @patch("nemo_rl.models.megatron.train.model_forward")
-    @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
+    @patch("nemo_rl.models.megatron.train.distributed_vocab_topk")
+    @patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group")
+    @patch(
+        "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank", return_value=0
+    )
     def test_forward_applies_temperature_scaling_for_topk(
-        self, mock_temp_scaling, mock_model_forward
+        self,
+        mock_tp_rank,
+        mock_tp_grp,
+        mock_dist_topk,
+        mock_model_forward,
     ):
-        """Test that forward_with_post_processing_fn applies temperature scaling for TopkLogitsPostProcessor."""
+        """Test that TopkLogitsPostProcessor scales logits by its sampling_params.temperature."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             TopkLogitsPostProcessor,
             forward_with_post_processing_fn,
         )
 
-        output_tensor = torch.randn(2, 10, 100)
+        mock_tp_grp.return_value = MagicMock()
+        mock_dist_topk.return_value = (
+            torch.zeros(1, 3, 5),
+            torch.zeros(1, 3, 5, dtype=torch.long),
+        )
+        output_tensor = torch.ones(1, 3, 10) * 3.0
+        raw_copy = output_tensor.clone()
         mock_model_forward.return_value = output_tensor
 
         processed_mb = ProcessedMicrobatch(
-            data_dict=MagicMock(),
+            data_dict={"input_ids": torch.tensor([[1, 2, 3]])},
             input_ids=torch.tensor([[1, 2, 3]]),
             input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
             attention_mask=torch.ones(1, 3),
@@ -889,19 +915,23 @@ class TestForwardWithPostProcessingFn:
             "megatron_cfg": {"context_parallel_size": 1},
             "generation": {"temperature": 1.5, "top_p": 1.0, "top_k": None},
         }
-        post_processor = TopkLogitsPostProcessor(cfg=cfg, k=5)
         sampling_params = TrainingSamplingParams(
             temperature=cfg["generation"]["temperature"]
         )
-        with patch.object(post_processor, "__call__", return_value=MagicMock()):
-            forward_with_post_processing_fn(
-                data_iterator=iter([processed_mb]),
-                model=MagicMock(),
-                post_processing_fn=post_processor,
-                sampling_params=sampling_params,
-            )
+        # Post-processor with sampling_params=None still inherits forward_with_post_processing_fn's
+        # sampling_params as a fallback so direct callers keep working.
+        post_processor = TopkLogitsPostProcessor(cfg=cfg, k=5)
 
-        mock_temp_scaling.assert_called_once_with(output_tensor, sampling_params)
+        out, wrapped_fn = forward_with_post_processing_fn(
+            data_iterator=iter([processed_mb]),
+            model=MagicMock(),
+            post_processing_fn=post_processor,
+            sampling_params=sampling_params,
+        )
+        assert torch.equal(out, raw_copy)
+        wrapped_fn(out)
+        scaled_arg = mock_dist_topk.call_args.args[0]
+        assert torch.allclose(scaled_arg, raw_copy / 1.5)
 
     @patch("nemo_rl.models.megatron.train.model_forward")
     @patch("nemo_rl.models.megatron.train.apply_temperature_scaling")
@@ -2080,6 +2110,110 @@ def test_teacher_full_payload_stays_on_gpu_only_when_asked(
     torch.testing.assert_close(
         payload.cpu(), hidden_states.transpose(0, 1).to(torch.bfloat16).cpu()
     )
+
+
+@pytest.mark.parametrize("payload", ["logits", "hidden_states"])
+@pytest.mark.parametrize("pass_via", ["init", "call"])
+def test_teacher_full_payload_temperature_scaling_applied_once(
+    payload: str,
+    pass_via: str,
+) -> None:
+    """Scale logits once for both scalar logprobs and logits payloads without mutating inputs."""
+    from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+    from nemo_rl.models.megatron.train import TeacherFullPayloadPostProcessor
+
+    cfg = {
+        "sequence_packing": {"enabled": False},
+        "megatron_cfg": {"context_parallel_size": 1},
+    }
+    temperature = 2.0
+    sampling_params = TrainingSamplingParams(temperature=temperature)
+    logits = torch.tensor(
+        [
+            [[0.0, 2.0, 4.0, 6.0], [1.0, -1.0, 3.0, 5.0], [2.0, 0.0, -2.0, 4.0]],
+            [[-2.0, 0.0, 2.0, 8.0], [4.0, 2.0, 0.0, -2.0], [1.0, 3.0, 5.0, 7.0]],
+        ],
+        dtype=torch.float32,
+    )
+    orig_logits = logits.clone()
+    hidden_states = torch.arange(2 * 3 * 2, dtype=torch.float32).reshape(3, 2, 2)
+    orig_hidden = hidden_states.clone()
+    input_ids = torch.tensor([[0, 2, 1], [3, 0, 2]], dtype=torch.long)
+    data = {
+        "input_ids": input_ids,
+        "input_lengths": torch.tensor([3, 3]),
+    }
+
+    def _local_logprobs(
+        vocab_parallel_logits,
+        target,
+        vocab_start_index,
+        vocab_end_index,
+        tp_group,
+        inference_only=False,
+        chunk_size=None,
+        sampling_params=None,
+    ):
+        assert sampling_params is not None
+        assert sampling_params.temperature == 1.0
+        log_probs = torch.nn.functional.log_softmax(
+            vocab_parallel_logits[:, :-1, :].float(), dim=-1
+        )
+        return log_probs.gather(-1, target[:, 1:].unsqueeze(-1)).squeeze(-1)
+
+    with (
+        patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group"),
+        patch(
+            "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank",
+            return_value=0,
+        ),
+        patch(
+            "nemo_rl.models.megatron.train.from_parallel_logits_to_logprobs",
+            side_effect=_local_logprobs,
+        ),
+        patch(
+            "megatron.core.tensor_parallel.gather_from_tensor_model_parallel_region",
+            side_effect=lambda tensor, group: tensor,
+        ),
+    ):
+        processor = TeacherFullPayloadPostProcessor(
+            cfg,
+            payload,
+            torch.float32,
+            sampling_params=sampling_params if pass_via == "init" else None,
+        )
+        wrapped_fn = processor(
+            data_dict=data,
+            input_ids=input_ids,
+            cu_seqlens_padded=None,
+            original_seq_length=3,
+            hidden_states=hidden_states,
+            sampling_params=sampling_params if pass_via == "call" else None,
+        )
+        _, result = wrapped_fn(logits)
+
+    scaled_once = orig_logits / temperature
+    expected_next = (
+        torch.nn.functional.log_softmax(scaled_once[:, :-1, :], dim=-1)
+        .gather(-1, input_ids[:, 1:].unsqueeze(-1))
+        .squeeze(-1)
+    )
+    expected_logprobs = torch.cat(
+        [torch.zeros_like(expected_next[:, :1]), expected_next], dim=1
+    )
+    torch.testing.assert_close(result["logprobs"], expected_logprobs)
+
+    if payload == "logits":
+        torch.testing.assert_close(result["teacher_full_payload"], scaled_once)
+    else:
+        torch.testing.assert_close(
+            result["teacher_full_payload"], orig_hidden.transpose(0, 1)
+        )
+
+    # Caller logits, hidden states, and sampling_params must remain unmodified.
+    torch.testing.assert_close(logits, orig_logits)
+    torch.testing.assert_close(hidden_states, orig_hidden)
+    assert sampling_params.temperature == temperature
 
 
 class TestTopkLogitsPostProcessor:

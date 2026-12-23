@@ -3260,6 +3260,58 @@ class TestValidateChunkingConfig:
         config = self._reuse_config(generation={"top_k": top_k, "top_p": 1.0})
         _validate_chunking_config(config)
 
+    def test_logits_storage_reuse_rejects_draft_with_non_unit_temperature(self):
+        from nemo_rl.models.megatron.setup import _validate_chunking_config
+
+        config = self._reuse_config(
+            draft={"enabled": True},
+            generation={"top_k": None, "top_p": 1.0, "temperature": 2.0},
+        )
+        with pytest.raises(
+            ValueError,
+            match="reuse_logits_storage=true is not supported with policy.draft.enabled=true",
+        ):
+            _validate_chunking_config(config)
+
+        # Disabling reuse preserves the draft + non-unit temperature configuration.
+        config["megatron_cfg"]["reuse_logits_storage"] = False
+        _validate_chunking_config(config)
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {
+                "draft": {"enabled": True},
+                "generation": {"top_k": None, "top_p": 1.0, "temperature": 1.0},
+            },
+            {"draft": {"enabled": True}, "generation": None},
+            {"draft": {"enabled": True}},
+            {
+                "draft": {"enabled": False},
+                "generation": {"top_k": None, "top_p": 1.0, "temperature": 2.0},
+            },
+            {
+                "draft": None,
+                "generation": {"top_k": None, "top_p": 1.0, "temperature": 2.0},
+            },
+            {"generation": {"top_k": None, "top_p": 1.0, "temperature": 2.0}},
+        ],
+        ids=[
+            "unit-temp",
+            "generation-none",
+            "generation-missing",
+            "draft-disabled",
+            "draft-none",
+            "draft-missing",
+        ],
+    )
+    def test_logits_storage_reuse_allows_neighboring_draft_and_temp_configs(
+        self, overrides
+    ):
+        from nemo_rl.models.megatron.setup import _validate_chunking_config
+
+        _validate_chunking_config(self._reuse_config(**overrides))
+
 
 @pytest.mark.mcore
 class TestCreateCheckpointConfig:

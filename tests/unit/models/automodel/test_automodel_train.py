@@ -531,9 +531,43 @@ class TestApplyTemperatureScaling:
 
         result = apply_temperature_scaling(logits, sampling_params)
 
-        # Should be divided by temperature
+        # Should be divided by temperature without mutating raw logits
         expected = original_logits / 2.0
         assert torch.allclose(result, expected)
+        assert torch.equal(logits, original_logits)
+
+    def test_topk_and_full_logits_post_processors_scale_temperature(self, base_cfg):
+        """TopkLogitsPostProcessor and FullLogitsPostProcessor scale by their sampling_params."""
+        from nemo_rl.models.automodel.train import (
+            FullLogitsPostProcessor,
+            TopkLogitsPostProcessor,
+        )
+
+        logits = torch.arange(24, dtype=torch.float32).reshape(1, 3, 8)
+        raw_copy = logits.clone()
+        data_dict = BatchedDataDict(
+            {
+                "input_ids": torch.zeros((1, 3), dtype=torch.long),
+                "input_lengths": torch.tensor([3]),
+            }
+        )
+        processed_inputs = ProcessedInputs(input_ids=data_dict["input_ids"], seq_len=3)
+        sampling_params = TrainingSamplingParams(temperature=2.0)
+
+        topk_pp = TopkLogitsPostProcessor(
+            cfg=base_cfg, tp_mesh=None, k=2, sampling_params=sampling_params
+        )
+        vals, _ = topk_pp(logits, data_dict, processed_inputs, 1, 3, cp_sharder=None)
+        expected_vals, _ = torch.topk(raw_copy / 2.0, k=2, dim=-1)
+        assert torch.allclose(vals, expected_vals)
+        assert torch.equal(logits, raw_copy)
+
+        full_pp = FullLogitsPostProcessor(
+            cfg=base_cfg, cp_mesh=None, cp_size=1, sampling_params=sampling_params
+        )
+        full_out = full_pp(logits, data_dict, processed_inputs, 1, 3, cp_sharder=None)
+        assert torch.allclose(full_out, raw_copy / 2.0)
+        assert torch.equal(logits, raw_copy)
 
 
 # =====================
