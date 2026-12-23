@@ -1,0 +1,15 @@
+defaults: ./grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
+policy:
+  automodel_cfg:
+    # The 16 training GPUs split into two stages of eight ranks each.
+    expert_parallel_size: 8
+    pipeline_parallel_size: 2
+    defer_fsdp_grad_sync: false
+    pipeline:
+      microbatches_per_step: 4
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2-single-controller-full-batch
+logger:
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2-single-controller-full-batch
+  wandb:
+    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2-single-controller-full-batch

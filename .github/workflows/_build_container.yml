@@ -86,6 +86,11 @@ on:
         default: ""
         description: Dockerfile stage to build.
         type: string
+      tag-suffix:
+        required: false
+        default: ""
+        description: Suffix for the image and build-cache tags (e.g. "-rubin"), so a second build of the same image name in one run does not overwrite the first.
+        type: string
 
 permissions:
   contents: read
@@ -104,6 +109,7 @@ jobs:
       GH_REF: ${{ github.ref }}
       GH_EVENT_NAME: ${{ github.event_name }}
       RUN_ID: ${{ github.run_id }}
+      TAG_SUFFIX: ${{ inputs.tag-suffix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -399,18 +405,18 @@ jobs:
             PR_NUMBER="${BASH_REMATCH[1]}"
           fi
 
-          TAGS=("$REGISTRY/$IMAGE_NAME:$RUN_ID")
+          TAGS=("$REGISTRY/$IMAGE_NAME:$RUN_ID$TAG_SUFFIX")
           if [[ "$GH_REF" == "refs/heads/main" ]]; then
             CACHE_KEY="main"
-            TAGS+=("$REGISTRY/$IMAGE_NAME:main")
+            TAGS+=("$REGISTRY/$IMAGE_NAME:main$TAG_SUFFIX")
           elif [[ "$GH_EVENT_NAME" == "push" && "$GH_REF" =~ ^refs/heads/r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             # Only pushes to the release branch itself (not its PRs or manual dispatches) publish the
             # branch tag that Lfast runs on PRs to that branch reuse; the cache is likewise branch-scoped.
             CACHE_KEY="${GH_REF#refs/heads/}"
-            TAGS+=("$REGISTRY/$IMAGE_NAME:$CACHE_KEY")
+            TAGS+=("$REGISTRY/$IMAGE_NAME:$CACHE_KEY$TAG_SUFFIX")
           elif [[ -n "$PR_NUMBER" ]]; then
             CACHE_KEY="$PR_NUMBER"
-            TAGS+=("$REGISTRY/$IMAGE_NAME:$PR_NUMBER")
+            TAGS+=("$REGISTRY/$IMAGE_NAME:$PR_NUMBER$TAG_SUFFIX")
           else
             CACHE_KEY=$(printf '%s' "${GITHUB_REF_NAME:-$RUN_ID}" | tr '/' '-' | tr -cd '[:alnum:]._-')
             if [[ -z "$CACHE_KEY" ]]; then
@@ -419,10 +425,10 @@ jobs:
           fi
 
           CACHE_FROM=(
-            "type=registry,ref=$REGISTRY/$IMAGE_NAME:main-buildcache,mode=max"
+            "type=registry,ref=$REGISTRY/$IMAGE_NAME:main$TAG_SUFFIX-buildcache,mode=max"
           )
           if [[ "$CACHE_KEY" != "main" ]]; then
-            CACHE_FROM+=("type=registry,ref=$REGISTRY/$IMAGE_NAME:$CACHE_KEY-buildcache,mode=max")
+            CACHE_FROM+=("type=registry,ref=$REGISTRY/$IMAGE_NAME:$CACHE_KEY$TAG_SUFFIX-buildcache,mode=max")
           fi
 
           # A manual dispatch on a release branch reads the branch cache but writes a run-private one.
@@ -438,7 +444,7 @@ jobs:
             echo "cache-from<<EOF"
             printf '%s\n' "${CACHE_FROM[@]}"
             echo "EOF"
-            echo "cache-to=type=registry,ref=$REGISTRY/$IMAGE_NAME:$CACHE_TO_KEY-buildcache,mode=max"
+            echo "cache-to=type=registry,ref=$REGISTRY/$IMAGE_NAME:$CACHE_TO_KEY$TAG_SUFFIX-buildcache,mode=max"
           } >> "$GITHUB_OUTPUT"
 
       - name: Build and push

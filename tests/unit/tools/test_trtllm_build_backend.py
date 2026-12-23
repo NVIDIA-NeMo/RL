@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib.util
+import re
 from pathlib import Path
 
 
@@ -74,3 +75,17 @@ def test_cached_wheel_is_mirrored_for_runtime(monkeypatch, tmp_path):
     runtime_result = backend.build_wheel(str(runtime_wheel_directory))
     assert runtime_result == wheel.name
     assert (runtime_wheel_directory / wheel.name).read_bytes() == b"cached wheel"
+
+
+def test_default_arch_matches_build_script():
+    backend = _load_backend()
+    script_path = (
+        Path(__file__).resolve().parents[3] / "tools" / "build-custom-trtllm.sh"
+    )
+    match = re.search(
+        r'^ARCH="\$\{BUILD_CUSTOM_TRTLLM_ARCH:-([^}]+)\}"$',
+        script_path.read_text(),
+        re.MULTILINE,
+    )
+    assert match is not None
+    assert backend._DEFAULT_ARCH == match.group(1)

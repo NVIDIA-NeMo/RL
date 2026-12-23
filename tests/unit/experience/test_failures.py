@@ -369,7 +369,11 @@ class TestGymFailureRowsKeepTheirRow:
         """A class Gym adds to its no-result set is not mistaken for a row that ran."""
         from nemo_gym import rollout_collection
 
-        row = {**_gym_failure_row(status=503), "_ng_failure_class": "new_gym_class"}
+        row = {
+            **_gym_failure_row(status=503),
+            "_ng_failure_class": "new_gym_class",
+            "reward": 0.0,
+        }
         assert _gym_failure_row_error({"_rowidx": 0}, row) is None
 
         monkeypatch.setattr(
@@ -468,6 +472,98 @@ class TestGymFailureRowsKeepTheirRow:
         )
         assert type(failure) is expected
         assert "environment server failed the episode" in str(failure)
+
+    @pytest.mark.parametrize("reward", [{}, {"reward": None}], ids=["absent", "null"])
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, RolloutDataFailure), (False, GymTransportError)],
+    )
+    def test_another_class_without_a_reward_is_a_failed_episode(
+        self, terminal, expected, reward
+    ):
+        """An environment server states a failed flat episode's kind as its class."""
+        failure = _gym_failure_row_error(
+            {"_rowidx": 0},
+            {
+                "_ng_failure_class": "provider_credentials_rejected",
+                "_ng_failure_terminal": terminal,
+                "_ng_failure_message": "model request refused with HTTP 401",
+                **reward,
+            },
+        )
+        assert type(failure) is expected
+        assert (
+            "environment server failed the episode: provider_credentials_rejected: "
+            "model request refused with HTTP 401"
+        ) in str(failure)
+
+    @pytest.mark.parametrize(
+        "failure_class", ["environment_server_failed", "provider_credentials_rejected"]
+    )
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, GymTerminalEpisodeFailure), (False, GymTransportError)],
+    )
+    def test_an_environment_server_failure_of_a_task_row_is_a_task_failure(
+        self, failure_class, terminal, expected
+    ):
+        """A materialized task row's terminal failure is a task failure, never re-sent."""
+        task_row = {
+            "_rowidx": 0,
+            "task_id": {"taskset": "t", "task_id": "0"},
+            "task_input": {},
+        }
+        failure = _gym_failure_row_error(
+            task_row,
+            {
+                "_ng_failure_class": failure_class,
+                "_ng_failure_terminal": terminal,
+                "_ng_failure_message": "model request refused with HTTP 401",
+            },
+        )
+        assert type(failure) is expected
+
+    # agent_run_error is also the class of Gym's own row for a /run that failed; the
+    # flat reply differs by stating _ng_failure_terminal without an HTTP status.
+    @pytest.mark.parametrize(
+        "failure_kind", ["provider_credentials_rejected", "agent_run_error"]
+    )
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, RolloutDataFailure), (False, GymTransportError)],
+    )
+    def test_a_failure_reply_built_by_gym_maps_like_the_hand_built_one(
+        self, terminal, expected, failure_kind
+    ):
+        """Fail if Gym's single_agent_turn_legacy failure reply stops mapping here."""
+        from environment_servers.single_agent_turn_legacy.app import (
+            SingleAgentTurnLegacyEnvironmentServer,
+        )
+        from nemo_gym.core import EpisodeId, TaskId
+        from nemo_gym.server_runtime import (
+            SingleAgentTurnFailure,
+            SingleAgentTurnResponse,
+        )
+
+        response = SingleAgentTurnResponse(
+            episode_id=EpisodeId(rollout_id="0-0"),
+            task_id=TaskId(taskset="t", task_id="0"),
+            failure=SingleAgentTurnFailure(
+                failure_reason="model request refused with HTTP 401",
+                terminal=terminal,
+                failure_kind=failure_kind,
+            ),
+        )
+        # _legacy_result reads only config.agent_server.name from self.
+        server = SimpleNamespace(
+            config=SimpleNamespace(agent_server=SimpleNamespace(name="agent"))
+        )
+        reply = SingleAgentTurnLegacyEnvironmentServer._legacy_result(server, response)
+
+        failure = _gym_failure_row_error({"_rowidx": 0}, reply)
+
+        assert type(failure) is expected
+        assert "model request refused with HTTP 401" in str(failure)
 
     def test_a_refusal_as_the_run_s_last_row_still_closes_the_run(self):
         """The run's timing rides on the refusal when no completed row is left."""

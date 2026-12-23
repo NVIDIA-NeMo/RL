@@ -259,9 +259,8 @@ def test_episode_reply_identity_must_match_request(key):
         (False, GymTransportError, FailureClass.INFRA),
     ],
 )
-@pytest.mark.parametrize("compatibility_response", [False, True])
 def test_handled_episode_failure_is_never_a_scored_result(
-    terminal, error_type, failure_class, compatibility_response
+    terminal, error_type, failure_class
 ):
     row = _row()
     _prepare([row])
@@ -273,13 +272,6 @@ def test_handled_episode_failure_is_never_a_scored_result(
         "stage": "verification",
         "partial_response": {"id": "partial"},
     }
-    if compatibility_response:
-        reply = {
-            "_ng_failure_class": "environment_server_failed",
-            "_ng_failure_terminal": terminal,
-            "_ng_failure_message": "verification failed",
-            "_ng_failure_stage": "verification",
-        }
     with pytest.raises(
         error_type, match="verification failed.*stage=verification"
     ) as error:
