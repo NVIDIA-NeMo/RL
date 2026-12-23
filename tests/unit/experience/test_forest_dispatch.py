@@ -56,6 +56,7 @@ def _env(harness):
     env = object.__new__(NemoGym.__ray_metadata__.modified_class)
     env._forest_training = True
     env._selection_policy = "returned_history"
+    env._max_rows_per_rollout = None
     env.cfg = {}
 
     async def control(method, path):
@@ -120,17 +121,12 @@ def test_forest_group_uses_ordinary_retry_budgets(failure_type):
         buffer, retry_policy=policy, on_run=execute_then_lose_response
     )
     manager._forest_training = True
-    if failure_type is ValueError:
-        with pytest.raises(ValueError, match="response lost"):
-            asyncio.run(manager.generate_for_finalization({"idx": 1}))
-        expected_attempts = 4
-    else:
-        assert asyncio.run(manager.generate_for_finalization({"idx": 1})) is None
-        expected_attempts = 5
+    assert asyncio.run(manager.generate_for_finalization({"idx": 1})) is None
+    expected_attempts = 4 if failure_type is ValueError else 5
     assert attempts == ["mutation applied"] * expected_attempts
     assert len(buffer.abort_calls) == expected_attempts
     assert buffer.commit_calls == []
-    assert manager.stats.skipped == (0 if failure_type is ValueError else 1)
+    assert manager.stats.skipped == 1
 
 
 def test_forest_hung_stream_deadline_drops_group_and_cancels_collection():
@@ -163,7 +159,6 @@ def test_forest_seals_failed_owner_without_claiming_its_pending_write():
     buffer = _FakeCaptureBuffer()
     manager = _make_capture_manager(buffer)
     manager._forest_training = True
-    manager._execution_row_multiple = 1
 
     async def completed(
         _sample, *, rollout_ids, generation_indices, on_completion, **kwargs
@@ -232,8 +227,10 @@ def test_actor_creation_preserves_foundation_no_replay_defaults(
         token_capture={
             "enabled": True,
             "capture_dir": "/capture",
-            "forest_training": forest_training,
-            "selection_policy": "returned_history",
+            "forest": {
+                "enabled": forest_training,
+                "selection_policy": "returned_history",
+            },
         },
     )
     assert created is actor
@@ -366,7 +363,6 @@ def test_forest_retry_and_restart_reuse_durable_selection(
             recovery_config=RolloutRecoveryConfig(target_level=granularity),
         )
         manager._forest_training = True
-        manager._execution_row_multiple = 1
         return manager
 
     manager = make_manager()

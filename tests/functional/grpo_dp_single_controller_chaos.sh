@@ -157,7 +157,7 @@ cd "$PROJECT_ROOT"
 # own stdout is a redirected file, so Python block-buffers it. Job 5892910 wrote
 # "train step 3/24" at 10:40:38 and the harness did not see it until 10:48:21, by
 # which time the run had finished and there was nothing left to kill.
-PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT"/examples/run_grpo_single_controller.py \
+PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT"/examples/run_single_controller.py \
     policy.model_name=Qwen/Qwen3-0.6B \
     grpo.num_prompts_per_step=2 \
     grpo.num_generations_per_prompt=4 \

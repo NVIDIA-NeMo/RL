@@ -15,7 +15,8 @@ USE_GYM_CONTAINER=true
 
 exit_if_max_steps_reached
 
-# NIXL KV transfer must use the RDMA HCAs, not the image's management NIC.
+# On RoCE the TRT-LLM worker sets UCX_NET_DEVICES to the fabric rails itself; elsewhere
+# this keeps NIXL KV transfer on the RDMA HCAs, not the image's management NIC.
 export UCX_NET_DEVICES=all
 
 # Run the experiment

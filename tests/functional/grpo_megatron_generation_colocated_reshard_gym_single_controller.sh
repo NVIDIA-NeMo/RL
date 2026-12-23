@@ -113,7 +113,7 @@ print(f"tiny Qwen3 MoE written to {model_dir}")
 PY
 
 uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    $PROJECT_ROOT/examples/run_single_controller.py \
     --config $PROJECT_ROOT/examples/nemo_gym/grpo_qwen3_30ba3b_instruct.yaml \
     policy.model_name=$MODEL_DIR \
     ++policy.router_replay.enabled=true \

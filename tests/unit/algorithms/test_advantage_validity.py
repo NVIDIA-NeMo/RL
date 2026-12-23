@@ -197,7 +197,7 @@ def test_gdpo_statistics_match_voting_rewards(include, leave_one_out, normalize)
         "reward/a": torch.tensor([1.0, 3.0, 2.0, 20.0, 2.0, 5.0, 4.0, -10.0]),
         "reward/b": torch.tensor([0.0, 1.0, 1.0, -5.0, 1.0, 2.0, 0.0, 30.0]),
     }
-    weights = [0.25, 1.5]
+    weights = {"a": 0.25, "b": 1.5}
     estimator = GDPOAdvantageEstimator(
         AdvEstimatorConfig(
             use_leave_one_out_baseline=leave_one_out,
@@ -217,7 +217,8 @@ def test_gdpo_statistics_match_voting_rewards(include, leave_one_out, normalize)
         peers = (prompt_ids[:, 0] == prompt_ids[i, 0]) & valid.bool()
         if leave_one_out:
             peers[i] = False
-        for weight, rewards in zip(weights, batch.values()):
+        for key, rewards in batch.items():
+            weight = weights[key.removeprefix("reward/")]
             values = rewards[peers]
             advantage = rewards[i] - values.mean()
             if normalize and values.std() > 0:

@@ -114,7 +114,7 @@ PY
 # SingleController requires disaggregated generation: one GPU trains the
 # frozen-decoder policy, one GPU hosts Megatron Inference (TP1) with the
 # capture hooks installed on its model-parallel leader.
-uv run --no-sync python examples/run_grpo_single_controller.py \
+uv run --no-sync python examples/run_single_controller.py \
     --config examples/nemo_gym/vlm_grpo_nemotron_omni_clevr_megatron_token_capture_single_controller.yaml \
     cluster.num_nodes=1 \
     cluster.gpus_per_node=2 \

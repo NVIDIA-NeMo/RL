@@ -1,5 +1,5 @@
 #!/bin/bash
-# SC training smoke with SGLang generation: examples/run_grpo_single_controller.py on
+# SC training smoke with SGLang generation: examples/run_single_controller.py on
 # examples/configs/grpo_math_1B_sglang_single_controller.yaml (Megatron trainer on one
 # GPU, one SGLang engine on the other). Same shape and metric gates as
 # grpo_dp_single_controller.sh, plus the logprob gate of the legacy
@@ -18,7 +18,7 @@ EXP_DIR=$SCRIPT_DIR/$EXP_NAME
 LOG_DIR=$EXP_DIR/logs
 JSON_METRICS=$EXP_DIR/metrics.json
 RUN_LOG=$EXP_DIR/run.log
-SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-$PROJECT_ROOT/examples/run_grpo_single_controller.py}
+SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-$PROJECT_ROOT/examples/run_single_controller.py}
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 
 rm -rf $EXP_DIR $LOG_DIR

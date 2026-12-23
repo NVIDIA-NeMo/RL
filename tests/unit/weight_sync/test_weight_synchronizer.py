@@ -18,6 +18,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.models.generation.constants import (
     MEGATRON_BACKEND,
     SGLANG_BACKEND,
@@ -29,7 +33,6 @@ from nemo_rl.weight_sync.collective_weight_synchronizer import (
 )
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import (
     WeightSynchronizer,
@@ -1133,14 +1136,14 @@ class TestMegatronWeightSynchronizer:
 
         transport.init_communicator.assert_called_once()
         transport.sync_weights.assert_called_once_with(kv_scales={"scale": 1.0})
-        gen.suspend_for_refit.assert_called_once()
+        gen.suspend_for_refit.assert_called_once_with(timeout_s=17.0)
         policy.sync_params_before_refit.assert_not_called()
         policy.offload_before_refit.assert_not_called()
         assert [
             call.kwargs.get("tags")
             for call in gen.prepare_for_generation.call_args_list
         ] == [["weights"], ["kv_cache"]]
-        gen.resume_after_refit.assert_called_once()
+        gen.resume_after_refit.assert_called_once_with(timeout_s=17.0)
 
     @pytest.mark.parametrize("refit_backend", ["nccl", "nccl_m2n"])
     @patch("nemo_rl.weight_sync.megatron_weight_synchronizer.ray")
@@ -1172,12 +1175,12 @@ class TestMegatronWeightSynchronizer:
         assert "refit_backend" not in gen.init_collective.call_args.kwargs
 
         assert sync.sync_weights() == {}
-        gen.suspend_for_refit.assert_called_once()
+        gen.suspend_for_refit.assert_called_once_with(timeout_s=None)
         policy.sync_params_before_refit.assert_not_called()
         policy.offload_before_refit.assert_not_called()
         policy.swap_weights_via_reshard.assert_called_once_with(is_source=True)
         gen.update_weights_from_collective.assert_called_once_with(refit_timeout_s=None)
-        gen.resume_after_refit.assert_called_once()
+        gen.resume_after_refit.assert_called_once_with(timeout_s=None)
         # prepare called for the weights phase and then the kv_cache phase
         tags = [c.kwargs.get("tags") for c in gen.prepare_for_generation.call_args_list]
         assert tags == [["weights"], ["kv_cache"]]
@@ -1323,27 +1326,6 @@ class TestFactory:
 
         assert isinstance(sync, CollectiveWeightSynchronizer)
 
-    @pytest.mark.parametrize(
-        ("enabled", "megatron_enabled", "backend", "colocated", "transport"),
-        [
-            (True, True, VLLM_BACKEND, True, None),
-            (True, True, VLLM_BACKEND, False, "http"),
-            (True, True, SGLANG_BACKEND, False, None),
-            (True, False, VLLM_BACKEND, False, None),
-        ],
-    )
-    def test_refit_memory_release_config_rejects_unsupported_setup(
-        self, enabled, megatron_enabled, backend, colocated, transport
-    ):
-        with pytest.raises(ValueError, match="offload_policy_before_refit"):
-            validate_offload_policy_before_refit(
-                enabled=enabled,
-                megatron_enabled=megatron_enabled,
-                generation_backend=backend,
-                colocated=colocated,
-                refit_transport=transport,
-            )
-
     def test_colocated_vllm_returns_ipc(self):
         policy = _mock_policy()
         gen = _mock_generation()
@@ -1484,58 +1466,70 @@ class TestFactory:
 
         assert policy.offload_before_refit.call_count == expected_calls
 
-    def test_refit_memory_release_rejects_automodel_policy(self):
-        policy = _mock_policy()
-        policy.cfg["offload_policy_before_refit"] = True
-
-        with pytest.raises(ValueError, match="Megatron policy backend"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=_mock_generation(),
-                generation_backend=VLLM_BACKEND,
-                colocated=False,
-                train_cluster=_mock_cluster(),
-                inference_cluster=_mock_cluster(),
-            )
-
     @pytest.mark.parametrize(
-        ("generation_backend", "colocated", "refit_transport", "error_match"),
+        "megatron, backend, colocated, transport, validator, message",
         [
-            (VLLM_BACKEND, True, None, "applies only to non-colocated refit"),
             (
+                False,
+                VLLM_BACKEND,
+                False,
+                None,
+                check_unsupported_feature,
+                "non-Megatron policy",
+            ),
+            (
+                True,
+                VLLM_BACKEND,
+                True,
+                None,
+                check_incompatible_config,
+                "applies only to non-colocated refit",
+            ),
+            (
+                True,
                 VLLM_BACKEND,
                 False,
                 "http",
-                "requires non-colocated vLLM or Megatron",
+                check_unsupported_feature,
+                "vllm generation with refit_transport=http",
             ),
             (
+                True,
                 SGLANG_BACKEND,
                 False,
                 None,
-                "requires non-colocated vLLM or Megatron",
+                check_unsupported_feature,
+                "sglang generation with refit_transport=None",
             ),
-            # mcore refit is Megatron-generation only.
-            ("trtllm", False, "mcore", "TensorRT-LLM generation"),
+            (
+                True,
+                "trtllm",
+                False,
+                "mcore",
+                check_unsupported_feature,
+                "trtllm generation with refit_transport=mcore",
+            ),
         ],
     )
-    def test_refit_memory_release_rejects_unsupported_transport(
-        self, generation_backend, colocated, refit_transport, error_match
+    def test_refit_memory_release_rejects_unsupported_setup(
+        self, megatron, backend, colocated, transport, validator, message
     ):
-        policy = _mock_policy()
-        policy.cfg["megatron_cfg"]["enabled"] = True
-        policy.cfg["offload_policy_before_refit"] = True
-        generation = _mock_generation()
-        generation.cfg["refit_transport"] = refit_transport
-
-        with pytest.raises(ValueError, match=error_match):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=generation,
-                generation_backend=generation_backend,
-                colocated=colocated,
-                train_cluster=_mock_cluster(),
-                inference_cluster=_mock_cluster(),
-            )
+        config = MasterConfig.model_construct(
+            policy={
+                "offload_policy_before_refit": True,
+                "megatron_cfg": {"enabled": megatron},
+                "generation": {
+                    "backend": backend,
+                    "colocated": {"enabled": colocated},
+                    "refit_transport": transport,
+                    "vllm_cfg": {},
+                    "trtllm_cfg": {},
+                    "sglang_cfg": {},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match=message):
+            validator(config, entrypoint=EntryPoint.GRPO)
 
     @patch("nemo_rl.weight_sync.nccl_reshard_weight_synchronizer.ray")
     @pytest.mark.parametrize("backend", [VLLM_BACKEND, "trtllm"])
@@ -1574,16 +1568,14 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
-    def test_non_colocated_sglang_rejects_automodel_at_setup(self):
-        with pytest.raises(
-            NotImplementedError, match="Megatron policy backend.*issues/3745"
-        ):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=_mock_generation(),
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    def test_non_colocated_sglang_returns_sglang_disaggregated_for_automodel(self):
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(),
+            generation=_mock_generation(),
+            generation_backend=SGLANG_BACKEND,
+            colocated=False,
+        )
+        assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
     def test_non_colocated_missing_clusters_raises(self):
         policy = _mock_policy()

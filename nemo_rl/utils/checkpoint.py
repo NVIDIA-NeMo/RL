@@ -24,7 +24,9 @@ import threading
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import (
     Any,
     Callable,
@@ -39,6 +41,7 @@ from typing import (
 import numpy as np
 import torch
 import yaml
+from hydra.utils import get_method
 from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.telemetry.instrumentation import (
@@ -46,7 +49,11 @@ from nemo_rl.telemetry.instrumentation import (
     current_trace_carrier,
     remote_trace_context,
 )
-from nemo_rl.utils.checkpoint_storage import CheckpointStorage, make_storage
+from nemo_rl.utils.checkpoint_storage import (
+    CheckpointStorage,
+    _parse_step,
+    make_storage,
+)
 from nemo_rl.utils.path_utils import (
     as_path,
     is_msc_path,
@@ -222,6 +229,8 @@ class CheckpointSaveConfig(BaseModel, extra="allow"):
         save_data_plane (bool): Whether SingleController checkpoints include the
             native TQ snapshot and replay-buffer metadata. Supported by the simple
             and mooncake_cpu backends; no backend-specific checkpoint switch is needed.
+        publish_hooks (list[str]): Dotted paths of callables notified once a
+            checkpoint is published (see ``CheckpointManager`` for the contract).
     """
 
     enabled: bool
@@ -236,6 +245,7 @@ class CheckpointSaveConfig(BaseModel, extra="allow"):
     checkpoint_must_save_by: Optional[str] = None
     save_optimizer: bool = True
     save_data_plane: bool = False
+    publish_hooks: list[str] = []
 
     @model_validator(mode="after")
     def _require_metric_when_enabled(self) -> "CheckpointSaveConfig":
@@ -254,9 +264,11 @@ class CheckpointLoadConfig(BaseModel, extra="allow"):
     Attributes:
         load_replay_buffer (bool): Whether async GRPO or SingleController restores
             replay-buffer state when resuming from a checkpoint. When False, a
-            frontier-aligned async resume or a SingleController native TQ resume
-            regenerates the buffered prompt groups on the current policy instead
-            of reusing completed groups.
+            frontier-aligned async resume or a single-dataloader SingleController
+            native TQ resume regenerates the buffered prompt groups on the current
+            policy instead of reusing completed groups. Checkpointed SingleController
+            runs with multiple dataloaders require both save.save_data_plane and
+            load_replay_buffer to be True.
         pretrained_checkpoint (Optional[PretrainedCheckpointConfig]): Megatron checkpoint overriding
             policy.pretrained_checkpoint for the initial weights when nothing is resumed.
             None leaves the policy setting unchanged; model_name supplies the weights when
@@ -267,12 +279,45 @@ class CheckpointLoadConfig(BaseModel, extra="allow"):
     pretrained_checkpoint: Optional[PretrainedCheckpointConfig] = None
 
 
+# The section that each key of the flat pre-split checkpointing layout moved into.
+FLAT_CHECKPOINTING_KEY_SECTIONS: dict[str, str] = {
+    **dict.fromkeys(CheckpointSaveConfig.model_fields, "save"),
+    **dict.fromkeys(CheckpointLoadConfig.model_fields, "load"),
+}
+
+
+def nest_flat_checkpointing_keys(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Move the flat keys of a checkpointing block into its save and load sections.
+
+    A flat key wins over the nested value. Keys that belong to neither section
+    stay where they are.
+
+    Args:
+        data: A checkpointing block in the flat layout, the nested one, or both.
+
+    Returns:
+        A copy of data in the nested layout.
+    """
+    data = dict(data)
+    flat: dict[str, dict[str, Any]] = {}
+    for key, section in FLAT_CHECKPOINTING_KEY_SECTIONS.items():
+        if key in data:
+            flat.setdefault(section, {})[key] = data.pop(key)
+    for section, values in flat.items():
+        nested = data.get(section) or {}
+        if isinstance(nested, BaseModel):
+            nested = nested.model_dump(exclude_unset=True)
+        data[section] = {**nested, **values}
+    return data
+
+
 class CheckpointingConfig(BaseModel, extra="allow"):
     """Configuration for checkpoint management.
 
     The flat layout from before the save/load split still loads: its keys are
-    moved into ``save`` and ``load``, and a flat key wins over the nested value,
-    so ``checkpointing.<key>=...`` overrides keep working on nested configs.
+    moved into ``save`` and ``load``, and a flat key wins over the nested value.
+    ``parse_hydra_overrides`` applies the same move before the CLI overrides, so
+    ``checkpointing.<key>=...`` overrides set the nested key.
 
     Attributes:
         checkpoint_dir (PathLike): Directory where checkpoints are saved and resumed from.
@@ -289,19 +334,7 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     def _nest_flat_keys(cls, data: Any) -> Any:
         if not isinstance(data, Mapping):
             return data
-        data = dict(data)
-        for section, model in (
-            ("save", CheckpointSaveConfig),
-            ("load", CheckpointLoadConfig),
-        ):
-            flat = {key: data.pop(key) for key in model.model_fields if key in data}
-            if not flat:
-                continue
-            nested = data.get(section) or {}
-            if isinstance(nested, BaseModel):
-                nested = nested.model_dump(exclude_unset=True)
-            data[section] = {**nested, **flat}
-        return data
+        return nest_flat_checkpointing_keys(data)
 
 
 _AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
@@ -317,6 +350,29 @@ _AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
         "is_async",
     }
 )
+
+
+@dataclass(frozen=True)
+class PublishedCheckpoint:
+    """A checkpoint that has just been published, as passed to publish hooks.
+
+    Attributes:
+        step (int): Training step the checkpoint was saved at.
+        path (str): Published ``step_N`` directory; may be a URI such as
+            ``msc://profile/run/step_N``.
+        is_periodic (bool): Whether ``step`` is a multiple of ``save_period``.
+            Fault-tolerance, time-limit, early-stop and last-step saves are
+            periodic only when their step is a multiple of ``save_period``,
+            so a hook that skips non-periodic saves can miss the final model.
+            Retention keeps periodic checkpoints (limited by ``keep_top_k``
+            when that is set). It keeps a non-periodic one only while it is
+            the latest or among the latest ``ft_keep_latest_k``. When neither
+            is set, retention deletes nothing.
+    """
+
+    step: int
+    path: str
+    is_periodic: bool
 
 
 class CheckpointManager:
@@ -336,6 +392,15 @@ class CheckpointManager:
         step_1/
             ...
     ```
+
+    Publish hooks (``checkpointing.save.publish_hooks``) are called as
+    ``hook(checkpoint: PublishedCheckpoint)`` once a checkpoint is published, in
+    config order on the thread that publishes it (the background finalization
+    thread for ``begin_finalization``). Hooks are not called when the write or the
+    publication fails. A hook that raises is reported as a warning and not
+    retried; the checkpoint stays published. Hooks delay the next
+    finalization and ``shutdown()``, so they should be bounded. A published
+    checkpoint may still be removed later by the retention settings.
 
     Attributes: Derived from the CheckpointingConfig.
     """
@@ -363,11 +428,6 @@ class CheckpointManager:
             )
 
         save = config.save
-        if is_msc_path(config.checkpoint_dir) and save.save_data_plane:
-            raise ValueError(
-                "MSC checkpoints do not yet support data-plane snapshots; set "
-                "checkpointing.save.save_data_plane=false."
-            )
         self.checkpoint_dir = as_path(config.checkpoint_dir)
         self._storage = make_storage(config.checkpoint_dir)
         self.metric_name: str | None = save.metric_name
@@ -376,6 +436,9 @@ class CheckpointManager:
         self.save_period: int = save.save_period
         self.ft_keep_latest_k: int | None = save.ft_keep_latest_k
         self.save_optimizer = save.save_optimizer
+        self._publish_hooks: list[Callable[[PublishedCheckpoint], None]] = [
+            get_method(name) for name in save.publish_hooks
+        ]
 
         # Async finalization state
         self._finalize_thread: Optional[threading.Thread] = None
@@ -497,8 +560,22 @@ class CheckpointManager:
         Args:
             checkpoint_path (PathLike): Path to the temporary checkpoint directory.
         """
-        self._storage.publish(checkpoint_path)
+        self._run_publish_hooks(self._storage.publish(checkpoint_path))
         self.remove_old_checkpoints()
+
+    def _run_publish_hooks(self, published: str) -> None:
+        step = _parse_step(Path(published).name)
+        if step is None:
+            return
+        checkpoint = PublishedCheckpoint(step, published, step % self.save_period == 0)
+        for hook in self._publish_hooks:
+            try:
+                hook(checkpoint)
+            except Exception as e:
+                warnings.warn(
+                    f"Checkpoint publish hook {hook!r} failed for step {step}: {e!r}",
+                    stacklevel=2,
+                )
 
     def begin_finalization(
         self,
@@ -541,7 +618,8 @@ class CheckpointManager:
                 with _finalize_telemetry(carrier, step):
                     if wait_fn is not None:
                         wait_fn()
-                    self._storage.publish(checkpoint_path)
+                    published = self._storage.publish(checkpoint_path)
+                    self._run_publish_hooks(published)
                     # Prune old checkpoints off the critical path. Surface any
                     # failure via a done-callback so a broken delete is not
                     # silently swallowed (the discarded Future would otherwise
@@ -774,6 +852,34 @@ class CheckpointManager:
             return None
         with open_path(str(checkpoint_path) + "/training_info.json") as f:
             return json.load(f)
+
+    def update_published_training_info(
+        self, step: int, updates: Mapping[str, Any]
+    ) -> bool:
+        """Update a published step's metrics without replacing its checkpoint data."""
+        published = dict(self._storage.published_steps()).get(step)
+        if published is None:
+            return False
+        info = self.load_training_info(published)
+        assert info is not None
+        info.update(updates)
+        metadata_path = as_path(published) / "training_info.json"
+        if is_msc_path(metadata_path):
+            with open_path(metadata_path, "w") as f:
+                json.dump(info, f)
+        else:
+            with NamedTemporaryFile(
+                mode="w", dir=metadata_path.parent, delete=False
+            ) as f:
+                temp_path = Path(f.name)
+                try:
+                    json.dump(info, f)
+                    f.close()
+                    temp_path.chmod(metadata_path.stat().st_mode & 0o777)
+                    temp_path.replace(metadata_path)
+                finally:
+                    temp_path.unlink(missing_ok=True)
+        return True
 
 
 def _load_checkpoint_history(

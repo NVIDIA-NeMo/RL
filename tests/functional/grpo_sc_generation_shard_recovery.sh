@@ -283,7 +283,7 @@ echo "[recovery] $NUM_GPUS GPUs on host -> using $USED_GPUS: $TRAIN_GPUS train, 
 # os.path.exists when it is absent, so the other variants are unaffected -- and none of
 # them has to remember to set an env var to stay correct.
 PYTHONUNBUFFERED=1 NRL_REFIT_HOLD_FILE="$HOLD_FILE" \
-uv run python "$PROJECT_ROOT"/examples/run_grpo_single_controller.py \
+uv run python "$PROJECT_ROOT"/examples/run_single_controller.py \
     --config "$PROJECT_ROOT"/examples/configs/grpo_math_1B_megatron_single_controller.yaml \
     policy.generation.colocated.enabled=false \
     policy.generation.colocated.resources.num_nodes=1 \

@@ -32,6 +32,21 @@ from nemo_rl.algorithms.distillation import (
     validate,
 )
 from nemo_rl.algorithms.loss import DistillationLossConfig, DistillationLossFn
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import (
+    generation as generation_checks,
+)
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -40,6 +55,7 @@ from nemo_rl.utils.checkpoint import (
     CheckpointSaveConfig,
 )
 from nemo_rl.utils.logger import LoggerConfig
+from nemo_rl.utils.timer import Timer
 
 
 @pytest.fixture
@@ -283,6 +299,54 @@ def test_distillation_train_max_steps(mock_components):
         if call.kwargs.get("prefix") == "timing/train"
     ][-1]
     assert final_timing_call.kwargs["step_finished"] is True
+
+
+def test_distillation_train_logs_the_flop_rates_over_the_policy_training_timer(
+    mock_components,
+):
+    """The FLOP rates reach the Logger, and over policy_training, not the step."""
+    mock_components["master_config"].distillation.max_num_steps = 1
+    mock_components["student_policy"].train.return_value = {
+        **mock_components["student_policy"].train.return_value,
+        TOTAL_FLOPS_KEY: 32e12,
+        "num_ranks": 2,
+        "theoretical_tflops": 80.0,
+    }
+
+    with patch.object(
+        Timer,
+        "get_timing_metrics",
+        side_effect=lambda *_args, **_kwargs: {
+            "policy_training": 4.0,
+            "total_step_time": 16.0,
+        },
+    ):
+        distillation_train(
+            mock_components["student_policy"],
+            mock_components["teacher_policy"],
+            mock_components["student_generation"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            mock_components["task_to_env"],
+            mock_components["val_task_to_env"],
+            mock_components["logger"],
+            mock_components["checkpointer"],
+            _initial_distillation_save_state(),
+            mock_components["master_config"],
+        )
+
+    train_metrics = [
+        call
+        for call in mock_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "train"
+    ][-1].args[0]
+
+    # 32e12 FLOP over 4s is 8 TFLOPS, so 4 per GPU across two ranks, and 10% of
+    # the 80 TFLOPS the two ranks peak at.
+    assert train_metrics[TRAIN_FLOPS_PER_GPU_KEY] == pytest.approx(4.0)
+    assert train_metrics[TRAIN_FP_UTILIZATION_KEY] == pytest.approx(0.1)
 
 
 def test_ft_save_period_triggers_periodic_saves(mock_components):
@@ -698,6 +762,7 @@ def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
     assert rollout_kwargs["max_rollout_turns"] is None
     assert rollout_kwargs["greedy"] is False
     assert rollout_kwargs["log_full_result_tables"] is False
+    assert rollout_kwargs["skip_token_capture"] is True
     mock_async_rollout.assert_not_called()
     mock_rollout.assert_not_called()
     assert val_metrics["accuracy"] == 1.0
@@ -958,129 +1023,98 @@ def test_check_vocab_equality_config_vocab_size_mismatch_raises(
         check_vocab_equality(student_tokenizer, "student-model", "teacher-model")
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
-    """Test that non-colocated inference requires explicit gpus_per_node when cluster.num_nodes=1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.distillation import setup
-
-    # Create minimal config with non-colocated inference but gpus_per_node=None
-    master_config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "offload_policy_before_refit": False,
-                "offload_optimizer_for_refit": True,
-                "generation": {
-                    "temperature": 1.0,
-                    "top_p": 1.0,
-                    "top_k": None,
-                    "val_temperature": 1.0,
-                    "val_top_p": 1.0,
-                    "val_top_k": None,
-                    "backend": "vllm",
-                    "colocated": {
-                        "enabled": False,  # Non-colocated
-                        "resources": {
-                            "gpus_per_node": None,  # This should trigger error
-                            "num_nodes": None,
-                        },
-                    },
-                },
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "teacher": {
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "loss_fn": DistillationLossConfig(
-                kl_type="forward",
-                mixed_kl_weight=0.5,
-                zero_outside_topk=False,
-            ),
-            "distillation": DistillationConfig.model_construct(
-                seed=42,
-                topk_logits_k=64,
-                num_prompts_per_step=1,
-                val_period=0,
-                val_at_start=False,
-                val_at_end=False,
-            ),
-            "data": {"shuffle": False},
-            "logger": LoggerConfig.model_construct(),  # Config extraction requires this key
-            "checkpointing": CheckpointingConfig.model_construct(
-                save=CheckpointSaveConfig.model_construct()
-            ),  # Config extraction requires this key
-            "cluster": ClusterConfig(
-                num_nodes=1,  # Single node
-                gpus_per_node=8,
-            ),
-        }
+def test_distillation_rejects_mask_sample_rules():
+    config = MasterConfig.model_construct(
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
     )
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.distillation.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.distillation.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
+    with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+        check_other(config, entrypoint=EntryPoint.DISTILLATION)
 
 
-def test_setup_rejects_teacher_automodel_pipeline_parallel(mock_components):
-    from nemo_rl.algorithms.distillation import setup
-
+def test_distillation_rejects_sglang_generation(mock_components):
     master_config = mock_components["master_config"]
-    master_config.teacher["automodel_cfg"] = {
+    master_config.policy["generation"]["backend"] = "sglang"
+    with pytest.raises(ValueError, match="sglang generation.*distillation"):
+        check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
+
+
+@pytest.mark.parametrize("backend", ["sglang", "megatron"])
+def test_gym_distillation_recommends_only_vllm(mock_components, backend):
+    config = mock_components["master_config"]
+    config.env["should_use_nemo_gym"] = True
+    config.policy["generation"].update(backend=backend, mcore_generation_config={})
+
+    with pytest.raises(ValueError, match=r"distillation\. Please use vLLM\."):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
+
+
+def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_components):
+    master_config = mock_components["master_config"]
+    master_config.policy["generation"]["colocated"]["enabled"] = True
+    master_config.policy["automodel_cfg"] = {
         "enabled": True,
+        "context_parallel_size": 1,
         "pipeline_parallel_size": 2,
+        "sequence_parallel": False,
+        "cpu_offload": False,
     }
+    master_config.teacher["automodel_cfg"] = {
+        **master_config.policy["automodel_cfg"],
+        "pipeline_parallel_size": 1,
+    }
+    check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
-    with patch.object(
-        distil_mod,
-        "Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="Distillation does not support"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+    master_config.teacher["automodel_cfg"]["pipeline_parallel_size"] = 2
+
+    with pytest.raises(ValueError, match="pipeline parallelism.*teacher"):
+        check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
-def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(
-    mock_components,
-):
-    """Distillation names the entrypoint to use before touching the config or cluster."""
-    master_config = mock_components["master_config"]
-    master_config.policy["generation"] = {
+def test_distillation_rejects_megatron_dynamo(mock_components):
+    config = mock_components["master_config"]
+    config.policy["generation"] = {
         "backend": "megatron",
         "dynamo": True,
         "mcore_generation_config": {},
     }
+    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
 
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        pytest.raises(
-            NotImplementedError, match="runs only under the SingleController"
+
+@pytest.mark.parametrize("transport", ["vllm_s3_sparse", "vllm_zmq_sparse"])
+def test_distillation_rejects_remote_sparse_refit(mock_components, transport):
+    config = mock_components["master_config"]
+    config.policy["generation"].update(
+        backend="vllm", vllm_cfg={}, refit_transport=transport
+    )
+    with pytest.raises(ValueError, match="remote sparse refit.*distillation"):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
+
+
+@pytest.mark.parametrize(
+    "nodes, resources, message",
+    [
+        (1, {"gpus_per_node": None}, "gpus_per_node must be explicitly set"),
+        (
+            2,
+            {"gpus_per_node": None, "num_nodes": 1},
+            "gpus_per_node must be explicitly set",
         ),
-    ):
-        distil_mod.setup(
-            master_config,
-            tokenizer=MagicMock(),
-            train_dataset=MagicMock(),
-            val_dataset=None,
-        )
-    mock_logger.assert_not_called()
+        (1, {"gpus_per_node": 0}, "gpus_per_node must be explicitly set"),
+        (1, {"gpus_per_node": 1, "num_nodes": 2}, "num_nodes must be 1"),
+        (2, {"gpus_per_node": 2, "num_nodes": 0}, "num_nodes must be > 0"),
+        (2, {"gpus_per_node": 1, "num_nodes": 1}, "equal to cluster.gpus_per_node"),
+    ],
+)
+def test_distillation_checks_non_colocated_resources(nodes, resources, message):
+    config = MasterConfig.model_construct(
+        cluster=ClusterConfig(num_nodes=nodes, gpus_per_node=2),
+        policy={
+            "generation": {"colocated": {"enabled": False, "resources": resources}}
+        },
+    )
+    with pytest.raises(ValueError, match=message):
+        check_cross_section(config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_distillation_train_shuts_down_environments_after_failure():
@@ -1145,8 +1179,9 @@ def test_distillation_train_shuts_down_environments_after_success():
     ("refit_transport", "offload_policy_before_refit"),
     [(None, False), (None, True), ("nixl", False)],
 )
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
 def test_distillation_setup_non_colocated_smoke(
-    monkeypatch, refit_transport, offload_policy_before_refit
+    monkeypatch, refit_transport, offload_policy_before_refit, env_config
 ):
     """Smoke test: calling setup with a non-colocated config should succeed."""
     from unittest.mock import MagicMock, patch
@@ -1165,6 +1200,7 @@ def test_distillation_setup_non_colocated_smoke(
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "refit_transport": refit_transport,
                     "refit_cfg": None,
                     "colocated": {
@@ -1285,6 +1321,7 @@ def test_distillation_setup_non_colocated_smoke(
         mock_ray.get = MagicMock(return_value=None)
 
         # Should not raise
+        master_config.env = env_config
         result = distil_mod.setup(master_config, tokenizer, dataset, None)
 
         # Basic shape check of returned tuple
@@ -1300,6 +1337,148 @@ def test_distillation_setup_non_colocated_smoke(
             mock_create_synchronizer.assert_not_called()
             assert DummyPolicy.collective_calls
             assert DummyVllmGeneration.collective_calls
+
+
+def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypatch):
+    import nemo_rl.algorithms.distillation as distil_mod
+
+    events = []
+    descriptor = {"quant_method": "modelopt", "quant_algo": "FP8"}
+
+    master_config = MasterConfig.model_construct(
+        **{
+            "policy": {
+                "model_name": "test-student",
+                "quant_cfg": "/tmp/modelopt.yaml",
+                "offload_policy_before_refit": False,
+                "hf_config_overrides": {"architectures": ["TestStudent"]},
+                "automodel_cfg": {"enabled": False},
+                "megatron_cfg": {
+                    "enabled": True,
+                    "pipeline_model_parallel_size": 1,
+                },
+                "generation": {
+                    "backend": "vllm",
+                    "real_quant": True,
+                    "quant_cfg": None,
+                    "refit_transport": None,
+                    "colocated": {
+                        "enabled": True,
+                        "resources": {"gpus_per_node": None, "num_nodes": None},
+                    },
+                    "vllm_cfg": {
+                        "async_engine": False,
+                        "precision": "bfloat16",
+                        "enforce_eager": True,
+                        "kv_cache_dtype": "auto",
+                    },
+                    "vllm_kwargs": {},
+                },
+            },
+            "teacher": {
+                "model_name": "test-teacher",
+                "automodel_cfg": {"enabled": False},
+            },
+            "loss_fn": DistillationLossConfig(
+                kl_type="forward",
+                mixed_kl_weight=0.5,
+                zero_outside_topk=False,
+            ),
+            "distillation": DistillationConfig.model_construct(
+                seed=42,
+                topk_logits_k=64,
+                num_prompts_per_step=1,
+                max_num_epochs=1,
+                max_num_steps=1,
+                val_period=0,
+                val_at_start=False,
+                val_at_end=False,
+            ),
+            "data": {"shuffle": False},
+            "logger": {},
+            "checkpointing": CheckpointingConfig.model_construct(),
+            "cluster": ClusterConfig(num_nodes=1, gpus_per_node=2),
+        }
+    )
+
+    class DummyCluster:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def world_size(self):
+            return 1
+
+    class DummyPolicy:
+        def __init__(self, *, name_prefix, **_kwargs):
+            self.name_prefix = name_prefix
+            self.cfg = _kwargs["config"]
+            events.append(name_prefix)
+
+        def get_real_quantization_config(self):
+            events.append("config")
+            return descriptor
+
+        def offload_after_refit(self):
+            if self.name_prefix == "student":
+                events.append("offload")
+
+        def prepare_for_training(self):
+            events.append("restore")
+
+        def prepare_refit_info(self):
+            return {}
+
+    class DummyVllmGeneration:
+        weight_synchronizer = None
+
+        def __init__(self, *, config, **_kwargs):
+            events.append("vllm")
+            assert config["vllm_kwargs"]["hf_overrides"] == {
+                "architectures": ["TestStudent"],
+                "quantization_config": descriptor,
+            }
+
+        def finish_generation(self):
+            events.append("finish")
+
+        def prepare_refit_info(self, _state):
+            pass
+
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = None
+    checkpointer.get_resume_paths.return_value = (None, None)
+    dataloader = MagicMock()
+    dataloader.__len__.return_value = 1
+    monkeypatch.setenv("NRL_SKIP_DISTILLATION_TOKENIZER_CHECK", "1")
+    monkeypatch.setattr(distil_mod, "RayVirtualCluster", DummyCluster)
+    monkeypatch.setattr(distil_mod, "Logger", lambda *_a, **_k: MagicMock())
+    monkeypatch.setattr(distil_mod, "CheckpointManager", lambda *_a, **_k: checkpointer)
+    monkeypatch.setattr(distil_mod, "StatefulDataLoader", lambda *_a, **_k: dataloader)
+    monkeypatch.setattr(distil_mod, "Policy", DummyPolicy)
+    monkeypatch.setattr(distil_mod, "VllmGeneration", DummyVllmGeneration)
+    monkeypatch.setattr(
+        generation_checks,
+        "validate_real_quant_policy_config",
+        lambda _config: events.append("validate"),
+    )
+
+    dataset = MagicMock()
+    dataset.__len__.return_value = 1
+    generation_checks.check_generation(
+        master_config, entrypoint=EntryPoint.DISTILLATION
+    )
+    distil_mod.setup(master_config, MagicMock(), dataset, None)
+
+    assert events[0] == "validate"
+    student_start = events.index("student")
+    assert events[student_start : student_start + 6] == [
+        "student",
+        "config",
+        "offload",
+        "vllm",
+        "finish",
+        "restore",
+    ]
 
 
 @pytest.mark.parametrize("vllm_start_fails", [False, True])
@@ -1513,6 +1692,7 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
     checkpointer = MagicMock()
     distillation_state = MagicMock()
 
+    raw_config = master_config.model_dump()
     with (
         patch.object(runner, "register_omegaconf_resolvers"),
         patch.object(
@@ -1520,10 +1700,10 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
             "parse_args",
             return_value=(SimpleNamespace(config="config.yaml"), []),
         ),
-        patch.object(runner, "load_config", return_value=master_config.model_dump()),
+        patch.object(runner, "load_config", return_value=raw_config),
         patch.object(runner, "parse_hydra_overrides", side_effect=lambda cfg, _: cfg),
         patch.object(runner, "OmegaConf") as mock_omegaconf,
-        patch.object(runner.MasterConfig, "model_validate", return_value=master_config),
+        patch.object(runner, "validate_config", return_value=master_config) as validate,
         patch.object(runner, "get_next_experiment_dir", return_value="/tmp/logs/exp"),
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
@@ -1555,90 +1735,10 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
 
         runner.main()
 
+    validate.assert_called_once_with(
+        raw_config, entrypoint=EntryPoint.DISTILLATION, config_type=runner.MasterConfig
+    )
     mock_setup.assert_called_once()
     train_args = mock_train.call_args.args
     assert train_args[7] == {"nemo_gym": nemo_gym_actor}
     assert train_args[8] is train_args[7]
-
-
-def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
-    """Test that non-colocated inference requires explicit gpus_per_node when cluster.num_nodes>1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.distillation import setup
-
-    # Create minimal config with non-colocated inference but gpus_per_node=None
-    master_config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "offload_policy_before_refit": False,
-                "offload_optimizer_for_refit": True,
-                "generation": {
-                    "temperature": 1.0,
-                    "top_p": 1.0,
-                    "top_k": None,
-                    "val_temperature": 1.0,
-                    "val_top_p": 1.0,
-                    "val_top_k": None,
-                    "backend": "vllm",
-                    "colocated": {
-                        "enabled": False,  # Non-colocated
-                        "resources": {
-                            "gpus_per_node": None,  # This should trigger error
-                            "num_nodes": 1,  # Use 1 node for inference
-                        },
-                    },
-                },
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "teacher": {
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "loss_fn": DistillationLossConfig(
-                kl_type="forward",
-                mixed_kl_weight=0.5,
-                zero_outside_topk=False,
-            ),
-            "distillation": DistillationConfig.model_construct(
-                seed=42,
-                topk_logits_k=64,
-                max_num_epochs=10,
-                max_num_steps=100,
-                num_prompts_per_step=1,
-                val_period=0,
-                val_at_start=False,
-                val_at_end=False,
-            ),
-            "data": {"shuffle": False},
-            "logger": LoggerConfig.model_construct(),  # Config extraction requires this key
-            "checkpointing": CheckpointingConfig.model_construct(
-                save=CheckpointSaveConfig.model_construct()
-            ),  # Config extraction requires this key
-            "cluster": ClusterConfig(
-                num_nodes=2,  # Multi-node
-                gpus_per_node=8,
-            ),
-        }
-    )
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.distillation.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.distillation.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)

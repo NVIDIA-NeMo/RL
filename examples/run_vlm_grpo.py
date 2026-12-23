@@ -16,17 +16,19 @@ import argparse
 import os
 import pprint
 import time
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
-from nemo_rl.algorithms.grpo import MasterConfig, async_grpo_train, setup
-from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.data.utils import setup_response_data
-from nemo_rl.data_plane.factory import (
-    make_policy_factory,
-    maybe_configure_data_plane_env,
-    select_sync_trainer,
+from nemo_rl.algorithms.grpo import (
+    MasterConfig,
+    async_grpo_train,
+    grpo_train,
+    setup,
 )
+from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
+from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
@@ -36,7 +38,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.utils.timer import Timer
 
 
@@ -73,9 +74,10 @@ def main() -> None:
             print(f"Overrides: {overrides}")
             config = parse_hydra_overrides(config, overrides)
 
-        config = OmegaConf.to_container(config, resolve=True)
-        check_outdated_config(config)
-        config = MasterConfig.model_validate(config)
+        config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+        config = validate_config(
+            config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+        )
         # Materialize the video sampling contract before constructing the
         # processor or vLLM workers.  In particular, this overrides vLLM
         # VideoMediaIO's independent 32-frame default for 64-frame recipes.
@@ -99,17 +101,12 @@ def main() -> None:
         print(f"📊 Using checkpoint directory: {config.checkpointing.checkpoint_dir}")
 
     with rl_init_timer.time("ray_connect"):
-        # Must precede init_ray() — see maybe_configure_data_plane_env's docstring.
-        maybe_configure_data_plane_env(config.data_plane)
         init_ray()
 
     with rl_init_timer.time("tokenizer"):
         processor = get_tokenizer(config.policy["tokenizer"], get_processor=True)
     tokenizer = processor.tokenizer
 
-    assert config.policy["generation"] is not None, (
-        "A generation config is required for GRPO"
-    )
     config.policy["generation"] = configure_generation_config(
         config.policy["generation"], processor.tokenizer
     )
@@ -146,7 +143,6 @@ def main() -> None:
             dataset,
             val_dataset,
             processor=processor,
-            policy_factory=make_policy_factory(config.data_plane),
         )
 
     rl_init_timer.record("total", time.perf_counter() - main_start)
@@ -159,19 +155,6 @@ def main() -> None:
     print("=" * 60 + "\n", flush=True)
 
     if config.grpo.async_grpo.enabled:
-        if config.grpo.use_dynamic_sampling:
-            raise NotImplementedError(
-                "use_dynamic_sampling is not supported with async GRPO"
-            )
-        if config.grpo.reward_scaling.enabled:
-            raise NotImplementedError("reward_scaling is not supported with async GRPO")
-        if config.grpo.reward_shaping.enabled:
-            raise NotImplementedError("reward_shaping is not supported with async GRPO")
-        if config.data["use_multiple_dataloader"]:
-            raise NotImplementedError(
-                "use_multiple_dataloader is not supported with async GRPO"
-            )
-
         print("🚀 Running async GRPO training")
         async_grpo_train(
             policy=policy,
@@ -192,13 +175,11 @@ def main() -> None:
             processor=processor,
         )
     else:
-        # ``select_sync_trainer`` prints which sync trainer it picked.
-        trainer = select_sync_trainer(master_config, label="VLM GRPO")
-        # grpo_train_sync defers checkpoint finalization to the checkpointer's
-        # background threads; the context manager guarantees they are flushed on
-        # exit. (grpo_train also flushes internally; shutdown() is idempotent.)
+        print("🚀 Running synchronous VLM GRPO training")
+        # Flush the checkpointer's background finalization threads on exit;
+        # shutdown() is idempotent.
         with checkpointer:
-            trainer(
+            grpo_train(
                 policy,
                 policy_generation,
                 dataloader,

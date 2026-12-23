@@ -80,7 +80,9 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "rollout_recovery.prefix_read_max_rows",
         "rollout_recovery.prefix_write_max_rows",
         "rollout_recovery.prefix_write_max_tokens",
+        "rollout_recovery.prefix_writers",
         "token_capture.capture_dir",
+        "token_capture.capture_dir_cleanup",
         "token_capture.control_auth_token",
         "token_capture.control_timeout_s",
         "token_capture.num_reassembler_workers",
@@ -355,12 +357,17 @@ def _normalize_capture_reward_config(dumped: dict[str, Any]) -> None:
     capture = dumped.get("token_capture")
     if capture is None or not capture["enabled"]:
         return
+    forest = capture["forest"]
     settings = CaptureRewardSettings.from_configs(
         RewardPenaltyConfig.model_validate(dumped["reward_penalties"]),
         get_effort_config(dumped["env"]),
         get_nemo_gym_thinking_tags(dumped["env"]),
+        forest_penalty_scope=forest["penalty_scope"] if forest["enabled"] else None,
     ).to_state()
     dumped["reward_penalties"] = settings["penalties"]
+    if forest["enabled"]:
+        # The scope only matters while a token penalty runs.
+        forest["penalty_scope"] = settings.get("forest_penalty_scope")
     # verbose is a logging switch the length sidecar already excludes from its
     # semantic compare; drop it from the bootstrap identity too so a verbose-only
     # change does not reject the restart before that compare runs.
@@ -383,6 +390,13 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
+    # Preserve the fingerprint and exclusion list stored by earlier versions.
+    dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    capture = dumped.get("token_capture")
+    if capture is not None:
+        forest = capture.get("forest")
+        if forest is not None and forest.get("invalidate_rewritten_history") is False:
+            forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
@@ -644,6 +658,46 @@ def commit_snapshot(
         _fsync_directory(root)
         shutil.rmtree(trash)
         _fsync_directory(root)
+
+
+def published_snapshot_dirs(checkpoint_dir: Path) -> list[Path]:
+    """Return every published rollout snapshot under ``checkpoint_dir``.
+
+    Covers the snapshots of every trainer checkpoint and of the bootstrap
+    anchor: every snapshot a restore could resolve.
+
+    Raises:
+        OSError: A directory could not be read. ``Path.glob`` would skip it
+            instead, and a release given the short list would delete external
+            state a snapshot still on disk needs.
+    """
+    return sorted(
+        snapshot
+        for anchor in _child_dirs(checkpoint_dir)
+        for snapshot in _child_dirs(anchor / ROLLOUT_SNAPSHOTS_DIRNAME)
+        if _SNAPSHOT_RE.fullmatch(snapshot.name)
+    )
+
+
+def _child_dirs(path: Path) -> list[Path]:
+    """List the subdirectories of ``path``, none if ``path`` does not exist.
+
+    A subdirectory deleted while it is listed, as checkpoint pruning does in
+    the background, is left out; every other error is raised.
+    """
+    try:
+        listing = os.scandir(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    children = []
+    with listing as entries:
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    children.append(Path(entry.path))
+            except FileNotFoundError:
+                continue
+    return children
 
 
 def resolve_latest_snapshot(
