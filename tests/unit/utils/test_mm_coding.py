@@ -441,7 +441,14 @@ def test_training_reader_and_processor_preserve_materialized_rows(tmp_path, sele
     [
         ({"policy": {"generation": {"backend": "megatron"}}}, "vLLM generation"),
         (
-            {"policy": {"generation": {"backend": "sglang", "sglang_cfg": {}}}},
+            {
+                "policy": {
+                    "generation": {
+                        "backend": "sglang",
+                        "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                    }
+                }
+            },
             "sglang generation is not supported when using SingleController with NeMo Gym",
         ),
         (

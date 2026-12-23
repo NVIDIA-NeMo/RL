@@ -187,14 +187,14 @@ The Single-Controller path moves rollout and teacher-logprob tensors through Tra
 
 ```sh
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller.yaml \
+  --config examples/configs/recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml \
   data.train.data_path=/path/to/train.jsonl \
   data.validation.data_path=/path/to/val.jsonl
 ```
 
 See [Train with Single-Controller](/guides/single-controller) for the runtime's configuration and architecture.
 
-The full-vocabulary variants of that recipe are `mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller-fullvocab.yaml` (H100) and `mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml` (GB200), run the same way.
+The full-vocabulary variants of that recipe are `mopd-qwen3-1.7b-3n8g-megatron-pack-fullvocab.yaml` (H100) and `mopd-qwen3-1.7b-3n4g-megatron-pack-fullvocab.yaml` (GB200), run the same way.
 
 This reference recipe self-distills `Qwen/Qwen3-1.7B` (student == teacher) across 3 nodes (1 policy + 1 vLLM + 1 teacher) with sequence packing enabled.
 Because student and teacher are identical, the OPD loss stays near zero — it is a correctness smoke test, not a demonstration of distillation gains.

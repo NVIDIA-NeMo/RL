@@ -1,5 +1,18 @@
 #!/bin/bash
-# Twenty-step GB200 smoke test for TE NVFP4 training and per-token vLLM refits.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SingleController variant of grpo-qwen3-30ba3b-4n4g-megatron-te-nvfp4-pertoken-quick-legacy.sh.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source "$SCRIPT_DIR/common.env"
 
@@ -8,7 +21,7 @@ export NRL_ROUTER_REPLAY_VALIDATE=1
 # ===== BEGIN CONFIG =====
 NUM_NODES=4
 GPUS_PER_NODE=4
-SEGMENT_SIZE=4
+SEGMENT_SIZE=2
 STEPS_PER_RUN=20
 MAX_STEPS=20
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))
@@ -19,7 +32,7 @@ SNAPSHOT_MEGATRON_BRIDGE=1
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
-uv run --no-sync examples/run_grpo.py \
+uv run --no-sync examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \
@@ -77,10 +90,11 @@ uv run --no-sync tests/check_metrics.py "$JSON_METRICS" \
     'all_finite(data["train/grad_norm"])' \
     'mean(data["train/grad_norm"], 2, 0) > 0.0'
 
-mapfile -t TRAIN_DATA_FILES < <(
-    find "$LOG_DIR" -type f -name 'train_data_step*.jsonl' -print | sort -V
+# The Parquet writer publishes one manifest per completed optimizer step.
+mapfile -t TRAIN_DATA_STEPS < <(
+    find "$LOG_DIR" -type f -path '*/train_data_parquet/step-*/_manifest.json' -print | sort -V
 )
-if [[ ${#TRAIN_DATA_FILES[@]} -ne $MAX_STEPS ]]; then
-    echo "[ERROR] Expected $MAX_STEPS rollout JSONL files, found ${#TRAIN_DATA_FILES[@]}"
+if [[ ${#TRAIN_DATA_STEPS[@]} -ne $MAX_STEPS ]]; then
+    echo "[FAIL] Expected $MAX_STEPS published rollout dumps, found ${#TRAIN_DATA_STEPS[@]}"
     exit 1
 fi

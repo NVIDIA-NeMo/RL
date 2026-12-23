@@ -16,9 +16,11 @@
 
 import pytest
 
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
+from tests.unit.models.generation.config_validation import check_vllm
 
 
 @pytest.mark.parametrize(
@@ -62,11 +64,17 @@ def test_checkpoint_engine_refit_config_resolves_custom_backend_scope():
 
 def test_checkpoint_engine_refit_config_rejects_legacy_block():
     with pytest.raises(ValueError, match="checkpoint_engine was replaced"):
-        checkpoint_engine_refit_config(
-            {"checkpoint_engine": {"enabled": True, "backend": "nixl"}}
+        check_outdated_config(
+            {
+                "policy": {
+                    "generation": {
+                        "checkpoint_engine": {"enabled": True, "backend": "nixl"}
+                    }
+                }
+            }
         )
 
 
 def test_checkpoint_engine_refit_config_rejects_unknown_selector():
     with pytest.raises(ValueError, match="Unknown vLLM refit transport"):
-        checkpoint_engine_refit_config({"refit_transport": "nixll"})
+        check_vllm({"refit_transport": "nixll", "vllm_cfg": {}})

@@ -52,7 +52,7 @@ The complete validated Qwen3-30B-A3B configuration is:
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml
+  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-legacy.yaml
 ```
 
 The feature-specific policy configuration is:
@@ -95,7 +95,7 @@ The SingleController path uses the same training and rollout settings with non-c
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
+  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml
 ```
 
 The recipe trains on 4 nodes and serves rollouts from the other 4. Validation is not available on SingleController yet, so the recipe turns it off.
@@ -126,7 +126,7 @@ The shipped recipe captures the training and rollout settings used for the end-t
 | Router replay | `policy.router_replay.enabled=true`. Both measured runs and the shipped recipes enable it: keeping the training and rollout routers in agreement lets NVFP4 training stay stable for longer |
 | Refit | BF16 CUDA IPC stream into native vLLM `reload_weights` |
 
-The validation recipe is `grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml`, a long-running configuration with periodic synchronous checkpoints. Short smoke coverage remains available in `grpo-qwen3-30ba3b-4n4g-megatron-te-nvfp4-pertoken-quick.yaml`.
+The validation recipe is `grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-legacy.yaml`, a long-running configuration with periodic synchronous checkpoints. Short smoke coverage remains available in `grpo-qwen3-30ba3b-4n4g-megatron-te-nvfp4-pertoken-quick-legacy.yaml`.
 
 ## Current Limitations
 

@@ -35,7 +35,7 @@ Each update samples eight responses for each of 32 prompts, with up to 1,024 pro
 
 | Validated seq | Train pool | Inference pool | `max_new_tokens` | Recipe |
 | --- | --- | --- | --- | --- |
-| 4096 | 2n4g (EP2) | 1n4g (4 × TP1) | 3072 | [Full training](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml) |
+| 4096 | 2n4g (EP2) | 1n4g (4 × TP1) | 3072 | [Full training](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2.yaml) |
 
 ## Launch
 
@@ -43,14 +43,14 @@ Start a [Ray cluster](/environment-start/cluster) with three nodes of four GB200
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml
+  --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2.yaml
 ```
 
 To use a pre-downloaded BF16 Hugging Face checkpoint, point both the model and tokenizer at the shared directory:
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml \
+  --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2.yaml \
   policy.model_name=/path/to/flint \
   policy.tokenizer.name=/path/to/flint
 ```

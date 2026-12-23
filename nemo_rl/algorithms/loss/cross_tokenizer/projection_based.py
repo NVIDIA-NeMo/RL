@@ -19,10 +19,10 @@ Paper: https://arxiv.org/abs/2605.21699.
 Guide: ``fern/versions/nightly/pages/guides/cross-tokenizer-distillation.md``.
 """
 
-from typing import Any, Optional, TypedDict
+from typing import Any, Literal, Optional, TypedDict
 
 import torch
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel
 
 from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     LocalizedAlignment,
@@ -104,37 +104,13 @@ class CrossTokenizerDistillationLossConfig(BaseModel, extra="allow"):
     # Multi-teacher aggregation. gold_loss/xtoken_loss above are the global
     # defaults; teachers[i].gold_loss / .xtoken_loss can override them per
     # teacher in kd_loss_mode="sum".
-    kd_loss_mode: str = "sum"  # "sum" | "averaged_logits" | "select_teacher"
+    kd_loss_mode: Literal["sum", "averaged_logits", "select_teacher"] = "sum"
     # sum-mode only: scale each teacher's KD by log(V_t_i)/log(min_j V_t_j)
     normalize_teacher_by_vocab: bool = False
     # softmax temperature on dynamic teacher-weight scores (sum_weights_metric)
     alpha: float = 1.0
-    # "ce" | "entropy" | "max_prob"; None => static teacher weights. sum-mode only.
-    sum_weights_metric: Optional[str] = None
-
-    @model_validator(mode="after")
-    def validate_mode_combinations(self) -> "CrossTokenizerDistillationLossConfig":
-        if self.xtoken_loss and not self.gold_loss:
-            raise ValueError(
-                "xtoken_loss=True requires gold_loss=True; xtoken_loss is "
-                "a modifier inside the gold path (relaxes the exact-map "
-                "threshold and adds collision resolution) and is undefined "
-                "in the P-KL path."
-            )
-        # Reject sum-mode-only knobs under other kd_loss_mode values instead of
-        # silently ignoring them.
-        if self.sum_weights_metric is not None and self.kd_loss_mode != "sum":
-            raise ValueError(
-                f"sum_weights_metric={self.sum_weights_metric!r} is only applied "
-                f"in kd_loss_mode='sum'; it is ignored by '{self.kd_loss_mode}'. "
-                "Unset one of them."
-            )
-        if self.normalize_teacher_by_vocab and self.kd_loss_mode != "sum":
-            raise ValueError(
-                "normalize_teacher_by_vocab is only applied in kd_loss_mode='sum'; "
-                f"it is ignored by '{self.kd_loss_mode}'. Unset one of them."
-            )
-        return self
+    # None selects static teacher weights in sum mode.
+    sum_weights_metric: Literal["ce", "entropy", "max_prob"] | None = None
 
 
 class CrossTokenizerDistillationLossDataDict(TypedDict):
@@ -186,8 +162,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
       and a collision-replacement rule lets multi-token projections still
       contribute exact maps.
 
-    ``(False, True)`` is rejected by ``CrossTokenizerDistillationLossConfig``:
-    xtoken_loss is a modifier inside the gold path and is undefined for P-KL.
+    ``(False, True)`` is rejected during config validation: xtoken_loss is a modifier
+    inside the gold path and is undefined for P-KL.
 
     Multi-teacher: ``setup`` passes per-teacher metadata (projection paths,
     weights, vocab sizes, per-teacher gold/xtoken overrides). The per-teacher KD
@@ -262,16 +238,6 @@ class CrossTokenizerDistillationLossFn(LossFunction):
             teacher_xtoken_loss: Per-teacher override of ``cfg.xtoken_loss``;
                 ``None`` uses the global value.
         """
-        # averaged_logits forms a convex combination of teacher logits
-        # (weight_i / sum(weights)); a zero weight-sum (all zeros, or a signed
-        # set cancelling to 0) makes that division undefined. Reject it here
-        # rather than fail with a deep ZeroDivisionError mid-step.
-        if cfg.kd_loss_mode == "averaged_logits" and sum(teacher_weights) == 0:
-            raise ValueError(
-                "teacher_weights must not sum to zero in "
-                "kd_loss_mode='averaged_logits' (they form a convex combination "
-                f"of teacher logits); got teacher_weights={list(teacher_weights)}."
-            )
         # Global loss knobs (shared across all teachers).
         self.gold_loss = cfg.gold_loss
         self.xtoken_loss = cfg.xtoken_loss
@@ -498,8 +464,6 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         proj_path = self.projection_matrix_paths[i]
         v_t = self.teacher_vocab_sizes[i]
         gold, xtoken = self._resolve_gold_xtoken(i, use_per_teacher_flags)
-        if xtoken and not gold:
-            raise ValueError(f"teacher {i}: xtoken_loss=True requires gold_loss=True.")
 
         if gold:
             kd, kl_common, l1_uncommon, num_valid_chunks, top1 = self._compute_gold(

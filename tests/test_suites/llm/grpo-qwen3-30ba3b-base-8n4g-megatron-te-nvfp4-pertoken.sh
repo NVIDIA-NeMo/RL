@@ -1,6 +1,18 @@
 #!/bin/bash
-# Manual two-step check of the full 8-node TE NVFP4 recipe. The 4-node quick
-# variant provides nightly coverage; the full training recipe remains 1500 steps.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SingleController variant of grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-legacy.sh.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source "$SCRIPT_DIR/common.env"
 
@@ -19,7 +31,7 @@ SNAPSHOT_MEGATRON_BRIDGE=1
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
-uv run --no-sync examples/run_grpo.py \
+uv run --no-sync examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \

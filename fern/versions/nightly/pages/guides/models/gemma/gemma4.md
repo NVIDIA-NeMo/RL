@@ -22,7 +22,7 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth.
 
 | Model | Layout | Nodes and GPUs | Recipe |
 | --- | --- | --- | --- |
-| E2B | FSDP2, CP1 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-gemma4-e2b-it-1n8g-automodel.yaml) |
+| E2B | FSDP2, CP1 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel-legacy.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-gemma4-e2b-it-1n8g-automodel-legacy.yaml) |
 | E2B | FSDP2, CP2 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml) |
 | E4B | VLM FSDP2, CP1 | 1n8g | [`vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml) |
 | 12B | FSDP2, CP1 | 2n8g | [`dapo-gemma4-12b-it-2n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-gemma4-12b-it-2n8g-automodel.yaml) |

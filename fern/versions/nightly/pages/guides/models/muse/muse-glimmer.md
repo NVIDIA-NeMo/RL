@@ -1,7 +1,7 @@
 ---
 title: "Muse Glimmer"
 ---
-The [Muse Glimmer 30B 4k GRPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k.yaml) post-trains the language model on DAPO-Math-17K. It starts from the released [Muse-Glimmer-30B checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B) and uses the SingleController to coordinate AutoModel training and vLLM generation.
+The [Muse Glimmer 30B 4k GRPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-4k.yaml) post-trains the language model on DAPO-Math-17K. It starts from the released [Muse-Glimmer-30B checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B) and uses the SingleController to coordinate AutoModel training and vLLM generation.
 
 ## Run the recipe
 
@@ -9,7 +9,7 @@ Start a Ray cluster on four nodes with eight H100 80 GB GPUs per node using the 
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k.yaml
+  --config examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-4k.yaml
 ```
 
 Two nodes train the policy with BF16 and FSDP2, with activation checkpointing and a microbatch size of one. The other two nodes generate rollouts with four vLLM replicas, each using tensor parallel size four. The AutoModel and vLLM versions are pinned by the repository. To use a local copy of the checkpoint, pass `policy.model_name=/path/to/checkpoint`; the tokenizer inherits that path.

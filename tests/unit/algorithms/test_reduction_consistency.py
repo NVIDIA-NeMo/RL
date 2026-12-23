@@ -31,8 +31,14 @@ import torch
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import group_token_mean_weights
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
-from nemo_rl.algorithms.opd import OnPolicyDistillationFullConfig
+from nemo_rl.algorithms.opd import (
+    OnPolicyDistillationConfig,
+    OnPolicyDistillationFullConfig,
+)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.algorithms.utils import calculate_kl
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.algo import check_common
 from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.tensor_ops import masked_mean
@@ -57,7 +63,7 @@ SAMPLE_MASKS = {
     "longest_dropped": (0.0, 1.0, 1.0, 1.0),
     "fractional": (1.0, 0.0, 0.5, 0.25),
 }
-# Combinations the loss rejects at construction.
+# Combinations rejected during config validation.
 UNSUPPORTED = {
     ("group_token_mean", "opd_full"),
     ("group_token_mean", "opd_full_kl"),
@@ -285,5 +291,14 @@ def test_batch_distinguishes_the_reductions() -> None:
 @pytest.mark.parametrize("normalization,term", sorted(UNSUPPORTED))
 def test_unsupported_combinations_are_rejected(normalization: str, term: str) -> None:
     cfg, extra = _loss_config(normalization, term)
-    with pytest.raises(ValueError, match="does not support"):
-        ClippedPGLossFn(cfg, **extra)
+    config = MasterConfig.model_construct(
+        policy={"megatron_cfg": {"enabled": True}},
+        loss_fn=cfg,
+        on_policy_distillation=OnPolicyDistillationConfig(
+            enabled=True, full=extra["opd_full"]
+        ),
+    )
+    with pytest.raises(
+        ValueError, match="group_token_mean.*on_policy_distillation.enabled=false"
+    ):
+        check_common(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

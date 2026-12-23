@@ -31,6 +31,7 @@ from nemo_rl.models.generation.vllm.vllm_generation import (
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     install_http_server_api_key_check,
 )
+from tests.unit.models.generation.config_validation import check_vllm
 
 
 def _config(**vllm_cfg):
@@ -47,18 +48,14 @@ def test_the_knob_without_the_server_is_refused():
     """No server to protect and no key for Gym: the setting fails at setup
     instead of silently doing nothing."""
     with pytest.raises(ValueError, match="requires vllm_cfg.expose_http_server"):
-        http_server_api_key_and_worker_config(
-            _config(http_server_api_key_required=True)
-        )
+        check_vllm(_config(http_server_api_key_required=True))
 
 
 def test_a_key_set_in_the_configuration_is_refused():
     """The key is generated per job; a YAML-set key would be enforced by the
     workers, never reach Gym, and land in the saved configuration."""
     with pytest.raises(ValueError, match="must not be set in the configuration"):
-        http_server_api_key_and_worker_config(
-            _config(expose_http_server=True, http_server_api_key="x")
-        )
+        check_vllm(_config(expose_http_server=True, http_server_api_key="x"))
 
 
 def test_key_travels_only_in_the_worker_copy():
