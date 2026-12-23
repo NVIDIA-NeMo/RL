@@ -296,21 +296,6 @@ def test_finalize_group_zero_fills_missing_reward_components(tq_client, partitio
     assert torch.as_tensor(rows["reward/format"]).flatten().tolist() == [0.5, 0.0, 0.0]
 
 
-def test_finalize_group_rejects_reward_components_for_forest_rows(tq_client):
-    with pytest.raises(ValueError, match="Forest rows do not carry reward components"):
-        _finalizer(tq_client).finalize_group(
-            "grp_forest",
-            ["grp_forest_g0"],
-            [None],
-            [1.0],
-            mask_sample=[False],
-            fallback_weight_version=9,
-            prompt_idx=17,
-            logical_selections=[],
-            reward_components=[{"reward/correctness": 1.0}],
-        )
-
-
 def test_finalize_group_publishes_n_rows_with_placeholder(tq_client, partitions):
     group_id = "grp1"
     receipt, expected = _stage_fixture(

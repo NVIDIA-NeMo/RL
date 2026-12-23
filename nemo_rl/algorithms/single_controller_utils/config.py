@@ -1137,7 +1137,7 @@ def validate_forest_objective(
 ) -> None:
     """Keep the initial Forest objective identical at startup and before fanout.
 
-    GRPO and Reinforce++ (``minus_baseline=True`` with token-level IS correction
+    GRPO, GDPO and Reinforce++ (``minus_baseline=True`` with token-level IS correction
     and ``seq-mask-tis``) compute one advantage per logical rollout; PPO runs
     GAE per physical row.
     """
@@ -1147,7 +1147,7 @@ def validate_forest_objective(
     seq_mask_tis = loss.truncated_importance_sampling_type == "seq-mask-tis"
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
-        not in (("gae",) if is_ppo else ("grpo", "reinforce_plus_plus")),
+        not in (("gae",) if is_ppo else ("grpo", "gdpo", "reinforce_plus_plus")),
         "loss_fn.normalization": loss.resolved_normalization != "global_token_mean",
         "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
         "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
@@ -1186,7 +1186,7 @@ def validate_forest_objective(
     if bad:
         raise ValueError(
             "Forest training (token_capture.forest.enabled) requires token-level "
-            "GRPO, reinforce_plus_plus (minus_baseline=True) with token-level IS "
+            "GRPO, GDPO, reinforce_plus_plus (minus_baseline=True) with token-level IS "
             "correction and seq-mask-tis, or PPO with GAE; "
             f"unsupported settings: {', '.join(bad)}"
         )

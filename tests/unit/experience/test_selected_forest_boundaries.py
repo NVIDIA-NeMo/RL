@@ -30,6 +30,7 @@ from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTER_EXCLUDED_ROWS
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.call_selection import select_captured_calls
+from nemo_rl.environments.nemo_gym import extract_reward_components
 from nemo_rl.experience.reward_penalties import (
     RewardChecks,
     RewardLogContext,
@@ -151,6 +152,71 @@ def publish(forest: ForestCapture, records: list, selected: list) -> Any:
         canonical_sample_ids=["group_g0"],
         logical_selections=[selection(selected)],
     )
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_forest_reward_components_follow_owners_and_zero_padding(
+    forest: ForestCapture, missing: bool
+) -> None:
+    _, first_replies = forest.capture([None, 0, 0], owner="first")
+    _, second_replies = forest.capture([None], owner="second")
+    components = [
+        {"reward/quality": 0.25, "reward/format": 1.0},
+        None if missing else {"reward/quality": 0.75, "reward/format": 0.5},
+    ]
+    env = _env(forest.harness)
+    env._selection_policy = "all_captured"
+    processed = []
+    transported = []
+    for owner, replies, scores, reward in zip(
+        ("first", "second"),
+        (first_replies, second_replies),
+        components,
+        (1.0, 2.0),
+        strict=True,
+    ):
+        output = ordinary(replies) | {"reward": reward}
+        if scores is not None:
+            output["reward_components"] = {
+                name.removeprefix("reward/"): value for name, value in scores.items()
+            }
+        item = asyncio.run(
+            env._postprocess_receipt_mode({"_ng_rollout_id": owner}, output)
+        )
+        assert "response" not in item["full_result"]
+        extracted = extract_reward_components(item["full_result"])
+        transported.append(
+            None
+            if extracted is None
+            else {f"reward/{name}": value for name, value in extracted.items()}
+        )
+        processed.append(item)
+    assert transported == components
+    finalized = forest.finalizer.finalize_group(
+        "group",
+        ["first", "second"],
+        [item["receipt"] for item in processed],
+        [1.0, 2.0],
+        mask_sample=[False, missing],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0", "group_g1"],
+        logical_selections=[item["logical_selection"] for item in processed],
+        reward_components=transported,
+    )
+    assert finalized.meta is not None and finalized.meta.size == 3
+    padded, padding = asyncio.run(
+        pad_forest_step_rows(
+            forest.plane, DataPlaneCheckpointBarrier(), finalized.meta, 4
+        )
+    )
+    assert padding is not None and padding.size == 1
+    for sample_id, tag in zip(padded.sample_ids, padded.tags, strict=True):
+        row = forest.plane.rows["canonical", sample_id]
+        owner = tag["logical_slot"]
+        expected = None if owner is None else components[owner]
+        for name in ("reward/quality", "reward/format"):
+            assert row[name].item() == (0.0 if expected is None else expected[name])
 
 
 def assert_loss_once(forest: ForestCapture, selected: list, all_records: list) -> None:

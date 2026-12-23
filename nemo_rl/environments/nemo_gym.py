@@ -2537,7 +2537,7 @@ Depending on your data shape, you may want to change these values."""
             key: value
             for key, value in result.items()
             if isinstance(value, (str, int, float, bool))
-            or key in ("_ng_episode_id", "_ng_task_id")
+            or key in ("_ng_episode_id", "_ng_task_id", "reward_components")
         }
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]

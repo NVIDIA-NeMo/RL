@@ -19,6 +19,7 @@ import math
 from collections import defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -28,6 +29,7 @@ from tensordict import TensorDict
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GAEConfig,
+    GDPOAdvantageEstimator,
     GeneralizedAdvantageEstimator,
     create_advantage_estimator,
 )
@@ -214,6 +216,149 @@ def _controller(
     ctrl._masking_stats_acc = new_masking_stats_accumulator()
     ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
     return ctrl
+
+
+def _gdpo_controller(meta: KVBatchMeta, data: TensorDict, **settings: Any) -> Any:
+    ctrl = _controller(
+        meta,
+        data,
+        grpo={"adv_estimator": AdvEstimatorConfig(name="gdpo", **settings)},
+    )
+    assert isinstance(ctrl._advantage_estimator, GDPOAdvantageEstimator)
+    assert not ctrl._advantage_stage_config.shardable
+    return ctrl
+
+
+@pytest.mark.parametrize("reorder", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("leave_one_out", [False, True])
+@pytest.mark.parametrize("scaled", [False, True])
+def test_forest_gdpo_uses_logical_rewards_once(
+    reorder: bool, filtered: bool, normalize: bool, leave_one_out: bool, scaled: bool
+) -> None:
+    meta, data = _batch(
+        [("a", [(0.0, 3), (1.0, 1), (2.0, 2)]), ("b", [(3.0, 1), (4.0, 2), (5.0, 1)])],
+        padding=True,
+    )
+    components = torch.tensor(
+        [[0.0, 2.0], [1.0, 0.0], [4.0, 1.0], [2.0, 3.0], [5.0, 1.0], [0.0, 4.0]]
+    )
+    for index, name in enumerate(("quality", "format")):
+        data[f"reward/{name}"] = torch.tensor(
+            [
+                1000.0
+                if tag["logical_slot"] is None
+                else components[
+                    (0 if tag["dispatch_group_id"] == "a" else 3) + tag["logical_slot"],
+                    index,
+                ]
+                for tag in meta.tags
+            ]
+        )
+    if filtered:
+        data["mask_sample"][0] = True
+    if reorder:
+        order = list(reversed(range(meta.size)))
+        meta, data = meta.subset(order), data[order]
+    meta.fields = list(data.keys())
+    ctrl = _gdpo_controller(
+        meta,
+        data,
+        normalize_rewards=normalize,
+        use_leave_one_out_baseline=leave_one_out,
+        reward_weights={"quality": 2.0, "format": 0.5},
+    )
+    if scaled:
+        ctrl._algo_cfg.reward_scaling.enabled = True
+        components = components.clamp(0.0, 1.0)
+    validate_forest_objective(ctrl._algo_cfg, ctrl._master_config.loss_fn)
+    _, valid = asyncio.run(ctrl._advantage_stage(meta))
+    assert valid
+    participating = torch.tensor([not filtered, True, True, True, True, True])
+    expected = torch.zeros(6)
+    for group in (range(3), range(3, 6)):
+        members = [i for i in group if participating[i]]
+        for index, weight in enumerate((2.0, 0.5)):
+            rewards = components[members, index]
+            for owner in members:
+                baseline_members = [
+                    i for i in members if not leave_one_out or i != owner
+                ]
+                baseline = components[baseline_members, index].mean()
+                centered = components[owner, index] - baseline
+                if normalize:
+                    std_members = components[baseline_members, index]
+                    std = (
+                        std_members.std()
+                        if len(baseline_members) > 1
+                        else torch.tensor(0.0)
+                    )
+                    if std > 0:
+                        centered /= std + 1e-6
+                expected[owner] += weight * centered
+    centered = expected[participating] - expected[participating].mean()
+    expected[participating] = centered / centered.std()
+    expected[~participating] = 0
+    for row, tag in enumerate(meta.tags):
+        slot = tag["logical_slot"]
+        value = (
+            0.0
+            if slot is None
+            else expected[(0 if tag["dispatch_group_id"] == "a" else 3) + slot]
+        )
+        torch.testing.assert_close(
+            data["advantages"][row], torch.full((3,), float(value))
+        )
+
+
+def test_forest_gdpo_preserves_requested_owner_fields() -> None:
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
+    data["reward/quality"] = torch.tensor([0.0, 0.0, 1.0, 0.0])
+    data["reward/format"] = torch.tensor([1.0, 1.0, 0.0, 0.0])
+    data["tracking_id"] = torch.tensor([10, 11, 12, 13])
+    meta.fields = list(data.keys())
+    ctrl = _gdpo_controller(meta, data)
+    ctrl._advantage_stage_config.advantage.repeated_batch_fields.append("tracking_id")
+    estimator = ctrl._advantage_estimator
+    with patch.object(
+        estimator, "compute_advantage", wraps=estimator.compute_advantage
+    ) as compute:
+        asyncio.run(ctrl._advantage_stage(meta))
+    batch = compute.call_args.kwargs["repeated_batch"]
+    torch.testing.assert_close(batch["tracking_id"], torch.tensor([10, 12]))
+
+
+@pytest.mark.parametrize("bad", ["inconsistent", "nan", "infinite", "shape", "clipped"])
+def test_forest_gdpo_rejects_invalid_component_rows(bad: str) -> None:
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    data["reward/quality"] = torch.tensor([2.0, 2.0, 1.0])
+    data["reward/format"] = torch.tensor([0.0, 0.0, 1.0])
+    if bad in ("inconsistent", "clipped"):
+        data["reward/quality"][0] = 3.0
+    elif bad == "nan":
+        data["reward/quality"][0] = torch.nan
+    elif bad == "infinite":
+        data["reward/quality"][0] = torch.inf
+    else:
+        data["reward/quality"] = data["reward/quality"].unsqueeze(-1).expand(-1, 2)
+    meta.fields = list(data.keys())
+    ctrl = _gdpo_controller(meta, data)
+    if bad == "clipped":
+        ctrl._algo_cfg.reward_scaling.enabled = True
+    if bad in ("inconsistent", "clipped"):
+        expected = (
+            r"reward/quality in group a, slot 0, rows \[0, 1\] "
+            r"\(row 0=3\.0, row 1=2\.0\)"
+        )
+    elif bad == "shape":
+        expected = r"reward/quality has shape \(3, 2\), expected \(3,\)"
+    else:
+        value = "nan" if bad == "nan" else "inf"
+        expected = rf"reward/quality is non-finite at row 0 \(sample_id='a_g0_s0', value={value}\)"
+    with pytest.raises(ValueError, match=expected):
+        asyncio.run(ctrl._advantage_stage(meta))
+    assert not ctrl._dp_client.puts
 
 
 @pytest.mark.parametrize("threshold", [None, 2.0])
@@ -914,7 +1059,7 @@ def test_rejects_incomplete_or_inconsistent_inputs_before_writing(bad_case):
 @pytest.mark.parametrize(
     "grpo,loss",
     [
-        ({"adv_estimator": {"name": "gdpo"}}, {}),
+        ({"adv_estimator": {"name": "opd"}}, {}),
         ({"use_dynamic_sampling": True}, {}),
         ({"reward_shaping": {"enabled": True, "stop_properly_penalty_coef": 0.5}}, {}),
         ({"calculate_advantages_on_gpu": True}, {}),

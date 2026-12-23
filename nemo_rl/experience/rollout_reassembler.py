@@ -1028,7 +1028,8 @@ class RolloutReassembler:
         ``reward_components`` is each rollout's ``Completion.reward_components``;
         every row, placeholders included, publishes them as ``reward/<name>``
         columns the way ``record_to_train_batch`` does. A rollout that lacks a
-        component another rollout of the group has gets 0.0 for it.
+        component another rollout of the group has gets 0.0 for it. Forest
+        segments share their logical owner's components. Step padding is zeroed later.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
@@ -1076,8 +1077,6 @@ class RolloutReassembler:
                 for c in components_by_rollout
             ]
         )
-        if component_columns and logical_selections is not None:
-            raise ValueError("Forest rows do not carry reward components")
         _group_t0 = time.perf_counter()
         logical = None
         if logical_selections is None:
@@ -1557,8 +1556,15 @@ class RolloutReassembler:
             TRUNCATED: torch.tensor(
                 self._truncated_flags(rows, logical), dtype=torch.bool
             ),
-            **component_columns,
         }
+        if logical is not None and component_columns:
+            slots = torch.tensor(
+                [tag["logical_slot"] for tag in logical.tags], dtype=torch.long
+            )
+            component_columns = {
+                name: values[slots] for name, values in component_columns.items()
+            }
+        train_batch.update(component_columns)
         if sampler_topk_token_ids is not None:
             train_batch[SAMPLER_TOPK_TOKEN_IDS_FIELD] = sampler_topk_token_ids
             train_batch[SAMPLER_TOPK_LOGPROBS_FIELD] = sampler_topk_logprobs

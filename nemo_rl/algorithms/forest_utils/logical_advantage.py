@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Validate logical owners for replay restore and the existing GRPO estimator."""
+"""Validate logical owners for replay restore and group-relative advantages."""
 
 from dataclasses import dataclass
 from typing import Literal
@@ -138,6 +138,7 @@ def build_logical_owner_batch(
     expected_group_size: int,
     live_mask: torch.Tensor | None = None,
     failure_scope: Literal["owner", "row"] = "owner",
+    reward_components: dict[str, torch.Tensor] | None = None,
 ) -> LogicalOwnerBatch:
     """Check complete groups, deduplicate owner rows, and combine their validity.
 
@@ -163,11 +164,33 @@ def build_logical_owner_batch(
     groups = validate_logical_owner_metadata(
         meta, expected_group_size=expected_group_size
     )
+    if reward_components is not None:
+        for name, values in reward_components.items():
+            if values.shape != (meta.size,):
+                raise ValueError(
+                    f"Forest reward component {name} has shape {tuple(values.shape)}, "
+                    f"expected {(meta.size,)}"
+                )
+            finite = torch.isfinite(values)
+            if not finite.all():
+                row = int((~finite).nonzero()[0].item())
+                raise ValueError(
+                    f"Forest reward component {name} is non-finite at row {row}"
+                    f" (sample_id={meta.sample_ids[row]!r}, value={values[row].item()})"
+                )
     representatives, validity, group_ids = [], [], []
     row_owner = torch.full((meta.size,), -1, dtype=torch.long, device=rewards.device)
-    for group_index, slots in enumerate(groups.values()):
-        for rows in slots.values():
+    for group_index, (group, slots) in enumerate(groups.items()):
+        for slot, rows in slots.items():
             first = rows[0]
+            for name, values in (reward_components or {}).items():
+                if not torch.equal(values[rows], values[first].expand(len(rows))):
+                    other = next(r for r in rows[1:] if values[r] != values[first])
+                    raise ValueError(
+                        f"Forest owner rows disagree on reward components: {name} "
+                        f"in group {group}, slot {slot}, rows {rows}"
+                        f" (row {first}={values[first].item()}, row {other}={values[other].item()})"
+                    )
             if any(
                 rewards[row] != rewards[first]
                 or not torch.equal(prompt_ids[row], prompt_ids[first])
