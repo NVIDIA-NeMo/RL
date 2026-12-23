@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
@@ -56,19 +57,22 @@ def _check_validation_sampling(
     *,
     entrypoint: EntryPoint,
 ) -> None:
-    """Require a validation path that consumes the sampling overrides."""
-    if generation is None or not is_validation_sampling_overridden(generation):
+    """Check validation sampling settings for the selected rollout path."""
+    if generation is None:
         return
 
     # resolve config
+    grpo = getattr(config, "grpo", None)
     validation_sampling_enabled = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and getattr(config, "ppo", None) is None
-        and is_validation_enabled(config.grpo)
+        and grpo is not None
+        and is_validation_enabled(grpo)
     )
 
     # unused validation sampling overrides
-    if not validation_sampling_enabled:
+    if not validation_sampling_enabled and is_validation_sampling_overridden(
+        generation
+    ):
         if entrypoint == EntryPoint.EVAL:
             path = "generation"
         else:
@@ -77,6 +81,27 @@ def _check_validation_sampling(
             f"This run does not use {path}.val_temperature, val_top_p or val_top_k, "
             "so set them equal to temperature, top_p and top_k, respectively."
         )
+
+    # sglang validation sampling
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and validation_sampling_enabled
+        and generation["backend"] == "sglang"
+    ):
+        val_temperature = generation["val_temperature"]
+        val_top_k = generation["val_top_k"]
+        if not math.isfinite(val_temperature) or val_temperature < 0:
+            raise ValueError("SGLang val_temperature must be finite and nonnegative")
+        if not 0 < generation["val_top_p"] <= 1:
+            raise ValueError("SGLang val_top_p must be in (0, 1]")
+        # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
+        if (
+            val_temperature >= 1e-6
+            and val_top_k is not None
+            and val_top_k != -1
+            and val_top_k < 1
+        ):
+            raise ValueError("SGLang val_top_k must be null, -1 or positive")
 
 
 def _check_resources(

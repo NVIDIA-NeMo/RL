@@ -58,6 +58,9 @@ from nemo_rl.config.validation.incompatible_checks.algo import (
     check_common,
     check_single_controller,
 )
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.algo import (
@@ -67,7 +70,7 @@ from nemo_rl.config.validation.unsupported_checks.algo import (
     check_single_controller as check_single_controller_support,
 )
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
-    check_cross_section,
+    check_cross_section as check_cross_section_support,
 )
 from nemo_rl.config.validation.unsupported_checks.generation import (
     check_generation as check_generation_support,
@@ -171,8 +174,8 @@ def test_sglang_validation_requires_native_noncolocated_rollouts(
 ) -> None:
     cfg = sglang_validation_config
     check_single_controller_support(cfg)
+    check_cross_section_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    validate_single_controller_config(cfg)
 
     generation = cfg.policy["generation"]
     generation["colocated"]["enabled"] = True
@@ -204,7 +207,7 @@ def test_sglang_validation_rejects_invalid_sampling_before_training(
     cfg = sglang_validation_config
     cfg.policy["generation"][field] = invalid
     with pytest.raises(ValueError, match=field):
-        validate_single_controller_config(cfg)
+        check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -215,7 +218,20 @@ def test_sglang_validation_accepts_greedy_or_unrestricted_top_k(
 ) -> None:
     cfg = sglang_validation_config
     cfg.policy["generation"].update(val_temperature=temperature, val_top_k=top_k)
-    validate_single_controller_config(cfg)
+    check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_sglang_checks_validation_sampling_without_overrides(
+    sglang_validation_config: MasterConfig,
+) -> None:
+    cfg = sglang_validation_config
+    generation = cfg.policy["generation"]
+    generation.update(val_temperature=1.0, val_top_p=1.0, top_k=0, val_top_k=0)
+    with pytest.raises(ValueError, match="val_top_k"):
+        check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    cfg.grpo.val_at_end = False
+    check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_async_checkpoint_rejects_ssd_offload() -> None:

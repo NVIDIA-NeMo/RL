@@ -1455,24 +1455,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
     require_drop_accounting_members(async_config.sampler)
 
-    generation_cfg = master_config.policy["generation"]
-    validation_enabled = (
-        algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
-    )
-    if validation_enabled:
-        if generation_cfg["backend"] == "sglang":
-            temperature = generation_cfg["val_temperature"]
-            if not math.isfinite(temperature) or temperature < 0:
-                raise ValueError(
-                    "SGLang val_temperature must be finite and nonnegative"
-                )
-            if not 0 < generation_cfg["val_top_p"] <= 1:
-                raise ValueError("SGLang val_top_p must be in (0, 1]")
-            # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
-            top_k = generation_cfg["val_top_k"]
-            if temperature >= 1e-6 and top_k is not None and top_k != -1 and top_k < 1:
-                raise ValueError("SGLang val_top_k must be null, -1 or positive")
-
     token_capture_config = master_config.token_capture
     if (
         token_capture_config.enabled
