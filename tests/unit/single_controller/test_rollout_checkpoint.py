@@ -206,6 +206,23 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     )
 
 
+@pytest.mark.parametrize("limit", [None, 120])
+def test_old_bootstrap_anchor_accepts_validation_limit(
+    tmp_path: Path, limit: int | None
+) -> None:
+    original = _DumpedConfig({"async_rl": {"max_inflight_prompts": 8}})
+    legacy = bootstrap_compatibility_identity(cast(Any, original))
+    # The exclusion list is itself stored in every bootstrap anchor.
+    assert "async_rl.max_inflight_val_prompts" not in legacy.excluded_paths
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=legacy)
+    resumed = _DumpedConfig(
+        {"async_rl": {"max_inflight_prompts": 8, "max_inflight_val_prompts": limit}}
+    )
+    validate_bootstrap_anchor(
+        anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
+    )
+
+
 def test_old_bootstrap_anchor_checks_share_prefixes(tmp_path: Path) -> None:
     packing = {"enabled": True, "algorithm": "modified_first_fit_decreasing"}
     original = _DumpedConfig({"policy": {"sequence_packing": dict(packing)}})
@@ -301,6 +318,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "async_rl": {
             **base["async_rl"],
             "stall_watchdog": {"interval_s": 5},
+            "max_inflight_val_prompts": 120,
         },
         "checkpointing": CheckpointingConfig.model_construct(
             checkpoint_dir="/run/two/checkpoints"

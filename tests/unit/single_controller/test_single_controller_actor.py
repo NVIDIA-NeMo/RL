@@ -930,32 +930,27 @@ def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
     assert len(fields) == len(set(fields))
 
 
-@pytest.mark.parametrize("token_capture", [False, True])
 def test_mooncake_checkpoint_workers_configured_before_restore(
-    monkeypatch, tmp_path, token_capture
+    monkeypatch, tmp_path
 ) -> None:
     configure = MagicMock()
     monkeypatch.setattr(single_controller, "configure_checkpoint_workers", configure)
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
-    master_config.token_capture.enabled = token_capture
+    master_config.token_capture.enabled = True
     master_config.checkpointing.enabled = True
     master_config.checkpointing.save_data_plane = True
     workers = [object() for _ in range(10)]
 
-    def group(members: list[object], leaders: tuple[int, ...] = ()) -> SimpleNamespace:
-        return SimpleNamespace(
-            worker_group=SimpleNamespace(
-                workers=members, dp_leader_worker_indices=list(leaders)
-            )
-        )
+    def group(members: list[object]) -> SimpleNamespace:
+        return SimpleNamespace(worker_group=SimpleNamespace(workers=members))
 
     actor_args = _actor_args_for_init(
         dp_client=MagicMock(),
         trainer_handle=group(workers[:2]),
         value_handle=group(workers[2:3]),
         teacher_worker_groups={"teacher": group(workers[3:4])},
-        gen_handle=group(workers[4:8], leaders=(0, 2)),
+        gen_handle=group(workers[4:8]),
         finalizer_actors=workers[8:9],
         # With storage units on they are the only memory owners, so a save
         # that dropped them would write no data-plane payload.
@@ -963,7 +958,7 @@ def test_mooncake_checkpoint_workers_configured_before_restore(
     )
 
     def stop_after_restore(**kwargs):
-        expected = workers[:4] + (workers[4:8:2] if token_capture else []) + workers[8:]
+        expected = workers[:4] + workers[8:]
         configure.assert_called_once_with(expected)
         raise RuntimeError("stop after checkpoint worker configuration")
 

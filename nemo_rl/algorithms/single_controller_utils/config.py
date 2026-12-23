@@ -150,7 +150,8 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     """Fault tolerance for a rollout that fails.
 
     The budgets at the top level are consumed by ``generate_and_push``, which sits above
-    the native/NeMo-Gym split, so they govern **both** paths. Everything path-specific
+    the native/NeMo-Gym split, so they govern **both** paths, and by
+    ``generate_for_finalization``, the dispatch under token capture. Everything path-specific
     lives in the ``native`` and ``nemo_gym`` sub-blocks, so the structure itself says
     which knob applies where -- these used to dangle on ``async_rl`` among unrelated
     pump and buffer settings, where a native-path operator could set the most
@@ -170,10 +171,13 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     Once a prompt has been given up on, ``on_dropped_prompt`` decides what happens to
     the training step it is charged to (the step it was stamped for, or the step being
     assembled when the sampler stamps none): train the step on fewer groups, or
-    substitute a fresh prompt so the step keeps its configured batch size.
+    substitute a fresh prompt so the step keeps its configured batch size. Under token
+    capture, the controller substitutes no spare for a prompt that
+    ``generate_for_finalization`` gives up on, so setup rejects ``"replace"`` with a
+    nonzero drop budget there.
     """
 
-    # ── shared: consumed by generate_and_push, above the impl split ──
+    # ── shared: consumed by generate_and_push (above the impl split) and generate_for_finalization ──
     # Attempts for infrastructure failures (timeout, dead shard, transport). Each retry
     # re-enters shard selection, so it lands elsewhere. Exhausting this means the fleet
     # is broken rather than the prompt; whether that ends the run is then decided by
@@ -239,6 +243,11 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     # It is bounded by max_replacement_attempts and by the spare pool below, and falls
     # back to shrinking when either runs out; without that fallback a step whose
     # replacements keep failing would never close at all.
+    #
+    # Under token capture, the controller substitutes no spare for a prompt that the
+    # dispatch gives up on, so setup rejects "replace" with a nonzero drop budget
+    # there. With both budgets at 0, "replace" still substitutes for a group that the
+    # finalizer drops below min_valid_fraction_per_group.
     #
     # Where the fresh prompt is *sent* is an optimization, not a knob. If a later step
     # already has a finished group, that group is re-stamped into the step that was
@@ -567,6 +576,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
+    # Validation may need more prompts to saturate generation when it samples fewer completions per prompt.
+    max_inflight_val_prompts: Optional[PositiveInt] = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -820,7 +831,7 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # (policy.generation.dynamo): same workers and capture code, but Gym's
     # dynamo_worker handler sends capture fields in nvext, because the frontend
     # carries only OpenAI fields plus nvext.
-    generation_backend: Optional[Literal["vllm", "megatron", "dynamo"]] = None
+    generation_backend: Optional[Literal["vllm", "megatron", "dynamo", "trtllm"]] = None
     # Keep routed_experts out of canonical rows and assemble them on policy
     # workers from strict staged-fragment plans.
     defer_routed_experts_to_policy: bool = False
@@ -1441,6 +1452,8 @@ def _validate_opd_full_config(
 def _validate_failure_settings(
     async_config: AsyncRLConfig,
     num_prompts_per_step: int,
+    *,
+    token_capture_enabled: bool,
 ) -> None:
     """Check rollout_failure settings that cannot do what they were set for.
 
@@ -1451,7 +1464,9 @@ def _validate_failure_settings(
     Most checks warn rather than raise: strict full batches, per-experiment sampler
     overrides, and deep spare pools can be intentional. A nonzero drop budget
     requires a boolean class declaration of the sampler's single-weight requirement
-    and rejects policies that need a complete single-weight batch.
+    and rejects policies that need a complete single-weight batch. Under token
+    capture, the floor warning does not advise ``on_dropped_prompt="replace"``,
+    which setup rejects there with a nonzero drop budget.
     """
     failure_config = async_config.rollout_failure
     drop_budget = (
@@ -1497,8 +1512,12 @@ def _validate_failure_settings(
             f"{failure_config.max_skipped_prompts} / max_consecutive_dropped_prompts="
             f"{failure_config.max_consecutive_dropped_prompts} permit drops, and the "
             "first one will fail the run mid-training rather than shrinking the step. "
-            "Lower min_step_batch_fraction to buy the tolerance the budgets promise, "
-            "or set on_dropped_prompt='replace' to hold the batch size instead.",
+            "Lower min_step_batch_fraction to buy the tolerance the budgets promise"
+            + (
+                "."
+                if token_capture_enabled
+                else ", or set on_dropped_prompt='replace' to hold the batch size instead."
+            ),
             stacklevel=2,
         )
 
@@ -2651,17 +2670,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "async_rl.max_buffered_rollouts; excess finalizer actors cannot be busy",
             stacklevel=2,
         )
-    if (
-        token_capture_config.enabled
-        and async_config.rollout_failure.max_skipped_prompts
-    ):
-        warnings.warn(
-            "async_rl.rollout_failure.max_skipped_prompts does nothing with "
-            "token_capture.enabled=true: the capture dispatch path re-raises a "
-            "deterministic failure instead of skipping the prompt, so the run "
-            "ends on the first prompt that exhausts max_data_attempts.",
-            stacklevel=2,
-        )
 
     reference_policy_kl_penalty = getattr(
         master_config.loss_fn, "reference_policy_kl_penalty", 0
@@ -2740,7 +2748,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "model was initialized."
         )
 
-    _validate_failure_settings(async_config, algo_cfg.num_prompts_per_step)
+    _validate_failure_settings(
+        async_config,
+        algo_cfg.num_prompts_per_step,
+        token_capture_enabled=token_capture_config.enabled,
+    )
 
     # Nesting says which knob applies to which path, but nothing stops an operator
     # filling in the block for the path this run is not taking -- and a populated

@@ -374,9 +374,9 @@ def _normalize_nemo_gym_episode_result(
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
-    Replies to flat rows and successful flat compatibility-server replies are
-    opaque and must not be unwrapped just because a verifier returns a field
-    called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Replies to flat rows and flat compatibility-server replies are opaque and
+    must not be unwrapped just because a verifier returns a field called
+    ``result``. Reported episode failures are exceptions, never scored rollouts.
     Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
@@ -390,21 +390,6 @@ def _normalize_nemo_gym_episode_result(
         and isinstance(reply.get("task_id"), Mapping)
         and ("result" in reply or "failure" in reply)
     ):
-        # single_agent_turn_legacy reports episode failures in a flat HTTP 200 body.
-        # Other failure classes, such as judge_failed, mark a scored result.
-        if (
-            isinstance(reply, Mapping)
-            and reply.get("_ng_failure_class") == "environment_server_failed"
-        ):
-            detail = (
-                f"NeMo-Gym task {row['task_id']} failed: "
-                f"{reply.get('_ng_failure_message')}"
-            )
-            if reply.get("_ng_failure_stage"):
-                detail += f" (stage={reply['_ng_failure_stage']})"
-            if reply.get("_ng_failure_terminal"):
-                raise GymTerminalEpisodeFailure(detail)
-            raise GymTransportError(detail)
         if not skip_postprocess:
             _require_nemo_gym_response_without_capture(
                 row, reply, token_capture_enabled=token_capture_enabled
@@ -642,15 +627,16 @@ def _gym_failure_row_error(
     ``run_examples(route_failures_to_sidecar=True)`` resolves a failed ``/run`` to its
     row plus ``_ng_failure_*`` fields instead of an exception that carries no row. That
     is what lets an ``admission_closed`` refusal name the row it refused while the rest
-    of the batch keeps streaming. An environment server's failed episode is data when
-    Gym marks it terminal and is re-sent otherwise. Every other failure maps to what
+    of the batch keeps streaming. A reply that reports a failed episode is data when
+    it is marked terminal and is re-sent otherwise. Every other failure maps to what
     :func:`_typed_gym_failure` returns for the same error status, and one without an
     error status, including a reply whose body broke off, is transport-shaped unless
     the reply arrived but was not JSON.
 
-    Only Gym's no-rollout classes are failures. A row that ran can carry a class
-    too, such as the ``judge_failed`` row Gym's judge failsafe scores zero and masks;
-    it is post-processed like any other.
+    Gym's no-result classes are failures, and so is any other class on a reply that
+    holds no reward. A row that ran can carry a class too, such as the ``judge_failed``
+    row Gym's judge failsafe scores zero and masks; it holds a reward and is
+    post-processed like any other.
 
     Returns None for a row that ran.
     """
@@ -669,17 +655,29 @@ def _gym_failure_row_error(
         NG_TERMINAL_KEY,
     )
 
-    if result[NG_FAILURE_CLASS_KEY] not in _NO_RESULT_FAILURE_CLASSES:
+    failure_class = result[NG_FAILURE_CLASS_KEY]
+    if (
+        failure_class not in _NO_RESULT_FAILURE_CLASSES
+        and result.get("reward") is not None
+    ):
         return None
+    message = result.get("_ng_failure_message")
     status = result.get("_ng_failure_http_status")
     body = result.get("_ng_failure_response_body")
-    message = result.get("_ng_failure_message")
     if status == 409 and _gym_error_code(body) == AdmissionClosedError.code:
         return GymAdmissionClosed(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    if result[NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS:
+    # A reply that reports a failed episode: class environment_server_failed, a class
+    # outside Gym's no-result classes, or _ng_failure_terminal without an HTTP status.
+    if (
+        failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS
+        or failure_class not in _NO_RESULT_FAILURE_CLASSES
+        or (NG_TERMINAL_KEY in result and status is None)
+    ):
+        if failure_class != ENVIRONMENT_SERVER_FAILURE_CLASS:
+            message = f"{failure_class}: {message}"
         detail = f"NeMo-Gym environment server failed the episode: {message}"
         if result.get(NG_TERMINAL_KEY):
             if is_nemo_gym_task(row):
@@ -877,7 +875,9 @@ def validate_rewritten_history_compaction(
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
     """Map the setup-derived generation backend to Gym's capture backend."""
     generation_backend = token_capture.get("generation_backend")
-    if generation_backend == "vllm":
+    # The TRT-LLM PD frontends host capture over the vLLM-worker wire
+    # (trtllm/token_capture.py).
+    if generation_backend in ("vllm", "trtllm"):
         return "vllm_worker"
     if generation_backend == "megatron":
         return "megatron_worker"
@@ -885,7 +885,7 @@ def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
         return "dynamo_worker"
     raise ValueError(
         "token_capture.enabled requires setup-derived generation_backend to be "
-        f"'vllm', 'megatron' or 'dynamo'; got {generation_backend!r}"
+        f"'vllm', 'megatron', 'dynamo' or 'trtllm'; got {generation_backend!r}"
     )
 
 
@@ -1536,7 +1536,7 @@ Depending on your data shape, you may want to change these values."""
             }
             if (
                 self._forest_training
-                and _external_staging_backend(token_capture) == "vllm_worker"
+                and token_capture.get("generation_backend") == "vllm"
             ):
                 initial_global_config_dict["token_id_capture"][
                     "allow_system_suffix"

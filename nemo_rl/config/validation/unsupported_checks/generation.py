@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
@@ -38,6 +39,9 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
@@ -198,7 +202,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
-def _check_trtllm(config: BaseModel) -> None:
+def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
     # resolve config
     generation = cast("TrtllmConfig", get_generation_config(config))
@@ -211,6 +215,90 @@ def _check_trtllm(config: BaseModel) -> None:
             condition="using TRT-LLM generation",
             suggestion="set policy.generation.trtllm_cfg.pipeline_parallel_size=1.",
         )
+
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        sc_config = cast("SingleControllerMasterConfig", config)
+        env = get_env_config(config)
+        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+
+        # async_engine (NeMo-Gym sets async_engine=true later in setup_nemo_gym_config)
+        if not enable_nemo_gym and not trtllm.get("async_engine"):
+            raise_unsupported_feature(
+                feature="policy.generation.trtllm_cfg.async_engine=false",
+                condition="using TRT-LLM generation in SingleController",
+                suggestion="set policy.generation.trtllm_cfg.async_engine=true.",
+            )
+
+        # generation_fleet_health
+        fleet = sc_config.async_rl.generation_fleet_health
+        if fleet.enabled or fleet.restart_dead_shards:
+            raise_unsupported_feature(
+                feature="async_rl.generation_fleet_health",
+                condition="using TRT-LLM generation in SingleController",
+                suggestion=(
+                    "disable async_rl.generation_fleet_health.enabled and "
+                    "async_rl.generation_fleet_health.restart_dead_shards."
+                ),
+            )
+        if fleet.refit_timeout_s is not None:
+            raise_unsupported_feature(
+                feature="async_rl.generation_fleet_health.refit_timeout_s",
+                condition="using TRT-LLM generation in SingleController",
+                suggestion="set async_rl.generation_fleet_health.refit_timeout_s=null.",
+            )
+
+        # router_replay
+        policy = get_policy_config(config)
+        router_replay = policy.get("router_replay") if policy is not None else None
+        if router_replay and router_replay.get("enabled"):
+            raise_unsupported_feature(
+                feature="policy.router_replay",
+                condition="using TRT-LLM generation in SingleController",
+                suggestion="disable policy.router_replay.",
+            )
+
+        # disaggregation
+        disagg = generation.get("disaggregation")
+        if isinstance(disagg, Mapping):
+            disagg_enabled = bool(disagg.get("enabled"))
+            frontend_tokenize = bool(disagg.get("frontend_tokenize"))
+        else:
+            disagg_enabled = bool(getattr(disagg, "enabled", False))
+            frontend_tokenize = bool(getattr(disagg, "frontend_tokenize", False))
+
+        # token_capture
+        if sc_config.token_capture.enabled:
+            if not (disagg_enabled and frontend_tokenize):
+                raise_unsupported_feature(
+                    feature="token_capture.enabled without tokenizing PD disagg frontends",
+                    condition="using TRT-LLM generation in SingleController",
+                    suggestion=(
+                        "set policy.generation.disaggregation.enabled=true and "
+                        "policy.generation.disaggregation.frontend_tokenize=true."
+                    ),
+                )
+            if generation.get("top_logprobs"):
+                raise_unsupported_feature(
+                    feature="policy.generation.top_logprobs with token_capture.enabled",
+                    condition="using TRT-LLM generation in SingleController",
+                    suggestion="set policy.generation.top_logprobs=0.",
+                )
+
+        # generation_router
+        if sc_config.async_rl.generation_router.enabled:
+            raise_unsupported_feature(
+                feature="async_rl.generation_router",
+                condition="using TRT-LLM generation in SingleController",
+                suggestion="disable async_rl.generation_router.",
+            )
+
+        # nemo_gym & disaggregation
+        if disagg_enabled and not enable_nemo_gym:
+            raise_unsupported_feature(
+                feature="TRT-LLM PD disaggregation without NeMo-Gym",
+                condition="using SingleController",
+                suggestion="set env.should_use_nemo_gym=true.",
+            )
 
 
 def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
@@ -262,7 +350,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "trtllm":
-        _check_trtllm(config)
+        _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
 
@@ -336,12 +424,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and enable_nemo_gym
-        and backend not in ("vllm", "megatron")
+        and backend not in ("vllm", "megatron", "trtllm")
     ):
         raise_unsupported_feature(
             feature=f"{backend} generation",
             condition="using SingleController with NeMo Gym",
-            suggestion="use vLLM or Megatron generation.",
+            suggestion="use vLLM, Megatron or TRT-LLM generation.",
         )
 
     # evaluation backend
