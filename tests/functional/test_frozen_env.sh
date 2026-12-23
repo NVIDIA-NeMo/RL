@@ -65,8 +65,12 @@ trap cleanup EXIT
 echo "Copying codebase to temporary directory..."
 cd "$PROJECT_ROOT"
 # Add --git-dir and --work-tree to ensure we can run git without the safe.directory check
+# Leave out Megatron-LM's own megatron.bridge package, like code_snapshot.sh: CI drops it from
+# the checkout, so git still lists those files but they are not on disk.
+MLM_BRIDGE_PREFIX=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/
 rsync -a --files-from=<(
-    git --git-dir="$PROJECT_ROOT/.git" --work-tree="$PROJECT_ROOT" ls-files --recurse-submodules --cached --full-name
+    git --git-dir="$PROJECT_ROOT/.git" --work-tree="$PROJECT_ROOT" ls-files --recurse-submodules --cached --full-name \
+        | awk -v p="$MLM_BRIDGE_PREFIX" 'index($0, p) != 1'
 ) ./ "$TEMP_DIR/"
 
 # Also copy .git directories so fingerprint check can determine submodule commits
@@ -180,21 +184,21 @@ else
 fi
 
 echo
-echo "Test 3b: python-DTensorPolicyWorkerV2 should have nemo_automodel but not megatron.core"
+echo "Test 3b: python-AutomodelPolicyWorker should have nemo_automodel but not megatron.core"
 
-echo -n "  Testing python-DTensorPolicyWorkerV2 can import nemo_automodel ... "
-if python-DTensorPolicyWorkerV2 -c "import nemo_automodel" 2>/dev/null; then
+echo -n "  Testing python-AutomodelPolicyWorker can import nemo_automodel ... "
+if python-AutomodelPolicyWorker -c "import nemo_automodel" 2>/dev/null; then
     echo "✓ OK"
 else
     echo "✗ FAILED"
-    echo "ERROR: python-DTensorPolicyWorkerV2 cannot import nemo_automodel"
+    echo "ERROR: python-AutomodelPolicyWorker cannot import nemo_automodel"
     exit 1
 fi
 
-echo -n "  Testing python-DTensorPolicyWorkerV2 cannot import megatron.core ... "
-if python-DTensorPolicyWorkerV2 -c "import megatron.core" 2>/dev/null; then
+echo -n "  Testing python-AutomodelPolicyWorker cannot import megatron.core ... "
+if python-AutomodelPolicyWorker -c "import megatron.core" 2>/dev/null; then
     echo "✗ FAILED"
-    echo "ERROR: python-DTensorPolicyWorkerV2 can import megatron.core (should fail)"
+    echo "ERROR: python-AutomodelPolicyWorker can import megatron.core (should fail)"
     exit 1
 else
     echo "✓ OK (import failed as expected)"

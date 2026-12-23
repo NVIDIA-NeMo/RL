@@ -6,7 +6,7 @@
 #   - 6 judge nodes (2 genrm + 2 llm_judge + 1 safety + 1 gym_extra)
 #
 # The sandbox (nemo-skills) runs as a K8s Deployment alongside the RayCluster.
-# Gym discovers it via NEMO_SKILLS_SANDBOX_HOST / NEMO_SKILLS_SANDBOX_PORT env vars.
+# NEMO_SKILLS_SANDBOX_HOST / NEMO_SKILLS_SANDBOX_PORT hold its address.
 #
 # Prereqs:
 #   - rl-workspace PVC with ultra assets at /mnt/rl-workspace/terryk/ultra_assets/
@@ -33,7 +33,7 @@ _shared:
     - {name: HF_HOME,                        value: "/mnt/rl-workspace/${user:}/hf-cache"}
     - {name: NCCL_DEBUG,                      value: WARN}
     - {name: RAY_memory_monitor_refresh_ms,   value: "0"}
-    # Sandbox discovery — Gym reads these to connect to the nemo-skills Deployment
+    # Address of the nemo-skills Deployment
     - {name: NEMO_SKILLS_SANDBOX_HOST,        value: "${user:}-ultra-pipeclean-ns-tools"}
     - {name: NEMO_SKILLS_SANDBOX_PORT,        value: "6000"}
   workerEnv: &shared_worker_env
@@ -41,7 +41,7 @@ _shared:
     - {name: NCCL_DEBUG,                      value: WARN}
     - {name: NCCL_MNNVL_ENABLE,              value: "1"}
     - {name: RAY_memory_monitor_refresh_ms,   value: "0"}
-    # Sandbox discovery for workers too (Gym subprocesses may run on workers)
+    # Address of the nemo-skills Deployment, for workers too
     - {name: NEMO_SKILLS_SANDBOX_HOST,        value: "${user:}-ultra-pipeclean-ns-tools"}
     - {name: NEMO_SKILLS_SANDBOX_PORT,        value: "6000"}
   headResources: &head_resources
@@ -151,9 +151,8 @@ launch:
     WANDB_NAME=ultra-v3-grpo-pipeclean-$(date +%Y%m%d-%H%M%S)
     TIMESTAMP=$(date -u +%Y%m%d-%H%M%S-%N)
     LOG_DIR=/mnt/rl-workspace/${user:}/driver_logs
-    NEMO_GYM_LOG_DIR=/mnt/rl-workspace/terryk/gym_logs/${user:}-ultra-pipeclean-training-\${TIMESTAMP}
     LOG=\${LOG_DIR}/${user:}-ultra-pipeclean-training-\${TIMESTAMP}.log
-    mkdir -p "\${LOG_DIR}" "\${CHECKPOINT_DIR}" "\${NEMO_GYM_LOG_DIR}"
+    mkdir -p "\${LOG_DIR}" "\${CHECKPOINT_DIR}"
 
     export RAY_enable_infeasible_task_early_exit=true
     export PYTHONPATH=.:3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM
@@ -184,7 +183,6 @@ launch:
       policy.generation.colocated.enabled=False \
       policy.generation.colocated.resources.num_nodes=26 \
       policy.generation.colocated.resources.gpus_per_node=4 \
-      env.nemo_gym.nemo_gym_log_dir=\${NEMO_GYM_LOG_DIR} \
       env.nemo_gym.genrm_model.responses_api_models.genrm_model.model=\${NRL_GENRM_MODEL_PATH} \
       env.nemo_gym.nl2bash_judge_model.responses_api_models.local_vllm_model.model=\${NRL_NL2BASH_JUDGE_MODEL_PATH} \
       env.nemo_gym.safety_judge_model.responses_api_models.local_vllm_model.model=\${NRL_SAFETY_MODEL_PATH} \

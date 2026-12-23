@@ -14,12 +14,6 @@
 name: Validate PR title
 
 on:
-  pull_request_target:
-    types:
-      - opened
-      - edited
-      - synchronize
-      - reopened
   pull_request:
     types:
       - opened
@@ -36,4 +30,4 @@ permissions:
 
 jobs:
   semantic-pull-request:
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_semantic_pull_request.yml@v0.31.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_semantic_pull_request.yml@bf60a431db3ef8ef077969c70a4f09a16d2c7eed # v0.31.0

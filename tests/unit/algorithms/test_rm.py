@@ -22,10 +22,56 @@ from nemo_rl.algorithms.loss import PreferenceLossFn
 from nemo_rl.algorithms.rm import (
     MasterConfig,
     RMConfig,
+    _get_rm_save_state,
     _initial_rm_save_state,
     rm_train,
-    setup,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig
+
+
+@pytest.mark.parametrize("reward_model", [None, {"enabled": False}])
+def test_rm_requires_enabled_reward_model(reward_model):
+    policy = {"megatron_cfg": {"enabled": True}}
+    if reward_model is not None:
+        policy["reward_model_cfg"] = reward_model
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="policy.reward_model_cfg.enabled=true"):
+        check_incompatible_config(config, entrypoint=EntryPoint.RM)
+
+
+def test_rm_rejects_automodel_context_parallelism():
+    config = MasterConfig.model_construct(
+        policy={"automodel_cfg": {"enabled": True, "context_parallel_size": 2}}
+    )
+    with pytest.raises(ValueError, match="context parallelism.*Automodel RM"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.RM)
+
+
+def test_get_rm_save_state_handles_legacy_checkpoint_and_filters_metrics():
+    assert _get_rm_save_state({}) == _initial_rm_save_state()
+
+    loaded_state = {
+        "epoch": 1,
+        "step": 3,
+        "total_steps": 13,
+        "consumed_samples": 32,
+        "val:accuracy": 0.75,
+    }
+
+    save_state = _get_rm_save_state(loaded_state)
+
+    assert vars(save_state) == {
+        "epoch": 1,
+        "step": 3,
+        "total_steps": 13,
+        "consumed_samples": 32,
+        "total_valid_tokens": 0,
+    }
+    assert "total_valid_tokens" not in loaded_state
 
 
 @pytest.fixture
@@ -107,15 +153,10 @@ def mock_components():
                 },
                 "train_micro_batch_size": 1,
             },
-            "checkpointing": {
-                "enabled": False,
-                "checkpoint_must_save_by": None,
-                "save_period": 10,
-            },
-            "cluster": {
-                "num_nodes": 1,
-                "gpus_per_node": 2,
-            },
+            "checkpointing": CheckpointingConfig.model_construct(
+                enabled=False, checkpoint_must_save_by=None, save_period=10
+            ),
+            "cluster": ClusterConfig(num_nodes=1, gpus_per_node=2),
         }
     )
 
@@ -129,69 +170,6 @@ def mock_components():
         "checkpointer": checkpointer,
         "master_config": master_config,
     }
-
-
-def test_context_parallel_rejected_for_dtensor_rm():
-    """Test that context_parallel_size > 1 raises ValueError for DTensor RM training.
-
-    TODO(https://github.com/NVIDIA-NeMo/RL/issues/2482): remove when CP is supported for RM.
-    """
-    config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "dtensor_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 2,
-                    "tensor_parallel_size": 1,
-                    "sequence_parallel": False,
-                    "activation_checkpointing": False,
-                    "cpu_offload": False,
-                },
-            },
-            "rm": RMConfig.model_construct(seed=42),
-            "data": {},
-            "logger": {},
-            "cluster": {},
-            "checkpointing": {},
-        }
-    )
-    with pytest.raises(
-        ValueError,
-        match="Context parallelism.*is not supported for reward model training",
-    ):
-        setup(config, MagicMock(), MagicMock(), {})
-
-
-def test_context_parallel_allowed_when_one():
-    """Test that context_parallel_size=1 does not raise for DTensor RM training.
-
-    We verify the CP check passes by confirming the error comes from a later
-    setup stage, not from our validation.
-
-    TODO(https://github.com/NVIDIA-NeMo/RL/issues/2482): remove when CP is supported for RM.
-    """
-    config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "dtensor_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 1,
-                    "tensor_parallel_size": 1,
-                    "sequence_parallel": False,
-                    "activation_checkpointing": False,
-                    "cpu_offload": False,
-                },
-            },
-            "rm": RMConfig.model_construct(seed=42),
-            "data": {},
-            "logger": {},
-            "cluster": {},
-            "checkpointing": {},
-        }
-    )
-    with pytest.raises(Exception) as excinfo:
-        setup(config, MagicMock(), MagicMock(), {})
-    assert "Context parallelism" not in str(excinfo.value)
 
 
 def test_exit_on_max_steps(mock_components):
@@ -216,6 +194,12 @@ def test_exit_on_max_steps(mock_components):
 
     # Verify we only trained for 12 steps.
     assert mock_components["policy"].train.call_count == 12
+    final_timing_call = [
+        call
+        for call in mock_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "timing/train"
+    ][-1]
+    assert final_timing_call.kwargs["step_finished"] is True
 
 
 def test_exit_on_max_epochs(mock_components):
@@ -243,16 +227,24 @@ def test_exit_on_max_epochs(mock_components):
     assert mock_components["policy"].train.call_count == 20
 
 
-def test_exit_on_timeout(mock_components, capsys):
+def test_exit_on_timeout(mock_components, capsys, tmp_path):
     """Test that training loop exits when timeout is reached"""
     # Set max steps and epochs to large numbers
     mock_components["master_config"].rm.max_num_steps = 100
     mock_components["master_config"].rm.max_num_epochs = 10
+    mock_components["master_config"].checkpointing.enabled = True
+    mock_components["master_config"].checkpointing.metric_name = None
+    mock_components["checkpointer"].init_tmp_checkpoint.return_value = str(
+        tmp_path / "tmp_step"
+    )
 
     rm_save_state = _initial_rm_save_state()
 
     # Mock TimeoutChecker to return False for first 7 checks, then True (timeout)
-    with patch("nemo_rl.algorithms.rm.TimeoutChecker") as mock_timeout_class:
+    with (
+        patch("nemo_rl.algorithms.rm.save_dataloader_state"),
+        patch("nemo_rl.algorithms.rm.TimeoutChecker") as mock_timeout_class,
+    ):
         mock_timeout_instance = MagicMock()
         # Create a side_effect that returns False 7 times, then True
         check_results = [False] * 7 + [True]
@@ -274,6 +266,12 @@ def test_exit_on_timeout(mock_components, capsys):
 
         # Verify training stopped at 8 steps (when check_save returned True)
         assert mock_components["policy"].train.call_count == 8
+        assert (
+            mock_components["policy"].save_checkpoint.call_args.kwargs[
+                "is_final_checkpoint"
+            ]
+            is False
+        )
 
         # Verify the timeout message was printed and is near the end (not followed by more training)
         captured = capsys.readouterr()
@@ -294,3 +292,37 @@ def test_exit_on_timeout(mock_components, capsys):
             assert "Epoch" not in line or "Epoch 1/10" in line, (
                 f"Training continued to next epoch after timeout: {line}"
             )
+
+
+def test_ft_save_period_triggers_periodic_saves(mock_components):
+    """ft_save_period triggers checkpoint saves independent of save_period."""
+    cfg = mock_components["master_config"]
+    cfg.rm.val_period = 0
+    cfg.rm.max_num_steps = 5
+    cfg.rm.max_num_epochs = 1
+    cfg.checkpointing.enabled = True
+    cfg.checkpointing.save_period = 100  # only the final step would save
+    cfg.checkpointing.ft_save_period = 2
+    cfg.checkpointing.metric_name = None
+
+    checkpointer = mock_components["checkpointer"]
+    checkpointer.init_tmp_checkpoint.return_value = "/tmp/ft_ckpt_test/tmp_step"
+
+    rm_save_state = _initial_rm_save_state()
+
+    with patch("nemo_rl.algorithms.rm.save_dataloader_state"):
+        rm_train(
+            mock_components["policy"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            cfg,
+            mock_components["logger"],
+            checkpointer,
+            rm_save_state,
+        )
+
+    # ft_save_period=2 -> steps 2, 4; save_period=100 contributes only the last step (5).
+    saved_steps = [c.args[0] for c in checkpointer.init_tmp_checkpoint.call_args_list]
+    assert saved_steps == [2, 4, 5]

@@ -1,4 +1,10 @@
+---
+orphan: true
+---
+
 # Nemotron 3 Super
+
+> **Note:** This document has moved and will be deprecated here. See the new location: https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/models/nemotron/nemotron-3-super.md
 
 **Technical Report:** [NVIDIA Nemotron-3-Super Technical Report](https://research.nvidia.com/labs/nemotron/files/NVIDIA-Nemotron-3-Super-Technical-Report.pdf)
 
@@ -22,7 +28,7 @@ docker buildx build \
 FROM nvcr.io/nvidia/nemo-rl:v0.7.0
 
 ARG NEMO_GYM_CUDA=cu130
-ARG NEMO_GYM_VLLM_VERSION=0.17.0
+ARG NEMO_GYM_VLLM_VERSION=0.20.0
 ARG WHEEL_ARCH=x86_64
 RUN <<'RUNEOF' bash -exu -o pipefail
 cd /opt/nemo-rl
@@ -51,15 +57,34 @@ uvx --from huggingface-hub hf download nvidia/Nemotron-RL-Super-Training-Blends 
 # Fill in placeholders in data blends
 chmod +x data_with_placeholders/fill_placeholders.py
 ./data_with_placeholders/fill_placeholders.py --input-dir data_with_placeholders --output-dir data_filled
+```
 
+[NeMo-Skills](https://github.com/NVIDIA-NeMo/Skills/pull/1565) is deprecated and no longer provides its code execution sandbox.
+[NeMo Gym #7400](https://github.com/NVIDIA-NeMo/Gym/pull/7400) removed the `ns_tools` and `math_formal_lean` environments that used it.
+With this version of Gym, rows for either environment cause training setup to fail.
 
-# Create train/val splits for each data blend (last 100 rows held out for validation)
-for f in data_filled/*.jsonl; do
-  name=$(basename "$f" .jsonl)
-  mkdir -p "data/$name"
-  head -n -100 "$f" > "data/$name/train-split.jsonl"
-  tail -n 100 "$f" > "data/$name/val-split.jsonl"
-done
+The Bash example below uses `jq` to skip those rows in your local data before the split.
+This changes the training mix. The last 100 remaining rows of each blend form the validation set.
+Keep `filter_removed=true` with the recipes in this repository: they no longer load either server, so these rows fail setup on any Gym version. Set it to `false` only for a recipe that still lists both servers' config paths, on a Gym version that still provides them.
+
+```bash
+(
+  set -e
+  filter_removed=true
+  tmp=$(mktemp data_filled/.split.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  for f in data_filled/*.jsonl; do
+    name=$(basename "$f" .jsonl)
+    mkdir -p "data/$name"
+    if [[ $filter_removed == true && $name == rlvr[123] ]]; then
+      jq -Rr 'select(fromjson | .agent_ref.name |
+        . != "ns_tools_simple_agent" and . != "math_formal_lean_refinement_agent")' "$f" > "$tmp"
+      f="$tmp"
+    fi
+    head -n -100 "$f" > "data/$name/train-split.jsonl"
+    tail -n 100 "$f" > "data/$name/val-split.jsonl"
+  done
+)
 ```
 
 ## Prepare the code
@@ -80,7 +105,7 @@ The RLVR stage consists of 3 sub-stages with different data blends and the SWE R
 
 ### Build sandbox container
 
-Several [Gym](https://github.com/NVIDIA-NeMo/Gym) environments used during training rely on a sandbox container for code execution, including [NeMo-Skills tools](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/ns_tools) (stateful Python execution with math verification) and [Lean4 formal proof verification](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_formal_lean). To build the sandbox container, use the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+The launch scripts start a NeMo-Skills sandbox container next to the training job and require `SANDBOX_CONTAINER`. NeMo-Skills `main` no longer has the sandbox, so build the container from the pinned commit below, using its [Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/a5da59797890284af4df1c2a9c10990b33623a9d/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git

@@ -15,8 +15,13 @@
 """Factory for creating WeightSynchronizer instances.
 
 Selects the appropriate weight synchronizer based on the deployment
-topology (colocated vs. non-colocated) and the generation backend
-(vLLM uses IPC/ZMQ, SGLang uses HTTP, non-colocated uses NCCL).
+topology (colocated vs. non-colocated) and the generation backend:
+
+- Megatron -> Megatron reshard synchronizer
+- vLLM colocated -> IPC (ZMQ + CUDA IPC handles)
+- vLLM non-colocated -> NCCL collective
+- SGLang colocated -> Ray CUDA-IPC bucket transfer
+- SGLang non-colocated -> NCCL broadcast over SGLang's own weight-update group
 """
 
 from typing import Any, Optional
@@ -24,9 +29,42 @@ from typing import Any, Optional
 from nemo_rl.models.generation.constants import (
     MEGATRON_BACKEND,
     SGLANG_BACKEND,
+    TRTLLM_BACKEND,
     VLLM_BACKEND,
 )
+from nemo_rl.weight_sync.checkpoint_engine_config import (
+    checkpoint_engine_refit_config,
+)
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
+
+
+def validate_refit_actor_transport(
+    *,
+    generation_backend: str,
+    colocated: bool,
+    refit_transport: Optional[str],
+) -> None:
+    """Validate the topology supported by async_rl.refit_actor.
+
+    The RefitActor runs the NCCL transports that ``create_weight_synchronizer`` builds
+    for non-colocated vLLM or TensorRT-LLM generation: collective (``refit_transport``
+    null) and nccl_reshard.
+    """
+    if colocated:
+        raise ValueError(
+            "async_rl.refit_actor.enabled requires non-colocated generation: a colocated "
+            "refit is the engine's own wake-up and has to run where the engines are. "
+            "Set policy.generation.colocated.enabled=false or disable the refit actor."
+        )
+    if generation_backend not in (VLLM_BACKEND, TRTLLM_BACKEND) or (
+        refit_transport not in (None, "nccl_reshard")
+    ):
+        raise ValueError(
+            "async_rl.refit_actor.enabled supports the NCCL refit transports of "
+            "non-colocated vLLM or TensorRT-LLM generation (policy.generation."
+            "refit_transport null for collective, or nccl_reshard), got backend "
+            f"{generation_backend!r} with refit_transport {refit_transport!r}."
+        )
 
 
 def create_weight_synchronizer(
@@ -36,18 +74,25 @@ def create_weight_synchronizer(
     colocated: bool,
     train_cluster: Optional[Any] = None,
     inference_cluster: Optional[Any] = None,
-    refit_buffer_size_gb: Optional[int] = None,
+    refit_buffer_size_gb: Optional[float | int] = None,
+    refit_timeout_s: Optional[float] = None,
 ) -> WeightSynchronizer:
     """Create the appropriate WeightSynchronizer for the given deployment.
 
     Args:
         policy: Policy object (ColocatablePolicyInterface).
         generation: Generation object (GenerationInterface).
-        generation_backend: Name of the generation backend ("vllm", "sglang", "megatron").
+        generation_backend: Name of the generation backend ("vllm", "sglang",
+            "megatron", or "trtllm").
         colocated: Whether policy and generation share the same GPUs.
-        train_cluster: RayVirtualCluster for training workers (required for non-colocated).
-        inference_cluster: RayVirtualCluster for inference workers (required for non-colocated).
-        refit_buffer_size_gb: Optional fixed buffer size for IPC weight staging.
+        train_cluster: RayVirtualCluster for training workers. Required for
+            non-colocated deployments except SGLang, which owns its own group.
+        inference_cluster: RayVirtualCluster for inference workers. Same
+            requirement as ``train_cluster``.
+        refit_buffer_size_gb: Optional fixed buffer size for weight staging.
+        refit_timeout_s: Deadline for one refit collective, after which each participating
+            worker aborts its own communicator so the controller can rebuild over the
+            survivors. None disarms it.
 
     Returns:
         A WeightSynchronizer instance appropriate for the deployment topology.
@@ -56,25 +101,112 @@ def create_weight_synchronizer(
         NotImplementedError: If the requested configuration is not supported.
         ValueError: If required arguments are missing.
     """
-    _SUPPORTED_BACKENDS = {VLLM_BACKEND, SGLANG_BACKEND, MEGATRON_BACKEND}
+    _SUPPORTED_BACKENDS = {
+        VLLM_BACKEND,
+        SGLANG_BACKEND,
+        MEGATRON_BACKEND,
+        TRTLLM_BACKEND,
+    }
     if generation_backend not in _SUPPORTED_BACKENDS:
         raise ValueError(
             f"Unknown generation backend {generation_backend!r}. "
             f"Supported backends: {sorted(_SUPPORTED_BACKENDS)}"
         )
 
+    offload_policy_before_refit = policy.cfg["offload_policy_before_refit"]
+
+    # Megatron owns its refit selectors (including "mcore"); the vLLM-oriented
+    # checkpoint-engine normalization rejects that valid Megatron value.
+    checkpoint_engine_config = (
+        None
+        if generation_backend == MEGATRON_BACKEND
+        else checkpoint_engine_refit_config(generation.cfg)
+    )
+    if checkpoint_engine_config is not None:
+        if colocated:
+            raise ValueError(
+                "checkpoint-engine refit is only supported for non-colocated "
+                "generation. Set policy.generation.colocated.enabled=false or "
+                "set policy.generation.refit_transport=null."
+            )
+        if generation_backend != VLLM_BACKEND:
+            raise NotImplementedError(
+                "checkpoint-engine non-colocated refit is only supported for "
+                f"the vLLM generation backend, got {generation_backend!r}. "
+                "Support for other generation backends is tracked in "
+                "https://github.com/NVIDIA-NeMo/RL/issues/3288."
+            )
+
+        from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
+            CheckpointEngineWeightSynchronizer,
+        )
+
+        return CheckpointEngineWeightSynchronizer(
+            policy, generation, checkpoint_engine_config
+        )
+
     if refit_buffer_size_gb is not None and refit_buffer_size_gb <= 0:
         raise ValueError("refit_buffer_size_gb must be > 0")
 
+    if generation_backend == MEGATRON_BACKEND:
+        from nemo_rl.weight_sync.megatron_weight_synchronizer import (
+            MegatronWeightSynchronizer,
+        )
+
+        # One synchronizer serves both colocation modes; colocated is the
+        # degenerate path (no cross-group collective to wire).
+        return MegatronWeightSynchronizer(
+            policy=policy,
+            generation=generation,
+            colocated=colocated,
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
+            refit_timeout_s=refit_timeout_s,
+            offload_policy_before_refit=offload_policy_before_refit,
+        )
+
+    if generation_backend == SGLANG_BACKEND:
+        # NOTE: this must stay *below* the checkpoint-engine guard above,
+        # which rejects non-vLLM backends. Hoisting it would hand a
+        # checkpoint-engine config to the SGLang synchronizer instead.
+        #
+        # SGLang owns its own weight-update process group, established
+        # lazily on the first refit, so it needs neither cluster handle.
+        from nemo_rl.weight_sync.sglang_weight_synchronizer import (
+            SGLangColocatedWeightSynchronizer,
+            SGLangDisaggregatedWeightSynchronizer,
+        )
+
+        sglang_cls = (
+            SGLangColocatedWeightSynchronizer
+            if colocated
+            else SGLangDisaggregatedWeightSynchronizer
+        )
+        return sglang_cls(
+            policy=policy,
+            generation=generation,
+            refit_buffer_size_gb=refit_buffer_size_gb,
+        )
+
     if not colocated:
-        if generation_backend == SGLANG_BACKEND:
-            raise NotImplementedError(
-                "SGLang does not support non-colocated inference mode."
-            )
         if train_cluster is None or inference_cluster is None:
             raise ValueError(
                 "train_cluster and inference_cluster are required "
                 "for non-colocated weight synchronization."
+            )
+
+        if generation.cfg.get("refit_transport") == "nccl_reshard":
+            from nemo_rl.weight_sync.nccl_reshard_weight_synchronizer import (
+                NcclReshardWeightSynchronizer,
+            )
+
+            return NcclReshardWeightSynchronizer(
+                policy=policy,
+                generation=generation,
+                train_cluster=train_cluster,
+                inference_cluster=inference_cluster,
+                refit_timeout_s=refit_timeout_s,
+                offload_policy_before_refit=offload_policy_before_refit,
             )
 
         from nemo_rl.weight_sync.collective_weight_synchronizer import (
@@ -86,17 +218,8 @@ def create_weight_synchronizer(
             generation=generation,
             train_cluster=train_cluster,
             inference_cluster=inference_cluster,
-        )
-
-    if generation_backend == SGLANG_BACKEND:
-        from nemo_rl.weight_sync.http_weight_synchronizer import (
-            HTTPWeightSynchronizer,
-        )
-
-        return HTTPWeightSynchronizer(
-            policy=policy,
-            generation=generation,
-            refit_buffer_size_gb=refit_buffer_size_gb,
+            refit_timeout_s=refit_timeout_s,
+            offload_policy_before_refit=offload_policy_before_refit,
         )
 
     from nemo_rl.weight_sync.ipc_weight_synchronizer import (

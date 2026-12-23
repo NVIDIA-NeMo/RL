@@ -21,7 +21,9 @@ jobs:
 
   submodule-check:
     name: Check submodule fast-forward
-    uses: ./.github/workflows/_submodule_check.yml
+    permissions:
+      contents: read
+    uses: $/.github/workflows/_submodule_check.yml
     with:
       base_ref: ${{ github.base_ref }}
       head_ref: ${{ github.head_ref }}

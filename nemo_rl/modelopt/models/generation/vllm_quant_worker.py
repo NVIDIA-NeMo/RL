@@ -26,43 +26,62 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.weight_sync.checkpoint_engine_config import (
+    checkpoint_engine_refit_config,
+)
 
 _EXTRA_ENV_VARS = (
     "VLLM_QUANT_CFG",
-    "VLLM_MODELOPT_REAL_QUANT",
+    "PYTHONPATH",
 )
+
+
+def _quant_cfg_for_worker_env(quant_cfg: str) -> str:
+    expanded = os.path.expanduser(quant_cfg)
+    if os.path.isfile(expanded):
+        return os.path.abspath(expanded)
+    return quant_cfg
 
 
 def _configure_quant_engine_kwargs(
     cfg: VllmConfig,
     llm_kwargs: dict[str, Any],
 ) -> None:
+    extension_name = "VllmQuantInternalWorkerExtension"
+    if checkpoint_engine_refit_config(cfg) is not None:
+        extension_name += "WithCheckpointEngine"
     llm_kwargs["worker_extension_cls"] = (
-        "nemo_rl.modelopt.models.generation.vllm_quant_backend.VllmQuantInternalWorkerExtension"
+        "nemo_rl.modelopt.models.generation.vllm_quant_backend." + extension_name
     )
     real_quant = bool(cfg.get("real_quant"))
     if real_quant:
-        from nemo_rl.modelopt.models.generation.vllm_modelopt_patch import (
-            apply_modelopt_nvfp4_patches,
+        llm_kwargs["worker_cls"] = (
+            "nemo_rl.modelopt.models.generation.vllm_quant_patch.RealQuantWorker"
         )
-        from nemo_rl.modelopt.utils import build_vllm_modelopt_nvfp4_config
-
-        apply_modelopt_nvfp4_patches()
-        os.environ["VLLM_MODELOPT_REAL_QUANT"] = "1"
-
-        hf_overrides = llm_kwargs.setdefault("hf_overrides", {})
-        hf_overrides["quantization_config"] = build_vllm_modelopt_nvfp4_config(
-            ignore=cfg.get("real_quant_ignore"),
+        os.environ.pop("VLLM_QUANT_CFG", None)
+        quantization_config = llm_kwargs.get("hf_overrides", {}).get(
+            "quantization_config"
         )
-        llm_kwargs["quantization"] = "modelopt"
+        if not quantization_config:
+            raise ValueError(
+                "Real quantization requires a policy-produced "
+                "hf_overrides.quantization_config before vLLM initialization"
+            )
     else:
         llm_kwargs["worker_cls"] = (
             "nemo_rl.modelopt.models.generation.vllm_quant_patch.FakeQuantWorker"
         )
-        # Expert fakequant needs a decomposed MoE path; explicit user config still wins.
-        llm_kwargs.setdefault("moe_backend", "triton")
+        # Expert fake quantization requires the decomposed Triton MoE path.
+        moe_backend = llm_kwargs.setdefault("moe_backend", "triton")
+        if cfg["quant_cfg"] and moe_backend != "triton":
+            raise ValueError(
+                "ModelOpt fake quantization requires moe_backend='triton', "
+                f"got {moe_backend!r}. Set "
+                "policy.generation.vllm_kwargs.moe_backend=triton."
+            )
+        os.environ.pop("VLLM_QUANT_CFG", None)
         if cfg["quant_cfg"]:
-            os.environ["VLLM_QUANT_CFG"] = cfg["quant_cfg"]
+            os.environ["VLLM_QUANT_CFG"] = _quant_cfg_for_worker_env(cfg["quant_cfg"])
 
 
 @ray.remote(

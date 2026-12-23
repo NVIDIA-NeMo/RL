@@ -17,7 +17,8 @@ import itertools
 import os
 import pprint
 import random
-from typing import Any, Iterator, Mapping
+import time
+from typing import Any, Iterator, cast
 
 from omegaconf import OmegaConf
 from torch.utils.data import IterableDataset
@@ -25,6 +26,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer, set_seed
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.games.sliding_puzzle import (
@@ -39,7 +41,8 @@ from nemo_rl.utils.config import (
     parse_hydra_overrides,
     register_omegaconf_resolvers,
 )
-from nemo_rl.utils.logger import get_next_experiment_dir
+from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
+from nemo_rl.utils.timer import Timer
 
 
 def parse_args():
@@ -62,21 +65,21 @@ def generate_puzzle_datum(
 ) -> DatumSpec:
     """Generates a single sliding puzzle datum (prompt and metadata)."""
 
-    def generate_random_config(max_config: Mapping[str, Any]) -> dict[str, Any]:
+    def generate_random_config(max_config: SlidingPuzzleConfig) -> SlidingPuzzleConfig:
         """Generate a random config for the sliding puzzle game."""
-        shuffle_moves = random.randint(1, max_config["shuffle_moves"])
+        shuffle_moves = random.randint(1, max_config.shuffle_moves)
         if shuffle_moves % 2 == 0:
             shuffle_moves += 1
-        return {
-            "size": random.randint(2, max_config.get("size", 3)),
-            "shuffle_moves": shuffle_moves,
-        }
+        return SlidingPuzzleConfig(
+            size=random.randint(2, max_config.size),
+            shuffle_moves=shuffle_moves,
+        )
 
     game_config = generate_random_config(game_config)
     initial_game_state = SlidingPuzzleGameLogic.generate(game_config)
     initial_render = SlidingPuzzleGameLogic.render(initial_game_state)
     welcome_message = SlidingPuzzleGameLogic.init(initial_game_state)
-    puzzle_size = game_config.get("size", 3)
+    puzzle_size = game_config.size
     prompt_instructions = (
         f"{welcome_message}\n\n"
         f"Current Board State:\n{initial_render}\n\n"
@@ -161,6 +164,7 @@ def setup_puzzle_data(
     """Sets up the iterable data generator and env map for the sliding puzzle task."""
     print("Setting up Sliding Puzzle iterable data and environment...")
     env_config = env_cfg[task_name]
+    game_config = SlidingPuzzleConfig.model_validate(env_config["cfg"]["game_config"])
 
     print(f"Instantiating environment for task '{task_name}'...")
     env = SlidingPuzzleEnv.options(num_gpus=0).remote(cfg=dict(env_config["cfg"]))
@@ -170,7 +174,7 @@ def setup_puzzle_data(
     print("Creating Sliding Puzzle dataset...")
     training_dataset = IterablePuzzleDataset(
         tokenizer=tokenizer,
-        game_config=dict(env_config["cfg"]["game_config"]),
+        game_config=game_config,
         max_moves=env_config["cfg"]["max_moves"],
         task_name=task_name,
         add_system_prompt=add_system_prompt,
@@ -180,7 +184,7 @@ def setup_puzzle_data(
 
     validation_dataset = IterablePuzzleDataset(
         tokenizer=tokenizer,
-        game_config=dict(env_config["cfg"]["game_config"]),
+        game_config=game_config,
         max_moves=env_config["cfg"]["max_moves"],
         task_name=task_name,
         add_system_prompt=add_system_prompt,
@@ -193,7 +197,10 @@ def setup_puzzle_data(
 
 def main():
     """Main entry point."""
-    # Parse arguments
+    main_start = time.perf_counter()
+    log_container_init_timing()
+    rl_init_timer = Timer(context={"worker": "driver"})
+
     register_omegaconf_resolvers()
     args, overrides = parse_args()
 
@@ -202,69 +209,81 @@ def main():
             os.path.dirname(__file__), "configs", "grpo_sliding_puzzle.yaml"
         )
 
-    config = load_config(args.config)
-    print(f"Loaded configuration from: {args.config}")
+    with rl_init_timer.time("config"):
+        config = load_config(args.config)
+        print(f"Loaded configuration from: {args.config}")
 
-    if overrides:
-        print(f"Overrides: {overrides}")
-        config = parse_hydra_overrides(config, overrides)
+        if overrides:
+            print(f"Overrides: {overrides}")
+            config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    config = MasterConfig(**config)
-    print("Applied CLI overrides")
+        config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+        config = validate_config(
+            config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+        )
+        print("Applied CLI overrides")
 
     # Print config
     print("Final config:")
     pprint.pprint(config)
 
     # Get the next experiment directory with incremented ID
-    config.logger["log_dir"] = get_next_experiment_dir(config.logger["log_dir"])
-    print(f"📊 Using log directory: {config.logger['log_dir']}")
-    if config.checkpointing["enabled"]:
-        print(
-            f"📊 Using checkpoint directory: {config.checkpointing['checkpoint_dir']}"
-        )
+    config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
+    print(f"📊 Using log directory: {config.logger.log_dir}")
+    if config.checkpointing.enabled:
+        print(f"📊 Using checkpoint directory: {config.checkpointing.checkpoint_dir}")
 
-    init_ray()
+    with rl_init_timer.time("ray_connect"):
+        init_ray()
 
-    set_seed(config.grpo["seed"])
+    set_seed(config.grpo.seed)
 
-    # setup tokenizer
-    tokenizer = get_tokenizer(config.policy["tokenizer"])
+    with rl_init_timer.time("tokenizer"):
+        tokenizer = get_tokenizer(config.policy["tokenizer"])
     config.policy["generation"] = configure_generation_config(
         config.policy["generation"], tokenizer
     )
 
-    # setup data & env map
-    ds_length = (
-        config.grpo["num_prompts_per_step"]
-        * config.grpo["num_generations_per_prompt"]
-        * config.grpo["max_num_steps"]
-    )
-    dataset, val_dataset, task_to_env, val_task_to_env = setup_puzzle_data(
-        tokenizer=tokenizer,
-        env_cfg=config.env,
-        task_name="sliding_puzzle_game",
-        length=ds_length,
-        val_length=config.grpo["max_val_samples"],
-        add_system_prompt=config.data["add_system_prompt"],
-    )
+    with rl_init_timer.time("data"):
+        ds_length = (
+            config.grpo.num_prompts_per_step
+            * config.grpo.num_generations_per_prompt
+            * config.grpo.max_num_steps
+        )
+        dataset, val_dataset, task_to_env, val_task_to_env = setup_puzzle_data(
+            tokenizer=tokenizer,
+            env_cfg=config.env,
+            task_name="sliding_puzzle_game",
+            length=ds_length,
+            val_length=config.grpo.max_val_samples,
+            add_system_prompt=config.data["add_system_prompt"],
+        )
 
-    (
-        policy,
-        policy_generation,
-        _nemo_gym,
-        cluster,
-        dataloader,
-        val_dataloader,
-        loss_fn,
-        logger,
-        checkpointer,
-        grpo_state,
-        master_config,
-        _teacher_worker_groups,
-        _alias_to_group_alias,
-    ) = setup(config, tokenizer, dataset, val_dataset)
+    with rl_init_timer.time("setup"):
+        (
+            policy,
+            policy_generation,
+            _nemo_gym,
+            cluster,
+            dataloader,
+            val_dataloader,
+            loss_fn,
+            logger,
+            checkpointer,
+            grpo_state,
+            master_config,
+            _teacher_worker_groups,
+            _alias_to_group_alias,
+        ) = setup(config, tokenizer, dataset, val_dataset)
+
+    rl_init_timer.record("total", time.perf_counter() - main_start)
+    rl_init_metrics = rl_init_timer.get_timing_metrics(reduction_op="sum")
+    print("\n" + "=" * 60)
+    print(" " * 14 + "RL INIT TIMING BREAKDOWN")
+    for label, value in sorted(rl_init_metrics.items()):
+        if isinstance(value, (int, float)):
+            print(f"  {label}: {value:.1f}s")
+    print("=" * 60 + "\n", flush=True)
 
     grpo_train(
         policy,

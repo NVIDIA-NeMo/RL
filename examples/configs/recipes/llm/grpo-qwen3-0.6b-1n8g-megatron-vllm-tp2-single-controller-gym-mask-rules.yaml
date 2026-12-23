@@ -1,0 +1,25 @@
+defaults: grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-api8.yaml
+grpo:
+  num_prompts_per_step: 32
+  max_num_steps: 8
+  masked_reward_policy: exclude_infra
+policy:
+  generation:
+    max_new_tokens: 48
+    vllm_cfg:
+      http_api_server_count: 1
+      gpu_memory_utilization: 0.35
+    vllm_kwargs:
+      max_num_seqs: 128
+token_capture:
+  forest:
+    enabled: false
+env:
+  mask_sample_rules:
+    - name: output_limit
+      field: response.incomplete_details.reason
+      equals: max_output_tokens
+logger:
+  log_dir: logs/grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-mask-rules
+  wandb:
+    name: grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-mask-rules

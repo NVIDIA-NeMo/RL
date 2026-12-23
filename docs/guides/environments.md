@@ -21,32 +21,6 @@ env_config = {
 
 math_env = MathEnvironment.remote(env_config)
 ```
-### Multi-reward support
-To enable GDPO support, the math environment need to return each reward separately as: 
-```python
-rewards = torch.tensor(results).T.cpu()  ## Shape Batch_size, Number of rewards
-
-return EnvironmentReturn(
-    observations=observations,
-    metadata=metadata,
-    next_stop_strings=next_stop_strings,
-    rewards=rewards,
-    terminateds=done,
-    answers=extracted_answers,
-)
-```
-Therefore, the return batch of `run_multi_turn_rollout` in rollouts.py would have extra entries to store each reward separately as: 
-
-```python
-# Add total rewards to the final batch
-current_batch["total_reward"] = total_rewards
-current_batch["truncated"] = sample_truncated
-# Expose per-component rewards for multi-reward envs (e.g. GDPO advantage calculation).
-if multi_rewards is not None:
-    for name, reward_tensor in multi_rewards.items():
-        current_batch[name] = reward_tensor
-```
-
 ### Multi-reward support (GDPO)
 
 Environments can expose a **single reward** (standard GRPO) or **multiple named reward components** (for GDPO).
@@ -134,8 +108,6 @@ from nemo_rl.environments.code_jaccard_environment import CodeJaccardEnvironment
 
 env_config = {
     "num_workers": 2,
-    # Optional default stop strings (unused in scoring but available for consistency)
-    "stop_strings": None,
 }
 
 code_jaccard_env = CodeJaccardEnvironment.remote(env_config)
@@ -143,14 +115,12 @@ code_jaccard_env = CodeJaccardEnvironment.remote(env_config)
 
 ### Configuration
 - `num_workers` (int): Number of parallel verification workers.
-- `stop_strings` (list[str] | None): Optional default stop strings (propagated downstream; not required for scoring).
 
 ### Sample GRPO Config
 ```yaml
 env:
   code_jaccard:
     num_workers: 2
-    stop_strings: null
 data:
   env_name: code_jaccard
 ```
@@ -204,6 +174,12 @@ The resource allocation logic works as follows:
 
 In the future, the resource control part will be refactored to enable fine-grained resource configuration for each actor. For detailed resource management and optimization strategies, see [#1100](https://github.com/NVIDIA-NeMo/RL/issues/1100).
 
+### Throughput with SingleController and Async Rollouts
+
+With the SingleController and with legacy async GRPO, each rollout asks the reward model for its score as soon as it finishes, one sample at a time. The `RewardModelEnvironment` is a single Ray actor that handles one request at a time, so concurrent rollouts queue behind batch-size-1 forward passes. Under high rollout concurrency, or with a large reward model, scoring can become the throughput bottleneck.
+
+For the same reason, the SingleController rejects a reward model that would run more than one data-parallel copy: extra copies add no throughput. To give a reward model more than one GPU, split it with `env.reward_model.automodel_cfg.tensor_parallel_size`, `context_parallel_size`, or `pipeline_parallel_size` instead.
+
 ### Complete GRPO Training with Reward Model Environments
 
 See [examples/run_grpo.py](../../examples/run_grpo.py) with [examples/configs/grpo_rm_1B.yaml](../../examples/configs/grpo_rm_1B.yaml) for a complete example of using the reward model environment with GRPO training.
@@ -211,6 +187,44 @@ See [examples/run_grpo.py](../../examples/run_grpo.py) with [examples/configs/gr
 ```bash
 uv run examples/run_grpo.py --config examples/configs/grpo_rm_1B.yaml
 ```
+
+For the SingleController, use [examples/configs/grpo_rm_1B_megatron_single_controller.yaml](../../examples/configs/grpo_rm_1B_megatron_single_controller.yaml):
+
+```bash
+uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
+```
+
+## NeMo Gym Code Generation Sandbox
+
+NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh OpenSandbox sandbox. Recipes that load `code_gen` also load Gym's OpenSandbox provider config (`nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`), which reads three variables from the launch environment:
+
+| Variable | Purpose |
+|---|---|
+| `CODE_GEN_SANDBOX_IMAGE` | The `code_gen` verifier image each sandbox runs. Gym's [`code_gen` README](https://github.com/NVIDIA-NeMo/Gym/blob/main/resources_servers/code_gen/README.md) shows how to build it. If unset, `code_gen` stops at startup with `sandbox_config.image is required for code verification`. |
+| `OPENSANDBOX_DOMAIN` | The OpenSandbox endpoint, for example `https://opensandbox.example.com`. If unset, the provider uses an in-cluster address that works only inside the OpenSandbox Kubernetes cluster. |
+| `OPENSANDBOX_API_KEY` | Your OpenSandbox access key. If unset, the config fails to load. Only NeMo Gym reads it, so it stays out of the configuration NeMo RL logs. |
+
+To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths`, grade `code_gen` with Gym's local provider, and route its Environment Server through `legacy_agent`. The bundled `code_gen` Environment Server grades in a sandbox with no network access, which the local provider cannot apply:
+
+```yaml
+env:
+  nemo_gym:
+    code_gen:
+      resources_servers:
+        code_gen:
+          sandbox_provider: {local: {}}
+          sandbox_config: {image: local}
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
+```
+
+The local provider runs the model's code directly on the host, without isolation. Use it only for tests.
 
 ## Registering Custom Environments
 

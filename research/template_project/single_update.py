@@ -30,6 +30,7 @@ Notes:
 
 import argparse
 import os
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 from rich.pretty import pprint
@@ -38,6 +39,7 @@ from template_project.data_utils import create_batch_from
 from nemo_rl.algorithms.grpo import MasterConfig, refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
@@ -58,7 +60,7 @@ from nemo_rl.utils.config import (
 
 # register the worker extension class to the actor environment registry
 ACTOR_ENVIRONMENT_REGISTRY[
-    "template_project.worker_extension.DTensorPolicyWorkerV2Extension"
+    "template_project.worker_extension.AutomodelPolicyWorkerExtension"
 ] = PY_EXECUTABLES.AUTOMODEL
 
 
@@ -75,10 +77,10 @@ def main(config: MasterConfig) -> None:
     init_ray()
     cluster = RayVirtualCluster(
         name="single_update_cluster",
-        bundle_ct_per_node_list=[config.cluster["gpus_per_node"]]
-        * config.cluster["num_nodes"],
+        bundle_ct_per_node_list=[config.cluster.gpus_per_node]
+        * config.cluster.num_nodes,
         use_gpus=True,
-        num_gpus_per_node=config.cluster["gpus_per_node"],
+        num_gpus_per_node=config.cluster.gpus_per_node,
         max_colocated_worker_groups=1
         if policy_config["generation"]["backend"] == "megatron"
         else 2,
@@ -102,7 +104,6 @@ def main(config: MasterConfig) -> None:
         config=policy_config,
         tokenizer=tokenizer,
         init_reference_model=False,
-        worker_extension_cls_fqn="template_project.worker_extension.DTensorPolicyWorkerV2Extension",
     )
     print("  ✓ Policy created")
 
@@ -114,7 +115,7 @@ def main(config: MasterConfig) -> None:
 
     # 4.2) Run a method on all workers in parallel with different data
     print("\n▶ Running a method on all workers in parallel with different data...")
-    worker_nums = config.cluster["gpus_per_node"] * config.cluster["num_nodes"]
+    worker_nums = config.cluster.gpus_per_node * config.cluster.num_nodes
     input_list = [i for i in range(worker_nums)]
     results = policy.run_all_workers_multiple_data("return_input", input=input_list)
     print(f"  ✓ Results for return_input: {results}")
@@ -226,8 +227,10 @@ if __name__ == "__main__":
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    config = MasterConfig(**config)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(
+        config, entrypoint=EntryPoint.NONE, config_type=MasterConfig
+    )
     print("Applied CLI overrides")
 
     pprint(config)

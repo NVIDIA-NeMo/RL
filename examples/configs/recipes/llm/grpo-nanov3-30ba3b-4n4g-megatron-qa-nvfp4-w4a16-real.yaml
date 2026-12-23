@@ -1,0 +1,44 @@
+defaults: ../../../../examples/modelopt/qa_grpo_nano3_megatron.yaml
+grpo:
+  max_num_steps: 1
+  val_period: 0
+checkpointing:
+  checkpoint_dir: results/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real
+policy:
+  model_name: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+  tokenizer:
+    name: ${policy.model_name}
+  # Routed-expert-only W4A16: Mamba, attention and shared experts stay BF16 in training and rollout.
+  quant_cfg: examples/modelopt/quant_configs/nvfp4_experts_weightonly.yaml
+  generation:
+    quant_cfg: null
+    real_quant: true
+    vllm_cfg:
+      # Keep vLLM conservative because the full-parameter Nano3 policy and
+      # reference model are colocated on these GPUs. With TP=4, this leaves
+      # refit headroom while providing ample KV cache for the 2K smoke workload.
+      gpu_memory_utilization: 0.35
+      enable_prefix_caching: false
+    vllm_kwargs:
+      tokenizer: ${policy.tokenizer.name}
+data:
+  max_input_seq_length: 1024
+  train:
+    dataset_name: DAPOMath17K
+  default:
+    prompt_file: null
+env:
+  dapo:
+    num_workers: 2
+  math:
+    num_workers: 2
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real
+  wandb:
+    name: grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real
+  tensorboard:
+    log_dir: tb_logs-grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real
+cluster:
+  gpus_per_node: 4
+  num_nodes: 4

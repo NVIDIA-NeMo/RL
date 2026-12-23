@@ -1,0 +1,51 @@
+# SingleController variant of grpo-qwen3-30ba3b-2n8g-megatron_fused_linear_logprobs.yaml.
+# SC has no colocated vLLM, so generation moves to a third node; the trainer keeps
+# the legacy recipe's two nodes and parallelism.
+defaults: ./grpo-qwen3-30ba3b-2n8g-megatron_fused_linear_logprobs.yaml
+
+grpo:
+  # Null out the legacy async_grpo block: SC reads async_rl instead, and the
+  # entrypoint raises if this block is set.
+  async_grpo: null
+
+policy:
+  # SC trains one optimizer step per rollout batch (16 prompts x 8 generations);
+  # the legacy recipe splits it into two minibatches of 64.
+  train_global_batch_size: 128
+  generation:
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 8
+        num_nodes: 1
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-3n8g-megatron_fused_linear_logprobs-single-controller
+
+# TransferQueue data plane is mandatory for the SingleController path.
+data_plane:
+  enabled: true
+
+# Synchronous semantics, matching the legacy recipe.
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-3n8g-megatron_fused_linear_logprobs-single-controller
+  wandb:
+    name: grpo-qwen3-30ba3b-3n8g-megatron-fused-linear-logprobs-single-controller
+  tensorboard:
+    log_dir: tb_logs-grpo-qwen3-30ba3b-3n8g-megatron-fused-linear-logprobs-single-controller
+  mlflow:
+    run_name: grpo-qwen3-30ba3b-3n8g-megatron-fused-linear-logprobs-single-controller
+
+cluster:
+  num_nodes: 3
