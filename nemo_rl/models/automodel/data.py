@@ -40,7 +40,7 @@ _EXPLICIT_ONLY_FORWARD_KWARGS = frozenset({"media_token_validity_mask"})
 
 
 @cache
-def accepted_forward_kwargs(
+def _accepted_forward_kwargs(
     model_type: type[nn.Module],
 ) -> Optional[frozenset[str]]:
     """Return explicit ``forward`` kwargs, or ``None`` when all kwargs are accepted."""
@@ -56,11 +56,11 @@ def accepted_forward_kwargs(
     )
 
 
-def drop_explicit_only_kwargs_not_in_forward(
-    model: nn.Module, kwargs: dict[str, Any]
-) -> None:
-    """Remove ``_EXPLICIT_ONLY_FORWARD_KWARGS`` that ``model.forward`` does not name."""
-    accepted_kwargs = accepted_forward_kwargs(type(model))
+def drop_unsupported_forward_kwargs(model: nn.Module, kwargs: dict[str, Any]) -> None:
+    """Filter optional kwargs while preserving use_cache for **kwargs models."""
+    accepted_kwargs = _accepted_forward_kwargs(type(model))
+    if accepted_kwargs is not None and "use_cache" not in accepted_kwargs:
+        kwargs.pop("use_cache", None)
     for key in _EXPLICIT_ONLY_FORWARD_KWARGS:
         if accepted_kwargs is None or key not in accepted_kwargs:
             kwargs.pop(key, None)
@@ -77,7 +77,7 @@ def filter_multimodal_kwargs_for_model(
     model: nn.Module, multimodal_kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     """Drop processor metadata that is not accepted by an AutoModel forward."""
-    accepted_kwargs = accepted_forward_kwargs(type(model))
+    accepted_kwargs = _accepted_forward_kwargs(type(model))
     if accepted_kwargs is None:
         return multimodal_kwargs
     # AutoModel materializes pixels with pad_to_max_shape. A forward that cannot

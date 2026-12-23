@@ -69,8 +69,7 @@ from nemo_rl.distributed.model_utils import (
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
     ProcessedMicrobatch,
-    accepted_forward_kwargs,
-    drop_explicit_only_kwargs_not_in_forward,
+    drop_unsupported_forward_kwargs,
     filter_multimodal_kwargs_for_model,
 )
 from nemo_rl.models.automodel.router_replay import (
@@ -109,10 +108,10 @@ def _build_model_batch(
     clone_model_tensors: bool,
 ) -> dict[str, Any]:
     """Build a model-facing batch from canonical inputs."""
-    model_batch: dict[str, Any] = {"input_ids": processed_inputs.input_ids}
-    accepted_kwargs = accepted_forward_kwargs(type(model))
-    if accepted_kwargs is None or "use_cache" in accepted_kwargs:
-        model_batch["use_cache"] = False
+    model_batch: dict[str, Any] = {
+        "input_ids": processed_inputs.input_ids,
+        "use_cache": False,
+    }
     if processed_inputs.attention_mask is not None:
         model_batch["attention_mask"] = processed_inputs.attention_mask
     if processed_inputs.position_ids is not None:
@@ -141,7 +140,7 @@ def _build_model_batch(
     if not allow_flash_attn_args:
         model_batch.pop("flash_attn_kwargs", None)
 
-    drop_explicit_only_kwargs_not_in_forward(model, model_batch)
+    drop_unsupported_forward_kwargs(model, model_batch)
 
     if clone_model_tensors:
         # Automodel may pad or shard these tensors in place. Keep the loss-side

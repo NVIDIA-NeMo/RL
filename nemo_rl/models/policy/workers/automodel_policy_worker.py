@@ -178,25 +178,24 @@ def _gather_model_owned_views(
     target_dtype: torch.dtype,
 ) -> tuple[dict[str, torch.Tensor], list[_ModelOwnedRefitSpec]]:
     """Gather HF metadata in owner order while keeping the views rank-local."""
-    source_rank = torch.distributed.get_rank(process_group)
-    owner_world_size = torch.distributed.get_world_size(process_group)
-    adapted_views: list[tuple[str, torch.Tensor, torch.dtype]] = []
-    for fqn, view in _maybe_adapt_tensor_to_hf(model, name, tensor):
-        if isinstance(view, DTensor):
-            adapted_views.extend(
-                deepseek_v41_refit.engram_row_slices(model, fqn, view, process_group)
-            )
-        else:
-            adapted_views.append(
-                (fqn, view, _refit_tensor_dtype(fqn, view, target_dtype))
-            )
+    adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+    if any(isinstance(view, DTensor) for _, view in adapted_views):
+        adapted_views = deepseek_v41_refit.engram_row_slices(
+            model, adapted_views, process_group
+        )
+        target_dtype = torch.bfloat16
 
+    source_rank = torch.distributed.get_rank(process_group)
     local_specs = [
         _ModelOwnedRefitSpec(
-            source_rank=source_rank, name=fqn, shape=view.shape, dtype=dtype
+            source_rank=source_rank,
+            name=fqn,
+            shape=view.shape,
+            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
         )
-        for fqn, view, dtype in adapted_views
+        for fqn, view in adapted_views
     ]
+    owner_world_size = torch.distributed.get_world_size(process_group)
     gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
     torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
 
@@ -211,7 +210,7 @@ def _gather_model_owned_views(
                 )
             seen_names.add(spec.name)
             ordered_specs.append(spec)
-    return {key: view for key, view, _ in adapted_views}, ordered_specs
+    return dict(adapted_views), ordered_specs
 
 
 def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:

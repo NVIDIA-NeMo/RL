@@ -25,7 +25,6 @@ from nemo_rl.models.generation.vllm.speculator_runtime import (
     ModelUpdateCoverage,
     ModelUpdateManifest,
 )
-from nemo_rl.utils.packed_tensor import row_slice_name
 
 TABLE = "layers.1.engram.embed.weight"
 BIAS = "layers.1.ffn.gate.bias_vl"
@@ -35,11 +34,10 @@ BIAS = "layers.1.ffn.gate.bias_vl"
 def model() -> torch.nn.Module:
     model = torch.nn.Module()
     model.load_weights = Mock()
-    names = {TABLE: "embed_tokens.weight", BIAS: "gate.bias_vl"}
+    names = {TABLE: "embed_tokens.weight"}
     model.hf_to_vllm_mapper = SimpleNamespace(
         apply_list=lambda keys: [names[key] for key in keys]
     )
-    model.gate = torch.nn.Module()
     table = model.embed_tokens = torch.nn.Module()
     table.num_embeddings = 9
     table.vocab_start_idx, table.vocab_end_idx = 3, 7
@@ -61,8 +59,7 @@ def test_mixed_and_row_only_buckets(
 
     from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
 
-    if has_bias:
-        model.gate.bias_vl = torch.nn.Parameter(torch.ones(1))
+    model.config = SimpleNamespace(vision_n_layers=int(has_bias))
     worker = VllmInternalWorkerExtension()
     worker.model_runner = SimpleNamespace(
         model=model,
@@ -75,13 +72,13 @@ def test_mixed_and_row_only_buckets(
     left = packed[1:].view(4, 64)
     left.copy_(torch.arange(1, 5)[:, None])
     right = torch.arange(5, 9, dtype=torch.bfloat16)[:, None].repeat(1, 64)
-    miss = (row_slice_name(TABLE, start=0, count=1), left[:1])
+    miss = (f"{TABLE}.__nrl_rows_0_1", left[:1])
     mixed = [
-        (row_slice_name(TABLE, start=1, count=4), left),
+        (f"{TABLE}.__nrl_rows_1_4", left),
         (BIAS, torch.ones(1)),
         ("norm.weight", torch.ones(2)),
     ]
-    last = (row_slice_name(TABLE, start=5, count=4), right)
+    last = (f"{TABLE}.__nrl_rows_5_4", right)
     manifest = ModelUpdateManifest.from_state_dict_info(
         {key: (value.shape, value.dtype) for key, value in [miss, *mixed, last]},
         target_owner_ranks=(0,),
@@ -117,8 +114,8 @@ def test_mixed_and_row_only_buckets(
 @pytest.mark.parametrize(
     ("name", "error"),
     [
-        (row_slice_name(TABLE, start=8, count=2), "bounds"),
-        (row_slice_name(TABLE, start=0, count=1), "payload"),
+        (f"{TABLE}.__nrl_rows_8_2", "bounds"),
+        (f"{TABLE}.__nrl_rows_0_1", "payload"),
     ],
 )
 def test_bad_row_slices_fail_even_off_rank(
@@ -130,7 +127,7 @@ def test_bad_row_slices_fail_even_off_rank(
 
 def test_unsupported_engram_storage(model: torch.nn.Module) -> None:
     payload = torch.ones(2, 64, dtype=torch.bfloat16)
-    name = row_slice_name(TABLE, start=3, count=2)
+    name = f"{TABLE}.__nrl_rows_3_2"
     model.embed_tokens.peer_rows = 2
     with pytest.raises(ValueError, match="shard layout"):
         load_engram_rows(model, name, payload)

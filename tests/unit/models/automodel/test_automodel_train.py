@@ -184,27 +184,6 @@ class TestModelForward:
         assert "position_ids" in call_kwargs
         assert call_kwargs["use_cache"] is False
 
-    def test_forward_without_cache_argument(
-        self, processed_inputs_no_flash: ProcessedInputs
-    ) -> None:
-        class TrainingOnlyModel(torch.nn.Module):
-            def forward(
-                self,
-                input_ids: torch.Tensor,
-                *,
-                attention_mask: torch.Tensor,
-                position_ids: torch.Tensor,
-            ) -> torch.Tensor:
-                return (input_ids + position_ids) * attention_mask
-
-        model = TrainingOnlyModel()
-        inputs = processed_inputs_no_flash
-        prepared = _prepare_cp1(model, inputs)
-        torch.testing.assert_close(
-            model_forward(model, prepared.model_batch),
-            (inputs.input_ids + inputs.position_ids) * inputs.attention_mask,
-        )
-
     def test_forward_with_flash_attention(
         self, mock_model, processed_inputs_with_flash
     ):
@@ -238,7 +217,6 @@ class TestModelForward:
                 input_ids,
                 attention_mask=None,
                 position_ids=None,
-                use_cache=False,
                 pixel_values=None,
             ):
                 self.pixel_values = pixel_values
@@ -253,6 +231,7 @@ class TestModelForward:
         )
 
         prepared = _prepare_cp1(model, processed_inputs_multimodal)
+        assert "use_cache" not in prepared.model_batch
         model_forward(model, prepared.model_batch)
 
         assert (

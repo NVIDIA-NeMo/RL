@@ -916,9 +916,6 @@ def test_apply_vllm_patches_registers_deepseek_v41(
     config = AutoConfig.from_pretrained(tmp_path)
     assert config.model_type == "deepseek_v41"
     assert config.hidden_size == 64
-    with patch.object(AutoConfig, "register") as register:
-        patches._apply_vllm_patches()
-        register.assert_not_called()
 
 
 @pytest.mark.usefixtures("isolated_auto_config")

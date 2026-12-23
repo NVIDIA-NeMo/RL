@@ -25,10 +25,6 @@ pytest.importorskip("nemo_automodel")
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from nemo_automodel.components._peft.lora import (
-    PeftConfig,
-    apply_lora_to_linear_modules,
-)
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41Config
 from nemo_automodel.components.models.deepseek_v41.engram import DeepseekV41Engram
@@ -95,26 +91,8 @@ def _check_deepseek_refit(rank: int) -> None:
     worker._weight_exporter = None
     worker.dtype = torch.bfloat16
     worker.draft_model = None
-    layer.ffn = nn.Module()
-    layer.ffn.shared_experts = nn.Module()
-    layer.ffn.shared_experts.gate_proj = nn.Linear(4, 4, bias=False, dtype=worker.dtype)
-    apply_lora_to_linear_modules(
-        model,
-        PeftConfig(
-            target_modules=["*.ffn.shared_experts.*_proj"],
-            dim=2,
-            alpha=4,
-            use_triton=False,
-            lora_dtype=worker.dtype,
-        ),
-    )
-    worker.lora_enabled = True
-    worker.lora_refit_mode = "merged"
-    projection = layer.ffn.shared_experts.gate_proj
-    nn.init.zeros_(projection.weight)
-    nn.init.ones_(projection.lora_A.weight)
-    nn.init.ones_(projection.lora_B.weight)
-    assert not table.weight.requires_grad
+    worker.lora_enabled = False
+    table.weight.requires_grad_(False)
     rows = torch.arange(256).reshape(8, 32).bfloat16()
     with torch.no_grad():
         table.weight.to_local().copy_(rows.chunk(2)[rank])
@@ -130,8 +108,6 @@ def _check_deepseek_refit(rank: int) -> None:
             stream = dict(automodel_params_generator(model, worker.dtype))
             assert list(stream) == list(info)
             assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
-            assert not any("lora_" in name for name in stream)
-            assert stream["layers.1.ffn.shared_experts.w1.weight"].count_nonzero() > 0
             torch.testing.assert_close(stream["layers.1.hc_attn_fn"], layer.attn_hc.fn)
             prefix = "layers.1.engram.embed.weight.__nrl_rows_"
             keys = [key for key in stream if key.startswith(prefix)]

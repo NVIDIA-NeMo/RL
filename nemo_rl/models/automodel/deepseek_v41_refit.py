@@ -14,16 +14,12 @@
 
 """DeepSeek V4.1 checkpoint precision and owner-sharded Engram export."""
 
-from collections.abc import Iterator
-
 import torch
 from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
     DeepseekV41StateDictAdapter,
 )
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard
-
-from nemo_rl.utils.packed_tensor import row_slice_name
 
 # Bound staging on non-owner ranks independently of the embedding table size.
 _REFIT_ROW_CHUNK_BYTES = 64 * 1024**2
@@ -46,30 +42,39 @@ def refit_fp32_keys(
 
 def engram_row_slices(
     model: nn.Module,
-    fqn: str,
-    view: DTensor,
+    views: list[tuple[str, torch.Tensor]],
     process_group: torch.distributed.ProcessGroup,
-) -> Iterator[tuple[str, torch.Tensor, torch.dtype]]:
-    """Export logical rows in BF16 for vLLM's local MXFP8 quantizer."""
+) -> list[tuple[str, torch.Tensor]]:
+    """Split the adapter's logical Engram table into rank-local refit views."""
+    # A model without a state-dict adapter may also return the DTensor unchanged.
+    adapter = getattr(model, "state_dict_adapter", None)
+    if len(views) != 1 or not isinstance(adapter, DeepseekV41StateDictAdapter):
+        raise TypeError(
+            f"Expected rank-local tensors for {[name for name, _ in views]}"
+        )
+    fqn, view = views[0]
     if (
         not fqn.endswith(".engram.embed.weight")
-        or not isinstance(model.state_dict_adapter, DeepseekV41StateDictAdapter)
+        or not isinstance(view, DTensor)
         or view.ndim != 2
         or view.placements != (Shard(0),)
         or view.device_mesh.get_group() is not process_group
     ):
         raise TypeError(
-            f"Expected rank-local tensors or a Shard(0) Engram table on the "
-            f"owner mesh for {fqn!r}, got {view.placements}"
+            f"Expected a Shard(0) Engram table on the owner mesh for {fqn!r}"
         )
 
     # The adapter trims padding, so the last owner may have fewer or no rows.
     local = view.to_local()
     owners = view.device_mesh.size()
     start = view.device_mesh.get_local_rank() * ((view.size(0) + owners - 1) // owners)
-    dtype = torch.bfloat16
-    chunk_rows = max(1, _REFIT_ROW_CHUNK_BYTES // (view.size(1) * dtype.itemsize))
+    chunk_rows = max(
+        1, _REFIT_ROW_CHUNK_BYTES // (view.size(1) * torch.bfloat16.itemsize)
+    )
+    # vLLM's load_engram_rows needs global offsets because its TP shards follow hash heads.
+    slices = []
     for offset in range(0, local.size(0), chunk_rows):
         chunk = local[offset : offset + chunk_rows]
-        key = row_slice_name(fqn, start=start + offset, count=chunk.size(0))
-        yield key, chunk, dtype
+        key = f"{fqn}.__nrl_rows_{start + offset}_{chunk.size(0)}"
+        slices.append((key, chunk))
+    return slices
