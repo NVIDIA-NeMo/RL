@@ -2189,6 +2189,7 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
             self.record_group_rewards = MagicMock()
             self.record_finalizer_dropped_prompt = MagicMock()
             self.record_canonical_publication = MagicMock()
+            self.reset_consecutive_infra_drops = MagicMock()
             self.generated: list[Any] = []
 
         def _is_zero_variance_finalized(self, finalized: FinalizedGroup) -> bool:
@@ -2292,6 +2293,7 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
 
         # The zero-variance group was classified and rejected, its spare popped
         # from the filtered pool and charged, and the replacement committed.
+        manager.reset_consecutive_infra_drops.assert_called_once_with()
         assert manager.stats.zero_variance_groups == 1
         assert manager.stats.committed == 1
         assert not ctrl._rollout_runtime.filtered_reserve
