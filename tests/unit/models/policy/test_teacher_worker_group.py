@@ -13,11 +13,19 @@
 # limitations under the License.
 
 from contextlib import nullcontext
+from copy import deepcopy
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     GLOBAL_FORWARD_PAD_SEQLEN,
@@ -28,14 +36,30 @@ from nemo_rl.data_plane.schema import (
     TEACHER_LP_FIELDS,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from tests.unit.config.validation.opd import resolve_opd_config
+
+
+def _resolve_teachers(opd):
+    opd["enabled"] = True
+    opd["non_colocated_teachers"]["enabled"] = True
+    return resolve_opd_config(**opd).non_colocated_teachers.resolved_teachers
+
+
+def _teacher_opd(policy, overrides):
+    return resolve_opd_config(
+        policy=policy,
+        enabled=True,
+        teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
+        non_colocated_teachers={
+            "enabled": True,
+            "default_teacher_cfg": {"gpus_per_node": 1, "micro_batch_size": 1},
+            "teacher_overrides": {"teacher": {"megatron_cfg_overrides": overrides}},
+        },
+    )
 
 
 def test_create_teacher_configs_homogeneous():
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    configs = create_teacher_configs_from_opd_config(
+    configs = _resolve_teachers(
         {
             "teacher_model_by_agent_name": {"math": "/ckpt/math", "code": "/ckpt/code"},
             "non_colocated_teachers": {
@@ -48,11 +72,7 @@ def test_create_teacher_configs_homogeneous():
 
 
 def test_create_teacher_configs_heterogeneous_override():
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    configs = create_teacher_configs_from_opd_config(
+    configs = _resolve_teachers(
         {
             "teacher_model_by_agent_name": {"math": "/ckpt/math", "code": "/ckpt/code"},
             "non_colocated_teachers": {
@@ -71,11 +91,7 @@ def test_create_teacher_configs_heterogeneous_override():
 
 
 def test_create_teacher_configs_deduplicates():
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    configs = create_teacher_configs_from_opd_config(
+    configs = _resolve_teachers(
         {
             "teacher_model_by_agent_name": {
                 "math": "/shared",
@@ -120,10 +136,7 @@ def test_teacher_worker_group_isolates_student_inference_settings(
 ):
     """Teachers isolate student worker settings and apply their own MTP overrides."""
     import nemo_rl.distributed.worker_groups as worker_groups
-    from nemo_rl.models.policy.teacher_worker_group import (
-        TeacherConfig,
-        TeacherWorkerGroup,
-    )
+    from nemo_rl.models.policy.teacher_worker_group import TeacherWorkerGroup
 
     captured = {}
 
@@ -159,20 +172,11 @@ def test_teacher_worker_group_isolates_student_inference_settings(
         "quant_cfg": quant_cfg,
         "worker_extension_cls_fqn": extension_fqn,
     }
-    teacher_config = TeacherConfig(
-        alias="teacher",
-        model_name="/ckpt/teacher",
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        context_parallel_size=1,
-        expert_model_parallel_size=1,
-        num_nodes=1,
-        gpus_per_node=1,
-        precision="bf16",
-        micro_batch_size=1,
-        megatron_cfg_overrides=teacher_overrides,
-    )
+    (teacher_config,) = _teacher_opd(
+        policy_config, teacher_overrides
+    ).non_colocated_teachers.resolved_teachers
 
+    resolved_megatron = deepcopy(teacher_config.megatron_cfg)
     with (
         pytest.warns(UserWarning, match="quantization is not supported")
         if quant_cfg
@@ -203,16 +207,13 @@ def test_teacher_worker_group_isolates_student_inference_settings(
         {"mtp_num_layers", *teacher_overrides}
     )
     assert policy_config["megatron_cfg"]["mtp_num_layers"] == student_mtp_layers
-    assert teacher_config.megatron_cfg_overrides == teacher_overrides
+    assert teacher_config.megatron_cfg == resolved_megatron
 
 
 def _build_teacher_cfg(monkeypatch, policy_config, megatron_cfg_overrides):
     """Build a TeacherWorkerGroup with fake Ray builders; return the teacher cfg."""
     import nemo_rl.distributed.worker_groups as worker_groups
-    from nemo_rl.models.policy.teacher_worker_group import (
-        TeacherConfig,
-        TeacherWorkerGroup,
-    )
+    from nemo_rl.models.policy.teacher_worker_group import TeacherWorkerGroup
 
     class FakeWorkerBuilder:
         def __init__(self, worker_path, cfg, **kwargs):
@@ -226,37 +227,36 @@ def _build_teacher_cfg(monkeypatch, policy_config, megatron_cfg_overrides):
     monkeypatch.setattr(worker_groups, "RayWorkerGroup", FakeWorkerGroup)
     cluster = MagicMock()
     cluster.world_size.return_value = 1
-    teacher_config = TeacherConfig(
-        alias="teacher",
-        model_name="/ckpt/teacher",
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        context_parallel_size=1,
-        expert_model_parallel_size=1,
-        num_nodes=1,
-        gpus_per_node=1,
-        precision="bf16",
-        micro_batch_size=1,
-        megatron_cfg_overrides=megatron_cfg_overrides,
-    )
+    (teacher_config,) = _teacher_opd(
+        policy_config, megatron_cfg_overrides
+    ).non_colocated_teachers.resolved_teachers
     teacher = TeacherWorkerGroup(
         teacher_config, cluster, policy_config, MagicMock(), teacher_index=0
     )
     return teacher.cfg
 
 
-def _student_policy_config_with_manual_gc():
+def _student_policy_config_with_manual_gc() -> dict[str, Any]:
     return {
         "model_name": "/ckpt/student",
         "megatron_cfg": {
             "enabled": True,
             "manual_gc": True,
             "manual_gc_interval": 10,
+            "pipeline_model_parallel_size": 1,
         },
         "automodel_cfg": {"enabled": False},
         "sequence_packing": {"enabled": False},
         "dynamic_batching": {"enabled": False},
     }
+
+
+def _check_teacher_policy(policy, overrides):
+    config = MasterConfig.model_construct(
+        policy=policy, on_policy_distillation=_teacher_opd(policy, overrides)
+    )
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+    check_policy_support(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -293,11 +293,11 @@ def _student_policy_config_with_manual_gc():
         ),
     ],
 )
-def test_teacher_rejects_invalid_megatron_overrides(monkeypatch, overrides, message):
+def test_teacher_rejects_invalid_megatron_overrides(overrides, message):
     policy_config = _student_policy_config_with_manual_gc()
 
     with pytest.raises(ValueError, match=message) as error:
-        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+        _check_teacher_policy(policy_config, overrides)
 
     assert "OPD teacher 'teacher'" in str(error.value)
 
@@ -313,19 +313,19 @@ def test_teacher_rejects_invalid_megatron_overrides(monkeypatch, overrides, mess
         ),
     ],
 )
-def test_teacher_rejects_invalid_logprob_overrides(monkeypatch, overrides, message):
+def test_teacher_rejects_invalid_logprob_overrides(overrides, message):
     policy_config = _student_policy_config_with_manual_gc()
     policy_config["sequence_packing"]["enabled"] = True
     policy_config["logprob_chunk_size"] = 128
     policy_config["megatron_cfg"]["defer_fp32_logits"] = True
 
     with pytest.raises(ValueError, match=message) as error:
-        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+        _check_teacher_policy(policy_config, overrides)
 
     assert "OPD teacher 'teacher'" in str(error.value)
 
 
-def test_teacher_rejects_hybridep_prepadding_with_pipeline_parallelism(monkeypatch):
+def test_teacher_rejects_hybridep_prepadding_with_pipeline_parallelism():
     policy_config = _student_policy_config_with_manual_gc()
     policy_config["sequence_packing"]["enabled"] = True
     overrides = {
@@ -339,7 +339,18 @@ def test_teacher_rejects_hybridep_prepadding_with_pipeline_parallelism(monkeypat
         ValueError,
         match="HybridEP input prepadding is not supported when using pipeline parallelism",
     ):
-        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+        _check_teacher_policy(policy_config, overrides)
+
+
+def test_teacher_resolves_student_megatron_settings_at_startup():
+    policy = _student_policy_config_with_manual_gc()
+    policy["megatron_cfg"]["peft"] = {"enabled": True}
+    (teacher,) = _teacher_opd(policy, {}).non_colocated_teachers.resolved_teachers
+
+    assert teacher.megatron_cfg["manual_gc_interval"] == 10
+    assert teacher.megatron_cfg["manual_gc"] is False
+    assert teacher.megatron_cfg["peft"]["enabled"] is False
+    assert policy["megatron_cfg"]["peft"]["enabled"] is True
 
 
 def test_teacher_worker_group_turns_off_the_student_manual_gc(monkeypatch):
@@ -364,26 +375,48 @@ def test_teacher_worker_group_clears_student_freeze_params_regex(monkeypatch):
     assert policy_config["megatron_cfg"]["freeze_params_regex"] == r"^mtp\."
 
 
-def test_teacher_worker_group_rejects_manual_gc_on_a_teacher(monkeypatch):
-    with pytest.raises(ValueError, match="manual_gc is not supported on teachers"):
-        _build_teacher_cfg(
-            monkeypatch,
-            _student_policy_config_with_manual_gc(),
-            megatron_cfg_overrides={"manual_gc": True},
+def test_teacher_rejects_manual_gc_at_startup():
+    with pytest.raises(
+        ValueError, match="manual_gc is not supported.*OPD teacher 'teacher'"
+    ):
+        _check_teacher_policy(
+            _student_policy_config_with_manual_gc(), {"manual_gc": True}
         )
 
 
-def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatch):
-    """Left in, the teacher would load the student's weights and distill itself.
-
-    Resume keeps student weights out of the shared config by passing them as a
-    ``weights_path`` argument; this key arrives through the config instead.
-    """
-    import nemo_rl.distributed.worker_groups as worker_groups
-    from nemo_rl.models.policy.teacher_worker_group import (
-        TeacherConfig,
-        TeacherWorkerGroup,
+@pytest.mark.parametrize("deduplicate", [True, False])
+def test_only_physical_teachers_apply_manual_gc_overrides(deduplicate):
+    opd = resolve_opd_config(
+        enabled=True,
+        deduplicate_shared_teacher_checkpoints=deduplicate,
+        teacher_model_by_agent_name={"math": "/shared", "code": "/shared"},
+        non_colocated_teachers={
+            "enabled": True,
+            "default_teacher_cfg": {"megatron_cfg_overrides": {"manual_gc": True}},
+            "teacher_overrides": {
+                "math": {"megatron_cfg_overrides": {"manual_gc": False}}
+            },
+        },
     )
+    config = MasterConfig.model_construct(
+        policy=_student_policy_config_with_manual_gc(), on_policy_distillation=opd
+    )
+    if deduplicate:
+        check_policy_support(config, entrypoint=EntryPoint.GRPO)
+    else:
+        with pytest.raises(ValueError, match="manual_gc.*OPD teacher 'code'"):
+            check_policy_support(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_iters"), [({}, 20), ({"train_iters": 5}, 5)]
+)
+def test_teacher_worker_group_applies_setup_settings(
+    monkeypatch, overrides, expected_iters
+):
+    """Teachers inherit setup train_iters unless overridden and skip the student checkpoint."""
+    import nemo_rl.distributed.worker_groups as worker_groups
+    from nemo_rl.models.policy.teacher_worker_group import TeacherWorkerGroup
 
     captured = {}
 
@@ -400,27 +433,15 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
     monkeypatch.setattr(worker_groups, "RayWorkerGroup", FakeWorkerGroup)
     cluster = MagicMock()
     cluster.world_size.return_value = 1
-    policy_config = {
-        "model_name": "/ckpt/student",
-        "pretrained_checkpoint": {"format": "megatron_bridge", "path": "/ckpt/sft"},
-        "megatron_cfg": {"enabled": True},
-        "automodel_cfg": {"enabled": False},
-        "sequence_packing": {"enabled": False},
-        "dynamic_batching": {"enabled": False},
+    policy_config = _student_policy_config_with_manual_gc()
+    policy_config["pretrained_checkpoint"] = {
+        "format": "megatron_bridge",
+        "path": "/ckpt/sft",
     }
-    teacher_config = TeacherConfig(
-        alias="teacher",
-        model_name="/ckpt/teacher",
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        context_parallel_size=1,
-        expert_model_parallel_size=1,
-        num_nodes=1,
-        gpus_per_node=1,
-        precision="bf16",
-        micro_batch_size=1,
-        megatron_cfg_overrides={},
-    )
+    (teacher_config,) = _teacher_opd(
+        policy_config, overrides
+    ).non_colocated_teachers.resolved_teachers
+    policy_config["megatron_cfg"]["train_iters"] = 20
 
     teacher = TeacherWorkerGroup(
         teacher_config,
@@ -430,6 +451,7 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
         teacher_index=0,
     )
 
+    assert teacher.cfg["megatron_cfg"]["train_iters"] == expected_iters
     assert "pretrained_checkpoint" not in captured["cfg"]
     assert "pretrained_checkpoint" not in teacher.cfg
     # The student's own config is left alone.
@@ -451,10 +473,7 @@ def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
 ):
     """A BF16 teacher clears inherited per-token NVFP4 settings unless overridden."""
     import nemo_rl.distributed.worker_groups as worker_groups
-    from nemo_rl.models.policy.teacher_worker_group import (
-        TeacherConfig,
-        TeacherWorkerGroup,
-    )
+    from nemo_rl.models.policy.teacher_worker_group import TeacherWorkerGroup
 
     captured = {}
 
@@ -490,19 +509,9 @@ def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
         "sequence_packing": {"enabled": False},
         "dynamic_batching": {"enabled": False},
     }
-    teacher_config = TeacherConfig(
-        alias="teacher",
-        model_name="/ckpt/teacher",
-        tensor_model_parallel_size=1,
-        pipeline_model_parallel_size=1,
-        context_parallel_size=1,
-        expert_model_parallel_size=1,
-        num_nodes=1,
-        gpus_per_node=1,
-        precision="bf16",
-        micro_batch_size=1,
-        megatron_cfg_overrides=teacher_overrides,
-    )
+    (teacher_config,) = _teacher_opd(
+        policy_config, teacher_overrides
+    ).non_colocated_teachers.resolved_teachers
 
     teacher = TeacherWorkerGroup(
         teacher_config,
@@ -512,8 +521,14 @@ def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
         teacher_index=0,
     )
 
-    assert captured["cfg"]["generation"] == {"backend": "vllm", "max_new_tokens": 16}
-    assert teacher.cfg["generation"] == {"backend": "vllm", "max_new_tokens": 16}
+    assert captured["cfg"]["generation"] == {
+        "backend": "vllm",
+        "max_new_tokens": 16,
+    }
+    assert teacher.cfg["generation"] == {
+        "backend": "vllm",
+        "max_new_tokens": 16,
+    }
     if teacher_overrides:
         assert (
             captured["cfg"]["megatron_cfg"]["fp4_cfg"] == teacher_overrides["fp4_cfg"]
@@ -1177,15 +1192,8 @@ def test_teacher_worker_presharded_entrypoint_skips_the_payload_off_the_last_sta
 
 
 def test_typed_override_blocks_round_trip_without_schema_fill():
-    """The override blocks are typed as partial models (all fields None); after
-    the ``model_dump(exclude_none=True)`` in ``_opd_cfg``, unset fields must not
-    reappear as schema defaults and clobber default_teacher_cfg in the merge."""
-    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig, _opd_cfg
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    opd = OnPolicyDistillationConfig(
+    """Omitted alias fields preserve the configured teacher defaults."""
+    opd = resolve_opd_config(
         enabled=True,
         teacher_model_by_agent_name={"general": "/ckpt/general"},
         non_colocated_teachers={
@@ -1194,9 +1202,7 @@ def test_typed_override_blocks_round_trip_without_schema_fill():
             "teacher_overrides": {"general": {"micro_batch_size": 1}},
         },
     )
-    (cfg,) = create_teacher_configs_from_opd_config(
-        _opd_cfg({"on_policy_distillation": opd})
-    )
+    (cfg,) = opd.non_colocated_teachers.resolved_teachers
     assert cfg.gpus_per_node == 4  # not the schema default 8
     assert cfg.num_nodes == 2
     assert cfg.micro_batch_size == 1
@@ -1210,14 +1216,11 @@ def test_typed_override_blocks_round_trip_without_schema_fill():
 
 
 def test_teacher_megatron_override_dictionary_replaces_default():
-    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig, _opd_cfg
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    opd = OnPolicyDistillationConfig(
+    opd = resolve_opd_config(
+        enabled=True,
         teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
         non_colocated_teachers={
+            "enabled": True,
             "default_teacher_cfg": {
                 "megatron_cfg_overrides": {
                     "mtp_num_layers": 5,
@@ -1234,10 +1237,12 @@ def test_teacher_megatron_override_dictionary_replaces_default():
             },
         },
     )
-    (cfg,) = create_teacher_configs_from_opd_config(
-        _opd_cfg({"on_policy_distillation": opd})
-    )
-    assert cfg.megatron_cfg_overrides == {
+    (cfg,) = opd.non_colocated_teachers.resolved_teachers
+    overrides = cfg.megatron_cfg
+    assert "mtp_detach_heads" not in overrides
+    assert {
+        key: overrides[key] for key in overrides["_provider_override_allowlist"]
+    } == {
         "mtp_num_layers": 0,
         "freeze_vision_model": False,
         "freeze_language_model": True,
@@ -1249,11 +1254,8 @@ def test_provider_override_allowlist_is_explicit_keys_only():
     architecture keys inherited from the student config must be blocked, while
     student configs (no allowlist) keep the status-quo behavior."""
     from nemo_rl.models.policy import provider_override_allowed
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
 
-    (teacher_cfg,) = create_teacher_configs_from_opd_config(
+    (teacher_cfg,) = _resolve_teachers(
         {
             "teacher_model_by_agent_name": {"general": "/ckpt/general"},
             "non_colocated_teachers": {
@@ -1262,7 +1264,7 @@ def test_provider_override_allowlist_is_explicit_keys_only():
             },
         }
     )
-    allowlist = sorted(teacher_cfg.megatron_cfg_overrides.keys())
+    allowlist = teacher_cfg.megatron_cfg["_provider_override_allowlist"]
     assert allowlist == ["mtp_num_layers"]
 
     # teacher megatron_cfg: cloned student keys + explicit override + allowlist

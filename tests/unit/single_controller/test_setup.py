@@ -160,6 +160,7 @@ from nemo_rl.utils.config import (
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
+from tests.unit.config.validation.opd import resolve_opd_config
 from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller.test_ppo_setup import _ppo_master_config
 
@@ -742,7 +743,8 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
         "gpus_per_node": 8,
         "num_nodes": 1,
     }
-    master_config.on_policy_distillation = OnPolicyDistillationConfig(
+    master_config.on_policy_distillation = resolve_opd_config(
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"default_teacher": "Qwen/Qwen3-1.7B"},
         default_teacher_alias="default_teacher",
@@ -768,7 +770,8 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
 def test_teacher_must_fit_on_one_cluster_node():
     mc = _make_master_config()
     mc.cluster = ClusterConfig(num_nodes=3, gpus_per_node=4)
-    mc.on_policy_distillation = OnPolicyDistillationConfig(
+    mc.on_policy_distillation = resolve_opd_config(
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
         non_colocated_teachers={
@@ -788,7 +791,8 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
         "gpus_per_node": 4,
         "num_nodes": 1,
     }
-    master_config.on_policy_distillation = OnPolicyDistillationConfig(
+    master_config.on_policy_distillation = resolve_opd_config(
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"default": "/ckpt/teacher"},
         default_teacher_alias="default",

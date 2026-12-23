@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Iterator, TypeGuard, TypeIs, cast
 
 from pydantic import BaseModel
@@ -24,6 +25,7 @@ from nemo_rl.config.interfaces import EntryPoint
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
+    from nemo_rl.algorithms.opd import TeacherConfig
     from nemo_rl.algorithms.ppo import PPOConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.environments.reward_model_environment import (
@@ -122,6 +124,15 @@ def get_policy_configs(
             yield path, cast("PolicyConfig", block)
 
 
+def get_opd_teachers(config: BaseModel) -> list[TeacherConfig]:
+    """Return the physical teachers selected at startup."""
+    opd = getattr(config, "on_policy_distillation", None)
+    if opd is None or not opd.enabled:
+        return []
+    teachers = opd.non_colocated_teachers
+    return teachers.resolved_teachers if teachers and teachers.enabled else []
+
+
 def get_algo_config(config: BaseModel) -> GRPOConfig | PPOConfig:
     """Return the active algorithm block for a GRPO or PPO run."""
     return config.ppo if is_ppo_run(config) else config.grpo
@@ -218,7 +229,7 @@ def is_automodel_enabled(
     return automodel is not None and automodel["enabled"] is True
 
 
-def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
+def is_hybridep_prepadding_enabled(megatron: Mapping[str, Any]) -> bool:
     """Whether HybridEP pads packed inputs before the forward pass."""
     return megatron.get("moe_flex_dispatcher_backend") == "hybridep" and bool(
         megatron.get("moe_hybridep_prepad_packed_inputs")

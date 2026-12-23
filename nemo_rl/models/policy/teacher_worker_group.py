@@ -22,16 +22,14 @@ from __future__ import annotations
 
 import warnings
 from copy import deepcopy
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Optional, cast
+from dataclasses import replace
+from typing import Any, Optional
 
 import numpy as np
 import ray
 from transformers import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.opd import TeacherResourceConfig
-from nemo_rl.config.validation.incompatible_checks.policy import check_megatron_settings
-from nemo_rl.config.validation.unsupported_checks.policy import check_megatron_support
+from nemo_rl.algorithms.opd import TeacherConfig
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane import DataPlaneConfig, KVBatchMeta
 from nemo_rl.data_plane.column_io import round_up
@@ -46,85 +44,8 @@ from nemo_rl.distributed.batched_data_dict import (
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-    parse_nvfp4_pertoken_rollout,
-)
 from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
-
-if TYPE_CHECKING:
-    from nemo_rl.models.policy import PolicyConfig
-
-
-@dataclass
-class TeacherConfig:
-    """Resolved config for a single non-colocated teacher (built in-process)."""
-
-    alias: str
-    model_name: str  # checkpoint path
-    tensor_model_parallel_size: int
-    pipeline_model_parallel_size: int
-    context_parallel_size: int
-    expert_model_parallel_size: int
-    num_nodes: int
-    gpus_per_node: int
-    precision: str
-    micro_batch_size: int
-    megatron_cfg_overrides: dict[str, Any]
-
-
-def create_teacher_configs_from_opd_config(
-    opd_cfg: dict[str, Any],
-) -> list[TeacherConfig]:
-    """Build per-teacher configs from on_policy_distillation config.
-
-    Handles deduplication (multiple aliases sharing one checkpoint produce
-    one TeacherConfig) and per-teacher overrides on top of defaults. The merge
-    is shallow: a per-alias ``megatron_cfg_overrides`` replaces the default
-    dictionary; unknown top-level keys are merged individually.
-    """
-    teacher_model_by_agent_name: dict[str, str] = dict(
-        opd_cfg.get("teacher_model_by_agent_name", {})
-    )
-    non_coloc_cfg = dict(opd_cfg.get("non_colocated_teachers", {}))
-    default_cfg = dict(non_coloc_cfg.get("default_teacher_cfg", {}))
-    overrides = dict(non_coloc_cfg.get("teacher_overrides", {}))
-    deduplicate = bool(opd_cfg.get("deduplicate_shared_teacher_checkpoints", True))
-
-    configs: list[TeacherConfig] = []
-    seen_models: set[str] = set()
-
-    for alias, model_name in teacher_model_by_agent_name.items():
-        if deduplicate and model_name in seen_models:
-            continue
-        seen_models.add(model_name)
-
-        # defaults <- per-alias override, then validated/typed by the schema.
-        merged = {**default_cfg, **dict(overrides.get(alias, {}))}
-        res = TeacherResourceConfig(**merged)
-
-        # Unknown top-level keys (extra="allow") fold into megatron_cfg_overrides;
-        # explicit megatron_cfg_overrides take precedence.
-        all_overrides = {**(res.model_extra or {}), **res.megatron_cfg_overrides}
-
-        configs.append(
-            TeacherConfig(
-                alias=alias,
-                model_name=model_name,
-                tensor_model_parallel_size=res.tensor_model_parallel_size,
-                pipeline_model_parallel_size=res.pipeline_model_parallel_size,
-                context_parallel_size=res.context_parallel_size,
-                expert_model_parallel_size=res.expert_model_parallel_size,
-                num_nodes=res.num_nodes,
-                gpus_per_node=res.gpus_per_node,
-                precision=res.precision,
-                micro_batch_size=res.micro_batch_size,
-                megatron_cfg_overrides=all_overrides,
-            )
-        )
-
-    return configs
 
 
 class TeacherWorkerGroup:
@@ -155,52 +76,22 @@ class TeacherWorkerGroup:
         self.teacher_index = teacher_index
 
         # Build a policy config for inference-only use.
-        cfg = deepcopy(policy_config)
+        cfg = deepcopy({**policy_config, "megatron_cfg": teacher_cfg.megatron_cfg})
         cfg["model_name"] = self.model_name
-        # Override parallelism from teacher config.
-        if "megatron_cfg" not in cfg:
-            cfg["megatron_cfg"] = {}
-        cfg["megatron_cfg"]["enabled"] = True
-        cfg["megatron_cfg"]["tensor_model_parallel_size"] = (
-            teacher_cfg.tensor_model_parallel_size
-        )
-        cfg["megatron_cfg"]["pipeline_model_parallel_size"] = (
-            teacher_cfg.pipeline_model_parallel_size
-        )
-        cfg["megatron_cfg"]["context_parallel_size"] = teacher_cfg.context_parallel_size
-        cfg["megatron_cfg"]["expert_model_parallel_size"] = (
-            teacher_cfg.expert_model_parallel_size
-        )
-        # The student's manual_gc is for its training steps; a teacher never trains.
-        cfg["megatron_cfg"]["manual_gc"] = False
 
-        # Apply any additional megatron config overrides from teacher config.
-        for key, value in teacher_cfg.megatron_cfg_overrides.items():
-            cfg["megatron_cfg"][key] = value
-        if cfg["megatron_cfg"]["manual_gc"]:
-            raise ValueError(
-                f"Teacher '{self.alias}': manual_gc is not supported on teachers. "
-                "They never run a training step, so GC would be disabled with "
-                "nothing ever collecting."
-            )
-
-        # Teacher architecture comes from its checkpoint, not the student's
-        # cloned config. Only explicit teacher overrides reach the provider,
-        # except that scoring disables unused MTP layers unless requested.
-        allowlist = set(teacher_cfg.megatron_cfg_overrides)
-        if "mtp_num_layers" not in allowlist:
-            cfg["megatron_cfg"]["mtp_num_layers"] = 0
-            allowlist.add("mtp_num_layers")
-        cfg["megatron_cfg"]["_provider_override_allowlist"] = sorted(allowlist)
+        # Setup computes train_iters after startup validation.
+        student = policy_config.get("megatron_cfg") or {}
+        if (
+            "train_iters" in student
+            and "train_iters" not in teacher_cfg.megatron_cfg_overrides
+        ):
+            cfg["megatron_cfg"]["train_iters"] = student["train_iters"]
 
         # Teachers run Megatron inference-only. Don't let the student's other
         # backend or parameter-adding features leak onto the frozen teacher.
         if "automodel_cfg" in cfg:
             cfg["automodel_cfg"]["enabled"] = False
-        if "peft" in cfg["megatron_cfg"]:
-            cfg["megatron_cfg"]["peft"]["enabled"] = False
         cfg.pop("draft", None)
-        cfg["megatron_cfg"]["freeze_params_regex"] = None
         # Router replay keeps the student's rollout and training logprobs
         # consistent. A frozen teacher has no training pass, and its
         # TQ fetch does not carry routed_experts, so replay must stay off.
@@ -211,19 +102,8 @@ class TeacherWorkerGroup:
         # weights out of the config for the same reason (`weights_path=None`
         # below); this key has to be dropped explicitly.
         cfg.pop("pretrained_checkpoint", None)
-        # Per-token NVFP4 rollout is a student requirement; a frozen scoring
-        # teacher keeps its own precision unless it explicitly overrides FP4.
-        generation_cfg = cfg.get("generation")
-        if generation_cfg is not None:
-            if (
-                generation_cfg.get("backend", "vllm") == "vllm"
-                and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
-                is not None
-            ):
-                for fp4_key in ("fp4_cfg", "te_precision_config_file"):
-                    if fp4_key not in teacher_cfg.megatron_cfg_overrides:
-                        cfg["megatron_cfg"].pop(fp4_key, None)
-            generation_cfg.pop("nvfp4_pertoken_rollout", None)
+        if cfg.get("generation") is not None:
+            cfg["generation"].pop("nvfp4_pertoken_rollout", None)
         # The teacher uses the plain Megatron worker, so a student-side quant_cfg
         # would be silently ignored. Drop it explicitly and warn instead.
         if cfg.get("quant_cfg") is not None:
@@ -235,12 +115,6 @@ class TeacherWorkerGroup:
         # Teachers always use the plain Megatron worker, not the student's
         # explicitly configured (or automatically filled) extension class.
         cfg.pop("worker_extension_cls_fqn", None)
-
-        # TODO: remove these calls once startup validation sees resolved teacher overrides
-        path = f"OPD teacher '{self.alias}'"
-        teacher_policy = cast("PolicyConfig", cfg)
-        check_megatron_settings(teacher_policy, path=path)
-        check_megatron_support(teacher_policy, path=path)
 
         tp = teacher_cfg.tensor_model_parallel_size
         pp = teacher_cfg.pipeline_model_parallel_size

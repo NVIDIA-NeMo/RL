@@ -23,6 +23,7 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
     get_draft_config,
+    get_opd_teachers,
     get_policy_configs,
     is_automodel_enabled,
     is_hybridep_prepadding_enabled,
@@ -223,9 +224,6 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
     # resolve config
     overrides = megatron.get("model_overrides")
     fp8 = megatron.get("fp8_cfg")
-    fp4 = megatron.get("fp4_cfg")
-    if isinstance(fp4, dict):
-        fp4 = policy_schema.Fp4Config.model_validate(fp4)
 
     # model overrides
     if overrides:
@@ -243,6 +241,9 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
             )
 
     # low precision
+    fp4 = megatron.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
     if fp4 and fp4.enabled:
         if fp8 and fp8["enabled"]:
             raise ValueError(f"{path}.fp8_cfg and fp4_cfg cannot both be enabled.")
@@ -250,104 +251,6 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
         # fp4 format
         if fp4.fp4 is None:
             raise ValueError(f"Set {path}.fp4_cfg.fp4 when FP4 is enabled.")
-
-
-def check_megatron_settings(policy: policy_schema.PolicyConfig, *, path: str) -> None:
-    """Check Megatron settings shared by policies and non-colocated teachers.
-
-    TODO: Remove the check_megatron_settings call in TeacherWorkerGroup
-    once startup resolves teacher overrides.
-    Temporary WAR until startup applies overrides before validation. Once it
-    does, inline these checks in _check_megatron and remove this helper.
-    Do not copy this pattern. Follow the contributing skill and add checks
-    to the existing backend function without creating standalone helpers.
-    """
-    megatron = policy["megatron_cfg"]
-    assert is_megatron_enabled(megatron)
-
-    # resolve config
-    packing = policy.get("sequence_packing")
-    packing_enabled = bool(packing and packing["enabled"])
-    chunk_size = policy.get("logprob_chunk_size")
-    chunking_enabled = chunk_size is not None and chunk_size > 0
-    generation = policy.get("generation")
-    tp_enabled = megatron.get("tensor_model_parallel_size", 1) > 1
-    cp_enabled = megatron.get("context_parallel_size", 1) > 1
-    offload_modules = megatron.get("offload_modules")
-    hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
-
-    # dispatch checks
-    check_megatron_model(megatron, path=f"{path}.megatron_cfg")
-
-    # hybridep input prepadding
-    if hybridep_prepadding_enabled:
-        if megatron.get("moe_token_dispatcher_type") != "flex":
-            raise ValueError(
-                f"HybridEP input prepadding requires {path}.megatron_cfg.moe_token_dispatcher_type=flex."
-            )
-
-        # sequence packing
-        if not packing_enabled:
-            raise ValueError(
-                f"HybridEP input prepadding requires {path}.sequence_packing.enabled=true."
-            )
-
-    # context parallelism splits and reassembles shards per packed sequence
-    if cp_enabled and not packing_enabled:
-        raise ValueError(
-            f"Megatron context parallelism requires {path}.sequence_packing.enabled=true."
-        )
-
-    # inference-optimized layers
-    if (
-        megatron.get("transformer_impl") == "inference_optimized"
-        and tp_enabled
-        and not megatron.get("sequence_parallel")
-    ):
-        raise ValueError(
-            "transformer_impl=inference_optimized requires sequence parallelism "
-            f"with TP>1. Set {path}.megatron_cfg.sequence_parallel=true."
-        )
-
-    # activation offloading
-    if megatron.get("fine_grained_activation_offloading") and (
-        not isinstance(offload_modules, list) or not offload_modules
-    ):
-        raise ValueError(
-            f"{path}.megatron_cfg.offload_modules must be a non-empty list when "
-            "fine_grained_activation_offloading is true."
-        )
-
-    # logprob chunking
-    if chunking_enabled and not megatron.get("defer_fp32_logits"):
-        raise ValueError(
-            f"{path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
-        )
-
-    # logits storage reuse
-    if megatron.get("reuse_logits_storage"):
-        if not (
-            packing
-            and packing["enabled"]
-            and packing.get("fuse_loss")
-            and chunking_enabled
-        ):
-            raise ValueError(
-                f"{path}.megatron_cfg.reuse_logits_storage=true requires "
-                "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
-                f"a positive {path}.logprob_chunk_size"
-            )
-
-        # sampling filters
-        if generation and (
-            (generation["top_k"] is not None and generation["top_k"] > 0)
-            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
-        ):
-            raise ValueError(
-                f"{path}.megatron_cfg.reuse_logits_storage=true does not apply with "
-                f"training top-k/top-p filtering. Set {path}.generation.top_k=null "
-                f"and {path}.generation.top_p=1.0, or disable the reuse."
-            )
 
 
 def _check_megatron(
@@ -366,9 +269,11 @@ def _check_megatron(
     optimizer = megatron.get("optimizer")
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
     peft = megatron.get("peft")
-
-    # dispatch checks
-    check_megatron_settings(policy, path=path)
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
+    chunk_size = policy.get("logprob_chunk_size")
+    chunking_enabled = chunk_size is not None and chunk_size > 0
+    generation = policy.get("generation")
 
     # yarn
     if rope_scaling.get("rope_type") == "yarn":
@@ -422,7 +327,6 @@ def _check_megatron(
     # single controller policy logits
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         # resolve config
-        generation = policy.get("generation")
         replay = generation.get("sampler_replay") if generation else None
         replay_enabled = replay is not None and replay.enabled
         needs_logits = config.loss_fn.score_centering or replay_enabled
@@ -457,6 +361,93 @@ def _check_megatron(
         )
 
         validate_zero_train_gen_kl(policy, check_environment=False)
+
+    # shared policy and opd teacher settings
+    opd_megatron_configs: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
+    if path == "policy":
+        opd_megatron_configs.extend(
+            (f"OPD teacher '{teacher.alias}'", teacher.megatron_cfg)
+            for teacher in get_opd_teachers(config)
+        )
+    for model_path, model in opd_megatron_configs:
+        # resolve config
+        tp_enabled = model.get("tensor_model_parallel_size", 1) > 1
+        cp_enabled = model.get("context_parallel_size", 1) > 1
+        offload_modules = model.get("offload_modules")
+        hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(model)
+
+        # dispatch checks
+        check_megatron_model(model, path=f"{model_path}.megatron_cfg")
+
+        # hybridep input prepadding
+        if hybridep_prepadding_enabled:
+            if model.get("moe_token_dispatcher_type") != "flex":
+                raise ValueError(
+                    f"HybridEP input prepadding requires {model_path}.megatron_cfg.moe_token_dispatcher_type=flex."
+                )
+
+            # sequence packing
+            if not packing_enabled:
+                raise ValueError(
+                    f"HybridEP input prepadding requires {model_path}.sequence_packing.enabled=true."
+                )
+
+        # context parallelism splits and reassembles shards per packed sequence
+        if cp_enabled and not packing_enabled:
+            raise ValueError(
+                f"Megatron context parallelism requires {model_path}.sequence_packing.enabled=true."
+            )
+
+        # inference-optimized layers
+        if (
+            model.get("transformer_impl") == "inference_optimized"
+            and tp_enabled
+            and not model.get("sequence_parallel")
+        ):
+            raise ValueError(
+                "transformer_impl=inference_optimized requires sequence parallelism "
+                f"with TP>1. Set {model_path}.megatron_cfg.sequence_parallel=true."
+            )
+
+        # activation offloading
+        if model.get("fine_grained_activation_offloading") and (
+            not isinstance(offload_modules, list) or not offload_modules
+        ):
+            raise ValueError(
+                f"{model_path}.megatron_cfg.offload_modules must be a non-empty list when "
+                "fine_grained_activation_offloading is true."
+            )
+
+        # logprob chunking
+        if chunking_enabled and not model.get("defer_fp32_logits"):
+            raise ValueError(
+                f"{model_path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
+            )
+
+        # logits storage reuse
+        if model.get("reuse_logits_storage"):
+            if not (
+                packing
+                and packing["enabled"]
+                and packing.get("fuse_loss")
+                and chunking_enabled
+            ):
+                raise ValueError(
+                    f"{model_path}.megatron_cfg.reuse_logits_storage=true requires "
+                    "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
+                    f"a positive {model_path}.logprob_chunk_size"
+                )
+
+            # sampling filters
+            if generation and (
+                (generation["top_k"] is not None and generation["top_k"] > 0)
+                or (generation["top_p"] is not None and generation["top_p"] != 1.0)
+            ):
+                raise ValueError(
+                    f"{model_path}.megatron_cfg.reuse_logits_storage=true does not apply with "
+                    f"training top-k/top-p filtering. Set {model_path}.generation.top_k=null "
+                    f"and {model_path}.generation.top_p=1.0, or disable the reuse."
+                )
 
 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:

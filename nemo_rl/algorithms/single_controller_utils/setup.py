@@ -103,6 +103,7 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
     get_inference_resources,
+    get_opd_teachers,
     get_reward_model_config,
     get_reward_model_reservation,
     is_ppo_run,
@@ -534,19 +535,7 @@ def _register_single_controller_partitions(
 
 def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
     """Return the node count for distinct non-colocated teachers."""
-    if not opd_module.is_non_colocated_teachers_enabled(master_config):
-        return 0
-
-    # Lazy to preserve teacher_worker_group's existing import cycle boundary:
-    # that module imports the OPD config schemas.
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    teacher_configs = create_teacher_configs_from_opd_config(
-        opd_module._opd_cfg(master_config)
-    )
-    return sum(config.num_nodes for config in teacher_configs)
+    return sum(teacher.num_nodes for teacher in get_opd_teachers(master_config))
 
 
 def _inference_gpus_per_instance(master_config: MasterConfig) -> int:

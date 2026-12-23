@@ -15,10 +15,12 @@
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from tests.unit.config.validation.opd import resolve_opd_config
 
 # ---------------------------------------------------------------------------
 # Mock teacher worker group for _compute_teacher_logprobs tests
@@ -1199,22 +1201,18 @@ def test_teacher_seq_pad_multiple_non_packed_incompatible_divisor_raises():
 
 def _teacher_setup_config():
     """Return a minimal config with two distinct non-colocated teachers."""
-    return {
-        "on_policy_distillation": {
+    opd = resolve_opd_config(
+        enabled=True,
+        teacher_model_by_agent_name={
+            "math": "/checkpoints/math",
+            "code": "/checkpoints/code",
+        },
+        non_colocated_teachers={
             "enabled": True,
-            "teacher_model_by_agent_name": {
-                "math": "/checkpoints/math",
-                "code": "/checkpoints/code",
-            },
-            "non_colocated_teachers": {
-                "enabled": True,
-                "default_teacher_cfg": {
-                    "num_nodes": 2,
-                    "gpus_per_node": 4,
-                },
-            },
-        }
-    }
+            "default_teacher_cfg": {"num_nodes": 2, "gpus_per_node": 4},
+        },
+    )
+    return MasterConfig.model_construct(on_policy_distillation=opd)
 
 
 def test_reserve_teacher_clusters_claims_each_topology_segment(monkeypatch):
@@ -1371,20 +1369,14 @@ def test_create_teacher_worker_groups_reuses_reserved_clusters(monkeypatch):
 def test_teacher_index_follows_the_checkpoint_not_the_alias():
     """Renaming or reordering agents must not renumber an already-tagged row."""
     from nemo_rl.algorithms import opd
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
 
     def checkpoints_by_index(teacher_model_by_agent_name):
-        configs = create_teacher_configs_from_opd_config(
-            {
-                "teacher_model_by_agent_name": teacher_model_by_agent_name,
-                "non_colocated_teachers": {
-                    "enabled": True,
-                    "default_teacher_cfg": {"num_nodes": 2, "gpus_per_node": 4},
-                },
-            }
+        config = resolve_opd_config(
+            enabled=True,
+            teacher_model_by_agent_name=teacher_model_by_agent_name,
+            non_colocated_teachers={"enabled": True},
         )
+        configs = config.non_colocated_teachers.resolved_teachers
         return [cfg.model_name for cfg in opd.teacher_configs_by_index(configs)]
 
     baseline = ["/checkpoints/code", "/checkpoints/math"]

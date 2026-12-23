@@ -15,7 +15,11 @@
 from typing import Any, cast
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.models.generation.vllm.config import VllmConfig, resolve_vllm_video_config
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    parse_nvfp4_pertoken_rollout,
+    resolve_vllm_video_config,
+)
 
 
 def apply_vllm_video_overrides(
@@ -94,6 +98,80 @@ def apply_data_overrides(config: dict[str, Any]) -> None:
                 dataset.setdefault(key, value)
 
 
+def apply_opd_teacher_overrides(config: dict[str, Any]) -> None:
+    """Resolve resources and Megatron overrides once per physical OPD teacher."""
+    raw_opd = config.get("on_policy_distillation")
+    if not raw_opd:
+        return
+
+    # Importing opd at module scope would cycle through config.utils and config.__init__.
+    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig, TeacherResourceConfig
+
+    opd = OnPolicyDistillationConfig.model_validate(raw_opd)
+    teachers = opd.non_colocated_teachers
+    if not opd.enabled or teachers is None or not teachers.enabled:
+        return
+
+    policy = config.get("policy") or {}
+    student = policy.get("megatron_cfg") or {}
+    generation = policy.get("generation") or {}
+    nvfp4_enabled = (
+        generation.get("backend", "vllm") == "vllm"
+        and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation)) is not None
+    )
+    defaults = teachers.default_teacher_cfg.model_dump(exclude_none=True)
+    seen = set()
+    resolved = []
+    for alias, model_name in opd.teacher_model_by_agent_name.items():
+        # The first alias owns the resources for a shared checkpoint.
+        if opd.deduplicate_shared_teacher_checkpoints and model_name in seen:
+            continue
+        seen.add(model_name)
+
+        # An explicit Megatron block replaces the default block as a whole.
+        override = teachers.teacher_overrides.get(alias)
+        resources = teachers.default_teacher_cfg
+        if override is not None:
+            resources = TeacherResourceConfig.model_validate(
+                {**defaults, **override.model_dump(exclude_none=True)}
+            )
+        explicit = {**(resources.model_extra or {}), **resources.megatron_cfg_overrides}
+
+        # Teachers never train. Reset student GC before applying teacher settings.
+        megatron: dict[str, Any] = {
+            **student,
+            "enabled": True,
+            "tensor_model_parallel_size": resources.tensor_model_parallel_size,
+            "pipeline_model_parallel_size": resources.pipeline_model_parallel_size,
+            "context_parallel_size": resources.context_parallel_size,
+            "expert_model_parallel_size": resources.expert_model_parallel_size,
+            "manual_gc": False,
+            "mtp_num_layers": 0,
+            **explicit,
+            "freeze_params_regex": None,
+            # The checkpoint owns the architecture unless the teacher overrides it.
+            "_provider_override_allowlist": sorted(set(explicit) | {"mtp_num_layers"}),
+        }
+        # Frozen teachers do not inherit student PEFT or rollout precision.
+        if "peft" in megatron:
+            megatron["peft"] = {**megatron["peft"], "enabled": False}
+        if nvfp4_enabled:
+            for key in ("fp4_cfg", "te_precision_config_file"):
+                if key not in explicit:
+                    megatron.pop(key, None)
+
+        resolved.append(
+            {
+                **resources.model_dump(include=set(TeacherResourceConfig.model_fields)),
+                "alias": alias,
+                "model_name": model_name,
+                "megatron_cfg_overrides": explicit,
+                "megatron_cfg": megatron,
+            }
+        )
+    raw_opd["non_colocated_teachers"]["resolved_teachers"] = resolved
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -103,3 +181,4 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     """
     apply_vllm_video_overrides(config, entrypoint=entrypoint)
     apply_data_overrides(config)
+    apply_opd_teacher_overrides(config)

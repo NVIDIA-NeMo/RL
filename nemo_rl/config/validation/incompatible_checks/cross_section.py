@@ -135,7 +135,6 @@ def _check_resources(
     )
     policy_nodes = cluster.num_nodes - reward_nodes
     policy_gpus = cluster.gpus_per_node - reward_gpus
-    grpo_teachers = entrypoint == EntryPoint.GRPO and teachers_enabled
 
     # reward model
     if reward_model_enabled:
@@ -196,20 +195,19 @@ def _check_resources(
             )
 
     # non-colocated teachers
-    if grpo_teachers and not uses_async_rollouts(config, generation):
-        raise ValueError("Non-colocated OPD teachers require async rollouts.")
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and teachers_enabled:
-        nodes_before_teachers = policy_nodes
-
-        # teacher_worker_group imports the policy schema through the loss modules
-        from nemo_rl.models.policy.teacher_worker_group import (
-            create_teacher_configs_from_opd_config,
-        )
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and teachers_enabled
+    ):
+        # async rollouts
+        if entrypoint == EntryPoint.GRPO and not uses_async_rollouts(
+            config, generation
+        ):
+            raise ValueError("Non-colocated OPD teachers require async rollouts.")
 
         # teacher placement
-        for teacher in create_teacher_configs_from_opd_config(
-            opd.model_dump(exclude_none=True)
-        ):
+        nodes_before_teachers = policy_nodes
+        for teacher in teachers.resolved_teachers:
             if teacher.gpus_per_node > cluster.gpus_per_node:
                 raise ValueError(
                     f"OPD teacher '{teacher.alias}' requests gpus_per_node={teacher.gpus_per_node} > "
@@ -264,8 +262,7 @@ def _check_resources(
             )
 
     # non-colocated generation
-    # GRPO setup checks the remaining nodes after resolving teacher overrides and shared checkpoints.
-    if not colocated["enabled"] and not grpo_teachers:
+    if not colocated["enabled"]:
         # resolve config
         resources = colocated.get("resources") or {}
         nodes = resources.get("num_nodes")
