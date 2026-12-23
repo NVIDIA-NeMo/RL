@@ -19,13 +19,13 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 import torch
 
-from nemo_rl.data_plane.adapters.transfer_queue_env import NIXL_UCX_TLS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.trtllm import ucx_env
 from nemo_rl.models.generation.trtllm.config import resolve_role_overrides
 from nemo_rl.models.generation.trtllm.trtllm_worker_async import (
     TrtllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.utils.nixl import NIXL_UCX_TLS
 
 pytestmark = pytest.mark.trtllm
 

@@ -818,6 +818,82 @@ def test_configure_generation_config_forces_dummy_for_fp8() -> None:
         assert configured["trtllm_cfg"]["load_format"] == "dummy"
 
 
+@pytest.mark.parametrize(
+    ("in_flight", "recompute_kv", "expected"),
+    [
+        (False, False, True),
+        (True, True, True),
+        (True, False, False),
+    ],
+)
+def test_invalidate_kv_cache_respects_in_flight_recompute_flag(
+    in_flight: bool, recompute_kv: bool, expected: bool
+) -> None:
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    generation.cfg = {
+        "trtllm_cfg": {
+            "in_flight_weight_updates": in_flight,
+            "recompute_kv_cache_after_weight_updates": recompute_kv,
+        }
+    }
+    assert generation.invalidate_kv_cache() is expected
+
+
+def test_setup_token_capture_fans_out_to_disagg_actors(monkeypatch) -> None:
+    import ray
+
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    actors = [MagicMock(), MagicMock()]
+    actors[0].setup_token_capture.remote.return_value = "ref0"
+    actors[1].setup_token_capture.remote.return_value = "ref1"
+    generation._disagg_actors = actors
+    got = []
+    monkeypatch.setattr(ray, "get", lambda refs, **_kwargs: got.append(list(refs)))
+
+    dp_cfg = {"backend": "simple"}
+    assert generation.setup_token_capture(dp_cfg, "staging") is None
+    for actor in actors:
+        actor.setup_token_capture.remote.assert_called_once_with(dp_cfg, "staging")
+    assert got == [["ref0", "ref1"]]
+    generation._disagg_actors = []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_match"),
+    [
+        ({"top_logprobs": 4}, "top_logprobs"),
+        ({"generation_prefix_cuts_enabled": True}, "generation-prefix"),
+    ],
+)
+def test_setup_token_capture_rejects_unsupported_options(
+    kwargs: dict, expected_match: str
+) -> None:
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    generation._disagg_actors = [MagicMock()]
+    with pytest.raises(NotImplementedError, match=expected_match):
+        generation.setup_token_capture({}, "staging", **kwargs)
+    generation._disagg_actors = []
+
+
+def test_set_rollout_weight_version_fans_out_to_disagg_actors(monkeypatch) -> None:
+    import ray
+
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    actors = [MagicMock(), MagicMock()]
+    actors[0].set_rollout_weight_version.remote.return_value = "vref0"
+    actors[1].set_rollout_weight_version.remote.return_value = "vref1"
+    generation._disagg_actors = actors
+    got = []
+    monkeypatch.setattr(ray, "get", lambda refs, **_kwargs: got.append(list(refs)))
+
+    generation.set_rollout_weight_version(7)
+
+    for actor in actors:
+        actor.set_rollout_weight_version.remote.assert_called_once_with(7)
+    assert got == [["vref0", "vref1"]]
+    generation._disagg_actors = []
+
+
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
 def test_configure_generation_config_load_format_reaches_both_disagg_engines(
     precision,

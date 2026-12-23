@@ -48,13 +48,24 @@ Enable MOPD in two places: select the advantage estimator and add the `on_policy
 
 ```yaml
 grpo:
-  # MOPD runs on async GRPO with NeMo Gym rollouts.
-  async_grpo:
-    enabled: true
+  # Single-Controller consumes async_rl and requires grpo.async_grpo to be null
+  # (the legacy async GRPO runtime uses grpo.async_grpo.enabled: true instead).
+  async_grpo: null
   adv_estimator:
     name: opd
   # OPD subtracts a real prev_logprobs, so it must not be skipped.
   seq_logprob_error_threshold: 2.0
+
+async_rl:
+  sampler:
+    name: in_order
+    max_staleness_versions: 1
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: 64
+
+data_plane:
+  enabled: true
 
 loss_fn:
   # REINFORCE form (drop the PPO probability-ratio clipping); on-policy
