@@ -1232,6 +1232,23 @@ def _publish_gym_resource_identity() -> None:
     )
 
 
+def _is_execute_tools_disabled(simple_cfg: Mapping[Any, Any]) -> bool:
+    """Return True when ``execute_tools`` coerces to False under Pydantic bool rules."""
+    if "execute_tools" not in simple_cfg:
+        return False
+    raw_value = simple_cfg.get("execute_tools")
+    if raw_value is None:
+        return False
+    if isinstance(raw_value, bool):
+        return not raw_value
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        return TypeAdapter(bool).validate_python(raw_value) is False
+    except ValidationError:
+        return False
+
+
 def find_legacy_agent_incompatibilities(
     merged_config: Mapping[Any, Any],
 ) -> list[str]:
@@ -1267,7 +1284,7 @@ def find_legacy_agent_incompatibilities(
         if not isinstance(simple_cfg, Mapping):
             continue
         reasons: list[str] = []
-        if simple_cfg.get("execute_tools") is False:
+        if _is_execute_tools_disabled(simple_cfg):
             reasons.append("execute_tools=False")
         if simple_cfg.get("resources_server") is None:
             reasons.append("resources_server=None")
@@ -1286,11 +1303,9 @@ def validate_nemo_gym_legacy_agent_compatibility(
     skip_load_from_dotenv: bool = True,
 ) -> list[str]:
     """Compose ``nemo_gym_config`` with Gym's parser and flag broken legacy_agent relays."""
-    from nemo_gym.config.global_config import (
-        GlobalConfigDictParser,
-        GlobalConfigDictParserConfig,
-    )
+    import nemo_gym.config.global_config as gym_global_config
     from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationResolutionError
 
     parser_kwargs: dict[str, Any] = {
         "initial_global_config_dict": OmegaConf.create(
@@ -1303,9 +1318,15 @@ def validate_nemo_gym_legacy_agent_compatibility(
     if dotenv_path is not None:
         parser_kwargs["dotenv_path"] = dotenv_path
 
-    merged = GlobalConfigDictParser().parse(
-        GlobalConfigDictParserConfig(**parser_kwargs)
-    )
+    try:
+        merged = gym_global_config.GlobalConfigDictParser().parse(
+            gym_global_config.GlobalConfigDictParserConfig(**parser_kwargs)
+        )
+    except InterpolationResolutionError as e:
+        translate = getattr(gym_global_config, "translate_interpolation_error", None)
+        if translate is not None:
+            raise translate(e) from e
+        raise
     if not isinstance(merged, Mapping):
         return []
     return find_legacy_agent_incompatibilities(merged)
@@ -1636,10 +1657,14 @@ Depending on your data shape, you may want to change these values."""
         dotenv_path = (
             Path(__file__.removesuffix(RELATIVE_PATH)).absolute() / "nemo_gym_env.yaml"
         )
-        if initial_global_config_dict.get("config_paths") or any(
-            isinstance(v, Mapping)
-            and ("environment_servers" in v or "responses_api_agents" in v)
-            for v in initial_global_config_dict.values()
+        if (
+            initial_global_config_dict.get("config_paths")
+            or dotenv_path.is_file()
+            or any(
+                isinstance(v, Mapping)
+                and ("environment_servers" in v or "responses_api_agents" in v)
+                for v in initial_global_config_dict.values()
+            )
         ):
             legacy_agent_violations = validate_nemo_gym_legacy_agent_compatibility(
                 initial_global_config_dict,
@@ -1649,8 +1674,8 @@ Depending on your data shape, you may want to change these values."""
             if legacy_agent_violations:
                 raise ValueError(
                     "Incompatible NeMo-Gym legacy_agent configuration detected before "
-                    "startup (remove the legacy_agent override so Gym's "
-                    "single_agent_turn_legacy server is used):\n"
+                    "startup (configure or restore a single_agent_turn_legacy "
+                    "environment server instead of legacy_agent):\n"
                     + "\n".join(legacy_agent_violations)
                 )
 

@@ -91,7 +91,9 @@ def _iter_nemo_gym_configs(config_path: str) -> list[tuple[str, Mapping[str, Any
             (f"{rel}[shard={shard.name}]", apply_shard_overlay(dict(ng), plan, shard))
             for shard in plan.shards
         ]
-    if "config_paths" in ng:
+    if "config_paths" in ng or any(
+        isinstance(v, Mapping) and "responses_api_agents" in v for v in ng.values()
+    ):
         return [(rel, ng)]
     return []
 
@@ -194,12 +196,23 @@ def test_legacy_agent_compatibility_check_flags_and_allows_expected_cases():
     assert len(violations) == 1
     assert "resources_server=None" in violations[0]
 
-    interpolated_cfg = deepcopy(valid_cfg)
-    interpolated_cfg["tools_enabled"] = False
-    interpolated_cfg["swe_pivot_single_step_tool_use_with_argument_comparison_agent"][
-        "responses_api_agents"
-    ]["simple_agent"]["execute_tools"] = "${tools_enabled}"
-    violations = _check_nemo_gym_config(interpolated_cfg)
+    for falsy_value in (False, "false", 0):
+        interpolated_cfg = deepcopy(valid_cfg)
+        interpolated_cfg["tools_enabled"] = falsy_value
+        interpolated_cfg[
+            "swe_pivot_single_step_tool_use_with_argument_comparison_agent"
+        ]["responses_api_agents"]["simple_agent"]["execute_tools"] = "${tools_enabled}"
+        violations = _check_nemo_gym_config(interpolated_cfg)
+        assert len(violations) == 1
+        assert "execute_tools=False" in violations[0]
+
+    # Gym auto-generates a legacy_agent relay for unfronted agents; ensure that
+    # generated relay is caught when the agent sets execute_tools=false.
+    unfronted_cfg = deepcopy(base_cfg)
+    unfronted_cfg[
+        "swe_pivot_single_step_tool_use_with_argument_comparison_environment_server"
+    ] = {"environment_servers": {"_delete_key": "single_agent_turn_legacy"}}
+    violations = _check_nemo_gym_config(unfronted_cfg)
     assert len(violations) == 1
     assert "execute_tools=False" in violations[0]
 
