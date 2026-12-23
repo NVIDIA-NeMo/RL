@@ -24,6 +24,7 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
     get_policy_config,
+    get_policy_configs,
     get_reward_model_config,
     get_reward_model_reservation,
     is_automodel_enabled,
@@ -417,70 +418,128 @@ def _check_lora_refit(
 
 
 def _check_fp32_lm_head(
-    policy: PolicyConfig | None, generation: GenerationConfig | None
+    config: BaseModel, policy: PolicyConfig | None, generation: GenerationConfig | None
 ) -> None:
-    """Require the trainer and rollout engine to use matching head precision."""
-    if policy is None or generation is None or generation.get("backend") != "vllm":
-        return
-    generation = cast("VllmConfig", generation)
-    vllm = generation.get("vllm_cfg")
-    if vllm is None:
-        return
-
+    """Check Megatron head precision and its agreement with vLLM."""
     # resolve config
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
-    megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
-    megatron_fp32 = bool(megatron_fp32_value)
-    vllm_fp32 = bool(vllm.get("fp32_lm_head"))
+    vllm_generation = (
+        cast("VllmConfig", generation)
+        if generation is not None and generation.get("backend") == "vllm"
+        else None
+    )
+    vllm = vllm_generation.get("vllm_cfg") if vllm_generation else None
+    vllm_kwargs = vllm_generation.get("vllm_kwargs") if vllm_generation else None
+    hf_overrides = (vllm_kwargs or {}).get("hf_overrides")
 
-    # head dtype overrides
-    for name, overrides in (
-        ("policy.hf_config_overrides", policy.get("hf_config_overrides")),
-        (
-            "policy.generation.vllm_kwargs.hf_overrides",
-            (generation.get("vllm_kwargs") or {}).get("hf_overrides"),
-        ),
-    ):
-        if isinstance(overrides, dict) and "head_dtype" in overrides:
+    # megatron training
+    for path, block in get_policy_configs(config):
+        megatron = block.get("megatron_cfg")
+        if not is_megatron_enabled(megatron):
+            continue
+
+        # fp32 lm head
+        if megatron.get("fp32_lm_head") not in (None, True, False):
+            raise ValueError(f"{path}.megatron_cfg.fp32_lm_head must be true or false.")
+
+        # fused linear logprobs
+        if megatron.get("fp32_lm_head") and megatron.get("use_fused_linear_logprobs"):
             raise ValueError(
-                f"{name}.head_dtype is not supported; set "
-                "policy.generation.vllm_cfg.fp32_lm_head instead."
+                f"{path}.megatron_cfg.fp32_lm_head has no effect with "
+                "use_fused_linear_logprobs=true because the fused kernel bypasses "
+                "the output layer. Disable one of them."
             )
 
-    # matching the trainer and rollout LM-head dtypes reduces logprob drift
-    if megatron_enabled and megatron_fp32 != vllm_fp32:
+    # standalone fp32 lm head
+    if (
+        policy is None
+        and vllm is not None
+        and vllm.get("fp32_lm_head")
+        and isinstance(hf_overrides, dict)
+        and hf_overrides.get("head_dtype", "float32") != "float32"
+    ):
         raise ValueError(
-            "fp32 LM head must be enabled on both Megatron training and vLLM "
-            "generation or neither: "
-            f"policy.megatron_cfg.fp32_lm_head={megatron_fp32_value!r} but "
-            f"policy.generation.vllm_cfg.fp32_lm_head="
-            f"{vllm.get('fp32_lm_head')!r}. "
-            "A one-sided fp32 head increases the generation/training logprob "
-            "mismatch instead of reducing it."
+            "generation.vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
+            f"{hf_overrides['head_dtype']!r}. Remove generation.vllm_kwargs.hf_overrides.head_dtype."
         )
+
+    # training with vllm rollouts
+    if policy is not None and vllm is not None:
+        # resolve config
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+        megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
+        megatron_fp32 = bool(megatron_fp32_value)
+        vllm_fp32 = bool(vllm.get("fp32_lm_head"))
+
+        # head dtype overrides
+        for name, overrides in (
+            ("policy.hf_config_overrides", policy.get("hf_config_overrides")),
+            ("policy.generation.vllm_kwargs.hf_overrides", hf_overrides),
+        ):
+            if isinstance(overrides, dict) and "head_dtype" in overrides:
+                raise ValueError(
+                    f"{name}.head_dtype is not supported; set "
+                    "policy.generation.vllm_cfg.fp32_lm_head instead."
+                )
+
+        # matching the trainer and rollout LM-head dtypes reduces logprob drift
+        if megatron_enabled and megatron_fp32 != vllm_fp32:
+            raise ValueError(
+                "fp32 LM head must be enabled on both Megatron training and vLLM "
+                "generation or neither: "
+                f"policy.megatron_cfg.fp32_lm_head={megatron_fp32_value!r} but "
+                f"policy.generation.vllm_cfg.fp32_lm_head="
+                f"{vllm.get('fp32_lm_head')!r}. "
+                "A one-sided fp32 head increases the generation/training logprob "
+                "mismatch instead of reducing it."
+            )
 
 
 def _check_nvfp4_rollout(
     policy: PolicyConfig | None, generation: GenerationConfig | None
 ) -> None:
-    """Check the training backend for per-token NVFP4 rollout."""
-    if (
-        policy is None
-        or generation is None
-        or not generation.get("nvfp4_pertoken_rollout")
-    ):
+    """Check training and generation settings for per-token NVFP4 rollout."""
+    if generation is None or generation.get("nvfp4_pertoken_rollout") is None:
         return
-
-    if parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation)) is None:
+    generation = cast("VllmConfig", generation)
+    if parse_nvfp4_pertoken_rollout(generation) is None:
         return
 
     # resolve config
-    megatron = policy.get("megatron_cfg")
+    megatron = policy.get("megatron_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
+    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
+    transport = generation.get("refit_transport")
+
+    # vllm rollout
+    if vllm is not None:
+        # quantization
+        if generation.get("quant_cfg") is not None or generation.get("real_quant"):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout is mutually exclusive with "
+                "generation.quant_cfg and generation.real_quant"
+            )
+
+        # refit transport
+        if transport is not None:
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+            )
+
+        # kv cache
+        if vllm.get("kv_cache_dtype") != "auto":
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
+            )
+
+        # rollout precision
+        if vllm.get("precision") != "bfloat16":
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
+            )
 
     # transformer engine precision settings
-    if megatron_enabled:
+    if policy is not None and megatron_enabled:
         fp4 = megatron.get("fp4_cfg")
         if isinstance(fp4, dict):
             fp4 = policy_schema.Fp4Config.model_validate(fp4)
@@ -657,6 +716,6 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_validation_sampling(config, generation, entrypoint=entrypoint)
     _check_resources(config, generation, entrypoint=entrypoint)
     _check_lora_refit(policy, generation)
-    _check_fp32_lm_head(policy, generation)
+    _check_fp32_lm_head(config, policy, generation)
     _check_nvfp4_rollout(policy, generation)
     _check_nccl_reshard_refit(policy, generation)

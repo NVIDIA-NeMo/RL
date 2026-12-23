@@ -19,6 +19,9 @@ import pytest
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import (
     check_generation as check_generation_support,
 )
@@ -208,14 +211,16 @@ def test_refit_prequantize_rejects_nccl_reshard() -> None:
             "refit_prequantize": True,
         },
     }
-    config = GenerationTestConfig(policy={"generation": generation})
+    config = GenerationTestConfig(
+        policy={"generation": generation, "megatron_cfg": {"enabled": True}}
+    )
     check_generation(config, entrypoint=EntryPoint.NONE)
 
     with pytest.raises(
         ValueError,
         match="refit_prequantize is not supported.*refit_transport=nccl_reshard",
     ):
-        check_generation_support(config, entrypoint=EntryPoint.NONE)
+        check_cross_section_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_refit_prequantize_rejects_native_reload() -> None:

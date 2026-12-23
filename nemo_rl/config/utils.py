@@ -58,14 +58,6 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     return dict(env) if isinstance(env, BaseModel) else env
 
 
-def get_policy_config(config: BaseModel) -> PolicyConfig | None:
-    """Read the top-level policy block."""
-    policy = getattr(config, "policy", None)
-    return (
-        cast("PolicyConfig", dict(policy)) if isinstance(policy, BaseModel) else policy
-    )
-
-
 def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
     """Read a validated draft or a raw draft mapping from an XToken teacher."""
     draft = policy.get("draft")
@@ -84,6 +76,14 @@ def get_generation_config(config: BaseModel) -> GenerationConfig | None:
     if policy_config is not None:
         return policy_config.get("generation")
     return getattr(config, "generation", None)
+
+
+def get_policy_config(config: BaseModel) -> PolicyConfig | None:
+    """Read the top-level policy block."""
+    policy = getattr(config, "policy", None)
+    return (
+        cast("PolicyConfig", dict(policy)) if isinstance(policy, BaseModel) else policy
+    )
 
 
 def get_policy_configs(

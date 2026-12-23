@@ -395,18 +395,6 @@ def _check_megatron(
             "is false. Enable PEFT to warm start from an adapter checkpoint."
         )
 
-    # fp32 lm head
-    if megatron.get("fp32_lm_head") not in (None, True, False):
-        raise ValueError(f"{path}.megatron_cfg.fp32_lm_head must be true or false.")
-
-    # fused linear logprobs
-    if megatron.get("fp32_lm_head") and use_fused_linear_logprobs:
-        raise ValueError(
-            f"{path}.megatron_cfg.fp32_lm_head has no effect with "
-            "use_fused_linear_logprobs=true because the fused kernel bypasses "
-            "the output layer. Disable one of them."
-        )
-
     # optimizer cpu offloading
     if optimizer and optimizer.get("optimizer_cpu_offload"):
         # offload fraction

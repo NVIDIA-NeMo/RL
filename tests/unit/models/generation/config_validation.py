@@ -18,7 +18,13 @@ from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import generation as incompatible
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section as check_incompatible_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_unsupported_cross_section,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -72,3 +78,15 @@ def check_single_controller_generation(config: "MasterConfig") -> None:
     """Run generation checks in startup order."""
     incompatible.check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     unsupported.check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def check_generation_without_policy(
+    generation: Mapping[str, Any], *, is_eval: bool = False
+) -> None:
+    """Run generation and cross-section checks without a training backend."""
+    config = GenerationTestConfig(generation=dict(generation))
+    entrypoint = EntryPoint.EVAL if is_eval else EntryPoint.NONE
+    incompatible.check_generation(config, entrypoint=entrypoint)
+    check_incompatible_cross_section(config, entrypoint=entrypoint)
+    unsupported.check_generation(config, entrypoint=entrypoint)
+    check_unsupported_cross_section(config, entrypoint=entrypoint)

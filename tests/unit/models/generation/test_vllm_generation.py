@@ -98,6 +98,7 @@ from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     check_generation,
+    check_generation_without_policy,
     check_single_controller_generation,
     single_controller_config,
 )
@@ -272,7 +273,7 @@ def _deep_update(target: dict, update: dict) -> None:
 def test_generation_validates_nvfp4_pertoken_schema_first():
     """Generation validation must not accept a typoed per-token config."""
     with pytest.raises(ValidationError, match="unknown_key"):
-        check_generation(
+        check_generation_without_policy(
             {
                 "backend": "vllm",
                 "vllm_cfg": {},
@@ -285,7 +286,7 @@ def test_generation_validates_nvfp4_pertoken_schema_first():
 def test_generation_rejects_nvfp4_with_explicit_transport():
     """Generation validation must enforce the per-token null-transport contract."""
     with pytest.raises(ValueError, match="refit_transport=null"):
-        check_generation(
+        check_generation_without_policy(
             {
                 "backend": "vllm",
                 "vllm_cfg": {},
@@ -3498,20 +3499,22 @@ def test_nvfp4_pertoken_rejects_incompatible_generation_modes(mutation, message)
     config = _make_nvfp4_pertoken_generation_config()
     config.update(mutation)
     with pytest.raises(ValueError, match=message):
-        check_generation(config)
+        check_generation_without_policy(config)
 
 
 def test_nvfp4_pertoken_accepts_non_colocated_rollout():
     """Non-colocated rollout refits through the collective native reload path."""
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, {"colocated": {"enabled": False}})
-    check_generation(config)
+    check_generation_without_policy(config)
 
 
 def test_nvfp4_pertoken_rejects_standalone_eval():
     """Per-token rollout requires a refit before generation and cannot evaluate alone."""
     with pytest.raises(ValueError, match="standalone evaluation"):
-        check_generation(_make_nvfp4_pertoken_generation_config(), is_eval=True)
+        check_generation_without_policy(
+            _make_nvfp4_pertoken_generation_config(), is_eval=True
+        )
 
 
 @pytest.mark.parametrize(
@@ -3527,7 +3530,7 @@ def test_nvfp4_pertoken_rejects_unsupported_topology(mutation):
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, mutation)
     with pytest.raises(ValueError, match="nvfp4_pertoken_rollout"):
-        check_generation(config)
+        check_generation_without_policy(config)
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
@@ -3540,7 +3543,7 @@ def test_nvfp4_pertoken_validation_accepts_vllm_tensor_parallelism(
     config["vllm_cfg"].update(
         tensor_parallel_size=tensor_parallel_size, async_engine=async_engine
     )
-    check_generation(config)
+    check_generation_without_policy(config)
 
 
 @pytest.mark.parametrize(
@@ -3556,7 +3559,7 @@ def test_nvfp4_pertoken_rejects_pipeline_parallel_refit(
     config = _make_nvfp4_pertoken_generation_config()
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=async_engine)
     with pytest.raises(ValueError, match=message):
-        check_generation(config)
+        check_generation_without_policy(config)
 
 
 @pytest.mark.parametrize("rollout", [None, {"enabled": False}])
@@ -3567,7 +3570,7 @@ def test_disabled_nvfp4_preserves_async_pipeline_parallelism(
     if rollout is not None:
         config["nvfp4_pertoken_rollout"] = rollout
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=True)
-    check_generation(config)
+    check_generation_without_policy(config)
     configure_generation_config(
         config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
     )

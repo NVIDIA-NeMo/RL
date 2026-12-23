@@ -40,7 +40,6 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -68,7 +67,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     megatron_enabled = is_megatron_enabled(megatron)
     automodel_enabled = is_automodel_enabled(automodel)
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
-    rollout = parse_nvfp4_pertoken_rollout(generation)
     api_server_count = vllm.get("http_api_server_count", 1)
     tp_size = vllm.get("tensor_parallel_size")
     ep_size = vllm.get("expert_parallel_size")
@@ -82,35 +80,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         path = "generation"
     else:
         path = "policy.generation"
-
-    # per-token nvfp4 rollout
-    if rollout is not None:
-        if entrypoint == EntryPoint.EVAL:
-            raise_unsupported_feature(
-                feature=f"{path}.nvfp4_pertoken_rollout",
-                condition="running standalone evaluation",
-                suggestion=f"disable {path}.nvfp4_pertoken_rollout.",
-            )
-
-        # a stage cannot refit expert weights owned by another stage
-        if vllm.get("pipeline_parallel_size", 1) > 1 or ep_size != 1:
-            raise_unsupported_feature(
-                feature=f"{path}.nvfp4_pertoken_rollout",
-                condition="using vLLM pipeline or expert parallelism",
-                suggestion=f"set {path}.vllm_cfg.pipeline_parallel_size=1 and {path}.vllm_cfg.expert_parallel_size=1.",
-            )
-
-        # speculative decoding
-        speculative = vllm_kwargs.get("speculative_config")
-        if speculative and not (
-            isinstance(speculative, dict)
-            and speculative.get("num_speculative_tokens") == 0
-        ):
-            raise_unsupported_feature(
-                feature=f"{path}.nvfp4_pertoken_rollout",
-                condition="using speculative decoding",
-                suggestion=f"remove {path}.vllm_kwargs.speculative_config.",
-            )
 
     # multiple http api servers
     if api_server_count > 1:
@@ -240,23 +209,13 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
             )
 
-    # prequantized refit
-    if vllm.get("refit_prequantize"):
-        # nccl_reshard handles weight conversion itself
-        if refit_transport == "nccl_reshard":
-            raise_unsupported_feature(
-                feature=f"{path}.vllm_cfg.refit_prequantize",
-                condition=f"using {path}.refit_transport=nccl_reshard",
-                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
-            )
-
-        # native reload cannot read prequantized receiver scale names
-        if vllm.get("refit_with_reload_api"):
-            raise_unsupported_feature(
-                feature=f"{path}.vllm_cfg.refit_prequantize",
-                condition=f"using {path}.vllm_cfg.refit_with_reload_api=true",
-                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
-            )
+    # native reload cannot read prequantized receiver scale names
+    if vllm.get("refit_prequantize") and vllm.get("refit_with_reload_api"):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.refit_prequantize",
+            condition=f"using {path}.vllm_cfg.refit_with_reload_api=true",
+            suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
+        )
 
     # reload refit
     if vllm.get("refit_with_reload_api"):

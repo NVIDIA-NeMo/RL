@@ -32,7 +32,9 @@ Keep dispatch in [incompatible_checks/__init__.py](../../../../nemo_rl/config/va
 
 **Identify the feature's owner first.** A feature implemented by only one entrypoint can still belong to a backend or configuration section. For example, SingleController is currently the only entrypoint that uses the generation router and fleet health probes. Keep their checks in `generation.py` and rollout failure and watchdog checks in `other.py`.
 
-Follow these steps in order and stop at the first match.
+**Classify the feature as a whole before placing individual checks.** If the feature already belongs in `cross_section.py`, keep all its checks in the corresponding helper, including backend-specific and entrypoint-specific checks that read only one section. For example, keep SGLang validation sampling checks in `_check_validation_sampling`.
+
+For a new feature, follow these steps in order and stop at the first match.
 
 1. **Entrypoint-specific feature.** Use the corresponding `check_*` in `algo.py`, even if the feature spans sections. For example, keep SingleController token capture prerequisites in `check_single_controller`.
 2. **Feature with a clear owner.** Group checks by the feature they constrain, even when the requirements differ by entrypoint. Use `policy.py` for training backends, `generation.py` for generation backends and `other.py` for sections such as checkpointing, data and the data plane.

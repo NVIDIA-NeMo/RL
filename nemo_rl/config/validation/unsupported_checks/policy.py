@@ -87,20 +87,6 @@ def _check_automodel(
                 suggestion=f"disable {path}.router_replay or use unpacked sequences with sequence parallelism disabled.",
             )
 
-    # single controller lora refit
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and path == "policy"
-        and lora_enabled
-        and generation is not None
-        and generation.get("lora_refit_mode") != "merged"
-    ):
-        raise_unsupported_feature(
-            feature="native LoRA refit",
-            condition="using an Automodel policy with SingleController",
-            suggestion="set policy.generation.lora_refit_mode=merged.",
-        )
-
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":
         raise_unsupported_feature(

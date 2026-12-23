@@ -53,7 +53,6 @@ from nemo_rl.models.generation.vllm.config import (
     VllmCheckpointEnginePluginConfig,
     VllmRefitConfig,
     VllmRefitSelector,
-    parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
 
@@ -74,7 +73,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     vllm = generation["vllm_cfg"]
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
-    rollout = parse_nvfp4_pertoken_rollout(generation)
     is_mx = vllm.get("is_mx")
     patterns = vllm.get("quantization_ignore_patterns")
     policy = get_policy_config(config)
@@ -86,7 +84,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     expose_http_server = enable_nemo_gym or vllm.get("expose_http_server")
     api_server_count = vllm.get("http_api_server_count", 1)
-    hf_overrides = vllm_kwargs.get("hf_overrides")
     scheduling_policy = vllm_kwargs.get("scheduling_policy")
     aging_s = vllm.get("turn_priority_aging_s")
     budget_ms = vllm.get("output_loop_yield_budget_ms")
@@ -108,18 +105,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if async_ppo_enabled and not async_engine:
         raise ValueError(
             f"Async PPO with vLLM requires {path}.vllm_cfg.async_engine=true."
-        )
-
-    # standalone fp32 lm head
-    if (
-        policy is None
-        and vllm.get("fp32_lm_head")
-        and isinstance(hf_overrides, dict)
-        and hf_overrides.get("head_dtype", "float32") != "float32"
-    ):
-        raise ValueError(
-            "generation.vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
-            f"{hf_overrides['head_dtype']!r}. Remove generation.vllm_kwargs.hf_overrides.head_dtype."
         )
 
     # fp8 importance sampling
@@ -219,33 +204,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "generation.real_quant_export_cpu_offload=false requires "
                 "colocated CUDA-IPC or non-colocated collective refit "
                 "with no explicit refit_transport"
-            )
-
-    # per-token nvfp4 rollout
-    if rollout is not None:
-        # quantization
-        if generation.get("quant_cfg") is not None or generation.get("real_quant"):
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout is mutually exclusive with "
-                "generation.quant_cfg and generation.real_quant"
-            )
-
-        # refit transport
-        if transport is not None:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires refit_transport=null"
-            )
-
-        # kv cache
-        if vllm.get("kv_cache_dtype") != "auto":
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
-            )
-
-        # rollout precision
-        if vllm.get("precision") != "bfloat16":
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
             )
 
     # pipeline parallelism
