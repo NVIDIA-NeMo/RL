@@ -2399,6 +2399,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         self,
         refit_timeout_s: float | None = None,
         refit_with_reload_api: bool = False,
+        refit_per_tensor_sources: bool = False,
     ) -> bool:
         """Update the model weights from collective communication.
 
@@ -2409,6 +2410,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         Args:
             refit_timeout_s: Refit watchdog timeout in seconds.
             refit_with_reload_api: Whether to use vLLM's native reload API.
+            refit_per_tensor_sources: Whether the policy announces the sender of
+                each tensor first (``vllm_cfg.refit_per_tensor_sources``).
         """
         from nemo_rl.distributed.refit_watchdog import (
             RefitAborted,
@@ -2423,7 +2426,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         with RefitAbortWatchdog(self.model_update_group, refit_timeout_s) as guard:
             hold_refit_for_fault_injection()
             try:
-                result = self._update_weights_from_collective(refit_with_reload_api)
+                result = self._update_weights_from_collective(
+                    refit_with_reload_api, refit_per_tensor_sources
+                )
             except SpeculatorRuntimeError as error:
                 # An aborted broadcast leaves survivors with missing keys; the
                 # abort, not the coverage gap, is the recoverable root cause.
@@ -2435,7 +2440,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         return result
 
     def _update_weights_from_collective_with_reload(
-        self, preparer: _ReloadWeightPreparer
+        self, preparer: _ReloadWeightPreparer, refit_per_tensor_sources: bool
     ) -> None:
         """Receive collective weights through vLLM's native layerwise reload API.
 
@@ -2451,6 +2456,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             post_unpack_func=None,
             return_iterator=True,
             num_buffers=1,
+            sourced=refit_per_tensor_sources,
         )
         assert received is not None
         weight_iterator: Iterator[tuple[str, torch.Tensor]] = received
@@ -2503,7 +2509,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             if close_weight_iterator is not None:
                 close_weight_iterator()
 
-    def _update_weights_from_collective(self, refit_with_reload_api: bool) -> bool:
+    def _update_weights_from_collective(
+        self, refit_with_reload_api: bool, refit_per_tensor_sources: bool
+    ) -> bool:
         assert self.state_dict_info is not None, (
             "state_dict_info is not prepared. "
             "Please call prepare_refit_info when initializing the worker."
@@ -2527,6 +2535,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     group=self.model_update_group,
                     src=0,
                     post_unpack_func=partial(collect_native_lora, native_lora_tensors),
+                    sourced=refit_per_tensor_sources,
                 )
                 self._install_native_lora(native_lora_tensors)
                 gc.collect()
@@ -2535,7 +2544,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
             preparer = self._get_reload_weight_preparer()
             if preparer is not None:
-                self._update_weights_from_collective_with_reload(preparer)
+                self._update_weights_from_collective_with_reload(
+                    preparer, refit_per_tensor_sources
+                )
             elif refit_with_reload_api:
                 weight_iterator = packed_broadcast_consumer(
                     iterator=iter(self.state_dict_info.items()),
@@ -2548,6 +2559,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     num_buffers=1
                     if self._uses_native_layerwise_refit("collective")
                     else None,
+                    sourced=refit_per_tensor_sources,
                 )
                 assert weight_iterator is not None
                 reload_weight_iterator = self._prepare_reload_weight_iterator(
@@ -2589,6 +2601,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         # when using native_layerwise_refit: deferred weight_loader
                         # replays may read a buffer while the other stream refills it.
                         num_buffers=1 if native_layerwise_refit else None,
+                        sourced=refit_per_tensor_sources,
                     )
                     if coverage is not None:
                         coverage.require_complete()

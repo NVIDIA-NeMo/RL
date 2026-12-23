@@ -607,6 +607,36 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
     )
 
 
+@pytest.mark.parametrize("refit_per_tensor_sources", [False, True])
+def test_collective_refit_names_a_sender_per_tensor_when_enabled(
+    monkeypatch: pytest.MonkeyPatch, refit_per_tensor_sources: bool
+) -> None:
+    """The producer gets one sender per refit tensor exactly when vLLM expects them."""
+    import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+    worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
+    worker.cfg = {
+        "generation": {
+            "backend": "vllm",
+            "vllm_cfg": {"refit_per_tensor_sources": refit_per_tensor_sources},
+        }
+    }
+    worker.model_update_group = object()
+    worker._refit_param_info_hf = {
+        "model.embed_tokens.weight": ((4, 2), torch.bfloat16),
+        "model.norm.weight": ((2,), torch.float32),
+    }
+    worker._iter_params_with_optional_kv_scales = MagicMock(return_value=iter(()))
+    producer = MagicMock()
+    monkeypatch.setattr(worker_module, "packed_broadcast_producer", producer)
+
+    worker._broadcast_weights_for_collective()
+
+    assert producer.call_args.kwargs["sources"] == (
+        [0, 0] if refit_per_tensor_sources else None
+    )
+
+
 def test_refit_destination_uses_common_worker_interface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
