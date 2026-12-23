@@ -97,7 +97,7 @@ env:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
-    # code_gen grades in OpenSandbox. Set CODE_GEN_SANDBOX_IMAGE, OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    # math_with_judge and code_gen grade in OpenSandbox. Set CODE_GEN_SANDBOX_IMAGE, OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
     - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/mcqa/configs/mcqa.yaml
@@ -105,22 +105,6 @@ env:
     - resources_servers/structured_outputs/configs/structured_outputs_json.yaml
 
     # Use legacy agent orchestration.
-    math_with_judge_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: math_with_judge_simple_agent
-    code_gen_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: code_gen_simple_agent
     workplace_assistant_environment_server:
       environment_servers:
         legacy_agent:

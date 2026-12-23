@@ -7,7 +7,7 @@
 # actors plus their placement group.
 #
 # The split is by environment, since an agent may live in exactly one shard:
-# workplace_assistant on one, math_with_judge on the other. Both were already
+# workplace_assistant on one, mcqa on the other. Both were already
 # a supported multi-environment combination -- see the commented config_paths
 # in the base recipe -- so this only changes where they run, not what they do.
 #
@@ -49,21 +49,21 @@ env:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
           - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
 
-      - name: math
+      - name: mcqa
         port_range_low: 5500
         port_range_high: 5999
         config_paths:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
-          - resources_servers/math_with_judge/configs/math_with_judge.yaml
+          - resources_servers/mcqa/configs/mcqa.yaml
         overrides:
-          math_with_judge_environment_server:
+          mcqa_environment_server:
             environment_servers:
               _delete_key: single_agent_turn_legacy
               legacy_agent:
                 entrypoint: app.py
                 agent_server:
                   type: responses_api_agents
-                  name: math_with_judge_simple_agent
+                  name: mcqa_simple_agent
 
         # `replicas: N` makes N identical instances of a shard.
         # Each instance runs on one node.

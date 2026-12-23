@@ -17,6 +17,7 @@ grpo:
     - agent_limit
     - agent_invalid_output
     - model_context_limit
+    - model_output_limit
   use_leave_one_out_baseline: true
   val_period: 10
   val_start_at: -1  # First step eligible for periodic validation; -1 disables the delay

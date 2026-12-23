@@ -46,10 +46,10 @@ _CASES_PATH = Path(__file__).parent / "nemo_gym_test_data/l0_rollout_acceptance.
 _POLICY_MODEL_CONFIG = (
     "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"
 )
+# math_with_judge and code_gen grade in a no-network sandbox, which GitHub CI cannot provide.
+# The nanov3 Gym nightly tests cover them.
 _REQUIRED_L0_CASES = {
-    "code_gen",
     "equivalence_llm_judge",
-    "math_with_judge",
     "mcqa",
     "single_step_tool_use_with_argument_comparison",
     "structured_outputs_v4",
@@ -67,26 +67,6 @@ _GENERATION_CONFIG = {
     "stop_token_ids": None,
     "stop_strings": None,
 }
-_CODE_GEN_COMPLETION = """```python
-import sys
-
-values = iter(map(int, sys.stdin.buffer.read().split()))
-test_count = next(values)
-answers = []
-for _ in range(test_count):
-    n = next(values)
-    positions = [0] * (n + 1)
-    for index in range(n):
-        positions[next(values)] = index
-    left = right = positions[1]
-    bits = []
-    for value in range(1, n + 1):
-        left = min(left, positions[value])
-        right = max(right, positions[value])
-        bits.append("1" if right - left + 1 == value else "0")
-    answers.append("".join(bits))
-sys.stdout.write("\\n".join(answers))
-```"""
 _TOOL_CALL_ARGUMENTS = '{"event_id": "SHOW24", "section": "Medical Zone"}'
 _TOOL_CALL_GENERATION = (
     '{"name":"check_seat_availability","arguments":'
@@ -245,11 +225,7 @@ class _ScriptedOpenAIHandler(BaseHTTPRequestHandler):
                 "content": _EQUIVALENCE_JUDGE_COMPLETION,
             }, _EQUIVALENCE_JUDGE_COMPLETION
         if _REJECTED_ROLLOUT_MARKER in serialized_body:
-            if "1000 digit numbers" in serialized_body:
-                content = r"\boxed{999999}"
-            elif "python programming language only" in serialized_body:
-                content = "```python\nprint(0)\n```"
-            elif "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
+            if "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
                 content = "I cannot call the requested tool."
             elif "cystic fibrosis" in serialized_body:
                 content = r"\boxed{A}"
@@ -264,14 +240,6 @@ class _ScriptedOpenAIHandler(BaseHTTPRequestHandler):
                     "L0 rejected policy received an unrecognized prompt"
                 )
             return {"role": "assistant", "content": content}, content
-        if "1000 digit numbers" in serialized_body:
-            content = r"\boxed{32}"
-            return {"role": "assistant", "content": content}, content
-        if "python programming language only" in serialized_body:
-            return {
-                "role": "assistant",
-                "content": _CODE_GEN_COMPLETION,
-            }, _CODE_GEN_COMPLETION
         if "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
             message, _ = _tool_call_message(
                 "check_seat_availability",
@@ -531,30 +499,6 @@ def l0_nemo_gym(scripted_openai_base_url):
         {
             "nemo_gym": {
                 "config_paths": config_paths,
-                "code_gen": {
-                    "resources_servers": {
-                        "code_gen": {
-                            # GitHub CI has no sandbox service. Gym's local provider runs the
-                            # checker as a host subprocess and ignores the image.
-                            "sandbox_provider": {"local": {}},
-                            "sandbox_config": {"image": "local"},
-                        }
-                    }
-                },
-                # The bundled code_gen Environment Server grades in a no-network sandbox
-                # group, which the local provider cannot apply. legacy_agent starts no group.
-                "code_gen_environment_server": {
-                    "environment_servers": {
-                        "_delete_key": "single_agent_turn_legacy",
-                        "legacy_agent": {
-                            "entrypoint": "app.py",
-                            "agent_server": {
-                                "type": "responses_api_agents",
-                                "name": "code_gen_simple_agent",
-                            },
-                        },
-                    }
-                },
                 "skip_venv_if_present": True,
             }
         },
