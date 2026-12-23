@@ -93,9 +93,10 @@ env:
     num_workers: 16
     math_verify_impl: dapo_math_verify
 checkpointing:
-  enabled: true
   checkpoint_dir: results/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch
-  keep_top_k: 1
+  save:
+    enabled: true
+    keep_top_k: 1
 logger:
   log_dir: logs/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch
   wandb_enabled: true

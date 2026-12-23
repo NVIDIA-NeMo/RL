@@ -33,7 +33,7 @@ uv run examples/run_single_controller.py \
     grpo.num_generations_per_prompt=4 \
     grpo.max_val_samples=2 \
     grpo.val_batch_size=2 \
-    checkpointing.enabled=false \
+    checkpointing.save.enabled=false \
     checkpointing.checkpoint_dir="$run_log_dir/ckpts" \
     logger.log_dir="$run_log_dir" \
     logger.wandb.name="$EXP_NAME" \

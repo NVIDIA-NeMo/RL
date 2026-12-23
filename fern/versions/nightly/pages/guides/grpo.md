@@ -270,7 +270,7 @@ Set `grpo.num_prompts_per_step` to twice `data.num_prompts_per_dataloader` when 
 | `async_rl.sampler.name`, `async_rl.sampler.max_lookahead_versions` | `in_order`, `0` |
 | `grpo.use_dynamic_sampling` | `false` |
 | `grpo.max_num_epochs`, `grpo.max_num_steps` | `null`, desired positive step count |
-| `checkpointing.save_data_plane`, `checkpointing.load_replay_buffer` | `true` for checkpointed runs |
+| `checkpointing.save.save_data_plane`, `checkpointing.load.load_replay_buffer` | `true` for checkpointed runs |
 | `checkpointing.checkpoint_dir` | Local or shared POSIX filesystem; `msc://` is unsupported in this mode |
 
 Checkpoints store each task's cursor in `train_dataloader_<task>.pt`, using the same layout as legacy sync GRPO.

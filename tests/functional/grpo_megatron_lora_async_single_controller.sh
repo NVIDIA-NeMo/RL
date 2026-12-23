@@ -56,7 +56,7 @@ COMMON_ARGS=(
     async_rl.min_groups_for_streaming_train=8
     async_rl.max_inflight_prompts=16
     async_rl.max_buffered_rollouts=16
-    checkpointing.enabled=false
+    checkpointing.save.enabled=false
     logger.wandb_enabled=false
 )
 

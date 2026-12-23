@@ -307,7 +307,7 @@ class RolloutRestorer(_UsesRolloutParts):
         self._validate_forest_checkpoint_metadata()
         metadata_path = os.path.join(self._resume.path, REPLAY_BUFFER_METADATA_FILENAME)
         if isinstance(self._dataloader, MultipleDataloaderWrapper) and (
-            not self._master_config.checkpointing.load_replay_buffer
+            not self._master_config.checkpointing.load.load_replay_buffer
             or not os.path.isfile(metadata_path)
             or not (self._resume.data_plane_metadata or {}).get(
                 "rollout_recovery_payload_sha256"
@@ -377,7 +377,7 @@ class RolloutRestorer(_UsesRolloutParts):
             ),
         )
 
-        if not self._master_config.checkpointing.load_replay_buffer:
+        if not self._master_config.checkpointing.load.load_replay_buffer:
             # Validate and load the native snapshot before discarding it. This keeps
             # replay-free resume fail-closed: a mismatched/corrupt checkpoint must
             # not silently turn into a different training stream.
@@ -398,7 +398,7 @@ class RolloutRestorer(_UsesRolloutParts):
             print(
                 "📦 Discarded "
                 f"{restored} restored replay group(s); "
-                "checkpointing.load_replay_buffer=false will regenerate their "
+                "checkpointing.load.load_replay_buffer=false will regenerate their "
                 "prompts on the current policy",
                 flush=True,
             )
@@ -417,7 +417,7 @@ class RolloutRestorer(_UsesRolloutParts):
                         f"Checkpoint group {group['group_id']!r} has dequeue lag "
                         f"{gap} outside [0, {self._sampler.max_staleness_versions}) for the current "
                         "max_staleness_versions. Resume with "
-                        "checkpointing.load_replay_buffer=false to regenerate buffered prompts."
+                        "checkpointing.load.load_replay_buffer=false to regenerate buffered prompts."
                     )
             # The replay buffer restored its own permits for waiting completions.
             return restored

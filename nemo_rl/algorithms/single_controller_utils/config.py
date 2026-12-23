@@ -2540,15 +2540,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
     )
     rank_metric = (
-        master_config.checkpointing.metric_name
-        if master_config.checkpointing.enabled
+        master_config.checkpointing.save.metric_name
+        if master_config.checkpointing.save.enabled
         else None
     )
     if rank_metric is not None and not (
         rank_metric.startswith(("train:", "val:")) and rank_metric.split(":", 1)[1]
     ):
         raise ValueError(
-            "checkpointing.metric_name requires train:<name> or val:<name>"
+            "checkpointing.save.metric_name requires train:<name> or val:<name>"
         )
     val_rank_metric = (
         rank_metric.removeprefix("val:")

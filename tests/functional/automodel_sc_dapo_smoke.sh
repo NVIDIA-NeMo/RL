@@ -37,7 +37,7 @@ uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" 
     async_rl.sampler.max_lookahead_versions=0 \
     async_rl.min_groups_for_streaming_train=4 +async_rl.max_groups_for_streaming_train=4 \
     loss_fn.use_importance_sampling_correction=true \
-    checkpointing.enabled=false logger.monitor_gpus=false \
+    checkpointing.save.enabled=false logger.monitor_gpus=false \
     logger.log_dir="$RUN_DIR/logs" "$@" 2>&1 | tee "$RUN_DIR/train.log"
 
 uv run tests/json_dump_tb_logs.py "$RUN_DIR/logs" \

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # SingleController sibling of grpo_megatron_mbridge_restore.sh: the SC trainer
-# starts from checkpointing.pretrained_checkpoint in both supported formats.
+# starts from checkpointing.load.pretrained_checkpoint in both supported formats.
 #
 # Phase 1: run SC on DONOR_MODEL to force its HF->megatron-bridge conversion.
 # Phase 2: run SC on MODEL_NAME with pretrained_checkpoint pointing at that
@@ -86,7 +86,7 @@ COMMON_OVERRIDES=(
     async_rl.max_buffered_rollouts=2
     logger.wandb_enabled=false
     logger.monitor_gpus=true
-    checkpointing.enabled=false
+    checkpointing.save.enabled=false
 )
 
 # ---------------------------------------------------------------------------

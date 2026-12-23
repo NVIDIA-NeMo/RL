@@ -55,15 +55,15 @@ TRAIN_CMD=(
     policy.generation.max_new_tokens=512
     policy.generation.vllm_cfg.enforce_eager=true
     data.max_input_seq_length=512
-    checkpointing.enabled=true
+    checkpointing.save.enabled=true
     logger.monitor_gpus=false
     checkpointing.checkpoint_dir="$CKPT_DIR"
-    checkpointing.save_period=2
+    checkpointing.save.save_period=2
 )
 
 # Keep max_num_steps identical across both launches. The timeout saves at the
 # first step boundary, then the second launch restores and advances to step 4.
-"${TRAIN_CMD[@]}" "$@" checkpointing.checkpoint_must_save_by=00:00:00:01 \
+"${TRAIN_CMD[@]}" "$@" checkpointing.save.checkpoint_must_save_by=00:00:00:01 \
     logger.log_dir="$EXP_DIR/logs/run1" 2>&1 | tee "$EXP_DIR/run1.log"
 grep -q "Timeout has been reached, stopping training early" "$EXP_DIR/run1.log"
 
@@ -90,7 +90,7 @@ check_checkpoint() {
 }
 check_checkpoint 1
 
-"${TRAIN_CMD[@]}" "$@" checkpointing.checkpoint_must_save_by=null \
+"${TRAIN_CMD[@]}" "$@" checkpointing.save.checkpoint_must_save_by=null \
     logger.log_dir="$EXP_DIR/logs/run2" 2>&1 | tee "$EXP_DIR/run2.log"
 grep -q "Restoring dataloader state from checkpoint" "$EXP_DIR/run2.log"
 grep -q "Restoring replay buffer metadata" "$EXP_DIR/run2.log"

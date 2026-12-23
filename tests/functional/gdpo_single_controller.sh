@@ -62,7 +62,7 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     logger.log_dir=$LOG_DIR \
     logger.wandb_enabled=false \
     logger.monitor_gpus=false \
-    checkpointing.enabled=false \
+    checkpointing.save.enabled=false \
     async_rl.sampler.max_lookahead_versions=0 \
     async_rl.max_buffered_rollouts=2 \
     $@ \

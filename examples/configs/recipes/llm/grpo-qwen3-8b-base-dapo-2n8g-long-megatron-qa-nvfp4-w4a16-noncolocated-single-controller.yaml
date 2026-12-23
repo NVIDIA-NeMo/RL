@@ -22,7 +22,8 @@ policy:
         num_nodes: 1
 checkpointing:
   checkpoint_dir: checkpoints/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller
-  save_data_plane: true
+  save:
+    save_data_plane: true
 # TransferQueue is mandatory for SingleController.
 data_plane:
   enabled: true

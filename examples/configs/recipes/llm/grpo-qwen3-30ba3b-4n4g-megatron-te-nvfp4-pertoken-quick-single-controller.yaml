@@ -10,7 +10,8 @@ grpo:
 
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-megatron-te-nvfp4-pertoken-quick-single-controller
-  metric_name: null
+  save:
+    metric_name: null
 
 # TransferQueue is mandatory for the SingleController path.
 data_plane:

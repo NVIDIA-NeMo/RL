@@ -11,7 +11,8 @@ loss_fn:
 
 checkpointing:
   checkpoint_dir: results/grpo-nemotron3-super-120BA12B-32n4g
-  save_period: 5
+  save:
+    save_period: 5
 
 policy:
   model_name: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16

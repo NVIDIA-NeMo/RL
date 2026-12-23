@@ -56,7 +56,7 @@ uv run examples/run_single_controller.py \
     logger.wandb.name="$EXP_NAME" \
     logger.monitor_gpus=True \
     logger.tensorboard_enabled=True \
-    checkpointing.enabled=False \
+    checkpointing.save.enabled=False \
     +policy.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
     +value.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \
     "$@" \

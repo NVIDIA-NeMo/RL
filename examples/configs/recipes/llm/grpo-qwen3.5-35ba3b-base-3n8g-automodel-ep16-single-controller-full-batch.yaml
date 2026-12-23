@@ -83,9 +83,10 @@ env:
     num_workers: 16
     math_verify_impl: dapo_math_verify
 checkpointing:
-  enabled: true
   checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch
-  keep_top_k: 2
+  save:
+    enabled: true
+    keep_top_k: 2
 logger:
   log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch
   wandb_enabled: true

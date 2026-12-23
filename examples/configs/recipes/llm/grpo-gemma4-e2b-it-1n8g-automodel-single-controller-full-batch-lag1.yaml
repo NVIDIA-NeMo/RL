@@ -71,9 +71,10 @@ async_rl:
   max_inflight_prompts: ${mul:2,${grpo.num_prompts_per_step}}
   max_buffered_rollouts: ${mul:2,${grpo.num_prompts_per_step}}
 checkpointing:
-  enabled: true
   checkpoint_dir: results/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1
-  keep_top_k: 2
+  save:
+    enabled: true
+    keep_top_k: 2
 logger:
   log_dir: logs/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1
   wandb_enabled: true

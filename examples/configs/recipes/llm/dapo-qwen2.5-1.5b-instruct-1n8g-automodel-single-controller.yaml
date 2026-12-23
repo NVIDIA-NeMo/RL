@@ -29,8 +29,9 @@ policy:
 data:
   max_input_seq_length: 1024
 checkpointing:
-  enabled: true
   checkpoint_dir: results/dapo-qwen2.5-1.5b-automodel-single-controller
+  save:
+    enabled: true
 logger:
   log_dir: logs/dapo-qwen2.5-1.5b-automodel-single-controller
   wandb:

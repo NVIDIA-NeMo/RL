@@ -143,8 +143,9 @@ env:
             truncate_history_thinking: false
 checkpointing:
   checkpoint_dir: results/ppo-nemotron3.5-super-vl-workplace-assistant-b360
-  keep_top_k: null
-  checkpoint_must_save_by: 00:03:50:00
+  save:
+    keep_top_k: null
+    checkpoint_must_save_by: 00:03:50:00
 logger:
   log_dir: logs/ppo-nemotron3.5-super-vl-workplace-assistant-b360
   wandb:

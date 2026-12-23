@@ -108,11 +108,12 @@ env:
     math_verify_impl: dapo_math_verify
 
 checkpointing:
-  enabled: true
   checkpoint_dir: results/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch
-  keep_top_k: 1
-  save_period: 100
-  checkpoint_must_save_by: 00:03:45:00
+  save:
+    enabled: true
+    keep_top_k: 1
+    save_period: 100
+    checkpoint_must_save_by: 00:03:45:00
 
 logger:
   log_dir: logs/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch

@@ -54,13 +54,14 @@ async_rl:
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 checkpointing:
-  enabled: false
   checkpoint_dir: results/grpo-automodel-single-controller
-  # Rank by val:accuracy or val:pass_k when validation is enabled.
-  metric_name: null
-  # When checkpointing is enabled, retain optimizer and native TQ replay state.
-  save_optimizer: true
-  save_data_plane: true
+  save:
+    enabled: false
+    # Rank by val:accuracy or val:pass_k when validation is enabled.
+    metric_name: null
+    # When checkpointing is enabled, retain optimizer and native TQ replay state.
+    save_optimizer: true
+    save_data_plane: true
 
 logger:
   log_dir: logs/grpo-automodel-single-controller

@@ -7,7 +7,8 @@ ppo:
   critic_ppo_epochs: 1
   masked_reward_policy: include
 checkpointing:
-  enabled: false
+  save:
+    enabled: false
 policy:
   train_global_batch_size: ${mul:${ppo.num_prompts_per_step}, ${ppo.num_generations_per_prompt}}
   max_total_sequence_length: 8192

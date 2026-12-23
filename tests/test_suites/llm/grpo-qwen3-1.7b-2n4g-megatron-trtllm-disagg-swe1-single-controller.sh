@@ -42,7 +42,7 @@ uv run examples/run_single_controller.py \
     logger.wandb.name=$EXP_NAME \
     logger.monitor_gpus=True \
     logger.tensorboard_enabled=True \
-    checkpointing.enabled=True \
+    checkpointing.save.enabled=True \
     checkpointing.checkpoint_dir=$CKPT_DIR \
     env.nemo_gym.uv_venv_dir=/opt/gym_venvs \
     $@ \

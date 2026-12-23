@@ -103,7 +103,7 @@ trap 'rc=$?; [[ $rc -ne 0 ]] && print_reports; exit $rc' EXIT
 export EXP_NAME
 bash $SCRIPT_DIR/grpo-llama3.2-1b-instruct-1n8g-megatron.sh \
     grpo.max_num_steps=$MAX_STEPS \
-    checkpointing.enabled=False \
+    checkpointing.save.enabled=False \
     "$@"
 
 MAX_RECORDED_STEP=$(jq -r 'if has("train/loss") then (."train/loss" | keys | map(tonumber) | max // 0) else 0 end' "$JSON_METRICS")

@@ -31,7 +31,7 @@ cd "$PROJECT_ROOT"
 uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
-    checkpointing.save_period="$MAX_STEPS" \
+    checkpointing.save.save_period="$MAX_STEPS" \
     logger.log_dir="$LOG_DIR" \
     logger.wandb_enabled=true \
     logger.wandb.project=nemo-rl \

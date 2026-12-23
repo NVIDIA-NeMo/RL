@@ -60,9 +60,9 @@ run_phase() {
         policy.generation.max_new_tokens=128 \
         ++policy.megatron_cfg.scheduler.override_opt_param_scheduler=true \
         rollout_checkpointing.trace=true \
-        checkpointing.enabled=true checkpointing.save_period=2 \
-        checkpointing.keep_top_k=null \
-        checkpointing.save_data_plane=true checkpointing.load_replay_buffer=true \
+        checkpointing.save.enabled=true checkpointing.save.save_period=2 \
+        checkpointing.save.keep_top_k=null \
+        checkpointing.save.save_data_plane=true checkpointing.load.load_replay_buffer=true \
         "checkpointing.checkpoint_dir=$checkpoint_dir" "$@"
     uv run --no-sync tests/json_dump_tb_logs.py "$EXP_DIR/$phase/logs" \
         --output_path "$EXP_DIR/$phase/metrics.json"
@@ -72,7 +72,7 @@ BASELINE_CKPTS=$EXP_DIR/baseline_ckpts
 RESUME_CKPTS=$EXP_DIR/resume_ckpts
 run_phase baseline "$BASELINE_CKPTS"
 # Keep the same two-step LR schedule; the timeout saves and exits at step 1.
-run_phase stopped "$RESUME_CKPTS" checkpointing.checkpoint_must_save_by=0:0:0:1
+run_phase stopped "$RESUME_CKPTS" checkpointing.save.checkpoint_must_save_by=0:0:0:1
 test -f "$RESUME_CKPTS/step_1/replay_buffer_metadata.pt"
 test -f "$RESUME_CKPTS/step_1/rollout_recovery.pt"
 test ! -e "$RESUME_CKPTS/step_2"

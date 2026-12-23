@@ -190,7 +190,7 @@ uv run examples/run_single_controller.py \
   +value.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR"
 ```
 
-Use an empty checkpoint directory for a fresh run. Reusing the directory resumes policy, critic, optimizers, scheduler, and replay state. The recipe saves checkpoints every 10 steps and retains all of them. Its checkpoint deadline is 3 h 50 min; adjust `checkpointing.checkpoint_must_save_by` for the allocation's time limit. The reference run reached step 62 in one allocation and resumed through step 100 without repeating critic warmup.
+Use an empty checkpoint directory for a fresh run. Reusing the directory resumes policy, critic, optimizers, scheduler, and replay state. The recipe saves checkpoints every 10 steps and retains all of them. Its checkpoint deadline is 3 h 50 min; adjust `checkpointing.save.checkpoint_must_save_by` for the allocation's time limit. The reference run reached step 62 in one allocation and resumed through step 100 without repeating critic warmup.
 
 ## Reference Results
 

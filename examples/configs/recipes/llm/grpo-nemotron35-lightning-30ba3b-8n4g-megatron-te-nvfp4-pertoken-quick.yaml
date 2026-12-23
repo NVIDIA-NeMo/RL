@@ -19,8 +19,9 @@ policy:
 data:
   max_input_seq_length: 1024
 checkpointing:
-  enabled: false
   checkpoint_dir: results/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken-quick
+  save:
+    enabled: false
 logger:
   log_dir: logs/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken-quick
   wandb:

@@ -23,6 +23,7 @@ from nemo_rl.models.generation.vllm.utils import resolve_generation_worker_cls
 from nemo_rl.models.policy.utils import resolve_policy_worker_cls
 from nemo_rl.utils.config import (
     load_config,
+    parse_hydra_overrides,
     register_omegaconf_resolvers,
     warn_if_config_path_overridden,
 )
@@ -423,6 +424,109 @@ def test_parse_hydra_overrides():
     assert updated_cfg.model.num_layers == 12
     assert updated_cfg.model.type == "transformer"
     assert "batch_size" not in updated_cfg.training
+
+
+@pytest.fixture
+def nested_checkpointing_cfg():
+    return OmegaConf.create(
+        {
+            "checkpointing": {
+                "checkpoint_dir": "results/base",
+                "save": {"enabled": True, "save_period": 10},
+                "load": {"pretrained_checkpoint": None},
+            }
+        }
+    )
+
+
+def test_flat_checkpointing_overrides_set_the_nested_keys(nested_checkpointing_cfg):
+    # The flat keys that tests/functional/sft.sh overrides.
+    cfg = parse_hydra_overrides(
+        nested_checkpointing_cfg,
+        [
+            "checkpointing.enabled=false",
+            "checkpointing.save_period=3",
+            "checkpointing.checkpoint_dir=/tmp/sft_checkpoints",
+        ],
+    )
+
+    assert OmegaConf.to_container(cfg.checkpointing) == {
+        "checkpoint_dir": "/tmp/sft_checkpoints",
+        "save": {"enabled": False, "save_period": 3},
+        "load": {"pretrained_checkpoint": None},
+    }
+
+
+def test_prefixed_flat_checkpointing_overrides_set_the_nested_keys(
+    nested_checkpointing_cfg,
+):
+    cfg = parse_hydra_overrides(
+        nested_checkpointing_cfg,
+        [
+            "+checkpointing.keep_top_k=2",
+            "++checkpointing.enabled=false",
+            "~checkpointing.save_period",
+            "++checkpointing.pretrained_checkpoint.path=/ckpt",
+        ],
+    )
+
+    assert OmegaConf.to_container(cfg.checkpointing) == {
+        "checkpoint_dir": "results/base",
+        "save": {"enabled": False, "keep_top_k": 2},
+        "load": {"pretrained_checkpoint": {"path": "/ckpt"}},
+    }
+
+
+def test_flat_recipe_checkpointing_keys_are_nested_before_overrides(
+    temp_config_dir,
+):
+    create_test_config(
+        temp_config_dir,
+        "base.yaml",
+        """
+val_period: 10
+checkpointing:
+  checkpoint_dir: results/base
+  save:
+    enabled: false
+    save_period: 10
+  load:
+    pretrained_checkpoint: null
+""",
+    )
+    recipe_path = create_test_config(
+        temp_config_dir,
+        "recipe.yaml",
+        """
+defaults: base.yaml
+checkpointing:
+  enabled: true
+  save_period: ${val_period}
+  pretrained_checkpoint:
+    path: /old
+    format: megatron_bridge
+  model_save_format: torch_save
+""",
+    )
+
+    cfg = parse_hydra_overrides(
+        load_config(recipe_path),
+        [
+            "checkpointing.save.enabled=false",
+            "checkpointing.pretrained_checkpoint.path=/new",
+            "val_period=5",
+        ],
+    )
+
+    assert OmegaConf.to_container(cfg.checkpointing, resolve=True) == {
+        "checkpoint_dir": "results/base",
+        "save": {"enabled": False, "save_period": 5},
+        "load": {
+            "pretrained_checkpoint": {"path": "/new", "format": "megatron_bridge"}
+        },
+        # Neither a save nor a load key, so CheckpointManager still sees and rejects it.
+        "model_save_format": "torch_save",
+    }
 
 
 def test_warn_if_config_path_overridden_reports_both_paths_and_reason():

@@ -58,7 +58,7 @@ uv run --group test coverage run -a --data-file="${REPO_ROOT}/tests/.coverage" -
     grpo.val_at_end=false grpo.async_grpo=null \
     logger.tensorboard_enabled=true logger.wandb_enabled=false \
     logger.log_dir="${RUN_DIR}/logs" \
-    checkpointing.enabled=false \
+    checkpointing.save.enabled=false \
     data.train.data_path="${RUN_DIR}/train.jsonl" \
     data.validation.data_path="${RUN_DIR}/validation.jsonl" \
     ++data_plane.enabled=true ++data_plane.impl=transfer_queue \

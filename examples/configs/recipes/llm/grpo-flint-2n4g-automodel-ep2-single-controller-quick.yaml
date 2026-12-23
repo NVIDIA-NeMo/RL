@@ -6,7 +6,8 @@ grpo:
   max_num_steps: 3
   num_prompts_per_step: 4
 checkpointing:
-  enabled: false
+  save:
+    enabled: false
 logger:
   log_dir: logs/grpo-flint-2n4g-automodel-ep2-single-controller-quick
   wandb:

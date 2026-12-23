@@ -49,11 +49,11 @@ mkdir -- "${checkpoint_dir}"
 recipe="examples/nemo_gym/mm_coding/mm_coding_${mode}.yaml"
 overrides=(
     "checkpointing.checkpoint_dir=${checkpoint_dir}"
-    checkpointing.enabled=true
-    checkpointing.save_period=1
-    checkpointing.save_optimizer=true
-    checkpointing.save_data_plane=true
-    checkpointing.load_replay_buffer=true
+    checkpointing.save.enabled=true
+    checkpointing.save.save_period=1
+    checkpointing.save.save_optimizer=true
+    checkpointing.save.save_data_plane=true
+    checkpointing.load.load_replay_buffer=true
     # Keep small splits from exhausting before the fourth step.
     "grpo.max_num_epochs=${total_steps}"
     async_rl.log_full_train_data=true
@@ -63,13 +63,13 @@ overrides=(
 save_overrides=(
     "${overrides[@]}"
     "grpo.max_num_steps=${total_steps}"
-    checkpointing.checkpoint_must_save_by=00:00:00:01
+    checkpointing.save.checkpoint_must_save_by=00:00:00:01
     "logger.log_dir=${output}/save"
 )
 resume_overrides=(
     "${overrides[@]}"
     "grpo.max_num_steps=${total_steps}"
-    checkpointing.checkpoint_must_save_by=null
+    checkpointing.save.checkpoint_must_save_by=null
     "logger.log_dir=${output}/resume"
 )
 # Phase settings can change interpolated paths; check both before training.

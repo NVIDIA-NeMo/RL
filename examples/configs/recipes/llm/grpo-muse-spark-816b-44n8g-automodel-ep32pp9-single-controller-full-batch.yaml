@@ -21,8 +21,9 @@ loss_fn:
 
 checkpointing:
   checkpoint_dir: results/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-single-controller-full-batch
-  keep_top_k: 1
-  save_period: 20
+  save:
+    keep_top_k: 1
+    save_period: 20
 
 policy:
   model_name: meta-models/Muse-Spark-Open-816B-A42B

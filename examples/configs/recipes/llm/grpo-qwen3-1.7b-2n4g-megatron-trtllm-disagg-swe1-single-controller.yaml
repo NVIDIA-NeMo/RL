@@ -1,8 +1,9 @@
 defaults: ./grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
-  metric_name: null
-  save_data_plane: true
+  save:
+    metric_name: null
+    save_data_plane: true
 grpo:
   async_grpo: null
   val_period: 0

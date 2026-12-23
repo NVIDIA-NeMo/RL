@@ -193,13 +193,14 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
       use_importance_sampling_correction: true
     ```
 
-5. **Save the data plane for replay recovery.** When Single-Controller checkpointing is enabled, all built-in samplers require `checkpointing.save_data_plane: true` so completed, unconsumed rollout groups survive a restart. Native TQ checkpointing supports `simple`, `mooncake_cpu` and `nixl` through these same checkpoint settings; no backend-specific switch is needed. For multi-node runs, `checkpoint_dir` must be on a durable filesystem visible at the same path from every node.
+5. **Save the data plane for replay recovery.** When Single-Controller checkpointing is enabled, all built-in samplers require `checkpointing.save.save_data_plane: true` so completed, unconsumed rollout groups survive a restart. Native TQ checkpointing supports `simple`, `mooncake_cpu` and `nixl` through these same checkpoint settings; no backend-specific switch is needed. For multi-node runs, `checkpoint_dir` must be on a durable filesystem visible at the same path from every node.
 
     ```yaml
     checkpointing:
-      enabled: true
       checkpoint_dir: /shared/checkpoints/my-run
-      save_data_plane: true
+      save:
+        enabled: true
+        save_data_plane: true
 
     data_plane:
       enabled: true
@@ -284,7 +285,7 @@ Per-step metrics, logged under `train/`:
 
 ## Checkpointing and Replay Recovery
 
-With `checkpointing.save_data_plane: true`, each Single-Controller checkpoint contains:
+With `checkpointing.save.save_data_plane: true`, each Single-Controller checkpoint contains:
 
 - The normal model, dataloader, and controller state, plus optimizer state when configured.
 - A native TQ snapshot containing rollout tensor payloads and TQ state.
@@ -313,10 +314,11 @@ Normal trainer checkpoints are written at step boundaries. Periodic rollout snap
 
 ```yaml
 checkpointing:
-  enabled: true
   checkpoint_dir: /shared/checkpoints/my-run
-  save_data_plane: true
-  save_period: 1
+  save:
+    enabled: true
+    save_data_plane: true
+    save_period: 1
 
 rollout_checkpointing:
   snapshot_attempt_interval_s: 120
@@ -333,7 +335,7 @@ token_capture:
 
 `snapshot_attempt_interval_s` is the cadence at which Single-Controller attempts a rollout snapshot. It is not a guarantee that a snapshot is written at every interval. An attempt after step N succeeds only when the immutable trainer checkpoint `step_N` is already durable. Consequently, `save_period: 1` is recommended for continuous post-step coverage; with a larger value, attempts are skipped until the matching trainer checkpoint exists. Before the first training step, snapshots are anchored to the initial model and a fingerprint of the rollout-semantic configuration.
 
-With `rollout_recovery.target_level: turn`, rollout snapshots are on even with `snapshot_attempt_interval_s: null`, because only a snapshot holds the environment's state. A snapshot also follows the trainer checkpoint that `checkpointing.checkpoint_must_save_by` triggers, before the run stops. The snapshot runs while the policy weights are still being written and is moved into `step_N` once it is published, so leave room in that deadline for the longer of the two saves. `step_N` never waits for the snapshot: if the job ends first, it restores from `step_N` and redoes the unfinished turns.
+With `rollout_recovery.target_level: turn`, rollout snapshots are on even with `snapshot_attempt_interval_s: null`, because only a snapshot holds the environment's state. A snapshot also follows the trainer checkpoint that `checkpointing.save.checkpoint_must_save_by` triggers, before the run stops. The snapshot runs while the policy weights are still being written and is moved into `step_N` once it is published, so leave room in that deadline for the longer of the two saves. `step_N` never waits for the snapshot: if the job ends first, it restores from `step_N` and redoes the unfinished turns.
 
 | Saves environment state | `snapshot_on_trainer_checkpoint` | `snapshot_attempt_interval_s` |
 |---|---|---|
@@ -365,7 +367,7 @@ Only exclude values that cannot affect prompts, generation, rewards, lineage, or
 
 Periodic snapshots currently require all of the following:
 
-- `checkpointing.enabled: true` and `checkpointing.save_data_plane: true`.
+- `checkpointing.save.enabled: true` and `checkpointing.save.save_data_plane: true`.
 - `data_plane.backend: simple`, `mooncake_cpu` or `nixl`, because native TQ save/load is required.
 - `token_capture.enabled: true`.
 - A replay-recoverable sampler with training-claim ownership. All built-in samplers qualify. A custom sampler must explicitly declare both `supports_buffer_checkpoint = True` and `supports_training_claims = True`.
@@ -432,7 +434,7 @@ The `turn` target currently requires vLLM generation, NeMo Gym, token capture, p
 
 When a sampler does not support replay recovery, a requested data-plane checkpoint is written in `shadow` mode. The TQ snapshot is retained, but no authoritative replay index is written and its rows are not restored into the training replay buffer.
 
-Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` and `"nixl"`, using the existing `checkpointing.enabled: true` and `checkpointing.save_data_plane: true` settings. A failure while saving or validating the TQ snapshot prevents the incomplete checkpoint bundle from becoming the latest resumable checkpoint.
+Native TQ save/load works with `data_plane.backend: "simple"`, `"mooncake_cpu"` and `"nixl"`, using the existing `checkpointing.save.enabled: true` and `checkpointing.save.save_data_plane: true` settings. A failure while saving or validating the TQ snapshot prevents the incomplete checkpoint bundle from becoming the latest resumable checkpoint.
 
 ## Async-RL Knobs and Sampler Modes
 
@@ -525,8 +527,9 @@ async_rl:
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
 checkpointing:
-  enabled: true
-  save_data_plane: true
+  save:
+    enabled: true
+    save_data_plane: true
 loss_fn:
   use_importance_sampling_correction: true
 ```
@@ -750,7 +753,7 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | `async_rl.max_inflight_val_prompts` | Limit concurrent validation prompts across all batches. Set a positive integer or leave it at `null` to inherit `async_rl.max_inflight_prompts`. Training concurrency stays unchanged. |
 | `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
-| `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+| `checkpointing.save.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
 
 If training samples eight completions per prompt and validation samples one, the same prompt limit gives validation one eighth as many concurrent completions. For example, set `async_rl.max_inflight_prompts=8` and `async_rl.max_inflight_val_prompts=120` to allow up to 120 validation prompts at once, even with `grpo.val_batch_size=32`. As soon as a slot opens, validation can start the next prompt even if earlier batches are still running. Size the limit for the generation and environment capacity, accounting for `grpo.val_num_generations_per_prompt` completions per prompt.
 

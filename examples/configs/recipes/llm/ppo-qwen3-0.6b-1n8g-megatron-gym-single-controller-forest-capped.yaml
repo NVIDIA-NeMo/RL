@@ -2,7 +2,8 @@ defaults: ./ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.yaml
 ppo:
   max_num_steps: 8
 checkpointing:
-  enabled: false
+  save:
+    enabled: false
 token_capture:
   forest:
     selection_policy: all_captured

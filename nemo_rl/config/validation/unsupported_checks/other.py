@@ -74,11 +74,11 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # data-plane snapshots
-    if is_msc and checkpointing.save_data_plane:
+    if is_msc and checkpointing.save.save_data_plane:
         raise_unsupported_feature(
-            feature="checkpointing.save_data_plane=true",
+            feature="checkpointing.save.save_data_plane=true",
             condition="using an msc:// checkpointing.checkpoint_dir",
-            suggestion="set checkpointing.save_data_plane=false or use a local or shared filesystem.",
+            suggestion="set checkpointing.save.save_data_plane=false or use a local or shared filesystem.",
         )
 
 
@@ -155,19 +155,20 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="list exactly two task sources in data.train.",
             )
         checkpointing = single_controller.checkpointing
-        if checkpointing.enabled and is_msc_path(checkpointing.checkpoint_dir):
+        if checkpointing.save.enabled and is_msc_path(checkpointing.checkpoint_dir):
             raise_unsupported_feature(
                 feature="data.use_multiple_dataloader",
                 condition="saving SingleController checkpoints to an msc:// checkpointing.checkpoint_dir",
                 suggestion="use a local or shared filesystem for checkpointing.checkpoint_dir.",
             )
-        if checkpointing.enabled and (
-            not checkpointing.save_data_plane or not checkpointing.load_replay_buffer
+        if checkpointing.save.enabled and (
+            not checkpointing.save.save_data_plane
+            or not checkpointing.load.load_replay_buffer
         ):
             raise_unsupported_feature(
                 feature="data.use_multiple_dataloader",
                 condition="saving SingleController checkpoints without replay restoration",
-                suggestion="set checkpointing.save_data_plane=true and checkpointing.load_replay_buffer=true to restore prompt ownership with the dataloader cursors.",
+                suggestion="set checkpointing.save.save_data_plane=true and checkpointing.load.load_replay_buffer=true to restore prompt ownership with the dataloader cursors.",
             )
 
     # energon
