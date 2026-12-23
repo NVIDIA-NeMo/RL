@@ -435,7 +435,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     backend = generation["backend"]
     router_replay = policy.get("router_replay")
     packing = policy.get("sequence_packing")
-    value = config.value
     value_packing = value.get("sequence_packing") if value is not None else None
     async_rl = config.async_rl
     failure = async_rl.rollout_failure
