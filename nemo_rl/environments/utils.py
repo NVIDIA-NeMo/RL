@@ -114,6 +114,7 @@ def chunk_list_to_workers(to_chunk: list[Any], num_workers: int) -> list[list[An
 
 
 def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
+    """Create a Ray environment, validating vLLM reward settings and enabling concurrent scoring."""
     assert env_name in ENV_REGISTRY, (
         f"Env name {env_name} is not registered in ENV_REGISTRY. Please call register_env() to register the environment."
     )

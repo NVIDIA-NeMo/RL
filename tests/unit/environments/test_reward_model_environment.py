@@ -248,15 +248,18 @@ class TestRewardModelEnvironment:
         assert torch.allclose(output.rewards, FRANCE_BF16_SCORES[1:], atol=1e-1)
 
 
-@pytest.mark.parametrize("backend", [None, "automodel", "vllm"])
-def test_only_vllm_reward_steps_can_overlap(monkeypatch, backend):
+@pytest.mark.parametrize(
+    "config", [{}, {"backend": None}, {"backend": "automodel"}, {"backend": "vllm"}]
+)
+def test_only_vllm_reward_steps_can_overlap(
+    monkeypatch: pytest.MonkeyPatch, config: dict[str, str | None]
+) -> None:
     actor = Mock()
     monkeypatch.setattr(env_utils, "get_object", lambda _: actor)
-    config = {} if backend is None else {"backend": backend}
     env_utils.create_env("reward_model", config)
 
     options = actor.options.call_args.kwargs
-    if backend == "vllm":
+    if config.get("backend") == "vllm":
         assert options["max_concurrency"] > 1
     else:
         assert "max_concurrency" not in options
@@ -268,24 +271,24 @@ def test_reward_model_rejects_unknown_backend():
 
 
 @pytest.mark.parametrize(
-    "key",
+    ("override", "key"),
     [
-        "checkpoint_path",
-        "tensor_parallel_size",
-        "context_parallel_size",
-        "pipeline_parallel_size",
+        ({"checkpoint_path": "step_1"}, "checkpoint_path"),
+        ({"hf_config_overrides": {"pad_token_id": 9}}, "hf_config_overrides"),
+        ({"automodel_cfg": {"lora_cfg": {"enabled": True}}}, "lora_cfg"),
+        ({"automodel_cfg": {"lora_cfg": {"restore_from": "adapter"}}}, "lora_cfg"),
+        ({"automodel_cfg": {"tensor_parallel_size": 2}}, "tensor_parallel_size"),
+        ({"automodel_cfg": {"context_parallel_size": 2}}, "context_parallel_size"),
+        ({"automodel_cfg": {"pipeline_parallel_size": 2}}, "pipeline_parallel_size"),
+        ({"automodel_cfg": {"expert_parallel_size": 2}}, "expert_parallel_size"),
+        ({"automodel_cfg": {"dp_replicate_size": 2}}, "dp_replicate_size"),
     ],
 )
 def test_vllm_rejects_ignored_settings_before_actor_creation(
-    monkeypatch: pytest.MonkeyPatch, key: str
+    monkeypatch: pytest.MonkeyPatch, override: dict, key: str
 ) -> None:
     actor = Mock()
     monkeypatch.setattr(env_utils, "get_object", lambda _: actor)
-    override = (
-        {"checkpoint_path": "step_1"}
-        if key == "checkpoint_path"
-        else {"automodel_cfg": {key: 2}}
-    )
     with pytest.raises(ValueError, match=key):
         env_utils.create_env("reward_model", {"backend": "vllm", **override})
     actor.options.assert_not_called()
@@ -320,6 +323,31 @@ def test_last_pooling_rejects_all_padding() -> None:
     model.hf_text_config.pad_token_id = 0
     with pytest.raises(ValueError, match="non-padding token"):
         vllm_rm._pooling_token_ids([0, 0], model_config=model, tokenizer_pad_token_id=0)
+
+
+def test_vllm_startup_error_survives_dead_replica(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    group = Mock()
+    group.shutdown.side_effect = [
+        ray.exceptions.ActorDiedError(),
+        RuntimeError("forced cleanup failed"),
+    ]
+    monkeypatch.setattr(vllm_rm, "RayWorkerGroup", lambda **kwargs: group)
+    monkeypatch.setattr(ray, "get", Mock(side_effect=ValueError("bad classifier")))
+
+    with pytest.raises(ValueError, match="bad classifier"):
+        vllm_rm.VllmRewardModel(
+            Mock(world_size=lambda: 2),
+            model=REWARD_MODEL_NAME,
+            precision="bfloat16",
+            max_model_len=MAX_MODEL_LEN,
+            tokenizer_pad_token_id=0,
+        )
+    assert group.shutdown.call_args_list == [
+        call(cleanup_method="shutdown"),
+        call(force=True),
+    ]
 
 
 def test_vllm_routes_unpadded_rows_across_calls(monkeypatch):
@@ -404,7 +432,11 @@ def test_vllm_concurrent_scores_match_automodel(shared_pad_eos: bool) -> None:
     finally:
         env_utils.shutdown_environments({"reward_model": baseline})
 
-    env = env_utils.create_env("reward_model", {**config, "backend": "vllm"})
+    vllm_config = {**config, "backend": "vllm"}
+    if shared_pad_eos:
+        # A fallback to AutoModel must fail instead of scoring both sides identically.
+        del vllm_config["automodel_cfg"]
+    env = env_utils.create_env("reward_model", vllm_config)
     try:
         pending = [env.step.remote([log], []) for log in conversations]
         outputs = ray.get(pending)

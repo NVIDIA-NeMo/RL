@@ -142,7 +142,7 @@ uv run examples/run_single_controller.py \
 
 Both backends apply the reward tokenizer's chat template and return raw scores without a sigmoid. For classifiers with `LAST` pooling, vLLM scores the last non-padding token even when the template ends in a shared PAD/EOS token. EOS tokens between turns are preserved.
 
-Set `env.reward_model.max_model_len` to cover the full formatted conversation. Point `env.reward_model.model_name` to a Hugging Face sequence classifier with one label or a local directory containing the model. Leave `checkpoint_path` unset or null. The vLLM backend rejects a separate checkpoint and parallel sizes other than 1, including when using `create_env` directly.
+Set `env.reward_model.max_model_len` to cover the full formatted conversation. Point `env.reward_model.model_name` to a Hugging Face sequence classifier with one label or a local directory containing the model. For vLLM, leave `env.reward_model.checkpoint_path` unset or null. Merge any LoRA adapter and apply `hf_config_overrides` to the saved model first. Remove the overrides and any `automodel_cfg.lora_cfg` settings that enable or restore an adapter. These checks also apply when calling `create_env` directly.
 
 ### Resource Allocation in GRPO Training
 
@@ -177,7 +177,7 @@ In the future, the resource control part will be refactored to enable fine-grain
 
 SingleController and legacy async GRPO submit one score request when each rollout finishes. AutoModel serializes those calls. SingleController limits AutoModel to one data-parallel copy because sharding a single example gives the other copies padding. Use the supported AutoModel parallelism settings to split a larger model.
 
-With `env.reward_model.backend=vllm`, the environment accepts concurrent calls and sends each conversation to one independent pooling engine. Requests that overlap can share a forward pass. Each model must fit on one GPU. Leave tensor, context and pipeline parallel sizes at 1. To use two scoring replicas on one node, add `cluster.gpus_per_node=3 env.reward_model.resources.gpus_per_node=2` to the example above. The third GPU serves colocated training and generation.
+With `env.reward_model.backend=vllm`, the environment accepts concurrent calls and sends each conversation to one independent pooling engine. Requests that overlap can share a forward pass. Each model must fit on one GPU. Omit `tensor_parallel_size`, `context_parallel_size`, `pipeline_parallel_size`, `expert_parallel_size` and `dp_replicate_size` under `env.reward_model.automodel_cfg` or set them all to 1. To use two scoring replicas on one node, add `cluster.gpus_per_node=3 env.reward_model.resources.gpus_per_node=2` to the example above. The third GPU serves colocated training and generation.
 
 For a custom driver, use `create_env("reward_model", config)` from `nemo_rl.environments.utils` so the environment actor also allows concurrent calls. Set `NRL_LOG_LEVEL=DEBUG` to inspect the context request count per vLLM iteration. Isolated arrivals can still produce batches of one.
 

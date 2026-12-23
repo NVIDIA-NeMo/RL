@@ -682,10 +682,10 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
             raise ValueError(
                 f"env.reward_model would run {rm_dp_size} data-parallel copies "
                 f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
-                f"parallel size {model_parallel_size}). SingleController scores one "
-                "sample at a time, so extra copies add no throughput. Give the reward "
-                "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
-                "context_parallel_size or pipeline_parallel_size."
+                f"parallel size {model_parallel_size}). AutoModel shards each single "
+                "sample across copies. Use one AutoModel copy. If the model fits on "
+                "one GPU, set env.reward_model.backend=vllm with all parallel sizes "
+                "at 1 for independent scoring replicas."
             )
     if master_config.cluster.num_nodes == 1:
         if rm_nodes != 1:

@@ -22,6 +22,7 @@ from uuid import uuid4
 import ray
 import torch
 
+from nemo_rl.distributed.actor_environments import VLLM_REWARD_MODEL_ACTOR_FQN
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
@@ -71,6 +72,7 @@ class VllmRewardModelWorker:
         max_model_len: int,
         tokenizer_pad_token_id: int | None,
     ) -> None:
+        """Start the pooling engine and verify that it returns one classification logit."""
         # Only the worker runs in the vLLM environment.
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.v1.engine.async_llm import AsyncLLM
@@ -86,15 +88,16 @@ class VllmRewardModelWorker:
                 enable_logging_iteration_details=LOGGER.isEnabledFor(logging.DEBUG),
             )
         )
-        if (
-            "classify" not in await self.engine.get_supported_tasks()
-            or self.engine.model_config.hf_config.num_labels != 1
-        ):
+        tasks = await self.engine.get_supported_tasks()
+        labels = getattr(self.engine.model_config.hf_config, "num_labels", None)
+        if "classify" not in tasks or labels != 1:
             raise ValueError(
-                "The vLLM reward model must support classification with one scalar label."
+                f"Reward model {model!r} must support classification with one scalar "
+                f"label, got tasks={tasks!r}, num_labels={labels!r}."
             )
 
     async def score(self, token_ids: list[int]) -> float:
+        """Return the raw classification logit for one tokenized conversation."""
         from vllm import PoolingParams
         from vllm.outputs import ScoringOutput
 
@@ -133,9 +136,7 @@ class VllmRewardModel:
     ) -> None:
         self.worker_group = RayWorkerGroup(
             cluster=cluster,
-            remote_worker_builder=RayWorkerBuilder(
-                "nemo_rl.models.generation.vllm.reward_model.VllmRewardModelWorker"
-            ),
+            remote_worker_builder=RayWorkerBuilder(VLLM_REWARD_MODEL_ACTOR_FQN),
             sharding_annotations=NamedSharding(
                 layout=list(range(cluster.world_size())), names=["data_parallel"]
             ),
@@ -152,13 +153,22 @@ class VllmRewardModel:
                 )
             )
         except Exception:
-            self.shutdown()
+            # A dead replica can abort graceful cleanup before the group kills its workers.
+            try:
+                self.shutdown()
+            except Exception:
+                LOGGER.exception("Reward worker cleanup failed after startup error")
+                try:
+                    self.worker_group.shutdown(force=True)
+                except Exception:
+                    LOGGER.exception("Failed to stop reward workers")
             raise
         self._replicas = cycle(self.worker_group.workers)
 
     def score(
         self, data: BatchedDataDict[GenerationDatumSpec]
     ) -> BatchedDataDict[ScoreOutputSpec]:
+        """Score right-padded rows by length and return a float32 vector in input order."""
         # Submit the whole batch before waiting. ray.get preserves input order
         # even if requests on different replicas finish out of order.
         refs = [

@@ -17,7 +17,6 @@ from typing import (
     Any,
     Dict,
     List,
-    Literal,
     NotRequired,
     Optional,
     Tuple,
@@ -29,6 +28,7 @@ import ray
 import torch
 
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.interfaces import RewardModelBackend
 from nemo_rl.config.utils import uses_vllm_reward_model
 from nemo_rl.config.validation.unsupported_checks.other import check_vllm_reward_model
 from nemo_rl.data.interfaces import LLMMessageLogType, TaskDataSpec
@@ -55,11 +55,11 @@ class RewardModelEnvironmentConfig(TypedDict):
 
     Attributes:
         enabled: Whether the reward model environment is enabled
-        backend: Scoring backend (AutoModel by default, or vLLM pooling)
+        backend: AutoModel by default, including when null, or vLLM pooling.
         model_name: Name of the reward model to use (e.g., "Skywork/Skywork-Reward-V2-Qwen3-0.6B")
         tokenizer: Tokenizer configuration
         precision: Model precision (e.g., "bfloat16", "float16", "float32")
-        batch_size: Batch size for processing conversations
+        batch_size: AutoModel batch limit. vLLM schedules requests independently.
         checkpoint_path: Path to model checkpoint (optional)
         max_model_len: Maximum sequence length for the model
         logprob_batch_size: Batch size for log probability computation
@@ -73,12 +73,12 @@ class RewardModelEnvironmentConfig(TypedDict):
     """
 
     enabled: bool
-    backend: NotRequired[Literal["automodel", "vllm"]]
+    backend: NotRequired[RewardModelBackend]
     model_name: str
     max_model_len: int
     precision: str
     batch_size: int
-    checkpoint_path: str | None
+    checkpoint_path: NotRequired[str | None]
     logprob_batch_size: int
     resources: Dict[str, Any]
     automodel_cfg: NotRequired[Dict[str, Any] | None]
