@@ -25,6 +25,7 @@ import math
 import os
 import threading
 import warnings
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -660,7 +661,7 @@ def test_forest_ppo_restores_discovered_checkpoint(
 
 def test_build_clusters_rejects_unsupported_topology_backend(monkeypatch):
     """Topology planning reports the supported SC backends instead of KeyError."""
-    master_config = _make_master_config(colocated=False, backend="trtllm")
+    master_config = _make_master_config(colocated=False, backend="unknown_backend")
     master_config.cluster = ClusterConfig(num_nodes=2, gpus_per_node=8, segment_size=1)
     master_config.policy["generation"]["colocated"]["resources"] = {
         "gpus_per_node": 8,
@@ -681,7 +682,7 @@ def test_build_clusters_rejects_unsupported_topology_backend(monkeypatch):
 
     with pytest.raises(
         ValueError,
-        match="only supports vllm, sglang, or megatron generation; got 'trtllm'",
+        match="only supports vllm, sglang, trtllm, or megatron generation; got 'unknown_backend'",
     ):
         sc_setup_mod._build_clusters(master_config)
 
@@ -1597,6 +1598,23 @@ class TestSetup:
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
 
+    def test_automodel_merged_lora_setup(
+        self, patched_factories: dict[str, MagicMock]
+    ) -> None:
+        mc = _make_master_config()
+        mc.policy["dynamic_batching"]["enabled"] = False
+        mc.policy["train_micro_batch_size"] = 1
+        mc.policy["automodel_cfg"] = {
+            "enabled": True,
+            "pipeline_parallel_size": 1,
+            "lora_cfg": {"enabled": True},
+        }
+        mc.policy["generation"]["lora_refit_mode"] = "merged"
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["fake_policy"].run_all_workers_single_data.assert_any_call(
+            "validate_sc_lora"
+        )
+
     def test_accepts_null_legacy_async_grpo(self):
         mc = _make_master_config(megatron_enabled=True)
         mc.grpo.async_grpo = None
@@ -1627,6 +1645,51 @@ class TestSetup:
 
         with pytest.raises(ValueError, match="message-level advantage"):
             check_single_controller(mc)
+
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_token_capture_rejects_replacing_a_dropped_prompt(self, budget):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        setattr(mc.async_rl.rollout_failure, budget, 1)
+
+        with pytest.raises(ValueError, match="on_dropped_prompt='replace'"):
+            check_single_controller(mc)
+
+    def test_replace_with_a_drop_budget_passes_without_token_capture(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.max_consecutive_dropped_prompts = 1
+
+        check_single_controller(mc)
+
+    def test_token_capture_allows_replace_without_a_drop_budget(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+
+        check_single_controller(mc)
+
+    @pytest.mark.parametrize("token_capture", [False, True])
+    def test_the_floor_warning_advises_replace_only_without_token_capture(
+        self, patched_factories, token_capture
+    ):
+        mc = _make_master_config()
+        mc.env["should_use_nemo_gym"] = True
+        mc.token_capture.enabled = token_capture
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.min_step_batch_fraction = 1.0
+
+        with pytest.warns(UserWarning, match="gives a floor of") as record:
+            validate_single_controller_config(mc)
+
+        (floor_warning,) = [
+            str(w.message) for w in record if "gives a floor of" in str(w.message)
+        ]
+        assert ("on_dropped_prompt='replace'" in floor_warning) is not token_capture
 
     def test_capture_allows_malformed_thinking_reward_penalty(self, patched_factories):
         mc = _make_master_config()
@@ -5221,6 +5284,33 @@ def test_forest_row_multiple_depends_on_packing(packing: bool, logprobs: bool) -
         _forest_consumer_row_multiple(mc.policy, dp_size=2, logprobs_required=logprobs)
 
 
+@pytest.mark.parametrize("dynamic,group_multiple", [(False, 4), (True, 2)])
+def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
+    patched_factories: dict[str, Any],
+    dynamic: bool,
+    group_multiple: int,
+) -> None:
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    raw = load_config(
+        repo_root / "examples/configs/grpo_math_1B_automodel_single_controller.yaml"
+    )
+    raw.grpo.use_dynamic_sampling = True
+    raw.grpo.num_generations_per_prompt = 2
+    raw.policy.dynamic_batching.enabled = dynamic
+    raw.policy.train_micro_batch_size = 2
+    raw.policy.logprob_batch_size = 1
+    master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    trainer = patched_factories["fake_policy"]
+    trainer.cfg = master.policy
+    trainer.sharding_annotations.get_axis_size.return_value = 4
+    with patch.object(sc_setup_mod, "RolloutManager") as rollout_manager:
+        actor_args, _ = setup_single_controller(master, MagicMock(pad_token_id=0))
+        assert actor_args.grpo_group_multiple == group_multiple
+        trainer.run_all_workers_single_data.assert_any_call("validate_sc_moe_gates")
+        assert rollout_manager.call_args.kwargs["filter_zero_variance_groups"]
+
+
 def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     patched_factories,
 ) -> None:
@@ -7705,3 +7795,277 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
+
+
+def _trtllm_sc_config():
+    mc = _make_master_config(backend="trtllm", env={"should_use_nemo_gym": True})
+    mc.policy["model_name"] = "test-model"
+    mc.policy["generation"].update(
+        {
+            "model_name": "test-model",
+            "stop_strings": None,
+            "stop_token_ids": None,
+            "top_k": None,
+            "disaggregation": {
+                "enabled": True,
+                "num_prefill_engines": 1,
+                "num_decode_engines": 1,
+            },
+            "trtllm_cfg": {
+                "async_engine": True,
+                "expose_http_server": True,
+                "max_model_len": 65536,
+                "tensor_parallel_size": 4,
+                # Role-resolved, as configure_generation_config leaves it.
+                "prefill_engine": {"tensor_parallel_size": 2},
+                "decode_engine": {"tensor_parallel_size": 4},
+            },
+        }
+    )
+    mc.async_rl.generation_fleet_health.refit_timeout_s = None
+    return mc
+
+
+def test_build_generation_passes_trtllm_config():
+    mc = _trtllm_sc_config()
+    cluster = MagicMock()
+    with patch.object(sc_setup_mod, "TrtllmGeneration") as constructor:
+        generation, _ = _REAL_BUILD_GENERATION(cluster, mc)
+    constructor.assert_called_once_with(cluster=cluster, config=mc.policy["generation"])
+    generation.finish_generation.assert_called_once_with()
+    with pytest.raises(AssertionError, match="defer_model_load"):
+        _REAL_BUILD_GENERATION(cluster, mc, defer_model_load=True)
+
+
+def test_trtllm_max_sequence_length():
+    generation_config = _trtllm_sc_config().policy["generation"]
+    assert sc_setup_mod._generation_max_seq_len(generation_config) == 65536
+
+
+def test_trtllm_inference_gpus_per_instance():
+    mc = _trtllm_sc_config()
+    assert sc_setup_mod._inference_gpus_per_instance(mc) == 6
+    mc.policy["generation"]["disaggregation"]["enabled"] = False
+    assert sc_setup_mod._inference_gpus_per_instance(mc) == 4
+
+
+def test_trtllm_pd_gym_builds_generation_once_before_gym(patched_factories):
+    """Gym gets the PD frontend URLs the single TRT-LLM build reports."""
+    mc = _trtllm_sc_config()
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    fake_gen = patched_factories["fake_gen"]
+    fake_gen.dp_openai_server_base_urls = ["http://pd1:8000/v1", "http://pd2:8000/v1"]
+    events = []
+
+    def build(*args, **kwargs):
+        assert not kwargs.get("defer_model_load")
+        events.append("generation")
+        return fake_gen, 3.0
+
+    def gym(**kwargs):
+        assert events == ["generation"]
+        assert kwargs["base_urls"] == fake_gen.dp_openai_server_base_urls
+        assert kwargs["policy_api_key"] is None
+        events.append("gym")
+        return MagicMock(name="gym_shards"), 2.0
+
+    patched_factories["_build_generation"].side_effect = build
+    with patch.object(sc_setup_mod, "_spinup_gym", side_effect=gym):
+        args, timing = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert events == ["generation", "gym"]
+    patched_factories["_build_generation"].assert_called_once()
+    fake_gen.load_and_start.assert_not_called()
+    assert args.gen_handle is fake_gen
+    assert timing.generation_init_time_s == 3.0
+    sync_kwargs = patched_factories["create_weight_synchronizer"].call_args.kwargs
+    assert sync_kwargs["generation_backend"] == "trtllm"
+    assert sync_kwargs["refit_timeout_s"] is None
+
+
+def test_trtllm_gym_generation_build_overlaps_trainer(patched_factories):
+    """TRT-LLM engine startup runs concurrently with trainer init, not before it.
+
+    The generation build blocks until the trainer build has started; a serial
+    setup would never start the trainer, so the wait would time out.
+    """
+    mc = _trtllm_sc_config()
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    fake_gen = patched_factories["fake_gen"]
+    fake_gen.dp_openai_server_base_urls = ["http://pd1:8000/v1"]
+    trainer_started = threading.Event()
+    generation_done = threading.Event()
+
+    def build_generation(*args, **kwargs):
+        assert trainer_started.wait(timeout=10), "trainer build did not overlap"
+        generation_done.set()
+        return fake_gen, 3.0
+
+    def build_trainer(*args, **kwargs):
+        trainer_started.set()
+        return patched_factories["fake_policy"], 0.0
+
+    def gym(**kwargs):
+        assert generation_done.is_set()
+        return MagicMock(name="gym_shards"), 2.0
+
+    patched_factories["_build_generation"].side_effect = build_generation
+    patched_factories["_build_trainer"].side_effect = build_trainer
+    with patch.object(sc_setup_mod, "_spinup_gym", side_effect=gym) as spinup:
+        args, timing = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    spinup.assert_called_once()
+    assert args.gen_handle is fake_gen
+    assert timing.generation_init_time_s == 3.0
+    assert timing.nemo_gym_init_time_s == 2.0
+
+
+def test_spinup_gym_after_generation_rejects_missing_urls():
+    """Gym never starts against a shard that reported no OpenAI server URL."""
+    generation = MagicMock(dp_openai_server_base_urls=["http://a:1/v1", None])
+    future: Future = Future()
+    future.set_result((generation, 1.0))
+    with (
+        patch.object(sc_setup_mod, "_spinup_gym") as spinup,
+        pytest.raises(ValueError, match="expose_http_server"),
+    ):
+        sc_setup_mod._spinup_gym_after_generation(
+            master_config=_trtllm_sc_config(),
+            tokenizer=MagicMock(),
+            generation_future=future,
+        )
+    spinup.assert_not_called()
+
+
+def test_spinup_gym_after_generation_propagates_build_failure():
+    """A failed generation build surfaces from the Gym task instead of hanging it."""
+    future: Future = Future()
+    future.set_exception(RuntimeError("engine failed"))
+    with (
+        patch.object(sc_setup_mod, "_spinup_gym") as spinup,
+        pytest.raises(RuntimeError, match="engine failed"),
+    ):
+        sc_setup_mod._spinup_gym_after_generation(
+            master_config=_trtllm_sc_config(),
+            tokenizer=MagicMock(),
+            generation_future=future,
+        )
+    spinup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("option", "expected_match"),
+    [
+        ("fleet", "generation_fleet_health"),
+        ("restart", "generation_fleet_health"),
+        ("deadline", "refit_timeout_s"),
+        ("capture_without_frontend_tokenize", "PD disagg frontends"),
+        ("capture_top_logprobs", "top_logprobs"),
+        ("router_replay", "router_replay"),
+        ("capture_router_replay", "router_replay"),
+        ("router", "generation_router"),
+        ("sync_engine", "async_engine"),
+        ("native_pd", "should_use_nemo_gym"),
+        ("colocated", "colocated"),
+    ],
+)
+def test_trtllm_unsupported_options_fail_before_resources(option, expected_match):
+    mc = _trtllm_sc_config()
+    if option == "fleet":
+        mc.async_rl.generation_fleet_health.enabled = True
+    elif option == "restart":
+        mc.async_rl.generation_fleet_health.restart_dead_shards = True
+    elif option == "deadline":
+        mc.async_rl.generation_fleet_health.refit_timeout_s = 300
+    elif option == "capture_without_frontend_tokenize":
+        mc.token_capture.enabled = True
+    elif option == "capture_top_logprobs":
+        mc.token_capture.enabled = True
+        mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
+        mc.policy["generation"]["top_logprobs"] = 4
+        mc.loss_fn.score_centering = True
+    elif option == "router_replay":
+        mc.token_capture.enabled = False
+        mc.policy["router_replay"] = {"enabled": True}
+    elif option == "capture_router_replay":
+        mc.token_capture.enabled = True
+        mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
+        mc.policy["router_replay"] = {"enabled": True}
+    elif option == "router":
+        mc.async_rl.generation_router.enabled = True
+    elif option == "sync_engine":
+        mc.env["should_use_nemo_gym"] = False
+        mc.policy["generation"]["disaggregation"]["enabled"] = False
+        mc.policy["generation"]["trtllm_cfg"]["async_engine"] = False
+    elif option == "native_pd":
+        mc.env["should_use_nemo_gym"] = False
+    elif option == "colocated":
+        mc.policy["generation"]["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match=expected_match):
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
+    mc = _trtllm_sc_config()
+    mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
+    mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(
+    patched_factories,
+):
+    mc = _trtllm_sc_config()
+    mc.policy["generation"]["trtllm_cfg"]["in_flight_weight_updates"] = True
+    mc.policy["generation"]["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = (
+        False
+    )
+    mc.async_rl.recompute_kv_cache_after_weight_updates = True
+    with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+    for name in [
+        "_build_clusters",
+        "_build_generation",
+        "_build_trainer",
+    ]:
+        patched_factories[name].assert_not_called()
+
+
+def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
+    mc = _trtllm_sc_config()
+    mc.token_capture.enabled = True
+    mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
+
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    trtllm_generation_cls = sc_setup_mod.TrtllmGeneration
+    trtllm_generation_cls.validate_settings(mc)
+
+    generation = trtllm_generation_cls.__new__(trtllm_generation_cls)
+    generation._disagg_actors = []
+    with pytest.raises(NotImplementedError, match="PD disagg frontends"):
+        generation.setup_token_capture({}, "staging")
+    generation._disagg_actors = [MagicMock()]
+    with pytest.raises(NotImplementedError, match="text-only"):
+        generation.setup_token_capture({}, "staging", capture_media=True)
+
+
+def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
+    mc = _trtllm_sc_config()
+    mc.policy["megatron_cfg"]["enabled"] = True
+    mc.grpo.deduplicate_multimodal_data = False
+    mc.token_capture.enabled = True
+    mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
+
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        pytest.raises(NotImplementedError, match="TRT-LLM token capture is text-only"),
+    ):
+        setup_single_controller(
+            mc, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    for name in [
+        "setup_response_data",
+        "_build_clusters",
+        "_build_generation",
+        "_build_trainer",
+    ]:
+        patched_factories[name].assert_not_called()
