@@ -90,6 +90,10 @@ on_policy_distillation:
       micro_batch_size: 1
     # Optional per-alias overrides on top of default_teacher_cfg.
     teacher_overrides: {}
+    # Legacy async GRPO runtime only: score the prompt groups that wait for the
+    # same teacher in one call of at most this many samples. null scores every
+    # prompt group in its own call.
+    max_samples_per_teacher_call: null
 ```
 
 > [!NOTE]
@@ -114,6 +118,16 @@ Each rollout sample carries an attribution key: its NeMo Gym agent name for a fl
 Non-colocated teachers each get their own Ray cluster on dedicated GPUs (they are queried every rollout group, so time-sharing with the policy/generation would serialize and destroy the async overlap). Their nodes are reserved from the policy's budget: with `total_nodes` total, the teacher groups take `sum(num_nodes)` and the policy uses the remainder (setup fails if nothing is left for the policy). Deduplicated teachers share one group's nodes.
 
 For example, the reference 3-node recipe lays out: 1 node policy (student, trainable) + 1 node vLLM generation (frozen) + 1 node teacher (frozen). Ten distinct teachers at 1 node each would instead add 10 nodes on top of the policy and generation nodes.
+
+### Sharing teacher calls between prompt groups
+
+Calls to one teacher run one at a time, and by default every prompt group is scored in its own call, so prompt groups that finish generating together queue behind each other. On the legacy async GRPO runtime, `non_colocated_teachers.max_samples_per_teacher_call` lets one call score the prompt groups that are already waiting for that teacher:
+
+| Key | Values | Effect |
+|---|---|---|
+| `on_policy_distillation.non_colocated_teachers.max_samples_per_teacher_call` | `null` (default) or an integer ≥ 1 | When set, a teacher call takes the waiting prompt groups oldest first until adding the next one would exceed this many samples. A prompt group larger than the limit is scored on its own. |
+
+Rows of a shared call are right-padded to its longest prompt group and passed with their real lengths. Prompt groups that carry multimodal inputs are always scored in their own call. The Single-Controller runtime does not implement the key and rejects it at setup.
 
 ## Full-vocabulary MOPD
 
