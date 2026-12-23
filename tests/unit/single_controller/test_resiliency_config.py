@@ -22,7 +22,7 @@ hour three of a run.
 
 import warnings
 from contextlib import AbstractContextManager, nullcontext
-from typing import get_args
+from typing import Literal, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -42,10 +42,12 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfig,
     GenerationRouterConfig,
     MasterConfig,
+    PPOConfig,
     RefitActorConfig,
     RolloutFailureConfig,
     TokenCaptureConfig,
     logprob_passes_required,
+    validate_forest_objective,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
@@ -309,15 +311,42 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
     assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
 
 
-def test_single_forward_threshold_rejected_for_forest_training() -> None:
+def test_single_forward_threshold_allowed_for_grpo_forest_row_scope() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest.enabled requires token_capture.enabled"
-    # check cannot stand in for the in-loss rejection.
+    cfg.policy["dynamic_batching"] = {"enabled": False}
+    cfg.policy["sequence_packing"] = {"enabled": True}
+    cfg.token_capture = TokenCaptureConfig.model_construct(
+        enabled=True, forest=ForestConfig(enabled=True, owner_failure_scope="row")
+    )
+    check_common(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(cfg)
+    assert logprob_passes_required(cfg, cfg.grpo) == (False, False)
+
     cfg.token_capture = TokenCaptureConfig.model_construct(
         enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "algo_cfg, scope",
+    [
+        (GRPOConfig(), "owner"),
+        (GRPOConfig(adv_estimator={"name": "reinforce_plus_plus"}), "row"),
+        (PPOConfig(), "row"),
+    ],
+    ids=["grpo_owner_scope", "reinforce_pp", "ppo"],
+)
+def test_single_forward_threshold_rejected_for_unsupported_forest_modes(
+    algo_cfg: GRPOConfig | PPOConfig, scope: Literal["owner", "row"]
+) -> None:
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
+        validate_forest_objective(
+            algo_cfg,
+            ClippedPGLossConfig(seq_logprob_error_in_loss=True),
+            owner_failure_scope=scope,
+        )
 
 
 def test_single_forward_threshold_requires_a_threshold() -> None:

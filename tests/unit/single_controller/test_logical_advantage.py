@@ -1472,6 +1472,31 @@ def test_finalizer_masked_rows_stay_masked_without_failing_their_owner(scope):
     torch.testing.assert_close(data["advantages"][:, 0], expected)
 
 
+@pytest.mark.parametrize("scope", ["owner", "row"])
+def test_advantage_stage_in_loss_seq_logprob_error_requires_row_scope(scope):
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
+    ctrl = _with_failure_scope(
+        _controller(
+            meta,
+            data,
+            grpo={
+                "seq_logprob_error_threshold": 2.0,
+                "masked_reward_policy": "exclude_infra",
+            },
+            loss={"seq_logprob_error_in_loss": True, "force_on_policy_ratio": True},
+        ),
+        scope,
+    )
+    if scope == "owner":
+        with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
+            asyncio.run(ctrl._advantage_stage(meta))
+    else:
+        asyncio.run(ctrl._advantage_stage(meta))
+        torch.testing.assert_close(
+            data["advantages"][:, 0], torch.tensor([-0.5, -0.5, 0.5])
+        )
+
+
 @pytest.mark.parametrize("mask_source", ["overlong", "finalizer"])
 def test_forest_reinforce_plus_plus_whitens_only_surviving_segments(
     mask_source: str,

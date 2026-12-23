@@ -6165,7 +6165,11 @@ class SingleControllerActor:
         logical = has_logical_owners(meta)
         if logical:
             validate_forest_estimator(self._advantage_estimator, is_ppo=self._is_ppo)
-            validate_forest_objective(self._algo_cfg, self._master_config.loss_fn)
+            validate_forest_objective(
+                self._algo_cfg,
+                self._master_config.loss_fn,
+                owner_failure_scope=self._advantage_stage_config.owner_failure_scope,
+            )
         if self._advantage_estimator is None:
             return meta, True
 

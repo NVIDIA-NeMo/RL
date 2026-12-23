@@ -1131,7 +1131,10 @@ class MasterConfig(BaseModel, extra="allow"):
 
 
 def validate_forest_objective(
-    algo_cfg: GRPOConfig | PPOConfig, loss: ClippedPGLossConfig
+    algo_cfg: GRPOConfig | PPOConfig,
+    loss: ClippedPGLossConfig,
+    *,
+    owner_failure_scope: Literal["owner", "row"] = "owner",
 ) -> None:
     """Keep the initial Forest objective identical at startup and before fanout.
 
@@ -1151,8 +1154,13 @@ def validate_forest_objective(
         "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
         "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,
         "loss_fn.positive_example_nll_weight": loss.positive_example_nll_weight != 0,
-        # The loss filters physical rows; forest training masks whole owners.
-        "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss,
+        # In-loss filtering masks physical rows, not pooled owners.
+        "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss
+        and (
+            is_ppo
+            or algo_cfg.adv_estimator.name != "grpo"
+            or owner_failure_scope != "row"
+        ),
         f"{section}.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         f"{section}.reward_shaping.enabled": algo_cfg.reward_shaping.enabled,
         f"{section}.invalid_tool_call_advantage": algo_cfg.invalid_tool_call_advantage
@@ -2606,7 +2614,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
-        validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
+        validate_forest_objective(
+            forest_algo_cfg,
+            master_config.loss_fn,
+            owner_failure_scope=token_capture_config.forest.owner_failure_scope,
+        )
         # Validate the fixed-batch policy and critic shapes before
         # workers/generation start. Setup recomputes Q from the actual DP meshes.
         forest_execution_row_multiple(
