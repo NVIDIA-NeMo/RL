@@ -124,8 +124,6 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         raise ValueError(f"{_OPTION} requires policy.quant_cfg=null.")
     if master_config.loss_fn.score_centering:
         raise ValueError(f"{_OPTION} requires loss_fn.score_centering=false.")
-    if master_config.loss_fn.seq_logprob_error_in_loss:
-        raise ValueError(f"{_OPTION} requires loss_fn.seq_logprob_error_in_loss=false.")
     if master_config.loss_fn.positive_example_nll_weight != 0:
         raise ValueError(f"{_OPTION} requires loss_fn.positive_example_nll_weight=0.")
     if megatron_config["pipeline_model_parallel_size"] != 1:
