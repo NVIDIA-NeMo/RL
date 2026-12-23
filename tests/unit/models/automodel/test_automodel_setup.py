@@ -757,7 +757,6 @@ class TestSetupDistributed:
         assert result.moe_mesh == mock_moe_mesh
         assert result.fsdp2_config == mock_fsdp2_config_instance
         assert result.moe_config == mock_moe_config_instance
-        mock_moe_config.assert_called_once_with()
 
     def test_explicit_moe_policy(
         self,
@@ -773,9 +772,6 @@ class TestSetupDistributed:
         )
         options = {"mp_policy": policy.model_dump(), "reshard_after_forward": True}
         mock_config["automodel_cfg"]["moe_parallelizer"] = options
-        with pytest.raises(ValueError, match="expert_parallel_size > 1"):
-            setup_distributed(mock_config, mock_runtime_config)
-
         mock_config["automodel_cfg"]["expert_parallel_size"] = 2
         with (
             patch("nemo_rl.models.automodel.setup.torch.distributed") as dist,

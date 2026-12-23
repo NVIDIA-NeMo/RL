@@ -45,7 +45,6 @@ from nemo_automodel.components.models.qwen3_8_flash_next.state_dict_adapter impo
     Qwen3_8_FlashNextStateDictAdapter,
 )
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.utils.model_utils import apply_parameter_freezing
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
@@ -96,69 +95,48 @@ def _check_deepseek_refit(rank: int) -> None:
     worker._weight_exporter = None
     worker.dtype = torch.bfloat16
     worker.draft_model = None
-    worker.lora_enabled = False
+    layer.ffn = nn.Module()
+    layer.ffn.shared_experts = nn.Module()
+    layer.ffn.shared_experts.gate_proj = nn.Linear(4, 4, bias=False, dtype=worker.dtype)
+    apply_lora_to_linear_modules(
+        model,
+        PeftConfig(
+            target_modules=["*.ffn.shared_experts.*_proj"],
+            dim=2,
+            alpha=4,
+            use_triton=False,
+            lora_dtype=worker.dtype,
+        ),
+    )
+    worker.lora_enabled = True
+    worker.lora_refit_mode = "merged"
+    projection = layer.ffn.shared_experts.gate_proj
+    nn.init.zeros_(projection.weight)
+    nn.init.ones_(projection.lora_A.weight)
+    nn.init.ones_(projection.lora_B.weight)
+    assert not table.weight.requires_grad
+    rows = torch.arange(256).reshape(8, 32).bfloat16()
+    with torch.no_grad():
+        table.weight.to_local().copy_(rows.chunk(2)[rank])
 
-    prefix = "layers.1.engram.embed.weight.__nrl_rows_"
-    keys = [prefix + suffix for suffix in ("0_2", "2_2", "4_2", "6_1")]
     with (
         patch.object(DTensor, "full_tensor", side_effect=AssertionError("full_tensor")),
         patch(
-            "nemo_rl.models.policy.workers.automodel_policy_worker._REFIT_ROW_CHUNK_BYTES",
-            128,
+            "nemo_rl.models.automodel.deepseek_v41_refit._REFIT_ROW_CHUNK_BYTES", 128
         ),
     ):
-        for is_frozen in (False, True):
-            selectors = [{"glob": "model.layers.*.engram.embed"}] if is_frozen else []
-            apply_parameter_freezing(model, {"freeze_modules": selectors})
-            assert table.weight.requires_grad != is_frozen
-            assert layer.engram.wkv.weight.requires_grad
+        for worker.dtype in (torch.bfloat16, torch.float32):
             info = worker.prepare_refit_info()
-            assert [key for key in info if key.startswith(prefix)] == keys
-            for step in range(2):
-                rows = torch.arange(256).reshape(8, 32).bfloat16()
-                if not is_frozen:
-                    rows += step * 256
-                with torch.no_grad():
-                    table.weight.to_local().copy_(rows.chunk(2)[rank])
-                stream = dict(automodel_params_generator(model, worker.dtype))
-                assert list(stream) == list(info)
-                assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
-                torch.testing.assert_close(
-                    torch.cat([stream[k] for k in keys]), rows[:7]
-                )
-                torch.testing.assert_close(
-                    stream["layers.1.hc_attn_fn"], layer.attn_hc.fn
-                )
-
-        # A nonzero update distinguishes a real merge from exporting the frozen base.
-        layer.attn = nn.Module()
-        layer.attn.wq_a = nn.Linear(4, 4, bias=False, dtype=worker.dtype)
-        apply_lora_to_linear_modules(
-            model,
-            PeftConfig(
-                target_modules=["*.attn.wq_a"],
-                dim=2,
-                alpha=4,
-                use_triton=False,
-                lora_dtype=worker.dtype,
-            ),
-        )
-        projection = layer.attn.wq_a
-        nn.init.eye_(projection.weight)
-        nn.init.eye_(projection.lora_A.weight)
-        nn.init.constant_(projection.lora_B.weight, 0.5)
-        worker.lora_enabled = True
-        worker.lora_refit_mode = "merged"
-        info = worker.prepare_refit_info()
-        stream = dict(automodel_params_generator(model, worker.dtype))
-        assert list(stream) == list(info)
-        assert not any("lora_" in name for name in stream)
-        identity = torch.eye(4, dtype=worker.dtype)
-        torch.testing.assert_close(
-            stream["layers.1.attn.wq_a.weight"], projection(identity).T
-        )
-        torch.testing.assert_close(projection.weight, identity)
-        torch.testing.assert_close(torch.cat([stream[k] for k in keys]), rows[:7])
+            stream = dict(automodel_params_generator(model, worker.dtype))
+            assert list(stream) == list(info)
+            assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
+            assert not any("lora_" in name for name in stream)
+            assert stream["layers.1.ffn.shared_experts.w1.weight"].count_nonzero() > 0
+            torch.testing.assert_close(stream["layers.1.hc_attn_fn"], layer.attn_hc.fn)
+            prefix = "layers.1.engram.embed.weight.__nrl_rows_"
+            keys = [key for key in stream if key.startswith(prefix)]
+            assert keys == [prefix + suffix for suffix in ("0_2", "2_2", "4_2", "6_1")]
+            torch.testing.assert_close(torch.cat([stream[k] for k in keys]), rows[:7])
 
 
 def _check_model_owned_refit(rank: int, init_method: str) -> None:

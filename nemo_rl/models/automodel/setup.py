@@ -495,25 +495,6 @@ def setup_distributed(
     Returns:
         DistributedContext containing device meshes and distributed configuration
     """
-    automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
-    ep_size = automodel_cfg.get("expert_parallel_size", 1)
-    moe_options = dict(automodel_cfg.get("moe_parallelizer", {}))
-    if "mp_policy" in moe_options:
-        if ep_size <= 1:
-            raise ValueError(
-                "moe_parallelizer.mp_policy requires expert_parallel_size > 1"
-            )
-        policy = MoEMixedPrecisionConfig.model_validate(moe_options["mp_policy"])
-        moe_options["mp_policy"] = MixedPrecisionPolicy(
-            param_dtype=STRING_TO_DTYPE[policy.param_dtype],
-            reduce_dtype=STRING_TO_DTYPE[policy.reduce_dtype],
-            output_dtype=STRING_TO_DTYPE[policy.output_dtype]
-            if policy.output_dtype is not None
-            else None,
-            cast_forward_inputs=policy.cast_forward_inputs,
-        )
-    moe_config = MoEParallelizerConfig(**moe_options)
-
     # Initialize process group
     backend = "nccl" if not runtime_config.cpu_offload else "cuda:nccl,cpu:gloo"
     torch.distributed.init_process_group(backend=backend)
@@ -522,14 +503,16 @@ def setup_distributed(
     # Extract configuration values
     dtype = runtime_config.dtype
     cpu_offload = runtime_config.cpu_offload
-    fsdp_output_dtype = automodel_cfg.get("fsdp_output_dtype", "float32")
+    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
 
     # Extract parallelization config
-    tp_size = automodel_cfg.get("tensor_parallel_size", 1)
-    cp_size = automodel_cfg.get("context_parallel_size", 1)
+    automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
+    tp_size = automodel_cfg["tensor_parallel_size"]
+    cp_size = automodel_cfg["context_parallel_size"]
+    ep_size = automodel_cfg.get("expert_parallel_size", 1)
     pp_size = automodel_cfg["pipeline_parallel_size"]
-    dp_replicate_size = automodel_cfg.get("dp_replicate_size", 1)
-    sequence_parallel_enabled = automodel_cfg["sequence_parallel"]
+    dp_replicate_size = config["automodel_cfg"].get("dp_replicate_size", 1)
+    sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
 
     # HSDP requires the data-parallel axis to evenly contain the replicate dim.
     model_parallel_size = pp_size * tp_size * cp_size
@@ -542,7 +525,7 @@ def setup_distributed(
         )
 
     # Build tp_plan from custom_parallel_plan config if set, else None (auto-select)
-    tp_plan = automodel_cfg.get("custom_parallel_plan")
+    tp_plan = config["automodel_cfg"].get("custom_parallel_plan", None)
 
     # Create FSDP2Config
     fsdp2_config = FSDP2Config(
@@ -554,9 +537,22 @@ def setup_distributed(
             output_dtype=STRING_TO_DTYPE[fsdp_output_dtype],
         ),
         offload_policy=CPUOffloadPolicy(pin_memory=False) if cpu_offload else None,
-        activation_checkpointing=automodel_cfg["activation_checkpointing"],
-        defer_fsdp_grad_sync=automodel_cfg.get("defer_fsdp_grad_sync", True),
+        activation_checkpointing=config["automodel_cfg"]["activation_checkpointing"],
+        defer_fsdp_grad_sync=config["automodel_cfg"].get("defer_fsdp_grad_sync", True),
     )
+
+    moe_options = dict(automodel_cfg.get("moe_parallelizer", {}))
+    if "mp_policy" in moe_options:
+        policy = MoEMixedPrecisionConfig.model_validate(moe_options["mp_policy"])
+        moe_options["mp_policy"] = MixedPrecisionPolicy(
+            param_dtype=STRING_TO_DTYPE[policy.param_dtype],
+            reduce_dtype=STRING_TO_DTYPE[policy.reduce_dtype],
+            output_dtype=STRING_TO_DTYPE[policy.output_dtype]
+            if policy.output_dtype is not None
+            else None,
+            cast_forward_inputs=policy.cast_forward_inputs,
+        )
+    moe_config = MoEParallelizerConfig(**moe_options)
 
     # Handle world_size=1 + cpu_offload
     if world_size == 1 and cpu_offload:

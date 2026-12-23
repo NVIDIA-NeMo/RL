@@ -62,6 +62,15 @@ def _check_automodel(
         hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
     )
 
+    # moe parallelizer mixed precision
+    moe = automodel.get("moe_parallelizer")
+    if moe and "mp_policy" in moe and automodel.get("expert_parallel_size", 1) <= 1:
+        raise_unsupported_feature(
+            feature=f"{path}.automodel_cfg.moe_parallelizer.mp_policy",
+            condition="using AutoModel without expert parallelism",
+            suggestion=f"set {path}.automodel_cfg.expert_parallel_size > 1 or omit mp_policy.",
+        )
+
     # deterministic training
     if path == "value" and automodel.get("deterministic"):
         raise_unsupported_feature(

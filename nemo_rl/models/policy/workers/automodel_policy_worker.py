@@ -29,9 +29,6 @@ from nemo_automodel.components.distributed.tensor_utils import (
 from nemo_automodel.components.distributed.tp_replicas import (
     synchronize_tp_replica_gradients,
 )
-from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
-    DeepseekV41StateDictAdapter,
-)
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -52,6 +49,7 @@ from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_row_outp
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel import deepseek_v41_refit
 from nemo_rl.models.automodel.checkpoint import (
     AutomodelCheckpointManager,
     build_checkpoint_config,
@@ -130,13 +128,11 @@ from nemo_rl.telemetry.setup import (
 )
 from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
-from nemo_rl.utils.packed_tensor import packed_broadcast_producer, row_slice_name
+from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
 _MODEL_OWNED_GRAD_DIVISOR_ATTR = "_nemo_model_owned_grad_divisor"
-# Bound staging on non-owner ranks independently of embedding table size.
-_REFIT_ROW_CHUNK_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -184,42 +180,22 @@ def _gather_model_owned_views(
     """Gather HF metadata in owner order while keeping the views rank-local."""
     source_rank = torch.distributed.get_rank(process_group)
     owner_world_size = torch.distributed.get_world_size(process_group)
-    adapted_views: list[tuple[str, torch.Tensor]] = []
+    adapted_views: list[tuple[str, torch.Tensor, torch.dtype]] = []
     for fqn, view in _maybe_adapt_tensor_to_hf(model, name, tensor):
-        if not isinstance(view, DTensor):
-            adapted_views.append((fqn, view))
-            continue
-        if (
-            not fqn.endswith(".engram.embed.weight")
-            or not isinstance(model.state_dict_adapter, DeepseekV41StateDictAdapter)
-            or view.ndim != 2
-            or view.placements != (Shard(0),)
-            or view.device_mesh.get_group() is not process_group
-        ):
-            raise TypeError(
-                f"Expected rank-local tensors or a Shard(0) Engram table on the "
-                f"owner mesh for {name!r}, got {view.placements}"
+        if isinstance(view, DTensor):
+            adapted_views.extend(
+                deepseek_v41_refit.engram_row_slices(model, fqn, view, process_group)
             )
-        # The adapter exposes logical rows only; the last owner may have no rows.
-        local = view.to_local()
-        owner_rows = (view.size(0) + owner_world_size - 1) // owner_world_size
-        row_bytes = view.size(1) * target_dtype.itemsize
-        chunk_rows = max(1, _REFIT_ROW_CHUNK_BYTES // row_bytes)
-        for offset in range(0, local.size(0), chunk_rows):
-            chunk = local[offset : offset + chunk_rows]
-            key = row_slice_name(
-                fqn, start=source_rank * owner_rows + offset, count=chunk.size(0)
+        else:
+            adapted_views.append(
+                (fqn, view, _refit_tensor_dtype(fqn, view, target_dtype))
             )
-            adapted_views.append((key, chunk))
 
     local_specs = [
         _ModelOwnedRefitSpec(
-            source_rank=source_rank,
-            name=fqn,
-            shape=view.shape,
-            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
+            source_rank=source_rank, name=fqn, shape=view.shape, dtype=dtype
         )
-        for fqn, view in adapted_views
+        for fqn, view, dtype in adapted_views
     ]
     gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
     torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
@@ -235,7 +211,7 @@ def _gather_model_owned_views(
                 )
             seen_names.add(spec.name)
             ordered_specs.append(spec)
-    return dict(adapted_views), ordered_specs
+    return {key: view for key, view, _ in adapted_views}, ordered_specs
 
 
 def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
@@ -274,21 +250,6 @@ class _TrainStepState:
     num_chunks: int = 0
     all_mb_metrics: list[dict[str, Any]] = field(default_factory=list)
     metrics: Optional[dict[str, Any]] = None
-
-
-def _refit_fp32_keys(
-    model: nn.Module, state_dict: dict[str, torch.Tensor]
-) -> frozenset[str]:
-    """Keep V4.1 mHC, sinks, router and head in the adapter's export precision."""
-    # Native HF modules have no AutoModel adapter.
-    adapter = getattr(model, "state_dict_adapter", None)
-    if not isinstance(adapter, DeepseekV41StateDictAdapter):
-        return frozenset()
-    return frozenset(
-        key
-        for key, dtype in adapter.forced_hf_dtype_mapping(state_dict).items()
-        if dtype == "float32"
-    )
 
 
 def _refit_tensor_dtype(
@@ -454,7 +415,7 @@ def _module_params_generator(
     }
     state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    fp32_keys = _refit_fp32_keys(model, state_dict)
+    fp32_keys = deepseek_v41_refit.refit_fp32_keys(model, state_dict)
     for name, tensor, owner_group in _refit_state_items(state_dict):
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
@@ -2144,7 +2105,7 @@ class AutomodelPolicyWorkerImpl(
             }
         state_dict_info = {}
         state_dict = self.model.state_dict(keep_vars=True)
-        fp32_keys = _refit_fp32_keys(self.model, state_dict)
+        fp32_keys = deepseek_v41_refit.refit_fp32_keys(self.model, state_dict)
         for name, tensor, owner_group in _refit_state_items(state_dict):
             if owner_group is not None:
                 _, ordered_specs = _gather_model_owned_views(
