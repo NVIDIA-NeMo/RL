@@ -399,14 +399,30 @@ class Value(ValueInterface):
         futures = self.worker_group.run_all_workers_single_data("prepare_for_training")
         ray.get(futures)
 
-    def prepare_for_inference(self) -> None:
-        """Prepare the value model for inference (offload gradients, set eval mode)."""
-        futures = self.worker_group.run_all_workers_single_data("prepare_for_inference")
+    def prepare_for_inference(self, *, preserve_train_step: bool = False) -> None:
+        """Prepare the value model for inference in eval mode.
+
+        Gradient offloading depends on the worker backend and residency.
+        With ``preserve_train_step=True``, a resident Megatron worker pauses
+        an open training step without moving weights or accumulated gradients.
+        """
+        futures = self.worker_group.run_all_workers_single_data(
+            "prepare_for_inference",
+            preserve_train_step=preserve_train_step,
+        )
         ray.get(futures)
 
-    def finish_inference(self) -> None:
-        """Offload value model to CPU after inference."""
-        futures = self.worker_group.run_all_workers_single_data("finish_inference")
+    def finish_inference(self, *, preserve_train_step: bool = False) -> None:
+        """Finish value inference, offloading non-resident models as needed.
+
+        With ``preserve_train_step=True``, a resident Megatron worker resumes
+        the paused training step in train mode without moving weights or
+        accumulated gradients.
+        """
+        futures = self.worker_group.run_all_workers_single_data(
+            "finish_inference",
+            preserve_train_step=preserve_train_step,
+        )
         ray.get(futures)
 
     def finish_training(self) -> None:

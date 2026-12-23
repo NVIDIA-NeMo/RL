@@ -215,7 +215,7 @@ class PPOConfig(BaseModel, extra="allow"):
         default_factory=lambda data: data["ppo_epochs"]
     )
     # SingleController only: split accumulates chunks; whole_batch uses train_from_meta.
-    value_training_mode: Literal["split", "whole_batch"] = "whole_batch"
+    value_training_mode: Literal["split", "whole_batch", "streamed"] = "whole_batch"
     reward_shaping: RewardShapingConfig = Field(default_factory=RewardShapingConfig)
     reward_scaling: RewardScalingConfig = Field(default_factory=RewardScalingConfig)
     adv_estimator: GAEConfig = Field(default_factory=GAEConfig)

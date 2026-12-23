@@ -1886,10 +1886,35 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     if master_config.policy.get("is_vlm", False):
         _validate_vlm_critic_compatibility(master_config.policy, value_config)
 
+    if algo_cfg.value_training_mode == "streamed":
+        if master_config.loss_fn.seq_logprob_error_in_loss:
+            raise ValueError(
+                "ppo.value_training_mode=streamed is incompatible with "
+                "loss_fn.seq_logprob_error_in_loss: critic backward can run "
+                "before the policy writes the filtered sample mask"
+            )
+        if not dedicated_value_enabled(master_config):
+            raise ValueError(
+                "ppo.value_training_mode=streamed requires dedicated value GPUs"
+            )
+        if async_config.min_groups_for_streaming_train >= algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "ppo.value_training_mode=streamed requires multi-chunk PPO streaming"
+            )
+        value_megatron_cfg = value_config["megatron_cfg"]
+        value_ddp_config = value_megatron_cfg.get("distributed_data_parallel_config")
+        if value_ddp_config and (
+            value_ddp_config.get("use_custom_fsdp")
+            or value_ddp_config.get("use_megatron_fsdp")
+        ):
+            raise ValueError(
+                "ppo.value_training_mode=streamed requires classic Megatron DDP"
+            )
+
     policy_megatron_cfg = master_config.policy.get("megatron_cfg")
     if async_config.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step:
-        # Policy chunks accumulate into one optimizer update; critic epochs
-        # still consume the complete batch after the final policy chunk.
+        # The policy accumulates chunks into one update. In streamed mode, the
+        # critic also accumulates its first epoch as the chunks arrive.
         if algo_cfg.ppo_epochs != 1:
             raise ValueError(
                 "Streaming PPO requires ppo.ppo_epochs=1 when "

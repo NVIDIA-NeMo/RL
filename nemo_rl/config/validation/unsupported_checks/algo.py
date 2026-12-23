@@ -206,7 +206,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
     # value training mode
     if ppo.value_training_mode != "whole_batch":
         raise_unsupported_feature(
-            feature="ppo.value_training_mode=split",
+            feature=f"ppo.value_training_mode={ppo.value_training_mode}",
             condition="using legacy PPO",
             suggestion="set ppo.value_training_mode=whole_batch or use SingleController.",
         )
