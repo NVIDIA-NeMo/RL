@@ -185,6 +185,32 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     suggestion="set grpo.reward_shaping.enabled=false.",
                 )
 
+            # length penalty
+            if grpo.length_penalty is not None:
+                raise_unsupported_feature(
+                    feature="grpo.length_penalty",
+                    condition="using GDPO",
+                    suggestion="remove grpo.length_penalty.",
+                )
+
+            # reward penalties
+            if config.reward_penalties.any_enabled:
+                raise_unsupported_feature(
+                    feature="scalar reward penalties",
+                    condition="using GDPO",
+                    suggestion="disable every reward_penalties.penalize_* flag.",
+                )
+
+            # rollouts imports models.policy through algorithms.utils
+            from nemo_rl.experience.rollouts import get_effort_config
+
+            if effort_shaping_enabled(get_effort_config(config.env)):
+                raise_unsupported_feature(
+                    feature="effort shaping",
+                    condition="using GDPO",
+                    suggestion="remove env.nemo_gym.effort_levels.",
+                )
+
 
 def check_distillation(config: DistillationMasterConfig) -> None:
     """Reject unsupported configurations for distillation."""
@@ -555,34 +581,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),
-            )
-
-    # gdpo uses per-objective rewards
-    if grpo is not None and grpo.adv_estimator.name == "gdpo":
-        # length penalty
-        if grpo.length_penalty is not None:
-            raise_unsupported_feature(
-                feature="grpo.length_penalty",
-                condition="using GDPO",
-                suggestion="remove grpo.length_penalty.",
-            )
-
-        # reward penalties
-        if config.reward_penalties.any_enabled:
-            raise_unsupported_feature(
-                feature="scalar reward penalties",
-                condition="using GDPO",
-                suggestion="disable every reward_penalties.penalize_* flag.",
-            )
-
-        # rollouts imports models.policy through algorithms.utils
-        from nemo_rl.experience.rollouts import get_effort_config
-
-        if effort_shaping_enabled(get_effort_config(config.env)):
-            raise_unsupported_feature(
-                feature="effort shaping",
-                condition="using GDPO",
-                suggestion="remove env.nemo_gym.effort_levels.",
             )
 
     # non-colocated teachers

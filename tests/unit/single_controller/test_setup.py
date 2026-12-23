@@ -1241,6 +1241,7 @@ def test_gdpo_accepts_rollouts_with_and_without_token_capture(token_capture):
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.token_capture.enabled = token_capture
+    check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_single_controller(mc)
     validate_single_controller_config(mc)
 
@@ -1278,26 +1279,18 @@ def test_gdpo_rejects_reward_shaping():
 
 def test_gdpo_rejects_length_penalty():
     mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
-    mc.policy["generation"]["vllm_cfg"] = {
-        "async_engine": True,
-        "expose_http_server": True,
-    }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.grpo.length_penalty = LengthPenaltyConfig()
     with pytest.raises(ValueError, match="remove grpo.length_penalty"):
-        check_single_controller(mc)
+        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_gdpo_rejects_reward_penalties():
     mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
-    mc.policy["generation"]["vllm_cfg"] = {
-        "async_engine": True,
-        "expose_http_server": True,
-    }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
     with pytest.raises(ValueError, match="reward_penalties.penalize_"):
-        check_single_controller(mc)
+        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_gdpo_rejects_effort_shaping():
@@ -1310,13 +1303,9 @@ def test_gdpo_rejects_effort_shaping():
             },
         },
     )
-    mc.policy["generation"]["vllm_cfg"] = {
-        "async_engine": True,
-        "expose_http_server": True,
-    }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     with pytest.raises(ValueError, match="env.nemo_gym.effort_levels"):
-        check_single_controller(mc)
+        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_token_capture_top_logprobs_rejects_megatron_generation():
@@ -1867,7 +1856,10 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match="requires policy logprobs"):
-            check_single_controller_compatibility(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.grpo.seq_logprob_error_threshold = 1.05
+        check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_warns_when_rollout_telemetry_lacks_vllm_metrics(self, patched_factories):
         mc = _make_master_config()

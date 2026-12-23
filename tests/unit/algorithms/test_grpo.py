@@ -9119,15 +9119,33 @@ def test_grpo_rejects_incompatible_training_settings(
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-@pytest.mark.parametrize("option", ["reward-side KL", "scalar reward shaping"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "reward-side KL",
+        "scalar reward shaping",
+        "grpo.length_penalty",
+        "scalar reward penalties",
+        "effort shaping",
+    ],
+)
 def test_grpo_rejects_scalar_gdpo_rewards(grpo_validation_config, option):
     config = grpo_validation_config
+    config.env["should_use_nemo_gym"] = True
     config.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     if option == "reward-side KL":
         config.loss_fn.use_kl_in_reward = True
         config.loss_fn.reference_policy_kl_penalty = 0.01
-    else:
+    elif option == "scalar reward shaping":
         config.grpo.reward_shaping.enabled = True
+    elif option == "grpo.length_penalty":
+        config.grpo.length_penalty = LengthPenaltyConfig()
+    elif option == "scalar reward penalties":
+        config.reward_penalties.penalize_empty_final_answer = True
+    else:
+        config.env["nemo_gym"] = {
+            "effort_levels": {"low_weight": 1.0, "low_string": "<budget>"}
+        }
 
     with pytest.raises(ValueError, match=option):
         check_common_support(config, entrypoint=EntryPoint.GRPO)

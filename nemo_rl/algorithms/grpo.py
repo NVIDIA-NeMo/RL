@@ -129,7 +129,6 @@ from nemo_rl.experience.interfaces import (
 )
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.experience.rollouts import (
-    EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
     get_effort_config,
@@ -2709,11 +2708,6 @@ def _write_latest_checkpoint_status(
         json.dump(status, f)
 
 
-def _get_effort_config(master_config: MasterConfig) -> Optional[EffortLevelsConfig]:
-    """Return the effort-levels reward-shaping config from env.nemo_gym, if set."""
-    return get_effort_config(master_config.env)
-
-
 def _pad_teacher_logprobs(teacher_logprobs: torch.Tensor, train_S: int) -> torch.Tensor:
     """Right-zero-pad teacher logprobs ``[B, teacher_S]`` to ``train_S``.
 
@@ -3504,7 +3498,7 @@ def _grpo_train_impl(
                             ),
                             max_rollout_turns=None,
                             greedy=False,
-                            effort_config=_get_effort_config(master_config),
+                            effort_config=get_effort_config(master_config.env),
                             reward_penalty_config=master_config.reward_penalties,
                             length_penalty_config=master_config.grpo.length_penalty,
                             thinking_tags=get_nemo_gym_thinking_tags(master_config.env),
@@ -4629,7 +4623,7 @@ def validate(
                     ),
                     max_rollout_turns=None,
                     greedy=False,
-                    effort_config=_get_effort_config(master_config),
+                    effort_config=get_effort_config(master_config.env),
                     reward_penalty_config=master_config.reward_penalties,
                     # No length_penalty_config here: validation metrics
                     # (accuracy/pass_k) must reflect the raw env reward, and the

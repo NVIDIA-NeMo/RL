@@ -705,6 +705,20 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
             check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_reward_kl_requires_policy_logprobs(self) -> None:
+        mc = _ppo_master_config()
+        mc.ppo.ppo_epochs = 1
+        mc.ppo.skip_reference_policy_logprobs_calculation = False
+        mc.loss_fn.force_on_policy_ratio = True
+        mc.loss_fn.use_kl_in_reward = True
+        mc.loss_fn.reference_policy_kl_penalty = 0.01
+
+        with pytest.raises(ValueError, match=r"ppo\.seq_logprob_error_threshold"):
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.ppo.seq_logprob_error_threshold = 1.05
+        check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize("ready_first", [False, True])
     def test_accepts_forced_ratio_with_one_policy_epoch(
         self, ready_first: bool

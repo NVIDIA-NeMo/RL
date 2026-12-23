@@ -359,13 +359,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "(or PPO) without use_kl_in_reward"
                 )
 
-            # policy epochs
-            if ppo is not None and ppo.ppo_epochs != 1:
-                raise ValueError(
-                    "loss_fn.seq_logprob_error_in_loss requires ppo.ppo_epochs=1, got "
-                    f"ppo.ppo_epochs={ppo.ppo_epochs}"
-                )
-
             # reward statistics
             if ppo is None and algo.masked_reward_policy == "exclude":
                 raise ValueError(
@@ -385,6 +378,19 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "Normalization then follows ppo.masked_reward_policy: exclude uses "
                     "the filtered batch; include retains real loss-masked response tokens."
                 )
+
+        # reward kl requires policy logprobs
+        if (
+            loss_fn.use_kl_in_reward
+            and loss_fn.reference_policy_kl_penalty > 0
+            and skip_policy_logprob(loss_fn, algo)
+        ):
+            raise ValueError(
+                "loss_fn.use_kl_in_reward=true with a nonzero "
+                "loss_fn.reference_policy_kl_penalty requires policy logprobs. "
+                "Set loss_fn.force_on_policy_ratio=false or configure "
+                f"{path}.seq_logprob_error_threshold."
+            )
 
         # native rollouts
         if not enable_nemo_gym:
@@ -562,7 +568,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             # opd advantage estimator
             if estimator.name == "opd":
                 # student logprobs
-                if skip_policy_logprob(loss_fn, config.grpo):
+                if skip_policy_logprob(loss_fn, grpo):
                     raise ValueError(
                         "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
                         "(loss_fn.force_on_policy_ratio=True with either "
@@ -686,7 +692,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
     # resolve config
     grpo = config.grpo
-    loss_fn = config.loss_fn
 
     # pass at k
     if (
@@ -706,17 +711,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         raise ValueError(
             "grpo.stop_at_validation_threshold must be set when "
             "grpo.stop_at_validation_metric is set."
-        )
-
-    # kl in reward
-    if (
-        loss_fn.use_kl_in_reward
-        and loss_fn.reference_policy_kl_penalty != 0
-        and skip_policy_logprob(loss_fn, grpo)
-    ):
-        raise ValueError(
-            "loss_fn.use_kl_in_reward with nonzero loss_fn.reference_policy_kl_penalty "
-            "requires real prev_logprobs. Disable loss_fn.force_on_policy_ratio."
         )
 
 
@@ -915,7 +909,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     value = config.value
     privilege = value.get("privileged_value") if value else None
     loss_fn = config.loss_fn
-    reference_policy_kl_penalty = loss_fn.reference_policy_kl_penalty
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
     megatron = policy.get("megatron_cfg")
@@ -1200,22 +1193,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 f"value.privileged_value adds up to {prefix_tokens} tokens to each critic row. "
                 f"The critic needs at least {needed} tokens, but {too_small} is smaller."
             )
-
-    # reward kl requires policy logprobs
-    if (
-        loss_fn.use_kl_in_reward
-        and reference_policy_kl_penalty > 0
-        and loss_fn.force_on_policy_ratio
-        and algo.seq_logprob_error_threshold is None
-    ):
-        raise ValueError(
-            "loss_fn.use_kl_in_reward=true with a nonzero "
-            "loss_fn.reference_policy_kl_penalty requires policy logprobs, but "
-            "loss_fn.force_on_policy_ratio=true without "
-            "seq_logprob_error_threshold skips them. Set "
-            "loss_fn.force_on_policy_ratio=false or configure "
-            "seq_logprob_error_threshold."
-        )
 
     # on-policy distillation
     if opd_enabled:

@@ -58,7 +58,6 @@ from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
     RewardPenaltyConfig,
-    _get_effort_config,
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
     exclude_infra_policy_kinds,
@@ -159,6 +158,7 @@ from nemo_rl.experience.rollout_manager import (
 )
 from nemo_rl.experience.rollout_recovery import ROLLOUT_RECOVERY_STATE_FILENAME
 from nemo_rl.experience.rollouts import (
+    get_effort_config,
     get_nemo_gym_thinking_tags,
     resolve_reward_penalty_config,
     should_mask_flagged_samples,
@@ -1652,6 +1652,7 @@ def setup_single_controller(
         cap = vllm_kwargs.get("max_logprobs")
         if cap is None or (cap != -1 and cap < top_logprobs):
             vllm_kwargs["max_logprobs"] = top_logprobs
+    effort_config = get_effort_config(master_config.env)
     resolved_reward_penalty_config = resolve_reward_penalty_config(
         master_config.reward_penalties,
         tokenizer,
@@ -3016,9 +3017,7 @@ def setup_single_controller(
                         token_capture_cfg.forest.enabled
                         and token_capture_cfg.forest.mask_uncontinued_roots
                     ),
-                    effort_config=_get_effort_config(
-                        cast(GRPOMasterConfig, master_config)
-                    ),
+                    effort_config=effort_config,
                     reward_penalty_config=RewardPenaltyConfig.model_validate(
                         resolved_reward_penalty_config
                     ),
@@ -3152,7 +3151,7 @@ def setup_single_controller(
         ),
         retry_policy=_build_retry_policy(master_config),
         forest_training=token_capture_cfg.forest.enabled,
-        effort_config=_get_effort_config(cast(GRPOMasterConfig, master_config)),
+        effort_config=effort_config,
         filter_zero_variance_groups=algo_cfg.use_dynamic_sampling,
         # The advantage stage's participation knobs; None on PPO, which has no group baseline.
         masked_reward_policy=(
