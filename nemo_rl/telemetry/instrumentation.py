@@ -178,6 +178,7 @@ _DEFAULT_GROUP_BUCKET: Mapping[str, Bucket] = {
     RLSpanGroup.REWARD: Bucket.PRODUCTIVE,
     RLSpanGroup.POLICY_UPDATE: Bucket.PRODUCTIVE,
     RLSpanGroup.DATA_PROCESSING: Bucket.OVERHEAD,
+    RLSpanGroup.DATA_PROCESSING_FINE: Bucket.OVERHEAD,
     RLSpanGroup.DATA_PLANE: Bucket.OVERHEAD,
     RLSpanGroup.CHECKPOINT: Bucket.OVERHEAD,
     RLSpanGroup.LOGPROB: Bucket.OVERHEAD,

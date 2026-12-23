@@ -114,6 +114,15 @@ def test_per_prompt_is_reachable_when_asked_for():
     assert "per_prompt" in RLSpanGroup.resolve("per_step,per_prompt")
 
 
+def test_data_processing_fine_is_absent_from_shipped_presets_and_opt_in():
+    for preset in ("default", "per_step"):
+        assert "data_processing_fine" not in RLSpanGroup.resolve(preset), preset
+    assert "data_processing_fine" in RLSpanGroup.resolve("all")
+    assert "data_processing_fine" in RLSpanGroup.resolve(
+        "per_step,data_processing_fine"
+    )
+
+
 def test_asking_for_per_prompt_keeps_the_step_phases():
     """The documented opt-in spelling has to be additive, not a replacement."""
     resolved = RLSpanGroup.resolve("per_step,per_prompt")
