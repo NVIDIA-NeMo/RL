@@ -57,7 +57,6 @@ from transformers import (
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
-    need_top_k_or_top_p_filtering,
 )
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.deepseek_v4_tokenizer import (
@@ -471,37 +470,8 @@ def validate_and_prepare_config(
             "Enable tp_size > 1 to use sequence parallelism."
         )
 
-    if use_fused_linear_logprobs:
-        if tp_size > 1:
-            raise ValueError(
-                "policy.use_fused_linear_logprobs requires "
-                "policy.automodel_cfg.tensor_parallel_size=1."
-            )
-        if model_config.model_type != "qwen3":
-            raise ValueError(
-                "AutoModel fused selected logprobs currently require Qwen3."
-            )
-        chunk_size = config.get(
-            "fused_linear_logprobs_chunk_size", config.get("logprob_chunk_size", None)
-        )
-        if chunk_size is None:
-            raise ValueError(
-                "policy.use_fused_linear_logprobs requires "
-                "policy.fused_linear_logprobs_chunk_size or "
-                "policy.logprob_chunk_size."
-            )
-        if enable_seq_packing:
-            raise ValueError(
-                "policy.use_fused_linear_logprobs is not supported with sequence packing."
-            )
-        if cp_size_cfg > 1:
-            raise ValueError(
-                "policy.use_fused_linear_logprobs is not supported with context parallelism."
-            )
-        if need_top_k_or_top_p_filtering(sampling_params):
-            raise ValueError(
-                "policy.use_fused_linear_logprobs is not supported with top-k/top-p filtering."
-            )
+    if use_fused_linear_logprobs and model_config.model_type != "qwen3":
+        raise ValueError("AutoModel fused selected logprobs currently require Qwen3.")
 
     return RuntimeConfig(
         model_class=model_class,
@@ -789,10 +759,8 @@ def _setup_fused_linear_logprobs_for_automodel(
 
     chunk_size = config.get("fused_linear_logprobs_chunk_size")
     if chunk_size is None:
-        chunk_size = config.get("logprob_chunk_size")
-    if chunk_size is None or chunk_size <= 0:
-        raise ValueError("Fused selected logprobs require a positive chunk size.")
-
+        chunk_size = config["logprob_chunk_size"]
+    assert chunk_size is not None
     lm_head = model.get_submodule("lm_head")
     if type(lm_head).forward is not torch.nn.Linear.forward or lm_head.bias is not None:
         raise ValueError("Fused selected logprobs require a bias-free linear LM head.")

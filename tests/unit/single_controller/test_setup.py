@@ -7401,6 +7401,7 @@ def test_minf_image_preprocessing_emits_float32_pixels():
     [
         {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
         {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
+        {"automodel_cfg": {"enabled": True}},
     ],
 )
 def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
@@ -7411,6 +7412,8 @@ def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
         temperature=1.0, top_p=1.0, top_k=None, vllm_kwargs={"max_logprobs": 4}
     )
     validate_single_controller_config(mc)
+    if "automodel_cfg" in backend_cfg:
+        mc.policy["use_fused_linear_logprobs"] = True
     for name, cfg in backend_cfg.items():
         mc.policy[name] = {**(mc.policy.get(name) or {}), **cfg}
     with pytest.raises(ValueError, match="loss_fn.score_centering"):

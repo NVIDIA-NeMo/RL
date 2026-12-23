@@ -60,25 +60,42 @@ def _check_automodel(
     )
 
     # fused selected-token logprobs
-    if (
-        policy.get("use_fused_linear_logprobs", False)
-        and automodel["tensor_parallel_size"] > 1
-    ):
-        raise_unsupported_feature(
-            feature=f"{path}.use_fused_linear_logprobs",
-            condition=f"using Automodel with {path}.automodel_cfg.tensor_parallel_size > 1",
-            suggestion=(
-                f"set {path}.automodel_cfg.tensor_parallel_size=1 or "
-                f"{path}.use_fused_linear_logprobs=false."
-            ),
-        )
+    fused_logprobs = policy.get("use_fused_linear_logprobs", False)
+    if fused_logprobs:
+        unsupported = {
+            f"{path}.automodel_cfg.tensor_parallel_size=1": automodel[
+                "tensor_parallel_size"
+            ]
+            > 1,
+            f"{path}.automodel_cfg.context_parallel_size=1": cp_enabled,
+            f"{path}.automodel_cfg.pipeline_parallel_size=1": pp_enabled,
+            f"{path}.sequence_packing.enabled=false": packing_enabled,
+        }
+        if generation is not None:
+            top_k, top_p = generation["top_k"], generation["top_p"]
+            unsupported[
+                f"{path}.generation.top_k=null and {path}.generation.top_p=1.0"
+            ] = (top_k is not None and top_k > 0) or (
+                top_p is not None and top_p != 1.0
+            )
+        required = [
+            setting for setting, incompatible in unsupported.items() if incompatible
+        ]
+        if required:
+            raise_unsupported_feature(
+                feature=f"{path}.use_fused_linear_logprobs",
+                condition="using incompatible Automodel settings",
+                suggestion=f"set {', '.join(required)} or disable {path}.use_fused_linear_logprobs.",
+            )
 
-    if policy.get("use_fused_linear_logprobs", False) and pp_enabled:
-        raise_unsupported_feature(
-            feature=f"{path}.use_fused_linear_logprobs",
-            condition="using Automodel pipeline parallelism",
-            suggestion=f"set {path}.automodel_cfg.pipeline_parallel_size=1 or {path}.use_fused_linear_logprobs=false.",
-        )
+        chunk_size = policy.get("fused_linear_logprobs_chunk_size")
+        if chunk_size is None:
+            chunk_size = policy.get("logprob_chunk_size")
+        if chunk_size is None or chunk_size <= 0:
+            raise ValueError(
+                f"{path}.use_fused_linear_logprobs requires a positive chunk size in "
+                f"{path}.fused_linear_logprobs_chunk_size or {path}.logprob_chunk_size."
+            )
 
     # only the Megatron critic implements setup_data_plane via TQWorkerMixin
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "value":
@@ -204,6 +221,7 @@ def _check_automodel(
                 (f"{path}.automodel_cfg.sequence_parallel", sp_enabled),
                 (f"{path}.automodel_cfg.lora_cfg.enabled", lora_enabled),
                 (f"{path}.sequence_packing.enabled", packing_enabled),
+                (f"{path}.use_fused_linear_logprobs", fused_logprobs),
                 # Offload leaves draft optimizer state on CPU and gradients on CUDA.
                 (f"{path}.automodel_cfg.cpu_offload", automodel["cpu_offload"]),
             )

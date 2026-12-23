@@ -2467,6 +2467,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
+        automodel = master_config.policy.get("automodel_cfg")
+        if (
+            automodel
+            and automodel["enabled"]
+            and master_config.policy.get("use_fused_linear_logprobs")
+        ):
+            raise ValueError(
+                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "need vocabulary logits; disable policy.use_fused_linear_logprobs."
+            )
         if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "

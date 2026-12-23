@@ -30,6 +30,8 @@ except ImportError:
 import torch
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import _check_automodel
 from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
 from nemo_rl.models.automodel.config import DistributedContext
 from nemo_rl.models.automodel.setup import (
@@ -132,13 +134,51 @@ def test_setup_fused_linear_logprobs_does_not_duplicate_lm_head_parameters():
 
 
 @pytest.mark.automodel
-def test_setup_fused_linear_logprobs_requires_chunk_size():
-    with pytest.raises(ValueError, match="positive chunk size"):
-        _setup_fused_linear_logprobs_for_automodel(
-            _DirectLmHeadModel(),
-            _fused_logprob_config(chunk_size=None),
-            _MockDeviceMesh(),
-        )
+@pytest.mark.parametrize(
+    ("section", "key", "value", "message"),
+    [
+        ("automodel_cfg", "tensor_parallel_size", 2, "tensor_parallel_size=1"),
+        ("automodel_cfg", "context_parallel_size", 2, "context_parallel_size=1"),
+        ("automodel_cfg", "pipeline_parallel_size", 2, "pipeline_parallel_size=1"),
+        ("sequence_packing", "enabled", True, "sequence_packing.enabled=false"),
+        ("generation", "top_k", 8, "generation.top_k=null"),
+        ("generation", "top_p", 0.9, "generation.top_p=1.0"),
+        (None, "fused_linear_logprobs_chunk_size", None, "positive chunk size"),
+        (None, "fused_linear_logprobs_chunk_size", 0, "positive chunk size"),
+    ],
+)
+def test_automodel_fused_config_rejects_unsupported_settings(
+    mock_config, section, key, value, message
+):
+    mock_config["automodel_cfg"]["enabled"] = True
+    mock_config.update(
+        use_fused_linear_logprobs=True, fused_linear_logprobs_chunk_size=2
+    )
+    destination = mock_config if section is None else mock_config[section]
+    destination[key] = value
+
+    with pytest.raises(ValueError, match=message):
+        _check_automodel(mock_config, path="policy", entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.automodel
+def test_automodel_fused_config_rejects_draft_training(mock_config):
+    mock_config["automodel_cfg"]["enabled"] = True
+    mock_config.update(
+        use_fused_linear_logprobs=True, fused_linear_logprobs_chunk_size=2
+    )
+    mock_config["generation"].update(top_k=None, top_p=1.0)
+    draft = Mock(enabled=True, speculator_type="eagle3")
+    with (
+        patch(
+            "nemo_rl.config.validation.unsupported_checks.policy.get_draft_config",
+            return_value=draft,
+        ),
+        pytest.raises(
+            ValueError, match=r"policy\.use_fused_linear_logprobs.*draft training"
+        ),
+    ):
+        _check_automodel(mock_config, path="policy", entrypoint=EntryPoint.GRPO)
 
 
 @pytest.fixture
@@ -155,39 +195,6 @@ def mock_autoconfig():
 @pytest.mark.automodel
 class TestValidateAndPrepareConfig:
     """Test suite for validate_and_prepare_config function."""
-
-    @pytest.mark.parametrize(
-        ("tp_size", "fused", "should_reject"),
-        [(1, True, False), (2, True, True), (2, False, False)],
-    )
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.resolve_model_class")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_fused_logprobs_tensor_parallel_size(
-        self,
-        mock_dynamo,
-        mock_resolve_class,
-        mock_autoconfig_class,
-        mock_config,
-        mock_autoconfig,
-        tp_size,
-        fused,
-        should_reject,
-    ):
-        mock_autoconfig_class.from_pretrained.return_value = mock_autoconfig
-        mock_resolve_class.return_value = Mock
-        mock_config["automodel_cfg"]["tensor_parallel_size"] = tp_size
-        mock_autoconfig.model_type = "qwen3"
-        mock_config["use_fused_linear_logprobs"] = fused
-        mock_config["fused_linear_logprobs_chunk_size"] = 2
-        mock_config["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
-
-        if should_reject:
-            with pytest.raises(ValueError, match="tensor_parallel_size=1"):
-                validate_and_prepare_config(mock_config, processor=None, rank=0)
-        else:
-            result = validate_and_prepare_config(mock_config, processor=None, rank=0)
-            assert isinstance(result, RuntimeConfig)
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")
     @patch("nemo_rl.models.automodel.setup.resolve_model_class")
