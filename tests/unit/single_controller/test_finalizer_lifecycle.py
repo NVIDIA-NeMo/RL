@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import threading
 from collections import deque
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock
@@ -52,7 +54,12 @@ from nemo_rl.experience.dynamic_sampling import (
     voting_rewards_from_finalized,
 )
 from nemo_rl.experience.reward_penalties import FinalizedReward
-from nemo_rl.experience.rollout_reassembler import FinalizedGroup
+from nemo_rl.experience.rollout_reassembler import (
+    ActionOutputFlags,
+    FinalizationCleanup,
+    FinalizedGroup,
+    RolloutSelection,
+)
 from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 from nemo_rl.experience.route_plan import (
     ROUTE_PLAN_SCHEMA_VERSION,
@@ -81,6 +88,9 @@ class _RemoteFinalize:
             if self._error is not None:
                 raise self._error
             assert self._result is not None
+            if self._result.cleanup is None:
+                # Like RolloutReassemblerActor.finalize.
+                self._result.cleanup = request.cleanup
             return self._result
 
         return _result()
@@ -118,6 +128,36 @@ def _request(
         resolved_agent_name=resolved_agent_name,
         attribution_key=attribution_key,
     )
+
+
+def _forest_request() -> ReassemblyRequest:
+    return replace(
+        _request(),
+        receipts=(
+            {
+                "capture_key": "group_g0",
+                "manifest": [
+                    {
+                        "model_call_id": "call",
+                        "response_id": "r0",
+                        "staging_key": "group_g0/call",
+                    }
+                ],
+            },
+        ),
+        logical_selections=(
+            RolloutSelection(("r0",), (ActionOutputFlags(False, False),)),
+        ),
+    )
+
+
+def _hide_gym(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The controller's environment does not always have the nemo_gym extra.
+    for name in [
+        n for n in sys.modules if n == "nemo_gym" or n.startswith("nemo_gym.")
+    ]:
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, "nemo_gym", None)
 
 
 def _controller(actor: object) -> Any:
@@ -1112,6 +1152,85 @@ def test_dropped_actor_group_cleans_ownership_and_returns_uncommitted() -> None:
     ctrl._buffer.commit_finalized.assert_not_awaited()
     assert "group" not in ctrl._rollout_runtime.finalizer_metrics_by_group
     assert ctrl._available_finalizers.get_nowait() is actor
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        ("dropped", None),
+        ("no_metadata", "no metadata for non-dropped group"),
+        ("below_valid_fraction", None),
+        ("zero_variance", None),
+        ("commit_failed", "commit failed"),
+    ],
+)
+def test_forest_rejection_clears_the_actors_cleanup_plan_without_gym(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, error: str | None
+) -> None:
+    _hide_gym(monkeypatch)
+    # Not a plan the request can make, so a branch that skips the actor's plan fails.
+    plan = FinalizationCleanup(
+        sample_ids=("group_g0_s0", "group_g0_s1"), staging_keys=("group_g0/call",)
+    )
+    rewards = [1.0, 1.0] if outcome == "zero_variance" else [1.0, 0.0]
+    result = replace(_signal_result(rewards), cleanup=plan)
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    ctrl._master_config.token_capture.forest.enabled = True
+    if outcome in ("dropped", "no_metadata"):
+        result.meta = None
+        result.dropped = outcome == "dropped"
+    elif outcome == "below_valid_fraction":
+        _below_threshold(ctrl, spares=[])
+        result.metrics = {
+            "finalize/valid_logical_owner_count": 1.0,
+            "finalize/logical_owner_count": 2.0,
+        }
+    elif outcome == "zero_variance":
+        _dynamic_sampling(ctrl, spares=[{"idx": 7}])
+    else:
+        ctrl._buffer.commit_finalized.side_effect = RuntimeError("commit failed")
+
+    finalize = ctrl._finalize_with_actor(
+        _forest_request(), {}, target_step=3, replacements_used=0
+    )
+    if error is None:
+        asyncio.run(finalize)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            asyncio.run(finalize)
+
+    assert ctrl._dp_client.clear_calls == [
+        {"sample_ids": ["group_g0_s0", "group_g0_s1"], "partition_id": "canonical"},
+        {"sample_ids": ["group_g0/call"], "partition_id": "staging"},
+    ]
+    ctrl._buffer.abort.assert_called_once_with("group")
+
+
+def test_forest_request_cancelled_before_a_finalizer_clears_staging_without_gym(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _hide_gym(monkeypatch)
+    ctrl = _controller(SimpleNamespace())
+    ctrl._available_finalizers.get_nowait()  # Every finalizer actor is busy.
+
+    async def _main() -> None:
+        task = asyncio.create_task(
+            ctrl._finalize_with_actor(
+                _forest_request(), {}, target_step=None, replacements_used=0
+            )
+        )
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_main())
+
+    # No finalizer published Forest rows, so only the staging keys are cleared.
+    assert ctrl._dp_client.clear_calls == [
+        {"sample_ids": ["group_g0/call"], "partition_id": "staging"},
+    ]
+    ctrl._buffer.abort.assert_called_once_with("group")
 
 
 def test_post_train_cleanup_clears_canonical_rows_and_route_plan_staging_keys() -> None:

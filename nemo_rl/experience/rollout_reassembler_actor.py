@@ -31,6 +31,7 @@ from nemo_rl.distributed.actor_environments import (
 )
 from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 from nemo_rl.experience.rollout_reassembler import (
+    FinalizationCleanup,
     FinalizedGroup,
     RolloutReassembler,
     RolloutSelection,
@@ -47,6 +48,20 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
     from nemo_rl.models.policy import TokenizerConfig
+
+
+def _manifest_staging_keys(
+    receipts: tuple[Optional[dict[str, Any]], ...],
+) -> tuple[str, ...]:
+    """Return the receipts' manifest staging keys in order, once each."""
+    keys = [
+        record["staging_key"]
+        for receipt in receipts
+        if receipt is not None and isinstance(receipt.get("manifest"), list)
+        for record in receipt["manifest"]
+        if isinstance(record, dict) and isinstance(record.get("staging_key"), str)
+    ]
+    return tuple(dict.fromkeys(keys))
 
 
 @dataclass(frozen=True)
@@ -135,6 +150,32 @@ class ReassemblyRequest:
         )
         return forest_row_ids(
             self.canonical_sample_ids, [len(segments) for segments in plans]
+        )
+
+    @property
+    def cleanup(self) -> FinalizationCleanup:
+        """Return the canonical rows and manifest staging keys this request owns.
+
+        A Forest request needs Gym for this, so the finalizer actor computes it
+        and the controller reads ``FinalizedGroup.cleanup``.
+        """
+        return FinalizationCleanup(
+            sample_ids=self.cleanup_sample_ids,
+            staging_keys=_manifest_staging_keys(self.capture_receipts),
+        )
+
+    @property
+    def unpublished_cleanup(self) -> FinalizationCleanup:
+        """Return what to clear when no finalizer actor received this request.
+
+        Only the finalizer publishes a Forest request's rows, so there are none
+        to clear and no Gym plan is needed. The ledger proved the staging
+        custody when it sealed each receipt.
+        """
+        if self.logical_selections is None:
+            return self.cleanup
+        return FinalizationCleanup(
+            sample_ids=(), staging_keys=_manifest_staging_keys(self.receipts)
         )
 
 
@@ -253,6 +294,9 @@ class RolloutReassemblerActor:  # pragma: no cover
                 "finalizer request rollout_ids, canonical_sample_ids, receipts, "
                 "rewards, and mask_sample must be parallel"
             )
+        # Plan cleanup before anything is published. The controller cannot:
+        # a Forest plan needs Gym.
+        cleanup = request.cleanup
         result = self._finalizer.finalize_group(
             request.group_id,
             list(request.rollout_ids),
@@ -282,6 +326,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             if request.reward_components is not None
             else None,
         )
+        result.cleanup = cleanup
         assert_metadata_only(result)
         return result
 
