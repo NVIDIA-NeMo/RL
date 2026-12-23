@@ -4877,6 +4877,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
         "val_top_k": None,
         "backend": "vllm",
         "real_quant": True,
+        "real_quant_export_cpu_offload": False,
         "quant_cfg": None,
         "refit_transport": None,
         "colocated": {

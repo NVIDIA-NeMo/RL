@@ -85,7 +85,7 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
                 backend="sglang",
                 sglang_cfg={"quantization": {"scheme": "bf16"}},
             ),
-            "backend=vllm",
+            "Dynamo is not supported when using backend=sglang",
         ),
         # dynamo_cfg alone would be ignored.
         (_vllm_config(dynamo_cfg={}), "dynamo is not true"),
