@@ -258,6 +258,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
 
+        # dynamic sampling discards zero-variance groups before batch centering
+        if grpo.use_dynamic_sampling and grpo.adv_estimator.name == "flash_reinforce":
+            raise ValueError(
+                "grpo.use_dynamic_sampling=true is incompatible with "
+                "grpo.adv_estimator.name='flash_reinforce'. Set grpo.use_dynamic_sampling=false "
+                "to keep the full batch, including single-rollout and homogeneous groups."
+            )
+
         # agent overrides
         if overrides is not None:
             if not overrides:

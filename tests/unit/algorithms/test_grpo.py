@@ -9043,6 +9043,26 @@ def test_grpo_rejects_incompatible_training_settings(
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+@pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
+def test_flash_reinforce_rejects_dynamic_sampling(
+    grpo_validation_config, entrypoint, num_generations_per_prompt
+):
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name="flash_reinforce")
+    config.grpo.num_generations_per_prompt = num_generations_per_prompt
+    config.grpo.use_dynamic_sampling = True
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        config = SingleControllerMasterConfig.model_construct(
+            policy=config.policy,
+            grpo=config.grpo,
+            env=config.env,
+            async_rl=AsyncRLConfig(),
+        )
+    with pytest.raises(ValueError, match="use_dynamic_sampling.*flash_reinforce"):
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+
 def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
     config = grpo_validation_config
     config.grpo.use_dynamic_sampling = True
