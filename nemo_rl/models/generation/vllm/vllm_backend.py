@@ -1290,7 +1290,9 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     "[draft] Received draft weights but vLLM drafter is unavailable; skipping draft update."
                 )
                 return False
-        if strict_cotraining:
+        # MTP checkpoint keys also contain layers/embed_tokens, but MTP
+        # intentionally shares the policy's embedding module.
+        if strict_cotraining and is_speculator_type(self._speculative_method()):
             _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
         draft_model.load_weights(weights=draft_weights)

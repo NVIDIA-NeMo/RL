@@ -18,6 +18,7 @@
 
 import contextlib
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -4086,6 +4087,50 @@ def test_load_mtp_weights_from_disk_loads_only_mtp_layer(tmp_path, monkeypatch):
 
 
 @pytest.mark.vllm
+@pytest.mark.parametrize("method", ["mtp", "deepseek_mtp"])
+def test_load_mtp_weights_from_disk_with_shared_embeddings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """MTP checkpoint loading accepts the target-shared embedding module."""
+    model_dir = tmp_path / "ckpt"
+    embedding = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+    _write_sharded_checkpoint(
+        model_dir,
+        {
+            "model.safetensors": {
+                "model.layers.2.embed_tokens.weight": embedding,
+                "model.layers.2.enorm.weight": torch.ones(4),
+                "model.layers.0.enorm.weight": torch.zeros(4),
+            }
+        },
+    )
+    ext = _make_extension_with_drafter(mtp_start_layer_idx=2, num_mtp_layers=1)
+    # Exercise the real loader boundary instead of the helper's isolated stub.
+    del ext._load_draft_weights
+    draft_model = ext._get_drafter_model()
+    shared_embed = torch.nn.Embedding(8, 4)
+    draft_model.model.embed_tokens = shared_embed
+    draft_model.load_weights = MagicMock()
+    ext.model_runner.model = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=shared_embed)
+    )
+    ext.model_runner.vllm_config.speculative_config.method = method
+    ext._supports_unquantized_flashinfer_trtllm_refit = lambda: False
+    process_weights = _patch_vllm_postload(monkeypatch)
+
+    assert ext.load_mtp_weights_from_disk(str(model_dir)) is True
+
+    loaded = dict(draft_model.load_weights.call_args.kwargs["weights"])
+    assert set(loaded) == {
+        "model.layers.2.embed_tokens.weight",
+        "model.layers.2.enorm.weight",
+    }
+    torch.testing.assert_close(loaded["model.layers.2.embed_tokens.weight"], embedding)
+    process_weights.assert_called_once()
+    assert ext._mtp_drafter_weights_from_refit is False
+
+
+@pytest.mark.vllm
 def test_load_mtp_weights_from_disk_uses_layerwise_reload_for_trtllm(
     tmp_path, monkeypatch
 ):
@@ -5028,7 +5073,8 @@ def test_eagle3_megatron_partial_stream_skips_alias_guard():
 
 
 @pytest.mark.vllm
-def test_eagle3_full_stream_alias_guard_still_fires():
+@pytest.mark.parametrize("method", ["eagle3", "dspark", "dflash"])
+def test_full_cotrained_draft_stream_alias_guard_still_fires(method: str) -> None:
     from nemo_rl.models.generation.vllm.vllm_backend import (
         VllmInternalWorkerExtension,
     )
@@ -5042,9 +5088,7 @@ def test_eagle3_full_stream_alias_guard_still_fires():
         load_weights=MagicMock(),
     )
     ext.model_runner = SimpleNamespace(
-        vllm_config=SimpleNamespace(
-            speculative_config=SimpleNamespace(method="eagle3")
-        ),
+        vllm_config=SimpleNamespace(speculative_config=SimpleNamespace(method=method)),
         speculator=SimpleNamespace(model=drafter),
         model=SimpleNamespace(
             model=SimpleNamespace(embed_tokens=shared_embed),
