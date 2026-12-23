@@ -732,6 +732,8 @@ def generate_responses(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    if "routing_keys" in batch and "routing_keys" not in generation_input_data:
+        generation_input_data["routing_keys"] = batch["routing_keys"]
     _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Always use synchronous generation
@@ -818,6 +820,8 @@ async def generate_responses_async(
     else:
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
+    if "routing_keys" in batch and "routing_keys" not in generation_input_data:
+        generation_input_data["routing_keys"] = batch["routing_keys"]
     _attach_output_caps(generation_input_data, batch, policy_generation)
 
     # Check if this is a supported inference engine with async generation enabled.
@@ -1125,6 +1129,10 @@ def run_multi_turn_rollout(
 
     # Initialize stop_strings from the initial batch if present
     current_stop_strings = current_batch.get("stop_strings", [None] * batch_size)
+    # One sticky routing key per trajectory, preserved across turns via active_indices
+    current_routing_keys = current_batch.get(
+        "routing_keys", [str(uuid.uuid4()) for _ in range(batch_size)]
+    )
 
     # Tracking metrics for each sample
     sample_turn_counts = torch.zeros(batch_size, dtype=torch.int32)
@@ -1150,6 +1158,7 @@ def run_multi_turn_rollout(
         if turn > 0 and "vllm_content" in active_batch:
             active_batch["vllm_content"] = [None] * len(active_indices)
         active_stop_strings = [current_stop_strings[i] for i in active_indices.tolist()]
+        active_routing_keys = [current_routing_keys[i] for i in active_indices.tolist()]
 
         active_flat_messages: BatchedDataDict[FlatMessagesType]
         active_flat_messages, active_input_lengths = (
@@ -1168,6 +1177,7 @@ def run_multi_turn_rollout(
                 "input_ids": active_input_ids,
                 "input_lengths": active_input_lengths,
                 "stop_strings": active_stop_strings,
+                "routing_keys": active_routing_keys,
             }
         )
         _add_multimodal_generation_payload(
@@ -1347,6 +1357,7 @@ async def async_generate_response_for_sample_turn(
     sample_multimodal_data: dict[str, Any] | None = None,
     deduplicate_multimodal_data: bool = False,
     sample_extra_env_info: dict[str, Any] | None = None,
+    sample_routing_key: str | None = None,
 ) -> tuple[list[dict], torch.Tensor, torch.Tensor, dict[str, float]]:
     """Generate a response for a single sample's turn using async generation.
 
@@ -1362,6 +1373,8 @@ async def async_generate_response_for_sample_turn(
             media through the async generation boundary.
         sample_extra_env_info: Environment metadata for this sample; carries the
             optional ``max_new_tokens_for_sample`` cap.
+        sample_routing_key: Optional sticky routing key preserved across turns
+            of the same trajectory.
 
     Returns:
         Tuple of (updated_message_log, generated_tokens, input_lengths, generation_metrics)
@@ -1385,6 +1398,8 @@ async def async_generate_response_for_sample_turn(
             "stop_strings": [sample_stop_strings],
         }
     )
+    if sample_routing_key is not None:
+        generation_input_data["routing_keys"] = [sample_routing_key]
 
     # Create a dummy batch for generate_responses_async
     dummy_batch = BatchedDataDict[DatumSpec](
@@ -1457,6 +1472,7 @@ async def run_sample_multi_turn_rollout(
     current_message_log = copy.deepcopy(initial_sample_state["message_log"])
     current_extra_env_info = copy.deepcopy(initial_sample_state["extra_env_info"])
     current_stop_strings = initial_sample_state.get("stop_strings", None)
+    sample_routing_key = initial_sample_state.get("routing_key") or str(uuid.uuid4())
     task_name = initial_sample_state["task_name"]
     sample_multimodal_data = {
         key: initial_sample_state[key]
@@ -1511,6 +1527,7 @@ async def run_sample_multi_turn_rollout(
                 sample_multimodal_data=turn_multimodal_data,
                 deduplicate_multimodal_data=deduplicate_multimodal_data,
                 sample_extra_env_info=current_extra_env_info,
+                sample_routing_key=sample_routing_key,
             )
             current_message_log = updated_message_log
 

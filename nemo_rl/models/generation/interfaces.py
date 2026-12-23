@@ -370,6 +370,8 @@ class GenerationDatumSpec(TypedDict):
     - input_ids: Tensor of token IDs representing the input sequences (right padded)
     - input_lengths: Tensor containing the actual length of each sequence (without padding)
     - stop_strings: Optional list of strings to stop generation (per sample)
+    - routing_keys: Optional per-sample sticky routing keys (e.g. trajectory IDs)
+      forwarded to backends that support key-based worker affinity
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
     - sampling_params: Optional per-sample override for native vLLM async generation
@@ -398,6 +400,7 @@ class GenerationDatumSpec(TypedDict):
     input_ids: torch.Tensor
     input_lengths: torch.Tensor
     stop_strings: NotRequired[list[str]]
+    routing_keys: NotRequired[list[str | None]]
     max_new_tokens_for_sample: NotRequired[list[int | None]]
     sampling_params: NotRequired[list[GenerationSamplingParams]]
     __extra__: Any

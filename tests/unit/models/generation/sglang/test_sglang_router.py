@@ -18,6 +18,7 @@ Lifecycle tests use a real Ray cluster and a real sglang_router subprocess.
 Configuration tests validate plumbing without starting a router.
 """
 
+import dataclasses
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -69,6 +70,29 @@ def test_router_retry_options_preserve_defaults_and_forward_overrides(
     assert (args.retry_max_retries, args.cb_failure_threshold) == expected
 
 
+def test_router_policy_and_assignment_mode_reach_real_router_args(monkeypatch):
+    from sglang_router.launch_router import RouterArgs
+
+    monkeypatch.setattr(sglang_router, "get_host_info", lambda: ("host", "127.0.0.1"))
+    monkeypatch.setattr(sglang_router, "_get_free_port_local", lambda *_: 19001)
+    router = RouterActor.__ray_metadata__.modified_class()
+    start = Mock()
+    monkeypatch.setattr(router, "start", start)
+
+    assert router.init(
+        {
+            "sglang_router_port": 19000,
+            "router_policy": "manual",
+            "router_assignment_mode": "min_load",
+        }
+    ) == ("127.0.0.1", 19000)
+    (args,), _ = start.call_args
+    # Every attribute set on RouterArgs must be a real field; a misspelled
+    # name is stored silently and then rejected by Router.from_args.
+    assert set(vars(args)) == {f.name for f in dataclasses.fields(RouterArgs)}
+    assert (args.policy, args.assignment_mode) == ("manual", "min_load")
+
+
 @pytest.mark.parametrize("key", ["retry_max_retries", "cb_failure_threshold"])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", None])
 def test_router_retry_options_reject_invalid_values_before_launch(
@@ -85,6 +109,22 @@ def test_router_retry_options_reject_invalid_values_before_launch(
     monkeypatch.setattr(router, "start", start)
     with pytest.raises(ValueError, match=f"{key} must be a positive integer"):
         router.init({key: value})
+    start.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["minload", "", "round_robin", 123, True])
+def test_router_assignment_mode_rejects_invalid_values_before_launch(monkeypatch, mode):
+    options = Mock()
+    monkeypatch.setattr(RouterActor, "options", options)
+    with pytest.raises(ValueError, match="router_assignment_mode must be one of"):
+        _start_router({"router_assignment_mode": mode})
+    options.assert_not_called()
+
+    router = RouterActor.__ray_metadata__.modified_class()
+    start = Mock()
+    monkeypatch.setattr(router, "start", start)
+    with pytest.raises(ValueError, match="router_assignment_mode must be one of"):
+        router.init({"router_assignment_mode": mode})
     start.assert_not_called()
 
 
