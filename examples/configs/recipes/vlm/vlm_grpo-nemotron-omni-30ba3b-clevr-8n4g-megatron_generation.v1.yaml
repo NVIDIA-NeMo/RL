@@ -24,6 +24,7 @@ policy:
   sequence_packing:
     enabled: true
   megatron_cfg:
+    fp32_lm_head: true
     env_vars:
       TORCH_CUDA_ARCH_LIST: '10.0'
     tensor_model_parallel_size: 8

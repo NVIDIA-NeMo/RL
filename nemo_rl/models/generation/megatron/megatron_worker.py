@@ -105,6 +105,7 @@ from nemo_rl.models.megatron.memory_saver import (
     pause_inference_weights,
     resume_inference_weights,
 )
+from nemo_rl.models.policy.utils import validate_megatron_generation_fp32_lm_head
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
 from nemo_rl.weight_sync.nccl_reshard_utils import (
@@ -615,6 +616,10 @@ class MegatronGenerationMixin:
         engine_model = media_model if media_model is not None else self._gen_model()
         pg_collection = get_attr_wrapped_model(self._gen_model(), "pg_collection")
         model_config = inference_model.config
+        validate_megatron_generation_fp32_lm_head(
+            self.cfg,
+            generation_emits_fp32_logits=inference_model.lm_head_can_emit_fp32,
+        )
 
         if self._router_replay_enabled:
             # Must precede engine construction: the engine captures CUDA graphs

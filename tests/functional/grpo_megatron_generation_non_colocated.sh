@@ -30,6 +30,7 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     policy.logprob_batch_size=4 \
     policy.train_micro_batch_size=1 \
     policy.generation.backend=megatron \
+    policy.megatron_cfg.fp32_lm_head=true \
     policy.generation.refit_transport=null \
     policy.generation.mcore_generation_config.num_cuda_graphs=4 \
     policy.generation.colocated.enabled=false \

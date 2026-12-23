@@ -849,6 +849,8 @@ basic_megatron_test_config: PolicyConfig = {
     "make_sequence_length_divisible_by": 1,
     "megatron_cfg": {
         "enabled": True,
+        # Megatron generation emits fp32 logits, so training must match.
+        "fp32_lm_head": True,
         "empty_unused_memory_level": 0,
         "activation_checkpointing": False,
         "converter_type": "Qwen2ForCausalLM",  # Qwen2 converter is compatible with Qwen3

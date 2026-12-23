@@ -153,6 +153,7 @@ To use the Megatron generation backend, configure your YAML file as follows:
 policy:
   megatron_cfg:
     enabled: true
+    fp32_lm_head: true                 # Megatron generation emits fp32 logits; training must match
   generation:
     backend: megatron
     max_new_tokens: 512
@@ -172,6 +173,8 @@ policy:
       prefix_caching_routing_alpha: 1.0
       http_server_num_replicas: 8
 ```
+
+Megatron generation computes logits in fp32 unless `policy.megatron_cfg.batch_invariant_mode` is set, so set `policy.megatron_cfg.fp32_lm_head: true` to make training compute them in fp32 too. The worker raises an error at startup when the two would differ. With `batch_invariant_mode`, leave `fp32_lm_head` false.
 
 ### Configuration Parameters
 
