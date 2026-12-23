@@ -602,7 +602,7 @@ def _check_sglang(generation: GenerationConfig) -> None:
                     raise ValueError(f"{key} must be a positive integer, got {value!r}")
 
 
-def _check_trtllm(config: BaseModel) -> None:
+def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check TRT-LLM generation prerequisites."""
     generation = cast("TrtllmConfig", get_generation_config(config))
     if generation.get("trtllm_cfg") is None:
@@ -610,6 +610,8 @@ def _check_trtllm(config: BaseModel) -> None:
 
     # resolve config
     trtllm = generation["trtllm_cfg"]
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    in_flight_weight_updates = bool(trtllm.get("in_flight_weight_updates"))
     logprobs_mode = trtllm.get("logprobs_mode")
     disagg_server = as_dict(trtllm.get("disagg_server"))
     resolved = resolve_role_overrides(generation)
@@ -634,6 +636,37 @@ def _check_trtllm(config: BaseModel) -> None:
     # async engine
     if not async_engine:
         raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
+
+    # in-flight weight updates
+    if async_grpo_enabled:
+        grpo_in_flight = config.grpo.async_grpo.in_flight_weight_updates
+        if grpo_in_flight != in_flight_weight_updates:
+            raise ValueError(
+                f"grpo.async_grpo.in_flight_weight_updates={grpo_in_flight} conflicts "
+                f"with policy.generation.trtllm_cfg.in_flight_weight_updates={in_flight_weight_updates}. "
+                "Set both to the same value."
+            )
+
+    # kv cache recomputation
+    if in_flight_weight_updates and (
+        async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER
+    ):
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            path = "async_rl"
+            async_recompute = config.async_rl.recompute_kv_cache_after_weight_updates
+        else:
+            path = "grpo.async_grpo"
+            async_recompute = (
+                config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+            )
+        trtllm_recompute = bool(trtllm.get("recompute_kv_cache_after_weight_updates"))
+        if trtllm_recompute != async_recompute:
+            raise ValueError(
+                f"{path}.recompute_kv_cache_after_weight_updates={async_recompute} "
+                "conflicts with policy.generation.trtllm_cfg."
+                f"recompute_kv_cache_after_weight_updates={trtllm_recompute}. "
+                "Set both to the same value when trtllm_cfg.in_flight_weight_updates=true."
+            )
 
     # disaggregation layout
     misplaced = sorted(disagg_server.keys() & DisaggConfig.model_fields.keys())
@@ -868,7 +901,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     elif backend == "sglang":
         _check_sglang(generation)
     elif backend == "trtllm":
-        _check_trtllm(config)
+        _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
 

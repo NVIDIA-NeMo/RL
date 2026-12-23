@@ -370,7 +370,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     num_generations_per_prompt: int = 16
     # None trains until max_num_steps, cycling the dataset as needed.
     max_num_epochs: int | None = 1
-    max_num_steps: int = 1000000
+    max_num_steps: PositiveInt = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
     # Which rows vote in the advantage statistics; loss masks are unchanged.

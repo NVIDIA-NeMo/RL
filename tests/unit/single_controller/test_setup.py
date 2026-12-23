@@ -2696,10 +2696,16 @@ class TestSetup:
             check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
-        "missing", ["max_num_steps", "num_prompts_per_dataloader", "custom_dataloader"]
+        ("field", "value"),
+        [
+            ("num_prompts_per_dataloader", None),
+            ("num_prompts_per_dataloader", 0),
+            ("num_prompts_per_dataloader", 3),
+            ("custom_dataloader", None),
+        ],
     )
-    def test_multiple_dataloader_requires_setup_prerequisites(
-        self, missing: str
+    def test_multiple_dataloader_prerequisites(
+        self, field: str, value: int | None
     ) -> None:
         mc = _make_master_config(
             use_multiple_dataloader=True,
@@ -2711,14 +2717,13 @@ class TestSetup:
             custom_dataloader="my_project.data.sample_batches",
             train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
         )
-        if missing == "max_num_steps":
-            mc.grpo.max_num_steps = 0
+        if value is None:
+            mc.data.pop(field)
         else:
-            mc.data.pop(missing)
+            mc.data[field] = value
 
-        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-        with pytest.raises(ValueError, match=missing):
-            validate_single_controller_config(mc)
+        with pytest.raises(ValueError, match=field):
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "train",
@@ -2728,9 +2733,8 @@ class TestSetup:
             [{"dataset_name": "short"}],
         ],
     )
-    def test_multiple_dataloader_rejects_source_count_before_building(
+    def test_multiple_dataloader_rejects_too_few_sources(
         self,
-        patched_factories: dict[str, Any],
         train: ResponseDatasetConfig | list[ResponseDatasetConfig],
     ) -> None:
         mc = _make_master_config(
@@ -2746,13 +2750,11 @@ class TestSetup:
             train=train,
         )
         with pytest.raises(ValueError, match="exactly two task sources"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("prompts_per_step", [2, 6])
-    def test_example_custom_dataloader_rejects_wrong_batch_size_before_building(
-        self, patched_factories: dict[str, Any], prompts_per_step: int
+    def test_example_custom_dataloader_rejects_wrong_batch_size(
+        self, prompts_per_step: int
     ) -> None:
         mc = _make_master_config(
             use_multiple_dataloader=True,
@@ -2768,13 +2770,8 @@ class TestSetup:
             train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
         )
 
-        patched_factories["setup_response_data"].side_effect = AssertionError(
-            "data setup began with an invalid example batch size"
-        )
         with pytest.raises(ValueError, match="twice data.num_prompts_per_dataloader"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("callback", "prompts_per_step"),
@@ -2801,8 +2798,8 @@ class TestSetup:
             train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
         )
 
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-        validate_single_controller_config(mc)
 
     @pytest.mark.parametrize(
         ("enabled", "save_data_plane", "message"),
@@ -8100,23 +8097,18 @@ def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
     check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(
-    patched_factories,
-):
+@pytest.mark.parametrize("recompute", [False, True])
+def test_trtllm_in_flight_kv_recompute_mismatch(recompute):
     mc = _trtllm_sc_config()
-    mc.policy["generation"]["trtllm_cfg"]["in_flight_weight_updates"] = True
-    mc.policy["generation"]["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = (
-        False
-    )
-    mc.async_rl.recompute_kv_cache_after_weight_updates = True
+    trtllm = mc.policy["generation"]["trtllm_cfg"]
+    trtllm["in_flight_weight_updates"] = True
+    trtllm["recompute_kv_cache_after_weight_updates"] = recompute
+    mc.async_rl.recompute_kv_cache_after_weight_updates = not recompute
     with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    for name in [
-        "_build_clusters",
-        "_build_generation",
-        "_build_trainer",
-    ]:
-        patched_factories[name].assert_not_called()
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    mc.async_rl.recompute_kv_cache_after_weight_updates = recompute
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
@@ -8126,7 +8118,6 @@ def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
 
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     trtllm_generation_cls = sc_setup_mod.TrtllmGeneration
-    trtllm_generation_cls.validate_settings(mc)
 
     generation = trtllm_generation_cls.__new__(trtllm_generation_cls)
     generation._disagg_actors = []

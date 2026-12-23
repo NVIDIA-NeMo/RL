@@ -170,15 +170,59 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     backend = data.get("backend")
     energon = data.get("energon")
+    multiple_dataloaders = data.get("use_multiple_dataloader")
 
-    # multiple dataloaders
-    if entrypoint == EntryPoint.GRPO and data.get("use_multiple_dataloader"):
+    # legacy grpo multiple dataloaders
+    if entrypoint == EntryPoint.GRPO and multiple_dataloaders:
         step_size, loader_size = get_grpo_batch_sizes(config.grpo, data)
         if loader_size <= 0 or step_size % loader_size:
             raise ValueError(
                 "grpo.num_prompts_per_step must be a multiple of a positive "
                 "data.num_prompts_per_dataloader after applying batch_multiplier, "
                 f"got {step_size} and {loader_size}."
+            )
+
+    # single controller multiple dataloaders
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and multiple_dataloaders:
+        # resolve config
+        algo = get_algo_config(config)
+        prompts_per_source = data.get("num_prompts_per_dataloader")
+        custom_dataloader = data.get("custom_dataloader")
+        train = data["train"]
+
+        # prompts per source
+        if (
+            prompts_per_source is None
+            or prompts_per_source <= 0
+            or algo.num_prompts_per_step % prompts_per_source
+        ):
+            raise ValueError(
+                "SingleController multiple dataloaders require a positive "
+                "data.num_prompts_per_dataloader that divides num_prompts_per_step."
+            )
+
+        # custom dataloader
+        if not custom_dataloader:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.custom_dataloader."
+            )
+
+        # task sources
+        if not isinstance(train, list) or len(train) < 2:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.train to list "
+                "exactly two task sources."
+            )
+
+        # example dataloader batch size
+        if (
+            custom_dataloader
+            == "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            and algo.num_prompts_per_step != len(train) * prompts_per_source
+        ):
+            raise ValueError(
+                "example_custom_dataloader takes one batch from each task. Set "
+                "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
             )
 
     # energon

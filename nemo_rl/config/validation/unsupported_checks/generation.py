@@ -774,12 +774,15 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and config.async_rl.refit_actor.enabled
-        and (backend != "vllm" or refit_transport not in (None, "nccl_reshard"))
+        and (
+            backend not in ("vllm", "trtllm")
+            or refit_transport not in (None, "nccl_reshard")
+        )
     ):
         raise_unsupported_feature(
             feature="async_rl.refit_actor.enabled",
             condition=f"using {backend} generation with refit_transport={refit_transport}",
-            suggestion="use vLLM with refit_transport=null or nccl_reshard, or disable the refit actor.",
+            suggestion="use vLLM or TRT-LLM with refit_transport=null or nccl_reshard, or disable the refit actor.",
         )
 
     # fleet health

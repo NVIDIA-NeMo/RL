@@ -310,18 +310,6 @@ def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) 
         validate_single_controller_config(cfg)
 
 
-def test_queue_recycle_requires_positive_step_budget(
-    queue_sampler: SamplerConfig,
-) -> None:
-    cfg = _master_config(sampler=queue_sampler)
-    cfg.grpo.max_num_epochs = None
-    cfg.grpo.max_num_steps = 0
-    with pytest.raises(
-        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
-    ):
-        validate_single_controller_config(cfg)
-
-
 @pytest.mark.parametrize(
     ("groups_per_step", "inflight_prompts", "expectation"),
     [
@@ -435,10 +423,15 @@ def test_streaming_uses_the_estimator_batch_requirement(monkeypatch) -> None:
     validate_single_controller_config(cfg)
 
 
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
 @pytest.mark.parametrize("transport", [None, "nccl_reshard"])
-def test_refit_actor_accepts_non_colocated_nccl_refit(transport) -> None:
+def test_refit_actor_accepts_non_colocated_nccl_refit(backend, transport) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
-    cfg.policy["generation"]["refit_transport"] = transport
+    generation = cfg.policy["generation"]
+    generation.update(backend=backend, refit_transport=transport)
+    if backend == "trtllm":
+        generation["trtllm_cfg"] = {"async_engine": True}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
     check_generation(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_generation_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
@@ -466,6 +459,7 @@ def test_refit_actor_rejects_colocated_generation(backend) -> None:
     [
         ("vllm", "nixl"),
         ("vllm", "vllm_zmq_sparse"),
+        ("trtllm", "nixl"),
         ("megatron", None),
         ("megatron", "mcore"),
         ("sglang", None),
@@ -475,6 +469,9 @@ def test_refit_actor_rejects_non_nccl_refit(backend, transport) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
     cfg.env["should_use_nemo_gym"] = False
     cfg.policy["generation"].update(backend=backend, refit_transport=transport)
+    if backend == "trtllm":
+        cfg.policy["generation"]["trtllm_cfg"] = {"async_engine": True}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
     if backend == "sglang":
         cfg.policy["generation"]["sglang_cfg"] = {}
         cfg.async_rl.generation_fleet_health.refit_timeout_s = None

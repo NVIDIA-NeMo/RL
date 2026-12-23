@@ -4307,6 +4307,40 @@ def test_dapo_dynamic_sampling_filters_on_raw_metric_after_overlong_shaping(
     assert surviving_prompts == ["prompt_1", "prompt_1", "prompt_1"]
 
 
+@pytest.mark.parametrize(
+    ("async_enabled", "grpo_in_flight", "trtllm_in_flight", "error"),
+    [
+        (False, False, True, None),
+        (True, False, False, None),
+        (True, True, False, "in_flight_weight_updates"),
+        (True, False, True, "in_flight_weight_updates"),
+        (True, True, True, "recompute_kv_cache_after_weight_updates"),
+    ],
+)
+def test_trtllm_grpo_refit_settings(
+    grpo_validation_config, async_enabled, grpo_in_flight, trtllm_in_flight, error
+) -> None:
+    config = grpo_validation_config
+    config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=async_enabled,
+        in_flight_weight_updates=grpo_in_flight,
+        recompute_kv_cache_after_weight_updates=True,
+    )
+    trtllm = {
+        "async_engine": True,
+        "in_flight_weight_updates": trtllm_in_flight,
+        "recompute_kv_cache_after_weight_updates": False,
+    }
+    config.policy["generation"] = {"backend": "trtllm", "trtllm_cfg": trtllm}
+    if error:
+        with pytest.raises(ValueError, match=rf"grpo\.async_grpo\.{error}"):
+            generation_checks.check_generation(config, entrypoint=EntryPoint.GRPO)
+
+        trtllm["in_flight_weight_updates"] = grpo_in_flight
+        trtllm["recompute_kv_cache_after_weight_updates"] = True
+    generation_checks.check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
 @pytest.mark.parametrize("kv_cache_mode", ["persist", "offload", "recompute"])
 @pytest.mark.parametrize(
     ("async_enabled", "recompute"),
