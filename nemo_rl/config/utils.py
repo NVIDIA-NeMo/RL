@@ -14,12 +14,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
+from typing import TYPE_CHECKING, Any, Iterator, TypeGuard, TypeIs, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import SPECULATOR_TYPES
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from nemo_rl.models.policy import (
         AutomodelConfig,
         AutomodelConfigDisabled,
+        Fp8Config,
         MegatronConfig,
         MegatronConfigDisabled,
         PolicyConfig,
@@ -67,6 +68,9 @@ def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
     draft = policy.get("draft")
     if draft is None:
         return None
+
+    # importing policy loads the vllm worker, which imports is_lora_enabled from here
+    from nemo_rl.models.policy.draft_config import coerce_draft_config
 
     return coerce_draft_config(draft)
 
@@ -175,6 +179,13 @@ def is_automodel_enabled(
     return automodel is not None and automodel["enabled"] is True
 
 
+def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
+    """Whether HybridEP pads packed inputs before the forward pass."""
+    return megatron.get("moe_flex_dispatcher_backend") == "hybridep" and bool(
+        megatron.get("moe_hybridep_prepad_packed_inputs")
+    )
+
+
 def skips_policy_logprob_pass(
     loss_fn: ClippedPGLossConfig, seq_logprob_error_threshold: float | None
 ) -> bool:
@@ -184,11 +195,9 @@ def skips_policy_logprob_pass(
     )
 
 
-def is_validation_enabled(algo: GRPOConfig | PPOConfig | None) -> bool:
+def is_validation_enabled(algo: GRPOConfig | PPOConfig) -> bool:
     """Return whether validation runs at the start, periodically or at the end."""
-    return algo is not None and (
-        algo.val_period > 0 or algo.val_at_start or algo.val_at_end
-    )
+    return algo.val_period > 0 or algo.val_at_start or algo.val_at_end
 
 
 def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
@@ -243,3 +252,24 @@ def is_async_ppo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     ppo = getattr(config, "ppo", None)
     async_ppo = getattr(ppo, "async_ppo", None)
     return async_ppo is not None and async_ppo.enabled
+
+
+def is_lora_enabled(policy: PolicyConfig) -> bool:
+    """Return whether the training backend has LoRA enabled."""
+    automodel = policy.get("automodel_cfg")
+    megatron = policy.get("megatron_cfg")
+    lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
+    peft = megatron.get("peft") if is_megatron_enabled(megatron) else None
+    return bool((lora and lora["enabled"]) or (peft and peft["enabled"]))
+
+
+def is_speculator_type(value: object) -> TypeGuard[str]:
+    """Return whether the value names a supported draft speculator."""
+    return value in SPECULATOR_TYPES
+
+
+def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
+    """Return whether training stores blockwise FP8 weights for physical FP8 export."""
+    return bool(
+        fp8 and fp8.get("fp8_param", False) and fp8.get("fp8_recipe") == "blockwise"
+    )

@@ -62,8 +62,8 @@ tests/test_suites/llm/grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.sh
 # Re-enabled with the vLLM 0.25.1 bump: the AutoModel variant no longer hits the
 # hang from https://github.com/vllm-project/vllm/issues/36237.
 tests/test_suites/llm/grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.sh
-tests/test_suites/llm/grpo-qwen3.5-35ba3b-2n8g-automodel-ep8pp2.sh
-tests/test_suites/llm/grpo-qwen3.5-35ba3b-2n8g-automodel-ep8pp2cp2.sh
+tests/test_suites/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2-single-controller-full-batch.sh
+tests/test_suites/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2cp2-single-controller-full-batch.sh
 tests/test_suites/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.sh
 
 # Functional VLM run
@@ -226,6 +226,7 @@ research/flow_grpo/tests/test_suites/flow_grpo-qwen-image-ocr-2n8g-dp16-lora.sh
 
 # Gemma 4 functional runs
 tests/test_suites/llm/dapo-gemma4-e2b-it-1n8g-automodel.sh
+tests/test_suites/llm/dapo-gemma4-e2b-it-1n8g-automodel-single-controller.sh
 tests/test_suites/llm/dapo-gemma4-12b-it-2n8g-automodel.sh
 
 # Functional Gemma 4 E4B VLM GRPO run

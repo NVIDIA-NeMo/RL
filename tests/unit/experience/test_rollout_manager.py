@@ -56,6 +56,7 @@ from nemo_rl.experience.failures import (
     GymRowFailure,
     GymTerminalEpisodeFailure,
     RestoredHarnessChanged,
+    RolloutDataFailure,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
@@ -1159,9 +1160,12 @@ def test_rollout_manager_forwards_mask_sample_rules():
     assert manager.pop_mask_rule_metrics() == {}
 
 
-@pytest.mark.parametrize("backend,accepted", [("vllm", True), ("megatron", False)])
-def test_nemo_gym_rollout_accepts_top_k_only_with_vllm(backend, accepted):
-    """NeMo-Gym requests leave top_k unset; only NeMo-RL's vLLM server pins it."""
+@pytest.mark.parametrize(
+    "backend,accepted",
+    [("vllm", True), ("trtllm", True), ("megatron", False)],
+)
+def test_nemo_gym_rollout_accepts_top_k_for_supported_backends(backend, accepted):
+    """NeMo-Gym requests leave top_k unset; only NeMo-RL's vLLM and TRT-LLM servers pin it."""
     kwargs = {
         "tokenizer": None,
         "task_to_env": {},
@@ -3569,6 +3573,101 @@ class TestGenerateForFinalizationFlow:
         assert attempts == 1
         assert len(buf.abort_calls) == 1
 
+    @pytest.mark.parametrize(
+        ("error_type", "attempts"),
+        [(ValueError, 2), (GymTerminalEpisodeFailure, 1)],
+    )
+    @pytest.mark.parametrize("caller_reserved", [False, True])
+    def test_prompt_out_of_data_budget_is_skipped_and_counted(
+        self, error_type: type[Exception], attempts: int, caller_reserved: bool
+    ) -> None:
+        """The method discards a group it reserved and leaves a caller's group to the caller."""
+        calls = 0
+
+        async def fail(_sample: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise error_type("bad prompt")
+
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            on_run=fail,
+            retry_policy=RolloutRetryPolicy.single_attempt(
+                max_data_attempts=2, max_skipped_prompts=1
+            ),
+        )
+        prompt = {"prompt": "p", "idx": 0}
+        group_id = None
+        if caller_reserved:
+            group_id = _with_cut(
+                buf,
+                lambda cut: mgr.reserve_prompt_group(
+                    cut, prompt, target_step=None, admitted=True
+                ),
+            )
+
+        captured = _run(
+            mgr.generate_for_finalization(prompt, lineage_group_id=group_id)
+        )
+
+        assert captured is None
+        assert calls == attempts
+        assert buf.commit_calls == []
+        assert mgr._skipped_prompts == 1
+        assert mgr.stats.skipped == 1
+        assert mgr.stats.data_failures_by_reason == {error_type.__name__: 1}
+        assert len(mgr.recovery_ledger) == int(caller_reserved)
+        assert group_id is None or group_id in mgr.recovery_ledger
+
+    def test_skip_limit_raises_the_error_of_generate_and_push(self) -> None:
+        async def fail(_sample: object) -> None:
+            raise ValueError("bad prompt")
+
+        policy = RolloutRetryPolicy.single_attempt(max_skipped_prompts=1)
+        capture = _make_capture_manager(
+            _FakeCaptureBuffer(), on_run=fail, retry_policy=policy
+        )
+        plain = _make_manager(_FakeBuffer(), _FakeImpl(on_run=fail), policy)
+
+        assert (
+            _run(capture.generate_for_finalization({"prompt": "p", "idx": 0})) is None
+        )
+        assert _run(plain.generate_and_push({"prompt": "p", "idx": 0})) is (
+            RolloutOutcome.SKIPPED
+        )
+        with pytest.raises(RolloutDataFailure) as from_capture:
+            _run(capture.generate_for_finalization({"prompt": "p", "idx": 1}))
+        with pytest.raises(RolloutDataFailure) as from_plain:
+            _run(plain.generate_and_push({"prompt": "p", "idx": 1}))
+
+        assert str(from_capture.value) == str(from_plain.value)
+        assert "exceeding max_skipped_prompts=1" in str(from_capture.value)
+        assert isinstance(from_capture.value.__cause__, ValueError)
+        assert capture._skipped_prompts == plain._skipped_prompts == 1
+
+    def test_default_skip_budget_raises_the_original_failure(self) -> None:
+        error = ValueError("bad prompt")
+        calls = 0
+
+        async def fail(_sample: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise error
+
+        mgr = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            on_run=fail,
+            retry_policy=RolloutRetryPolicy.single_attempt(max_data_attempts=2),
+        )
+
+        with pytest.raises(ValueError) as raised:
+            _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+
+        assert raised.value is error
+        assert calls == 2
+        assert mgr.stats.skipped == 0
+
     def test_request_carries_env_mask_flags(self):
         buf = _FakeCaptureBuffer()
         mgr = _make_capture_manager(
@@ -3775,6 +3874,64 @@ class TestGenerateForFinalizationFlow:
             "(GenerationUnavailable: worker disappeared) [consecutive drop 1/1]"
             in capsys.readouterr().out
         )
+
+    @pytest.mark.parametrize("caller_reserved", [False, True])
+    def test_skipped_prompt_clears_staged_rows_only_of_its_own_group(
+        self, caller_reserved: bool
+    ) -> None:
+        """One sibling seals, then the prompt fails for its data and is skipped."""
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            retry_policy=RolloutRetryPolicy.single_attempt(max_skipped_prompts=1),
+        )
+
+        class _PartialCaptureImpl:
+            async def run_rollout(
+                self,
+                _sample,
+                *,
+                rollout_ids=None,
+                generation_indices=None,
+                on_completion=None,
+                recovery_granularity=RecoveryGranularity.SIBLING,
+                environment_instance_id=None,
+                dispatch_recorder=None,
+            ):
+                del _sample, recovery_granularity
+                generation_index = generation_indices[0]
+                rollout_id = rollout_ids[generation_index]
+                receipt = {
+                    "capture_key": rollout_id,
+                    "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                }
+                completion = _receipt_record([rollout_id], [receipt]).completions[0]
+                await on_completion(generation_index, completion)
+                raise ValueError("bad prompt")
+
+        mgr._impl = _PartialCaptureImpl()
+        prompt = {"prompt": "p", "idx": 0}
+        group_id = None
+        if caller_reserved:
+            group_id = _with_cut(
+                buf,
+                lambda cut: mgr.reserve_prompt_group(
+                    cut, prompt, target_step=None, admitted=True
+                ),
+            )
+
+        captured = _run(
+            mgr.generate_for_finalization(prompt, lineage_group_id=group_id)
+        )
+
+        assert captured is None
+        if caller_reserved:
+            assert buf.cleared_staging_key_batches == []
+            assert group_id in mgr.recovery_ledger
+        else:
+            first_rollout_ids = buf.reserve_rollout_ids[0]
+            assert buf.cleared_staging_key_batches == [[f"{first_rollout_ids[0]}/call"]]
+            assert len(mgr.recovery_ledger) == 0
 
     def test_cancel_after_controller_discard_preserves_cancelled_error(self):
         """A stale abort may delete lineage before rollout cleanup runs."""

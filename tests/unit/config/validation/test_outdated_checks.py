@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 
 
@@ -282,6 +283,8 @@ def test_absent_checkpointing_passes():
         ("offload_policy_before_refit", False, r"policy\.offload_policy_before_refit"),
         ("buffer_guaranteed_fraction", 0.1, "paused_buffer_size_gb"),
         ("unified_memory_level", 0, "kv_cache_management_mode"),
+        ("async_engine", True, "Delete the key"),
+        ("async_engine", False, "Delete the key"),
     ],
 )
 def test_removed_mcore_generation_key_is_rejected(key, value, replacement):
@@ -532,3 +535,80 @@ def test_list_gdpo_reward_weights_is_rejected():
 )
 def test_dict_or_absent_gdpo_reward_weights_passes(adv_estimator):
     check_outdated_config({"grpo": {"adv_estimator": adv_estimator}})
+
+
+def test_rejects_automodel_fields_in_checkpointing():
+    legacy_fields = {
+        "model_save_format": "torch_save",
+        "save_consolidated": True,
+        "single_rank_consolidation": False,
+        "consolidation_timeout_minutes": 30,
+        "model_cache_dir": "/tmp/model-cache",
+        "model_repo_id": "org/model",
+        "is_peft": False,
+        "peft_config": None,
+        "is_async": True,
+    }
+    with pytest.raises(ValueError) as error:
+        check_outdated_config({"checkpointing": legacy_fields})
+
+    for field in legacy_fields:
+        assert field in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {
+            "checkpointing": {"save_period": 10},
+            "policy": {"automodel_cfg": {"save_consolidated": True}},
+        },
+    ],
+)
+def test_accepts_current_checkpoint_fields(config):
+    check_outdated_config(config)
+
+
+# ============================================================================
+# reject_outdated_checkpoint_engine
+# ============================================================================
+
+
+def test_removed_checkpoint_engine_is_rejected():
+    with pytest.raises(ValueError, match="refit_transport='nixl'"):
+        check_outdated_config({"policy": {"generation": {"checkpoint_engine": {}}}})
+
+
+def test_top_level_checkpoint_engine_is_ignored():
+    check_outdated_config({"generation": {"checkpoint_engine": {}}})
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [{"refit_transport": "nixl", "refit_cfg": {"nixl": {}}}, {}],
+)
+def test_current_or_absent_checkpoint_engine_passes(generation):
+    check_outdated_config({"policy": {"generation": generation}})
+
+
+# ============================================================================
+# reject_outdated_vllm_fp32_lm_head
+# ============================================================================
+
+
+def test_removed_vllm_fp32_lm_head_env_var_is_rejected():
+    generation = {"vllm_cfg": {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}}}
+    with pytest.raises(ValueError, match="no longer read") as error:
+        check_outdated_config({"policy": {"generation": generation}})
+    assert "Set policy.generation.vllm_cfg.fp32_lm_head instead" in str(error.value)
+
+
+def test_top_level_vllm_fp32_lm_head_env_var_is_ignored():
+    generation = {"vllm_cfg": {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}}}
+    check_outdated_config({"generation": generation})
+
+
+@pytest.mark.parametrize("vllm", [{"fp32_lm_head": True}, {"env_vars": {}}, {}])
+def test_current_or_absent_vllm_fp32_lm_head_passes(vllm):
+    check_outdated_config({"policy": {"generation": {"vllm_cfg": vllm}}})

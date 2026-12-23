@@ -353,34 +353,6 @@ class MegatronGeneration(GenerationInterface):
         # inference receives a copy because worker setup may modify it.
         self._policy_config = config
         self.cfg: MCoreGenerationConfig = config["generation"]
-        refit_transport = self.cfg.get("refit_transport")
-        if refit_transport not in (None, "mcore", "nccl_reshard"):
-            raise ValueError(
-                "policy.generation.refit_transport must be null, 'mcore', or "
-                f"'nccl_reshard' for Megatron generation, got {refit_transport!r}."
-            )
-        if self.uses_native_refit:
-            refit_backend = self.cfg["mcore_generation_config"].get("refit_backend")
-            if refit_backend not in ("gloo", "nccl", "nccl_m2n", "nvshmem"):
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend "
-                    "must be 'gloo', 'nccl', 'nccl_m2n', or 'nvshmem' when "
-                    f"refit_transport='mcore', got {refit_backend!r}."
-                )
-            if policy is not None and refit_backend == "nccl_m2n":
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend="
-                    "'nccl_m2n' is only supported with non-colocated generation."
-                )
-        else:
-            refit_backend = self.cfg["mcore_generation_config"].get("refit_backend")
-            if refit_backend is not None:
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend="
-                    f"{refit_backend!r} is "
-                    f"invalid when refit_transport={refit_transport!r}; it is only "
-                    "read by the native MCore refit (refit_transport='mcore')."
-                )
         # Populated after the first prepare_for_generation (which starts the HTTP server).
         self.dp_openai_server_base_urls: list[Optional[str]] = []
         # Installed by setup via create_weight_synchronizer.

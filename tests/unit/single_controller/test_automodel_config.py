@@ -28,6 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
@@ -79,10 +80,33 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
 
 
 @pytest.mark.parametrize(
+    "mode,lora_overrides,error",
+    [
+        ("native", {}, "lora_refit_mode=merged"),
+        ("merged", {"use_dora": True}, "use_dora"),
+        (
+            "merged",
+            {"expert_weight_format": "mxfp4"},
+            "expert_weight_format=unquantized",
+        ),
+    ],
+)
+def test_rejects_unsupported_lora_refit(
+    config: dict[str, Any], mode: str, lora_overrides: dict[str, bool | str], error: str
+) -> None:
+    config["policy"]["quant_cfg"] = None
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(lora_overrides, enabled=True)
+    config["policy"]["generation"]["lora_refit_mode"] = mode
+    with pytest.raises(ValueError, match=error):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
-        ("grpo.use_dynamic_sampling", True),
         ("token_capture.enabled", True),
         ("async_rl.sampler.name", "ready_first"),
         ("async_rl.rollout_failure.max_skipped_prompts", 1),
@@ -96,7 +120,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.automodel_cfg.lora_cfg.enabled", True),
         ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
@@ -211,7 +234,6 @@ def test_dynamic_batching_supported(config, streaming, context_parallel_size):
         ("policy.dynamic_batching.logprob_mb_tokens", 1, "logprob_mb_tokens"),
         ("policy.max_total_sequence_length", 1025, "padded"),
         ("policy.sequence_packing.enabled", True, "sequence_packing"),
-        ("grpo.use_dynamic_sampling", True, "use_dynamic_sampling"),
     ],
 )
 def test_dynamic_unsupported_combinations(config, path, value, error):
@@ -315,11 +337,15 @@ def test_automodel_sc_rejects_positive_example_nll(
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("is_replay_enabled", [False, True])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_context_parallel_supported(
-    config: dict[str, Any], streaming: bool, is_replay_enabled: bool
+    config: dict[str, Any], streaming: bool, is_replay_enabled: bool, use_lora: bool
 ) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
     config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     master = MasterConfig(**config)
@@ -348,4 +374,139 @@ def test_router_replay_requires_prefix_caching(
         with pytest.raises(ValueError, match=error):
             check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("cp_size", [1, 2])
+def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(
+    config: dict[str, Any], cp_size: int
+) -> None:
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = cp_size
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    master = MasterConfig(**config)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match=r"async_rl\.min_groups_for_streaming_train"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(pipeline_parallel_size=0),
+            r"pipeline_parallel_size must be >= 1",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("pipeline"),
+            r"pipeline\.microbatches_per_step",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(
+                pipeline={"microbatches_per_step": 1}
+            ),
+            r"microbatches_per_step=1 must be >= pipeline_parallel_size=2",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("defer_fsdp_grad_sync"),
+            r"defer_fsdp_grad_sync",
+        ),
+        (
+            lambda c: c["policy"].update(logprob_batch_size=8),
+            r"logprob_batch_size",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(clear_cache_every_n_steps=1),
+            r"clear_cache_every_n_steps",
+        ),
+        (
+            lambda c: c["policy"].update(router_replay={"enabled": True}),
+            r"router_replay\.enabled",
+        ),
+        (
+            lambda c: c["policy"]["generation"].update(
+                refit_transport="checkpoint_engine"
+            ),
+            r"generation\.refit_transport",
+        ),
+    ],
+)
+def test_pipeline_parallel_preallocation_checks(config, mutate, match):
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    mutate(config)
+    master = MasterConfig(**config)
+    with pytest.raises(ValueError, match=match):
+        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(master)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
+@pytest.mark.parametrize("cp", [1, 2], ids=["cp1", "cp2"])
+def test_dapo_supported(
+    config: dict[str, Any], streaming: bool, dynamic: bool, cp: int
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = cp
+    config["policy"]["make_sequence_length_divisible_by"] = 64 * cp
+    config["policy"]["dynamic_batching"].update(
+        enabled=dynamic, sequence_length_round=64 * cp
+    )
+    config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+        config["async_rl"]["max_groups_for_streaming_train"] = 1
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+def test_dapo_rejects_independent_loss_normalization(
+    config: dict[str, Any],
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["loss_fn"]["positive_example_nll_weight"] = 0.1
+    with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dapo_sglang_supported(streaming: bool) -> None:
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    raw = load_config(
+        repo_root
+        / "examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml"
+    )
+    raw.grpo.use_dynamic_sampling = True
+    if streaming:
+        raw.async_rl.min_groups_for_streaming_train = 1
+    master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+def test_dapo_rejects_pipeline_parallelism(config: dict[str, Any]) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["automodel_cfg"].update(
+        pipeline_parallel_size=2,
+        defer_fsdp_grad_sync=False,
+        pipeline={"microbatches_per_step": 2},
+    )
+    master = MasterConfig(**config)
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)

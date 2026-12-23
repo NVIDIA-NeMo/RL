@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
@@ -35,6 +35,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
+    from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support across algorithms."""
     # resolve config
-    loss_fn = getattr(config, "loss_fn", None)
     ppo = getattr(config, "ppo", None)
     opd = getattr(config, "on_policy_distillation", None)
     opd_enabled = opd is not None and opd.enabled
@@ -59,8 +59,11 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
+        # resolve config
+        loss_fn = config.loss_fn
+
         # group token mean
-        if loss_fn is not None and loss_fn.resolved_normalization == "group_token_mean":
+        if loss_fn.resolved_normalization == "group_token_mean":
             if (
                 entrypoint != EntryPoint.SINGLE_CONTROLLER
                 or ppo is not None
@@ -75,6 +78,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         # resolve config
+        loss_fn = config.loss_fn
         path = entrypoint.value
         algo = getattr(config, path)
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
@@ -82,7 +86,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         async_rl_enabled = async_grpo_enabled or async_ppo_enabled
 
         # score_centering
-        if loss_fn is not None and loss_fn.score_centering:
+        if loss_fn.score_centering:
             raise_unsupported_feature(
                 feature="score centering",
                 condition=f"using legacy {path.upper()}",
@@ -109,8 +113,27 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo (legacy and single controller) and ppo (single controller only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        # resolve config
+        loss_fn = config.loss_fn
+        teachers = opd.non_colocated_teachers if opd_enabled else None
+        automodel = policy.get("automodel_cfg") if policy else None
+        automodel_enabled = is_automodel_enabled(automodel)
+
+        # non-colocated opd teachers
+        if (
+            teachers is not None
+            and teachers.enabled
+            and opd.teacher_model_by_agent_name
+            and automodel_enabled
+        ):
+            raise_unsupported_feature(
+                feature="non-colocated OPD teachers",
+                condition="using Automodel",
+                suggestion="use a Megatron policy.",
+            )
+
         # in-loss filtering
-        if loss_fn is not None and loss_fn.seq_logprob_error_in_loss:
+        if loss_fn.seq_logprob_error_in_loss:
             # resolve config
             draft = get_draft_config(policy) if policy else None
 
@@ -378,13 +401,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
-    algo = ppo if ppo is not None else grpo
+    algo = ppo if ppo is not None else cast("GRPOConfig", grpo)
     token_capture = config.token_capture
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
+    value = config.value
+    value_automodel = value.get("automodel_cfg") if value else None
+    value_automodel_enabled = is_automodel_enabled(value_automodel)
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
@@ -392,15 +418,66 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     router_replay = policy.get("router_replay")
     async_rl = config.async_rl
     failure = async_rl.rollout_failure
-    streaming = (
-        algo is not None
-        and async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
-    )
+    streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
+
+    # only the Megatron critic implements setup_data_plane via TQWorkerMixin
+    if value_automodel_enabled:
+        raise_unsupported_feature(
+            feature="an Automodel critic",
+            condition="using SingleController PPO",
+            suggestion="set value.automodel_cfg.enabled=false and value.megatron_cfg.enabled=true.",
+        )
 
     # automodel training
     if automodel_enabled:
+        # resolve config
+        pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
+        sp_enabled = automodel.get("sequence_parallel", False)
+        packing = policy.get("sequence_packing")
+        packing_enabled = bool(packing and packing["enabled"])
+        lora = automodel.get("lora_cfg")
+        lora_enabled = bool(lora and lora["enabled"])
+        draft = get_draft_config(policy)
+        dapo = grpo is not None and grpo.use_dynamic_sampling
+
+        # streaming training
+        if pp_enabled and grpo is not None and streaming:
+            raise_unsupported_feature(
+                feature="streaming training with Automodel pipeline parallelism",
+                condition="using SingleController",
+                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+            )
+
         unsupported = {
+            # policy
+            "policy.sequence_packing.enabled": packing_enabled,
+            "policy.automodel_cfg.tensor_parallel_size": (
+                automodel["tensor_parallel_size"] != 1
+            ),
+            "policy.automodel_cfg.dp_replicate_size": (
+                automodel.get("dp_replicate_size") not in (None, 1)
+            ),
+            "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
+            "policy.automodel_cfg.custom_parallel_plan": (
+                automodel.get("custom_parallel_plan") is not None
+            ),
+            "policy.automodel_cfg.sequence_parallel": sp_enabled,
+            "policy.automodel_cfg.lora_cfg.use_dora": (
+                lora_enabled and lora.get("use_dora")
+            ),
+            "policy.automodel_cfg.lora_cfg.expert_weight_format": (
+                lora is not None
+                and lora["enabled"]
+                and "expert_weight_format" in lora
+                and lora.get("expert_weight_format") != "unquantized"
+            ),
+            "policy.is_vlm": policy.get("is_vlm"),
+            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.draft.enabled": draft is not None and draft.enabled,
+            "policy.quant_cfg": policy.get("quant_cfg") is not None,
+            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+            # algorithm and rollouts
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
                 config.loss_fn.positive_example_nll_weight != 0
@@ -408,7 +485,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
             ),
-            "grpo.use_dynamic_sampling": grpo is not None and grpo.use_dynamic_sampling,
+            # Even full-batch DAPO can exhaust the data and defer normalization
+            # for a short step, which pipeline parallelism does not support.
+            "policy.automodel_cfg.pipeline_parallel_size": (
+                dapo and automodel["pipeline_parallel_size"] != 1
+            ),
             "token_capture.enabled": token_capture.enabled,
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
@@ -421,7 +502,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using SingleController with Automodel",
-                suggestion="use GRPO with in_order sampling and no prompt drops, or switch to Megatron.",
+                suggestion=(
+                    "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
+                    "in_order sampling and no prompt drops, or switch to Megatron. "
+                    "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
+                    "AutoModel DAPO requires PP=1."
+                ),
             )
 
     # streaming ppo
@@ -455,24 +541,25 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # validation
     if validation_enabled and (
         grpo is None
-        or backend != "vllm"
+        or backend not in ("vllm", "sglang")
+        or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
         or generation["colocated"]["enabled"]
         or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo or a non-vLLM backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or disable validation.",
+            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
+            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
         )
 
     # token capture
-    if token_capture.enabled and algo is not None:
+    if token_capture.enabled:
         # generation backend
-        if backend not in ("vllm", "megatron"):
+        if backend not in ("vllm", "megatron", "trtllm"):
             raise_unsupported_feature(
                 feature="token capture",
                 condition=f"using {backend} generation",
-                suggestion="use vLLM or Megatron generation.",
+                suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
         # deferred routed experts
@@ -502,6 +589,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="message-level advantage overrides",
                 condition="using token capture, which does not emit per-message masks",
                 suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
+            )
+
+        # replacement of a dropped prompt
+        if failure.on_dropped_prompt == "replace" and (
+            failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts
+        ):
+            raise_unsupported_feature(
+                feature="async_rl.rollout_failure.on_dropped_prompt='replace' with a nonzero drop budget",
+                condition="using token capture, where the controller substitutes no spare for a prompt that the dispatch gives up on",
+                suggestion="set on_dropped_prompt='shrink', or set max_skipped_prompts and max_consecutive_dropped_prompts to 0.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4073",
             )
 
     # forest

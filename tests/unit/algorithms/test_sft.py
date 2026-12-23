@@ -430,7 +430,12 @@ def test_sft_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
     config.data = {"train": {}}
     config.policy.update(
         {
-            "automodel_cfg": {"enabled": True, "pipeline_parallel_size": 2},
+            "automodel_cfg": {
+                "enabled": True,
+                "pipeline_parallel_size": 2,
+                "pipeline": {"microbatches_per_step": 2},
+                "defer_fsdp_grad_sync": False,
+            },
             "train_micro_batch_size": 2,
         }
     )

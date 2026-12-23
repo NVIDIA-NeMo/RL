@@ -367,12 +367,6 @@ def validate_dspark_draft_config(
                 "policy.draft.speculator_type=dflash but the checkpoint carries a "
                 "confidence head; run it as algo=dspark instead."
             )
-        if confidence_alpha != 0:
-            raise ValueError(
-                "policy.draft.speculator_type=dflash requires "
-                "policy.draft.confidence_loss_alpha=0 (DFlash has no "
-                f"confidence head), got {confidence_alpha}."
-            )
     if confidence_alpha > 0 and not bool(
         getattr(draft_hf_config, "enable_confidence_head", False)
     ):
@@ -381,13 +375,6 @@ def validate_dspark_draft_config(
             "has no confidence head (enable_confidence_head is false in config.json). "
             "Set confidence_loss_alpha: 0.0 or use a checkpoint with a confidence head."
         )
-    l1_alpha = float(dspark_options["l1_loss_alpha"])
-    if (
-        l1_alpha < 0
-        or confidence_alpha < 0
-        or float(dspark_options["ce_loss_alpha"]) < 0
-    ):
-        raise ValueError("DSpark loss alphas must be non-negative.")
 
 
 def build_dspark_draft_model(
