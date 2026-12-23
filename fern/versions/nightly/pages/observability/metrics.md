@@ -1,7 +1,7 @@
 ---
 title: "Metrics"
 ---
-NeMo-RL emits eight namespaces of metrics: async efficiency metrics (`rl.efficiency.*`), startup phase durations (`rl.setup.duration`), training scalars (`rl.reward.*`, `rl.policy.*`, …), FLOPs (`rl.flops.*`), vLLM engine metrics (`rl.vllm.*`), driver-side vLLM generation metrics (`gen_ai.*`, following the OTel GenAI semantic conventions), per-host memory (`rl.host.memory.*`), and rollout checkpoint metrics (`rl.checkpoint.*`).
+NeMo-RL emits nine namespaces of metrics: async efficiency metrics (`rl.efficiency.*`), startup phase durations (`rl.setup.duration`), training scalars (`rl.reward.*`, `rl.policy.*`, …), FLOPs (`rl.flops.*`), vLLM engine metrics (`rl.vllm.*`), driver-side vLLM generation metrics (`gen_ai.*`, following the OTel GenAI semantic conventions), per-host memory (`rl.host.memory.*`), per-GPU utilization and memory (`rl.gpu.*`), and rollout checkpoint metrics (`rl.checkpoint.*`).
 
 Metrics are emitted **only when telemetry is exporting**. Most pass through the metrics logger of the process that logs them, via its process-local telemetry handle: the driver in the v1 loops, and the Single-Controller actor in v2, which owns the Logger there and so emits the training scalars, `rl.setup.duration` and `rl.checkpoint.*`. `rl.host.memory.*` is scraped from every node by a driver-side monitor on its own timer. Resource attributes identify the producing process.
 
@@ -262,7 +262,7 @@ The same raylet endpoint that publishes host memory publishes per-device GPU ser
 - `rl.gpu.utilization` (`%`, 0–100): compute utilization of the device, from Ray's `ray_node_gpus_utilization`.
 - `rl.gpu.memory.used` (`By`): device memory in use, from Ray's `ray_node_gram_used`. Ray reports this in MiB, and the monitor converts it to bytes.
 
-Each point carries `host.name` and `rl.worker_groups`, the same as the host series and with the same caveats, plus `nv.gpu.index` (the device's index on its host) and `nv.gpu.model` (Ray's `GpuDeviceName` label). `nv.gpu.model` is omitted when Ray reports no name.
+Each point carries `host.name` and `rl.worker_groups`, the same as the host series and with the same caveats, plus `nv.gpu.index` (the device's index on its host, as a string; for a MIG device it is `gpu_index * 1000 + mig_index`) and `nv.gpu.model` (Ray's `GpuDeviceName` label). `nv.gpu.model` is omitted when Ray reports no name.
 
 These are observable gauges, declared in `HOST_MEMORY_RECORDED_METRICS` in `nemo_rl/telemetry/host_metrics.py` and read from the same snapshot pattern described above, so a GPU that stops being scraped ends its series rather than holding a stale value. Like the host series, they are gated on telemetry exporting and not on `logger.monitor_gpus`.
 
