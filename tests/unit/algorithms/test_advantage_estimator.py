@@ -87,6 +87,25 @@ def test_opd_mask_applied():
     assert (adv[:, :3] > 0).all(), "Unmasked positions should be positive"
 
 
+@pytest.mark.parametrize("alpha", [1.0, 0.2])
+def test_opd_mask_excludes_nonfinite_logprob_from_actor_signal(alpha: float) -> None:
+    teacher = torch.tensor([[0.0, -1.0, -torch.inf, torch.nan]])
+    student = torch.tensor([[-1.0, -1.0, -1.0, -1.0]])
+    mask = torch.tensor([[0.5, 0.5, 0.0, 0.0]])
+    estimator = _make_estimator(alpha=alpha, subtract_global_baseline=True)
+
+    advantages = estimator.compute_advantage(
+        None, None, mask, teacher_logprobs=teacher, prev_logprobs=student
+    )
+
+    score = torch.log(alpha * torch.exp(torch.tensor(1.0)) + 1.0 - alpha)
+    expected = torch.stack((score / 4, -score / 4, score * 0, score * 0)).unsqueeze(0)
+    torch.testing.assert_close(advantages, expected)
+    assert estimator.last_metrics[
+        "on_policy_distillation/teacher_student_logprob_gap_mean"
+    ] == pytest.approx(0.5)
+
+
 def test_opd_metrics_returned():
     """self.last_metrics should be populated after compute_advantage."""
     estimator = _make_estimator()
