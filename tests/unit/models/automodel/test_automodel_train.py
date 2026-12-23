@@ -14,7 +14,7 @@
 
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -47,6 +47,7 @@ from nemo_rl.models.automodel.train import (
     PreparedModelForward,
     ScorePostProcessor,
     TopkLogitsPostProcessor,
+    _post_process_selected_logprobs,
     apply_temperature_scaling,
     automodel_forward_backward,
     extract_logits,
@@ -84,6 +85,7 @@ def mock_tokenizer():
 @pytest.fixture
 def mock_model():
     model = MagicMock()
+    model._fused_logprob_head = None
     model.return_value = MagicMock(logits=torch.randn(4, 64, 32000))
     return model
 
@@ -777,121 +779,35 @@ class TestLogprobsPostProcessor:
         assert result.shape == (batch_size, seq_len)
         assert torch.isfinite(result).all()
 
-    def test_logprobs_accepts_precomputed_selected_logprobs(
-        self, base_cfg, mock_device_mesh, mock_cp_mesh, mock_tp_mesh
-    ):
-        processor = LogprobsPostProcessor(
-            cfg=base_cfg,
-            device_mesh=mock_device_mesh,
-            cp_mesh=mock_cp_mesh,
-            tp_mesh=mock_tp_mesh,
-            cp_size=1,
+    @pytest.mark.parametrize("packing", [False, True])
+    def test_precomputed_selected_logprobs(self, base_cfg, packing):
+        processor = LogprobsPostProcessor(cfg=base_cfg, enable_seq_packing=packing)
+        ids = torch.arange(15).reshape(3, 5)
+        selected = torch.randn(3, 4).bfloat16()
+        inputs = ProcessedInputs(input_ids=ids, seq_len=5)
+        data = BatchedDataDict(
+            {"input_ids": ids, "input_lengths": torch.tensor([5, 3, 1])}
         )
+        batch = ProcessedMicrobatch(data, inputs, 3, 5)
+        if packing:
+            with pytest.raises(ValueError, match="unpacked inputs"):
+                _post_process_selected_logprobs(
+                    selected,
+                    processor,
+                    batch,
+                    global_valid_seqs=None,
+                    global_valid_toks=None,
+                )
+            return
 
-        batch_size = 3
-        seq_len = 5
-        input_ids = torch.arange(batch_size * seq_len).reshape(batch_size, seq_len)
-        selected_logprobs = torch.randn(batch_size, seq_len - 1).to(torch.bfloat16)
-        input_lengths = torch.full((batch_size,), seq_len)
-        data_dict = BatchedDataDict({"input_lengths": input_lengths})
-        processed_inputs = ProcessedInputs(
-            input_ids=input_ids,
-            seq_len=seq_len,
-            attention_mask=torch.ones(batch_size, seq_len, dtype=torch.bool),
-            position_ids=torch.arange(seq_len).repeat(batch_size, 1),
-            flash_attn_kwargs={},
-            vlm_kwargs={},
-            cp_buffers=[],
-            seq_index=None,
+        result, metrics = _post_process_selected_logprobs(
+            selected, processor, batch, global_valid_seqs=None, global_valid_toks=None
         )
-
-        result = processor(
-            logits=selected_logprobs,
-            data_dict=data_dict,
-            processed_inputs=processed_inputs,
-            original_batch_size=batch_size,
-            original_seq_len=seq_len,
-        )
-
-        assert result.shape == (batch_size, seq_len)
-        assert result.dtype == torch.float32
-        torch.testing.assert_close(result[:, 0], torch.zeros(batch_size))
-        torch.testing.assert_close(result[:, 1:], selected_logprobs.to(torch.float32))
-
-    def test_precomputed_selected_logprobs_rejects_context_parallel(
-        self, base_cfg, mock_device_mesh, mock_cp_mesh, mock_tp_mesh
-    ):
-        processor = LogprobsPostProcessor(
-            cfg=base_cfg,
-            device_mesh=mock_device_mesh,
-            cp_mesh=mock_cp_mesh,
-            tp_mesh=mock_tp_mesh,
-            cp_size=2,
-        )
-        batch_size = 3
-        seq_len = 5
-        input_ids = torch.arange(batch_size * seq_len).reshape(batch_size, seq_len)
-        selected_logprobs = torch.randn(batch_size, seq_len - 1)
-        data_dict = BatchedDataDict(
-            {"input_lengths": torch.full((batch_size,), seq_len)}
-        )
-        processed_inputs = ProcessedInputs(
-            input_ids=input_ids,
-            seq_len=seq_len,
-            attention_mask=torch.ones(batch_size, seq_len, dtype=torch.bool),
-            position_ids=torch.arange(seq_len).repeat(batch_size, 1),
-            flash_attn_kwargs={},
-            vlm_kwargs={},
-            cp_buffers=[],
-            seq_index=None,
-        )
-
-        with pytest.raises(NotImplementedError, match="context parallelism"):
-            processor(
-                logits=selected_logprobs,
-                data_dict=data_dict,
-                processed_inputs=processed_inputs,
-                original_batch_size=batch_size,
-                original_seq_len=seq_len,
-            )
-
-    def test_precomputed_selected_logprobs_rejects_sequence_packing(
-        self, base_cfg, mock_device_mesh, mock_cp_mesh, mock_tp_mesh
-    ):
-        processor = LogprobsPostProcessor(
-            cfg=base_cfg,
-            device_mesh=mock_device_mesh,
-            cp_mesh=mock_cp_mesh,
-            tp_mesh=mock_tp_mesh,
-            cp_size=1,
-            enable_seq_packing=True,
-        )
-        batch_size = 3
-        seq_len = 5
-        input_ids = torch.arange(batch_size * seq_len).reshape(batch_size, seq_len)
-        selected_logprobs = torch.randn(batch_size, seq_len - 1)
-        data_dict = BatchedDataDict(
-            {"input_lengths": torch.full((batch_size,), seq_len)}
-        )
-        processed_inputs = ProcessedInputs(
-            input_ids=input_ids,
-            seq_len=seq_len,
-            attention_mask=torch.ones(batch_size, seq_len, dtype=torch.bool),
-            position_ids=torch.arange(seq_len).repeat(batch_size, 1),
-            flash_attn_kwargs={},
-            vlm_kwargs={},
-            cp_buffers=[],
-            seq_index=None,
-        )
-
-        with pytest.raises(NotImplementedError, match="sequence packing"):
-            processor(
-                logits=selected_logprobs,
-                data_dict=data_dict,
-                processed_inputs=processed_inputs,
-                original_batch_size=batch_size,
-                original_seq_len=seq_len,
-            )
+        expected = torch.zeros(3, 5)
+        expected[0, 1:] = selected[0].float()
+        expected[1, 1:3] = selected[1, :2].float()
+        torch.testing.assert_close(result, expected)
+        assert metrics["logprobs"] is result
 
     def test_logprobs_with_chunking(
         self, base_cfg, mock_device_mesh, mock_cp_mesh, mock_tp_mesh
@@ -1373,6 +1289,23 @@ class TestForwardWithPostProcessingFn:
         assert metrics == {"loss": 0.0}
         assert loss_fn.use_fused_linear_logprobs is False
         torch.testing.assert_close(loss_fn.seen_logprobs, selected_logprobs)
+
+    def test_fused_linear_logprobs_rejects_context_parallel(self, base_cfg):
+        model = self._FusedLogprobModel(2, 5, 3, 11)
+        processed_mb = self._make_processed_mb()
+        prepared = replace(
+            _prepare_cp1(model, processed_mb.processed_inputs),
+            cp_size=2,
+            cp_sharder=MagicMock(),
+        )
+
+        with pytest.raises(ValueError, match="require CP=1"):
+            forward_with_post_processing_fn(
+                model=model,
+                prepared=prepared,
+                post_processing_fn=LogprobsPostProcessor(cfg=base_cfg),
+                processed_mb=processed_mb,
+            )
 
     def test_fused_linear_logprobs_rejects_top_k_top_p(self, base_cfg):
         model = self._FusedLogprobModel(
