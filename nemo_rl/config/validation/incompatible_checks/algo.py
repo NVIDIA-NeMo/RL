@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -257,6 +258,29 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
+
+        # reward-side KL
+        if (
+            loss_fn is not None
+            and loss_fn.use_kl_in_reward
+            and loss_fn.reference_policy_kl_penalty > 0
+            and grpo.adv_estimator.requires_k1_reward_kl(loss_fn)
+        ):
+            if loss_fn.reference_policy_kl_type != "k1":
+                raise ValueError(
+                    "loss_fn.use_kl_in_reward=true with a positive KL coefficient and "
+                    f"grpo.adv_estimator.name={grpo.adv_estimator.name} requires "
+                    f"loss_fn.reference_policy_kl_type=k1, got {loss_fn.reference_policy_kl_type}. "
+                    "Set loss_fn.use_kl_in_reward=false to apply KL in the loss."
+                )
+            for field, limit in (
+                ("kl_input_clamp_value", loss_fn.kl_input_clamp_value),
+                ("kl_output_clamp_value", loss_fn.kl_output_clamp_value),
+            ):
+                if limit is not None and (limit < 0 or math.isnan(limit)):
+                    raise ValueError(
+                        f"loss_fn.{field} must be nonnegative or null for reward-side KL, got {limit}."
+                    )
 
         # agent overrides
         if overrides is not None:

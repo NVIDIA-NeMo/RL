@@ -116,7 +116,7 @@ def test_invalid_rows_are_excluded_and_2d_prompt_ids_group_correctly():
     assert out["groups/mixed_frac"] == 1.0
     assert out["gen_tokens/max"] == 7.0  # the masked 1000-token row is ignored
     assert math.isclose(out["reward/pass_frac"], 2 / 3, rel_tol=1e-6)
-    # The lone row 3 has no group spread -> zero advantage; rows 0, 1 are mixed.
+    # Row 3 is alone in its group. Rows 0 and 1 have different rewards.
     assert math.isclose(out["groups/zero_advantage_sample_frac"], 1 / 3, rel_tol=1e-6)
     # No truncated / seq_lens were accumulated -> those metrics are absent.
     assert "truncated_frac" not in out and "seq_len/mean" not in out

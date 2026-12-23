@@ -6402,6 +6402,60 @@ def test_grpo_train_include_kl_in_reward_sees_real_logprobs_of_masked_rows(
     )
 
 
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+@pytest.mark.parametrize("estimator_name", ["grpo", "gdpo"])
+def test_grpo_train_applies_reward_side_kl_for_grpo_and_gdpo(
+    mock_grpo_components, train_func, estimator_name: str
+) -> None:
+    """Both legacy trainer loops must apply reward-side KL once for GRPO and GDPO."""
+    kl_coef = 0.2
+    real_policy = torch.tensor(
+        [[0.0, 0.0, 0.0, -0.5, -1.0], [0.0, 0.0, 0.0, -0.3, -2.0]]
+    )
+    reference = torch.tensor([[0.0, 0.0, 0.0, -0.2, -0.4], [0.0, 0.0, 0.0, -0.1, -0.5]])
+    advantages_by_mode: dict[tuple[bool, float], torch.Tensor] = {}
+
+    for use_kl_in_reward, coef in ((False, 0.0), (True, 0.0), (True, kl_coef)):
+        master_config = mock_grpo_components["master_config"]
+        master_config.grpo.adv_estimator = AdvEstimatorConfig(name=estimator_name)
+        master_config.loss_fn = ClippedPGLossConfig(
+            use_importance_sampling_correction=True,
+            use_kl_in_reward=use_kl_in_reward,
+            reference_policy_kl_penalty=coef,
+            reference_policy_kl_type="k1",
+        )
+        batch = _two_row_rollout_batch(
+            mock_grpo_components,
+            total_reward=[1.0, 0.0],
+            **{
+                "reward/correctness": [1.0, 0.0],
+                "reward/format": [0.5, 2.0],
+            },
+        )
+        policy = mock_grpo_components["policy"]
+        policy.train.reset_mock()
+        policy.get_logprobs.side_effect = lambda _data, **_kw: {
+            "logprobs": real_policy.clone()
+        }
+        policy.get_reference_policy_logprobs.side_effect = lambda _data, **_kw: {
+            "reference_logprobs": reference.clone()
+        }
+        train_data = _run_grpo_train_step_on_batch(
+            mock_grpo_components, train_func, batch
+        )
+        advantages_by_mode[(use_kl_in_reward, coef)] = train_data["advantages"].clone()
+
+    torch.testing.assert_close(
+        advantages_by_mode[(True, 0.0)], advantages_by_mode[(False, 0.0)]
+    )
+    expected_delta = torch.zeros_like(real_policy)
+    expected_delta[:, 3:] = kl_coef * (real_policy[:, 3:] - reference[:, 3:])
+    torch.testing.assert_close(
+        advantages_by_mode[(True, 0.0)] - advantages_by_mode[(True, kl_coef)],
+        expected_delta,
+    )
+
+
 def test_clip_grpo_advantages_respects_config_bounds():
     """Shared clip helper clamps only when bounds are configured."""
     from nemo_rl.algorithms.grpo import _clip_grpo_advantages
@@ -9096,11 +9150,64 @@ def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize("name", ["grpo", "gdpo"])
+@pytest.mark.parametrize("kl_type", ["k2", "k3"])
+def test_reward_side_kl_requires_log_ratio(grpo_validation_config, name, kl_type):
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name=name)
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = kl_type
+    with pytest.raises(ValueError, match="reference_policy_kl_type=k1"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("name", ["grpo", "gdpo"])
+@pytest.mark.parametrize("limit", [-1.0, float("nan")])
+def test_reward_side_kl_rejects_invalid_clamps(
+    grpo_validation_config: MasterConfig, name: str, limit: float
+) -> None:
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name=name)
+    loss = config.loss_fn
+    loss.use_kl_in_reward = True
+    loss.reference_policy_kl_penalty = 0.1
+    loss.reference_policy_kl_type = "k1"
+    loss.kl_input_clamp_value = limit
+    loss.kl_output_clamp_value = None
+    with pytest.raises(ValueError, match="loss_fn.kl_input_clamp_value"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    loss.kl_input_clamp_value = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    loss.kl_output_clamp_value = limit
+    with pytest.raises(ValueError, match="loss_fn.kl_output_clamp_value"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    loss.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_reinforce_plus_plus_keeps_configurable_reward_side_kl(
+    grpo_validation_config: MasterConfig,
+) -> None:
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name="reinforce_plus_plus")
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = "k3"
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_validate_use_kl_in_reward_requires_real_logprobs(grpo_validation_config):
     config = grpo_validation_config
     config.loss_fn.force_on_policy_ratio = True
     config.loss_fn.use_kl_in_reward = True
     config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = "k1"
     with pytest.raises(ValueError, match="use_kl_in_reward"):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 

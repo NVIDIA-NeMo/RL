@@ -189,8 +189,8 @@ def calculate_baseline_and_std_per_prompt(
             )
 
         if valid_mask[prompt_idx].sum() <= 1:
-            # Ignore sample: there are no valid responses, so set baseline equal to reward
-            # to ignore it in the loss computation
+            # With no sibling to compare against, zero the group-relative task
+            # advantage. A later reward-side KL penalty can still contribute.
             baseline[prompt_idx] = rewards[prompt_idx]
         else:
             num_valid = valid_mask[prompt_idx].float().sum() - int(

@@ -17,6 +17,7 @@
 This module provides different advantage estimation strategies:
 - GRPOAdvantageEstimator: Standard GRPO advantage with leave-one-out baseline
 - GDPOAdvantageEstimator: Multi-reward GDPO (per-component baselines, optional per-reward weights, then normalize)
+  GRPO and GDPO apply reward-side reference KL after normalization.
 - ReinforcePlusPlusAdvantageEstimator: Reinforce++ with optional baseline subtraction (minus_baseline) and KL penalty in reward
 - RawRewardAdvantageEstimator: Raw reward as advantage with optional batch normalization (no baseline, no value model)
 - GeneralizedAdvantageEstimator: Generalized Advantage Estimation (GAE) with temporal bootstrapping
@@ -81,6 +82,10 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
     subtract_global_baseline: bool = False
 
+    def requires_k1_reward_kl(self, loss: ClippedPGLossConfig) -> bool:
+        """Whether reward-side KL must use the sampled log ratio."""
+        return create_advantage_estimator(self, loss).requires_k1_reward_kl
+
     @model_validator(mode="after")
     def validate_full_group_std(self) -> "AdvEstimatorConfig":
         """Reject full_group_std where it would be ignored."""
@@ -115,8 +120,60 @@ class GAEConfig(BaseModel, extra="allow"):
     length_adaptive_alpha: float = 0.0
 
 
+def _apply_reward_kl(
+    advantages: torch.Tensor,
+    *,
+    loss_config: ClippedPGLossConfig | None,
+    mask: torch.Tensor,
+    logprobs_policy: torch.Tensor | None,
+    logprobs_reference: torch.Tensor | None,
+) -> torch.Tensor:
+    """Subtract the sampled log ratio after GRPO or GDPO normalization."""
+    if (
+        loss_config is None
+        or not loss_config.use_kl_in_reward
+        or loss_config.reference_policy_kl_penalty == 0
+    ):
+        return advantages
+    if logprobs_policy is None or logprobs_reference is None:
+        missing = []
+        if logprobs_policy is None:
+            missing.append("logprobs_policy")
+        if logprobs_reference is None:
+            missing.append("logprobs_reference")
+        raise ValueError(
+            "loss_fn.use_kl_in_reward with a nonzero "
+            "loss_fn.reference_policy_kl_penalty needs policy and reference logprobs. "
+            f"Missing {', '.join(missing)}."
+        )
+    if logprobs_policy.shape != mask.shape or logprobs_reference.shape != mask.shape:
+        raise ValueError(
+            f"Reward-side KL logprobs must match the response mask shape {tuple(mask.shape)}, "
+            f"got policy {tuple(logprobs_policy.shape)} and reference {tuple(logprobs_reference.shape)}."
+        )
+
+    # Only k1 supplies the log-ratio weight for a detached policy-gradient reward.
+    # Mask padding and actions outside top-k/top-p support before taking the difference.
+    valid = mask.bool() & ~torch.isneginf(logprobs_policy)
+    kl = calculate_kl(
+        torch.where(valid, logprobs_policy.detach(), 0.0),
+        torch.where(valid, logprobs_reference.detach(), 0.0),
+        kl_type="k1",
+        input_clamp_value=loss_config.kl_input_clamp_value,
+        output_clamp_value=loss_config.kl_output_clamp_value,
+    )
+    return advantages - loss_config.reference_policy_kl_penalty * kl.to(
+        advantages.dtype
+    )
+
+
 class AdvantageEstimator(ABC):
     """Advantage computation and the batch it needs to produce consistent results."""
+
+    @property
+    @abstractmethod
+    def requires_k1_reward_kl(self) -> bool:
+        """Whether reward-side KL uses the sampled log ratio as a detached weight."""
 
     @property
     @abstractmethod
@@ -141,11 +198,18 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
     """
 
     def __init__(
-        self, estimator_config: AdvEstimatorConfig, loss_config: ClippedPGLossConfig
+        self,
+        estimator_config: AdvEstimatorConfig,
+        loss_config: ClippedPGLossConfig | None = None,
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
         self.full_group_std = bool(estimator_config.full_group_std)
+        self.loss_config = loss_config
+
+    @property
+    def requires_k1_reward_kl(self) -> bool:
+        return True
 
     @property
     def requires_global_batch(self) -> bool:
@@ -158,6 +222,9 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
         mask,
         valid_mask=None,
         normalize_rows=None,
+        *,
+        logprobs_policy: torch.Tensor | None = None,
+        logprobs_reference: torch.Tensor | None = None,
         **kwargs,
     ):
         """Compute GRPO advantages.
@@ -167,7 +234,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
                 rollout groups; GRPO callers supply explicit ids with k=1.
             rewards: Tensor of shape [batch_size] containing reward for each sample.
             mask: Response token mask of shape [batch_size, seq_len], 1 for valid response tokens, 0 for padding.
-                  Used only for expanding advantages to token-level shape.
+                  Sets the output shape and selects tokens eligible for reward-side KL.
             valid_mask: Optional tensor of shape [batch_size], 1.0 for samples whose
                   reward should participate in the per-prompt baseline/std. Token-capture
                   placeholder rows carry 0.0 (their sample_mask already excludes them
@@ -177,10 +244,15 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
                   replaces ``normalize_rewards`` row by row: True divides that
                   row's advantage by its group's reward std (grpo.agent_overrides).
                   None applies ``normalize_rewards`` to every row.
+            logprobs_policy: Policy logprobs [batch_size, seq_len]; required only
+                  when ``loss_fn.use_kl_in_reward`` has a nonzero KL coefficient.
+            logprobs_reference: Reference logprobs [batch_size, seq_len]; required
+                  under the same condition.
             **kwargs: Additional arguments (unused).
 
         Returns:
-            Advantages tensor of shape [batch_size, seq_len].
+            Advantages tensor of shape [batch_size, seq_len]. With reward-side
+            KL, the token-level penalty is subtracted after normalization.
         """
         (
             baseline,
@@ -224,7 +296,13 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
                 advantages,
                 torch.zeros_like(advantages),
             )
-        return advantages.expand(mask.shape)
+        return _apply_reward_kl(
+            advantages.expand(mask.shape),
+            loss_config=self.loss_config,
+            mask=mask,
+            logprobs_policy=logprobs_policy,
+            logprobs_reference=logprobs_reference,
+        )
 
 
 class GDPOAdvantageEstimator(AdvantageEstimator):
@@ -234,13 +312,20 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
     """
 
     def __init__(
-        self, estimator_config: AdvEstimatorConfig, loss_config: ClippedPGLossConfig
+        self,
+        estimator_config: AdvEstimatorConfig,
+        loss_config: ClippedPGLossConfig | None = None,
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
         # Optional per-reward weights w_n for the aggregation A = sum_n w_n * A_n
         # (paper: https://arxiv.org/abs/2601.05242). None => equal weights (all 1.0).
         self.reward_weights = estimator_config.reward_weights
+        self.loss_config = loss_config
+
+    @property
+    def requires_k1_reward_kl(self) -> bool:
+        return True
 
     @property
     def requires_global_batch(self) -> bool:
@@ -263,6 +348,9 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
         mask,
         repeated_batch,
         valid_mask=None,
+        *,
+        logprobs_policy: torch.Tensor | None = None,
+        logprobs_reference: torch.Tensor | None = None,
         **kwargs,
     ):
         """Compute GDPO advantages.
@@ -275,10 +363,18 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
             valid_mask: Optional tensor of shape [batch_size], 1.0 for samples whose
                   reward components should participate in the per-prompt baseline/std
                   and final batch normalization. None keeps the all-valid behavior.
+            logprobs_policy: Policy logprobs [batch_size, seq_len]; required only
+                  when ``loss_fn.use_kl_in_reward`` has a nonzero KL coefficient.
+            logprobs_reference: Reference logprobs [batch_size, seq_len]; required
+                  under the same condition.
             **kwargs: Additional arguments (unused).
 
         Returns:
-            Advantages tensor of shape [batch_size, seq_len].
+            Advantages tensor of shape [batch_size, seq_len]. With reward-side
+            KL, the token-level penalty is subtracted from the sequence-level
+            advantage after the per-component normalization, the weighted sum
+            and the final batch whitening, so it never rescales the rewards and
+            is never rescaled by them.
         """
         reward_component_keys = get_gdpo_reward_component_keys(repeated_batch)
         if len(reward_component_keys) < 2:
@@ -324,15 +420,22 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
         # Use the same participants for the final normalization as for each
         # reward component; otherwise excluded rewards still rescale valid rows.
         if valid.sum() <= 1:
-            return torch.zeros_like(advantages).expand(mask.shape)
-        batch_mask = valid.unsqueeze(-1)
-        adv_mean = masked_mean(advantages, batch_mask)
-        adv_std = masked_var(advantages, batch_mask, mean=adv_mean).sqrt()
-        advantages = advantages - adv_mean
-        if adv_std > 0:
-            advantages = advantages / adv_std
+            advantages = torch.zeros_like(advantages)
+        else:
+            batch_mask = valid.unsqueeze(-1)
+            adv_mean = masked_mean(advantages, batch_mask)
+            adv_std = masked_var(advantages, batch_mask, mean=adv_mean).sqrt()
+            advantages = advantages - adv_mean
+            if adv_std > 0:
+                advantages = advantages / adv_std
 
-        return advantages.expand(mask.shape)
+        return _apply_reward_kl(
+            advantages.expand(mask.shape),
+            loss_config=self.loss_config,
+            mask=mask,
+            logprobs_policy=logprobs_policy,
+            logprobs_reference=logprobs_reference,
+        )
 
 
 class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
@@ -350,6 +453,10 @@ class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
         self.use_kl_in_reward = loss_config.use_kl_in_reward
         self.kl_coef = loss_config.reference_policy_kl_penalty
         self.kl_type = loss_config.reference_policy_kl_type
+
+    @property
+    def requires_k1_reward_kl(self) -> bool:
+        return False
 
     @property
     def requires_global_batch(self) -> bool:
@@ -445,6 +552,10 @@ class RawRewardAdvantageEstimator(AdvantageEstimator):
         self.normalize_advantages = estimator_config.normalize_advantages
 
     @property
+    def requires_k1_reward_kl(self) -> bool:
+        return False
+
+    @property
     def requires_global_batch(self) -> bool:
         return self.normalize_advantages
 
@@ -514,6 +625,10 @@ class GeneralizedAdvantageEstimator(AdvantageEstimator):
         self.use_kl_in_reward = loss_config.use_kl_in_reward
         self.kl_coef = loss_config.reference_policy_kl_penalty
         self.kl_type = loss_config.reference_policy_kl_type
+
+    @property
+    def requires_k1_reward_kl(self) -> bool:
+        return False
 
     @property
     def requires_global_batch(self) -> bool:
@@ -802,6 +917,10 @@ class OPDAdvantageEstimator(AdvantageEstimator):
         self.proximal_teacher_alpha = estimator_config.proximal_teacher_alpha
         self.subtract_global_baseline = estimator_config.subtract_global_baseline
         self.last_metrics: dict[str, float] = {}
+
+    @property
+    def requires_k1_reward_kl(self) -> bool:
+        return False
 
     @property
     def requires_global_batch(self) -> bool:

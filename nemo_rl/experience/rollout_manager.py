@@ -257,11 +257,8 @@ class RolloutOutcome(str, enum.Enum):
     # releasing its backpressure permit and atomically replacing the ledger owner or
     # crediting the step's shortfall.
     SKIPPED = "skipped"
-    # Dynamic sampling dropped the group before commit: every generation scored the
-    # same, so it carries no advantage signal. The rollout itself was healthy, which is
-    # why this is not SKIPPED -- the caller must replace it out of the dynamic-sampling
-    # budget rather than the rollout fault-tolerance budget, and credits the step short
-    # only when the spare pool is dry.
+    # No spread in voting rewards. Replace this healthy group from the dynamic
+    # sampling budget and credit the step short only when the spare pool is dry.
     FILTERED = "filtered"
 
 
@@ -2975,7 +2972,7 @@ class RolloutManager:
         )
 
     def _is_zero_variance_finalized(self, finalized: "FinalizedGroup") -> bool:
-        """Whether a finalized capture group's voters leave every row zero advantage."""
+        """Whether the finalized capture group's voting rewards have no spread."""
         return rewards_carry_no_signal(
             voting_rewards_from_finalized(
                 finalized,

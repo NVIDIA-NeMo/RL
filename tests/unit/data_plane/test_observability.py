@@ -1192,18 +1192,9 @@ def test_a_within_row_permutation_is_the_accepted_blind_spot():
     "seq_len, mismatches", [(6, 0), (7, 2)], ids=["even-misses", "odd-catches"]
 )
 def test_a_constant_row_of_even_length_collides_across_values(seq_len, mismatches):
-    """XOR cancels in pairs, so an all-equal row of even length folds to 0 and
-    its digest is the seed alone -- identical for every value at that dtype and
-    shape. GRPO writes ``advantages`` as one scalar expanded across the row
-    (``advantage_estimator.py``: ``advantages.expand(mask.shape)``), so at an
-    even row length two samples' advantages are indistinguishable and the
-    row-swap case the guard is advertised to catch goes unreported. Odd lengths
-    leave one unpaired element, which is why the same swap is caught there.
-
-    Pinned so the limit stays a decision rather than a surprise, the way
-    ``test_a_within_row_permutation_is_the_accepted_blind_spot`` pins the other
-    one. 0/1 columns (``token_mask``) have the same shape of exposure.
-    """
+    """XOR cancels pairs in constant rows, leaving one value only at odd lengths."""
+    # GRPO rows are constant without reward-side KL or message-level overrides.
+    # Uniform token masks have the same collision risk.
     inner = _JaggedEcho()
     client = _client(inner, verify_tensor_hash=True)
     ids = _ids(4)
