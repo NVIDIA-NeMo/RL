@@ -79,6 +79,30 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
 
 
 @pytest.mark.parametrize(
+    "mode,lora_overrides,error",
+    [
+        ("native", {}, "lora_refit_mode=merged"),
+        ("merged", {"use_dora": True}, "use_dora"),
+        (
+            "merged",
+            {"expert_weight_format": "mxfp4"},
+            "expert_weight_format=unquantized",
+        ),
+    ],
+)
+def test_rejects_unsupported_lora_refit(
+    config: dict[str, Any], mode: str, lora_overrides: dict[str, bool | str], error: str
+) -> None:
+    config["policy"]["quant_cfg"] = None
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(lora_overrides, enabled=True)
+    config["policy"]["generation"]["lora_refit_mode"] = mode
+    with pytest.raises(ValueError, match=error):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
@@ -95,7 +119,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.automodel_cfg.lora_cfg.enabled", True),
         ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
@@ -313,11 +336,15 @@ def test_automodel_sc_rejects_positive_example_nll(
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("is_replay_enabled", [False, True])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_context_parallel_supported(
-    config: dict[str, Any], streaming: bool, is_replay_enabled: bool
+    config: dict[str, Any], streaming: bool, is_replay_enabled: bool, use_lora: bool
 ) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
     config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     master = MasterConfig(**config)
