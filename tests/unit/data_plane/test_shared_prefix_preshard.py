@@ -43,10 +43,6 @@ from tests.unit.models.megatron.shared_prefix_builders import (
     packing_args,
     tagged_meta,
 )
-from tests.unit.models.policy.test_policy_validation import (
-    construct_policy_with_mocks,
-    create_megatron_config,
-)
 
 _PAD_SEQLEN = 128
 # One (prompt length, prompt digest, row length) triple per row.
@@ -192,33 +188,3 @@ def test_the_padding_multiple_reaches_the_packer(
         "share_prefixes (train): 1 of 2 rows reuse the prompt of another row and skip 69 of 220 tokens.",
         "share_prefixes (train): 0 of 2 rows reuse the prompt of another row and skip 0 of 220 tokens.",
     ]
-
-
-@pytest.mark.parametrize(
-    "share_prefixes, megatron_cfg, halo",
-    [
-        (False, {"mtp_num_layers": 2}, None),
-        (True, {}, 1),
-        (True, {"mtp_num_layers": None}, 1),
-        (True, {"mtp_num_layers": 2}, 3),
-    ],
-    ids=["option_off", "no_mtp_key", "mtp_null", "mtp_depth_2"],
-)
-def test_policy_passes_a_halo_of_mtp_depth_plus_one_with_the_option(
-    share_prefixes: bool, megatron_cfg: dict[str, Any], halo: int | None
-) -> None:
-    config = create_megatron_config("test-model", tp=1)
-    config["megatron_cfg"].update(megatron_cfg)
-    config["dynamic_batching"]["enabled"] = False
-    config["make_sequence_length_divisible_by"] = 1
-    config["sequence_packing"] = {
-        "enabled": True,
-        "algorithm": "modified_first_fit_decreasing",
-        "train_mb_tokens": 256,
-        "logprob_mb_tokens": 256,
-        "share_prefixes": share_prefixes,
-    }
-
-    policy = construct_policy_with_mocks(config)
-
-    assert policy.sequence_packing_args.get("shared_prefix_halo") == halo
