@@ -272,14 +272,24 @@ def test_tokens_outside_the_policy_support_get_no_penalty(
 
 
 @pytest.mark.parametrize("name", ["grpo", "gdpo"])
-@pytest.mark.parametrize("missing", ["logprobs_policy", "logprobs_reference"])
+@pytest.mark.parametrize(
+    "missing",
+    [
+        ("logprobs_policy",),
+        ("logprobs_reference",),
+        ("logprobs_policy", "logprobs_reference"),
+    ],
+)
 def test_missing_logprobs_fail_loudly_instead_of_dropping_the_penalty(
-    name: EstimatorName, missing: str
+    name: EstimatorName, missing: tuple[str, ...]
 ) -> None:
     _, _, _, logprobs_policy, logprobs_reference = _inputs()
-    policy_arg = None if missing == "logprobs_policy" else logprobs_policy
-    ref_arg = None if missing == "logprobs_reference" else logprobs_reference
-    with pytest.raises(ValueError, match="needs policy and reference logprobs"):
+    policy_arg = None if "logprobs_policy" in missing else logprobs_policy
+    ref_arg = None if "logprobs_reference" in missing else logprobs_reference
+    with pytest.raises(
+        ValueError,
+        match=rf"needs policy and reference logprobs\. Missing {', '.join(missing)}\.$",
+    ):
         _compute_advantages(
             name,
             _loss_config(use_kl_in_reward=True),
@@ -300,11 +310,14 @@ def test_mismatched_logprob_shape_is_rejected() -> None:
         )
 
 
-def test_reward_kl_clamps_the_sampled_log_ratio() -> None:
+@pytest.mark.parametrize(("input_limit", "output_limit"), [(0.5, None), (None, 0.5)])
+def test_reward_kl_clamps_the_sampled_log_ratio(
+    input_limit: float | None, output_limit: float | None
+) -> None:
     config = _loss_config(
         use_kl_in_reward=True,
-        kl_input_clamp_value=1.0,
-        kl_output_clamp_value=0.5,
+        kl_input_clamp_value=input_limit,
+        kl_output_clamp_value=output_limit,
     )
     policy = torch.tensor([[-1.0, -1.0, -1.0, -1.0]])
     reference = torch.tensor([[-1.0, -0.75, 3.0, -9.0]])

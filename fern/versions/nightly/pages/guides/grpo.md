@@ -421,7 +421,7 @@ Under `exclude` both masks select the same rows. Training always receives the lo
 
 Reinforce++ normalizes over the response tokens of participating rows, never over prompt or padding tokens; this also applies when `minus_baseline=false`.
 In [Forest training](/guides/context-compaction), each usable rollout votes once in the baseline under the required `include` policy, but only response tokens in rows that survive advantage-stage masking count toward whitening.
-GDPO normalizes over participating rows with an unbiased standard deviation and returns zeros when at most one row participates; Reinforce++ returns zeros when no token participates. Groups with at most one participating reward keep a zero group-relative reward difference. SingleController skips advantage computation when a whole chunk has no trainable tokens, under any policy.
+GDPO normalizes over participating rows with an unbiased standard deviation. With at most one participating row, the task advantage is zero before reward-side KL. Reinforce++ returns zeros when no token participates. Groups with at most one participating reward keep a zero group-relative reward difference. SingleController skips advantage computation when a whole chunk has no trainable tokens, under any policy.
 
 The default is a policy decision made with the post-training team, not a finding that `exclude` is numerically wrong, and no controlled convergence comparison between the settings has been established. To run one, use the paired [exclude experiment config](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/experiments/grpo-qwen2.5-1.5b-1n1g-dtensor2tp1-masked-reward-exclude.yaml) and [include experiment config](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/experiments/grpo-qwen2.5-1.5b-1n1g-dtensor2tp1-masked-reward-include.yaml), which differ only in `grpo.masked_reward_policy`, or override that key on your existing config. Keep the revisions and all other settings identical.
 
@@ -827,7 +827,8 @@ When top-p or top-k filtering is enabled, the following conventions apply:
 
 - **`curr_logprobs` and `prev_logprobs`** are computed *with* filtering applied, for compatibility with the actor loss.
 - **`reference_policy_logprobs`** is computed *without* filtering (see the `use_reference_model` in the policy worker).
-- **KL divergence** uses `curr_logprobs_unfiltered`(`curr_logprobs` *without* filtering) so that it is consistent with the reference policy logprobs.
+- **Loss-side KL** compares the unfiltered current policy (`curr_logprobs_unfiltered`) with the unfiltered reference policy.
+- **Reward-side KL in GRPO and GDPO** compares the filtered previous policy (`prev_logprobs`) with the unfiltered reference policy on supported response tokens.
 - **Invalid policy support** caused by disagreement on the top-k/top-p filtered set is excluded from actor ratios, actor-loss reduction, KL-in-reward, OPD advantages, and sequence-error checks. Excluded positions still count toward global token/sequence normalization. The shared `token_mask` stays unchanged so the unfiltered reference KL still uses valid response tokens. Diagnostic JSONL dumps represent nonfinite log probabilities as `null`; the training tensors retain their original values.
 
 Alternatively, [Sampler Replay](/guides/sampler-replay) (`policy.generation.sampler_replay.enabled: true`, SingleController with NeMo Gym and vLLM) renormalizes over the set of tokens the sampler actually drew from, read from its captured top-K head, instead of recomputing the filters. The sampled token is then always inside the support. Score centering under top-k/top-p requires it.
@@ -880,7 +881,7 @@ $$
 A_i = \frac{r_i - b_i}{\sigma + \epsilon}
 $$
 
-where $\sigma$ is the sample standard deviation (`correction=1`) of all valid rewards in the group, including $r_i$. Masked rows do not contribute to $\sigma$ and get zero advantage, and a group whose valid rewards are all equal gets $\sigma = 0$ and zero advantages. For the example above, $\sigma \approx 0.336$, so rollout 1 gets $A_1 \approx -2.83$ instead of $-0.95$ and every other rollout gets $A_i \approx 0.40$.
+where $\sigma$ is the sample standard deviation (`correction=1`) of all valid rewards in the group, including $r_i$. Masked rows do not contribute to $\sigma$. When all valid rewards are equal, $\sigma = 0$ and the task advantages are zero before reward-side KL. For the example above, $\sigma \approx 0.336$, so rollout 1 gets $A_1 \approx -2.83$ instead of $-0.95$ and every other rollout gets $A_i \approx 0.40$.
 
 The option is rejected for other estimators, with `normalize_rewards: false`, and when set at all with `use_leave_one_out_baseline: false`, where $\sigma_i$ already covers the whole group. The default `null` keeps the per-rollout $\sigma_i$.
 
@@ -897,7 +898,7 @@ loss_fn:
 
 At each valid response token in policy support, the estimator subtracts $\beta(\log \pi_{\mathrm{old}} - \log \pi_{\mathrm{ref}})$ from the normalized sequence advantage, subject to the configured KL clamps. GDPO applies this after per-component normalization, weighting and batch whitening. The policy loss omits its separate KL term. A zero coefficient preserves the original advantages.
 
-With a positive coefficient, this mode requires `k1`. The policy update treats the penalty as a fixed reward, so substituting `k2` or `k3` can reverse the KL gradient even for one token. To keep the default `k3` estimator, leave `use_kl_in_reward: false` and apply KL in the loss.
+With a positive coefficient, this mode requires `k1`. Set each of `loss_fn.kl_input_clamp_value` and `loss_fn.kl_output_clamp_value` to a nonnegative limit or `null` to disable that clamp. The policy update treats the penalty as a fixed reward, so substituting `k2` or `k3` can reverse the KL gradient even for one token. To keep the default `k3` estimator, leave `use_kl_in_reward: false` and apply KL in the loss.
 
 ## Metrics
 This feature is controlled by the parameters `wandb_name` and `tb_name`. We track a few metrics during training for scientific experimentation and to validate correctness as the run progresses.

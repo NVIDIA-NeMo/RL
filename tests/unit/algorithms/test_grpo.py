@@ -9165,6 +9165,43 @@ def test_reward_side_kl_requires_log_ratio(grpo_validation_config, name, kl_type
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize("name", ["grpo", "gdpo"])
+@pytest.mark.parametrize("limit", [-1.0, float("nan")])
+def test_reward_side_kl_rejects_invalid_clamps(
+    grpo_validation_config: MasterConfig, name: str, limit: float
+) -> None:
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name=name)
+    loss = config.loss_fn
+    loss.use_kl_in_reward = True
+    loss.reference_policy_kl_penalty = 0.1
+    loss.reference_policy_kl_type = "k1"
+    loss.kl_input_clamp_value = limit
+    loss.kl_output_clamp_value = None
+    with pytest.raises(ValueError, match="loss_fn.kl_input_clamp_value"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    loss.kl_input_clamp_value = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    loss.kl_output_clamp_value = limit
+    with pytest.raises(ValueError, match="loss_fn.kl_output_clamp_value"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    loss.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_reinforce_plus_plus_keeps_configurable_reward_side_kl(
+    grpo_validation_config: MasterConfig,
+) -> None:
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name="reinforce_plus_plus")
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = "k3"
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_validate_use_kl_in_reward_requires_real_logprobs(grpo_validation_config):
     config = grpo_validation_config
     config.loss_fn.force_on_policy_ratio = True
