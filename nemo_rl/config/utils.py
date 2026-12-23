@@ -14,11 +14,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast, get_args
 
 from pydantic import BaseModel
 
-from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.interfaces import EntryPoint, RewardModelBackend
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
@@ -52,6 +53,16 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     """Read environment settings from the top-level config."""
     env = getattr(config, "env", None)
     return dict(env) if isinstance(env, BaseModel) else env
+
+
+def uses_vllm_reward_model(reward_model: Mapping[str, Any]) -> bool:
+    """Older reward-model configs omit the backend and use AutoModel."""
+    backend = reward_model.get("backend")
+    if backend not in get_args(RewardModelBackend):
+        raise ValueError(
+            f"env.reward_model.backend must be 'automodel', 'vllm' or null, got {backend!r}."
+        )
+    return backend == "vllm"
 
 
 def get_policy_config(config: BaseModel) -> PolicyConfig | None:
@@ -112,6 +123,9 @@ def get_policy_configs(
         if isinstance(block, BaseModel):
             block = dict(block)
         if isinstance(block, dict):
+            # Pooling replicas do not select a training backend.
+            if path == "env.reward_model" and uses_vllm_reward_model(block):
+                continue
             yield path, cast("PolicyConfig", block)
 
 

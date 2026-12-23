@@ -103,7 +103,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config.utils import get_required_env_names
+from nemo_rl.config.utils import get_required_env_names, uses_vllm_reward_model
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -660,7 +660,8 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     env_names = get_required_env_names(master_config.data)
     if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
-    resources = master_config.env["reward_model"]["resources"]
+    reward_model = master_config.env["reward_model"]
+    resources = reward_model["resources"]
     rm_nodes = resources["num_nodes"]
     rm_gpus_per_node = resources["gpus_per_node"]
     if rm_nodes <= 0 or rm_gpus_per_node <= 0:
@@ -673,24 +674,25 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
             f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
             f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
         )
-    # SC scores one sample at a time, so extra DP copies add no throughput.
-    # Read parallel sizes like setup_distributed so this matches the worker.
-    automodel_cfg = master_config.env["reward_model"]["automodel_cfg"]
-    model_parallel_size = (
-        automodel_cfg.get("tensor_parallel_size", 1)
-        * automodel_cfg.get("context_parallel_size", 1)
-        * automodel_cfg["pipeline_parallel_size"]
-    )
-    rm_dp_size = rm_nodes * rm_gpus_per_node // model_parallel_size
-    if rm_dp_size > 1:
-        raise ValueError(
-            f"env.reward_model would run {rm_dp_size} data-parallel copies "
-            f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
-            f"parallel size {model_parallel_size}). SingleController scores one "
-            "sample at a time, so extra copies add no throughput. Give the reward "
-            "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
-            "context_parallel_size or pipeline_parallel_size."
+    # AutoModel shards a singleton across all ranks. vLLM routes each request
+    # to one replica, so extra GPUs can serve other rollouts concurrently.
+    if not uses_vllm_reward_model(reward_model):
+        automodel_cfg = reward_model["automodel_cfg"]
+        model_parallel_size = (
+            automodel_cfg.get("tensor_parallel_size", 1)
+            * automodel_cfg.get("context_parallel_size", 1)
+            * automodel_cfg["pipeline_parallel_size"]
         )
+        rm_dp_size = rm_nodes * rm_gpus_per_node // model_parallel_size
+        if rm_dp_size > 1:
+            raise ValueError(
+                f"env.reward_model would run {rm_dp_size} data-parallel copies "
+                f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
+                f"parallel size {model_parallel_size}). AutoModel shards each single "
+                "sample across copies. Use one AutoModel copy. If the model fits on "
+                "one GPU, set env.reward_model.backend=vllm with all parallel sizes "
+                "at 1 for independent scoring replicas."
+            )
     if master_config.cluster.num_nodes == 1:
         if rm_nodes != 1:
             raise ValueError(

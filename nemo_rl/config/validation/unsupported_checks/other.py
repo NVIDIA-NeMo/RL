@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TYPE_CHECKING, cast
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
@@ -22,6 +23,7 @@ from nemo_rl.config.utils import (
     get_env_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    uses_vllm_reward_model,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -195,9 +197,54 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
+def check_vllm_reward_model(reward: Mapping[str, Any]) -> None:
+    """Each vLLM replica loads a complete Hugging Face model on one GPU."""
+    if reward.get("checkpoint_path") is not None:
+        raise_unsupported_feature(
+            feature="env.reward_model.checkpoint_path",
+            condition="using env.reward_model.backend=vllm",
+            suggestion="set env.reward_model.checkpoint_path=null and point "
+            "env.reward_model.model_name to a Hugging Face model or directory.",
+        )
+    if reward.get("hf_config_overrides"):
+        raise_unsupported_feature(
+            feature="env.reward_model.hf_config_overrides",
+            condition="using env.reward_model.backend=vllm",
+            suggestion="apply the overrides to the saved model and remove this setting.",
+        )
+    automodel = reward.get("automodel_cfg")
+    if not automodel:
+        return
+    lora = automodel.get("lora_cfg")
+    if lora and (lora.get("enabled") or lora.get("restore_from") is not None):
+        raise_unsupported_feature(
+            feature="env.reward_model.automodel_cfg.lora_cfg",
+            condition="using env.reward_model.backend=vllm",
+            suggestion="merge the adapter into the Hugging Face model and remove the LoRA settings.",
+        )
+    for key in (
+        "tensor_parallel_size",
+        "context_parallel_size",
+        "pipeline_parallel_size",
+        "expert_parallel_size",
+        "dp_replicate_size",
+    ):
+        if automodel.get(key) not in (None, 1):
+            raise_unsupported_feature(
+                feature=f"env.reward_model.automodel_cfg.{key}={automodel[key]}",
+                condition="using env.reward_model.backend=vllm",
+                suggestion="set the parallel sizes to 1. Each scoring GPU runs a full model.",
+            )
+
+
 def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     env = get_env_config(config)
+    reward = env.get("reward_model") if env else None
+
+    # dispatch checks
+    if reward and uses_vllm_reward_model(reward):
+        check_vllm_reward_model(reward)
 
     # sample masking
     if (

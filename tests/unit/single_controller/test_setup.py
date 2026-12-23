@@ -106,6 +106,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.policy import (
+    check_policy as check_policy_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -834,6 +837,65 @@ def test_build_clusters_leaves_reward_model_gpus(
         inference_cluster.kwargs["bundle_ct_per_node_list"]
         == [inference_gpus_per_node] * inference_nodes
     )
+
+
+def test_vllm_reward_does_not_require_a_training_backend() -> None:
+    config = _make_master_config(
+        megatron_enabled=True, env={"reward_model": {"backend": "vllm"}}
+    )
+    check_policy_compatibility(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    del config.env["reward_model"]["backend"]
+    with pytest.raises(ValueError, match=r"env\.reward_model\.automodel_cfg"):
+        check_policy_compatibility(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("overrides", [None, {}])
+def test_vllm_reward_allows_inactive_automodel_settings(overrides: dict | None) -> None:
+    reward = {
+        "backend": "vllm",
+        "hf_config_overrides": overrides,
+        "automodel_cfg": {
+            "lora_cfg": {"enabled": False, "restore_from": None},
+            "expert_parallel_size": 1,
+            "dp_replicate_size": 1,
+        },
+    }
+    config = _make_master_config(env={"reward_model": reward})
+    check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_build_clusters_reserves_gpus_for_vllm_reward_replicas(monkeypatch):
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=4,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 2},
+    )
+    reward_model = master_config.env["reward_model"]
+    reward_model["backend"] = "vllm"
+    del reward_model["automodel_cfg"]
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "num_nodes": 1,
+        "gpus_per_node": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train, inference, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train.kwargs["bundle_ct_per_node_list"] == [1]
+    assert inference.kwargs["bundle_ct_per_node_list"] == [1]
+
+
+@pytest.mark.parametrize(
+    ("override", "match"),
+    [
+        ({"checkpoint_path": "step_1"}, "checkpoint_path"),
+        ({"automodel_cfg": {"tensor_parallel_size": 2}}, "tensor_parallel_size"),
+    ],
+)
+def test_vllm_reward_model_rejects_ignored_automodel_settings(override, match):
+    config = _make_master_config(env={"reward_model": {"backend": "vllm", **override}})
+    with pytest.raises(ValueError, match=match):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_clusters_rejects_rm_plus_inference_leaving_no_train_gpus(monkeypatch):

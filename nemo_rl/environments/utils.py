@@ -17,6 +17,8 @@ from typing import Any, Dict, NotRequired, Optional, TypedDict
 import ray
 from hydra.utils import get_object
 
+from nemo_rl.config.utils import uses_vllm_reward_model
+from nemo_rl.config.validation.unsupported_checks.other import check_vllm_reward_model
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.utils.venvs import (
@@ -112,9 +114,17 @@ def chunk_list_to_workers(to_chunk: list[Any], num_workers: int) -> list[list[An
 
 
 def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
+    """Create a Ray environment, validating vLLM reward settings and enabling concurrent scoring."""
     assert env_name in ENV_REGISTRY, (
         f"Env name {env_name} is not registered in ENV_REGISTRY. Please call register_env() to register the environment."
     )
+    # Custom drivers may create environments without a training config.
+    options = {}
+    if env_name == "reward_model" and uses_vllm_reward_model(env_config):
+        check_vllm_reward_model(env_config)
+        # AutoModel needs serialized collectives. vLLM batches overlapping calls.
+        options["max_concurrency"] = 32
+
     actor_class_fqn = ENV_REGISTRY[env_name]["actor_class_fqn"]
     actor_class = get_object(actor_class_fqn)
     actor_py_exec = get_actor_python_env(actor_class_fqn)
@@ -132,10 +142,11 @@ def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
             "UV_PROJECT_ENVIRONMENT": actor_py_venv,
         }
     env = actor_class.options(  # type: ignore # it's wrapped with ray.remote
+        **options,
         runtime_env={
             "py_executable": actor_py_exec,
             "env_vars": {**driver_env_for_workers(), **extra_env_vars},
-        }
+        },
     ).remote(env_config)
     return env
 
