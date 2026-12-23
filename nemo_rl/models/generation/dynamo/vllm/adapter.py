@@ -501,12 +501,34 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             if chat.cache_salt is not None:
                 # vLLM's render puts the request's salt on the engine prompt.
                 engine_prompt["cache_salt"] = chat.cache_salt
-        await start_capture(
-            host, chat, engine_prompt, plan, max_model_len=self._max_model_len
+        template_token_ids = (
+            wire["resumed_template_token_ids"]
+            if wire["resumed_template_token_ids"] is not None
+            else engine_prompt["prompt_token_ids"]
+        )
+        resumed_reasoning_ended = await start_capture(
+            host,
+            chat,
+            engine_prompt,
+            plan,
+            max_model_len=self._max_model_len,
+            template_token_ids=template_token_ids,
+            reasoning_ended=wire["reasoning_ended"],
+            reasoning_parser_kwargs=wire["reasoning_parser_kwargs"],
         )
         captured = chat in host._capture_registry
         final_output = await self._generate(
-            chat, engine_prompt, wire, engine_client, context, on_tokens
+            chat,
+            engine_prompt,
+            wire,
+            engine_client,
+            context,
+            on_tokens,
+            reasoning_ended=(
+                wire["reasoning_ended"]
+                if resumed_reasoning_ended is None
+                else resumed_reasoning_ended
+            ),
         )
         if plan.admission is not None and context.is_stopped():
             # Dynamo aborts the vLLM request on a disconnect but never cancels
@@ -564,6 +586,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         engine_client: Any,
         context: Context,
         on_tokens: Callable[[list[int]], None],
+        *,
+        reasoning_ended: Optional[bool],
     ) -> Any:
         """Generate with the SamplingParams the native server builds.
 
@@ -603,7 +627,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             engine_prompt,
             params,
             context.id(),
-            reasoning_ended=wire["reasoning_ended"],
+            reasoning_ended=reasoning_ended,
             reasoning_parser_kwargs=wire["reasoning_parser_kwargs"],
             priority=chat.priority,
             # As the native server does with the call's traceparent, so vLLM's

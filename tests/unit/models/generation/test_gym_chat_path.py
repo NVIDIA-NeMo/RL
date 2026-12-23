@@ -700,6 +700,13 @@ KITS = {
     "pythonic": _KitSpec(_generation(tool_parser="pythonic")),
     # A reasoning parser that reads the prompt back to its last think token.
     "deepseek_r1": _KitSpec(_generation(reasoning_parser="deepseek_r1")),
+    # An engine-level reasoning parser alongside a structural-tag tool parser.
+    "engine_deepseek_r1": _KitSpec(
+        {
+            **_generation(reasoning_parser="deepseek_r1"),
+            "vllm_kwargs": {"reasoning_parser": "deepseek_r1"},
+        }
+    ),
     # Router replay: the engine returns each token's routed experts.
     "router_replay": _KitSpec(
         {**GENERATION, "vllm_kwargs": {"enable_return_routed_experts": True}}
@@ -709,16 +716,25 @@ KITS = {
 
 def _build_kit(kit_spec: _KitSpec, path: str, snapshot: Path) -> _Kit:
     generation = kit_spec.generation
+    engine_reasoning_parser = generation.get("vllm_kwargs", {}).get("reasoning_parser")
     # No processor cache: each case's engine gets the media itself, not a handle
     # to media an earlier case processed.
     engine_args = AsyncEngineArgs(
-        model=path, max_model_len=MAX_MODEL_LEN, mm_processor_cache_gb=0
+        model=path,
+        max_model_len=MAX_MODEL_LEN,
+        mm_processor_cache_gb=0,
+        **(
+            {"reasoning_parser": engine_reasoning_parser}
+            if engine_reasoning_parser
+            else {}
+        ),
     )
     model_config = engine_args.create_model_config()
     vllm_config = VllmConfig(
         model_config=model_config,
         load_config=LoadConfig(load_format="dummy"),
         cache_config=CacheConfig(),
+        structured_outputs_config=engine_args.create_structured_outputs_config(),
     )
     # The pool renders with what an engine publishes at registration.
     spec = json.loads(
@@ -1399,3 +1415,78 @@ def test_a_call_cut_at_a_checkpoint_resumes_to_the_uninterrupted_reply(
         assert [usage[count] for count in counts] == [
             whole.reply["usage"][count] for count in counts
         ]
+
+
+@pytest.mark.parametrize(
+    ("cut_after", "rows_kept", "expected_reasoning_ended"),
+    [
+        # Cut inside thinking: the grammar still waits for </think>.
+        ("<think>\nchecking", True, False),
+        # Cut right after </think>: reasoning ended in the saved tokens.
+        ("</think>", True, True),
+        # Cut inside a structural-tag tool call: reasoning already ended.
+        ('{"name": "get_weather"', True, True),
+        # Cut dropped: the call regenerates from the template render.
+        ("</think>", False, False),
+    ],
+    ids=["in_reasoning", "after_reasoning", "in_tool_call", "rows_gone"],
+)
+def test_a_resumed_call_updates_reasoning_ended_for_engine_parser(
+    kits, cut_after: str, rows_kept: bool, expected_reasoning_ended: bool
+) -> None:
+    kit = kits("engine_deepseek_r1")
+    reply_ids = kit.ids(REPLY)
+    saved = next(
+        count
+        for count in range(1, len(reply_ids) + 1)
+        if cut_after in _reply_text(count, kit)
+    )
+    strict_tools = [
+        {"type": "function", "function": {**TOOLS[0]["function"], "strict": True}}
+    ]
+    body = {
+        "model": kit.path,
+        "messages": [*HISTORY, OBSERVATION],
+        "tools": strict_tools,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "temperature": 0.7,
+        "top_p": 0.9,
+        "max_tokens": 64,
+        "logprobs": True,
+        "top_logprobs": 0,
+        "ng_capture": _admission(mode="text"),
+    }
+    whole = asyncio.run(_native(kit, *_host(kit, {}, 0), body, measure=False))
+    ((prompt, params, _, _),) = whole.runs
+    assert params.structured_outputs is not None
+    assert whole.reasoning_ended == [False]
+    records, continuation = _cut_call(
+        kit, prompt, saved, output_limit=params.max_tokens
+    )
+    resumed = saved if rows_kept else 0
+    extras = {
+        "ng_capture": CaptureAdmission(
+            capture_key="rollout-1-a1",
+            model_call_id="c3",
+            mode="text",
+            generation_cut=continuation,
+        ).model_dump(mode="json")
+    }
+    rows = records if rows_kept else {}
+    native = asyncio.run(
+        _native(
+            kit, *_restored_host(kit, rows, resumed), {**body, **extras}, measure=False
+        )
+    )
+    dynamo = asyncio.run(
+        _dynamo(kit, *_restored_host(kit, rows, resumed), {**body, **extras}, extras)
+    )
+
+    assert (native.status, dynamo.status) == (200, 200), (native.reply, dynamo.reply)
+    ((_, native_params, _, _),) = native.runs
+    ((_, dynamo_params, _, _),) = dynamo.runs
+    assert native_params.structured_outputs is not None
+    assert dynamo_params == native_params
+    assert (
+        native.reasoning_ended == dynamo.reasoning_ended == [expected_reasoning_ended]
+    )
