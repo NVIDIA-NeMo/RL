@@ -365,6 +365,8 @@ class AgentOverrideConfig(BaseModel, extra="forbid"):
 
 
 class GRPOConfig(BaseModel, extra="allow"):
+    """Configure GRPO sampling, advantage estimation, training and validation."""
+
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
     # None trains until max_num_steps, cycling the dataset as needed.
@@ -393,6 +395,12 @@ class GRPOConfig(BaseModel, extra="allow"):
     val_start_at: int = -1
     val_batch_size: int | None = 256  # None for NeMo-Gym compatibility
     val_at_start: bool = False
+    # By default, val_at_start retains its historical fresh-run-only behavior.
+    # Enable this for evaluation-only jobs that restore a trained checkpoint.
+    val_at_resume: bool = False
+    # Legacy GRPO normally discovers the latest published step. Evaluation
+    # can explicitly require that step or ignore a shared checkpoint directory.
+    resume_mode: Literal["auto", "required", "never"] = "auto"
     # Whether to run validation on the last training step. Setting this to True ensures the
     # final checkpoint has validation metrics, which is required for get_best_checkpoint_path().
     val_at_end: bool = False
@@ -518,6 +526,22 @@ def _get_grpo_save_state(
         {key: value for key, value in loaded_state.items() if key in known_fields}
     )
     return GRPOSaveState(**state_values)
+
+
+def _resolve_grpo_checkpoint(
+    checkpointer: CheckpointManager, grpo: GRPOConfig
+) -> str | None:
+    """Select the same weight source for policy setup and replay restoration."""
+    if grpo.resume_mode == "never":
+        return None
+    path = checkpointer.get_latest_checkpoint_path()
+    if path is None and grpo.resume_mode == "required":
+        raise ValueError(
+            f"grpo.resume_mode='required' but no published checkpoint was found in "
+            f"{checkpointer.checkpoint_dir}. Set checkpointing.checkpoint_dir to "
+            "the root containing step_N directories, not a step directory."
+        )
+    return path
 
 
 def _restore_adaptive_loss_state(
@@ -708,7 +732,7 @@ def setup(
     #      Checkpointing
     # ==========================
     checkpointer = CheckpointManager(checkpointing_config)
-    last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
+    last_checkpoint_path = _resolve_grpo_checkpoint(checkpointer, grpo_config)
     loaded_state = checkpointer.load_training_info(last_checkpoint_path)
     grpo_save_state = _get_grpo_save_state(loaded_state)
 
@@ -1207,6 +1231,10 @@ def setup(
         setup_timing_metrics.teacher_reservation_time_s = teacher_reservation_time
 
     weights_path, optimizer_path = checkpointer.get_resume_paths(last_checkpoint_path)
+    if not checkpointing_config.load_optimizer:
+        optimizer_path = None
+        if weights_path is not None:
+            print("  ✓ Restoring policy weights without optimizer state", flush=True)
 
     if policy_config.get("megatron_cfg", {}).get("enabled", False):
         ## NOTE: this is equal to the total number of scheduler steps
@@ -3198,6 +3226,53 @@ def _validation_early_stop_message(
     )
 
 
+def _validate_initial_weights(
+    policy: ColocatablePolicyInterface,
+    policy_generation: GenerationInterface,
+    val_dataloader: Optional[StatefulDataLoader],
+    tokenizer: TokenizerType,
+    val_task_to_env: Optional[dict[str, EnvironmentInterface]],
+    logger: Logger,
+    master_config: MasterConfig,
+    processor: Optional[AutoProcessor],
+    *,
+    step: int,
+    stale: bool,
+    discard_weights: bool,
+) -> dict[str, Any]:
+    """Validate without starting a training rollout or a background collector."""
+    print("\n🔍 Running initial validation...", flush=True)
+    if stale:
+        refit_policy_generation(
+            policy,
+            policy_generation,
+            master_config.policy["generation"]["colocated"]["enabled"],
+            _refit_buffer_size_gb=master_config.policy.get("refit_buffer_size_gb"),
+        )
+    else:
+        policy_generation.prepare_for_generation()
+    try:
+        metrics, timings = validate(
+            policy_generation,
+            val_dataloader,
+            tokenizer,
+            val_task_to_env,
+            step=step,
+            master_config=master_config,
+            logger=logger,
+            processor=processor,
+        )
+    finally:
+        policy_generation.finish_generation(discard_weights=discard_weights)
+    logger.log_metrics(metrics, step, prefix="validation")
+    logger.log_metrics(timings, step, prefix="timing/validation")
+    if master_config.grpo.debug_payload_metrics:
+        payload_metrics = drain_multimodal_payload_metrics()
+        if payload_metrics:
+            logger.log_metrics(payload_metrics, step, prefix="validation")
+    return metrics
+
+
 def _grpo_train_impl(
     policy: ColocatablePolicyInterface,
     policy_generation: Optional[GenerationInterface],
@@ -3250,6 +3325,7 @@ def _grpo_train_impl(
         grpo_save_state.total_valid_tokens
     )  # total valid tokens processed across all epochs
     val_at_start = master_config.grpo.val_at_start
+    val_at_resume = master_config.grpo.val_at_resume
     val_at_end = master_config.grpo.val_at_end
     val_period = master_config.grpo.val_period
     val_start_at = master_config.grpo.val_start_at
@@ -3270,43 +3346,22 @@ def _grpo_train_impl(
 
     # Run validation at the start if configured
     # TODO: Add validation with kv scales if needed
-    if val_at_start and current_step == 0:
-        print("\n🔍 Running initial validation...", flush=True)
+    if val_at_start and (total_steps == 0 or val_at_resume):
         memory_tracker.snapshot_start_of_stage("Initial validation", dir())
-
-        if POLICY_GENERATION_STALE:
-            refit_policy_generation(
-                policy,
-                policy_generation,
-                colocated_inference,
-                _refit_buffer_size_gb=refit_buffer_size_gb,
-            )
-            POLICY_GENERATION_STALE = False
-        else:
-            policy_generation.prepare_for_generation()
-        val_metrics, validation_timings = validate(
+        val_metrics = _validate_initial_weights(
+            policy,
             policy_generation,
             val_dataloader,
             tokenizer,
             val_task_to_env,
-            step=0,
-            master_config=master_config,
-            logger=logger,
-            processor=processor,
+            logger,
+            master_config,
+            processor,
+            step=total_steps,
+            stale=POLICY_GENERATION_STALE,
+            discard_weights=discard_weights_on_sleep,
         )
-        policy_generation.finish_generation(discard_weights=discard_weights_on_sleep)
-        if discard_weights_on_sleep:
-            POLICY_GENERATION_STALE = True
-        logger.log_metrics(val_metrics, current_step, prefix="validation")
-        logger.log_metrics(validation_timings, current_step, prefix="timing/validation")
-        if master_config.grpo.debug_payload_metrics:
-            validation_payload_metrics = drain_multimodal_payload_metrics()
-            if validation_payload_metrics:
-                logger.log_metrics(
-                    validation_payload_metrics,
-                    current_step,
-                    prefix="validation",
-                )
+        POLICY_GENERATION_STALE = discard_weights_on_sleep
         stop_message = _validation_early_stop_message(
             val_metrics,
             stop_at_validation_threshold,
@@ -4594,7 +4649,7 @@ def validate(
 
         total_rewards = []
         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
-        total_length_tokens = 0.0
+        total_length_tokens: float | None = 0.0
         all_message_logs = []  # Collect all message logs
         additional_metrics_to_report: dict[str, Any] = {}
 
@@ -4697,9 +4752,11 @@ def validate(
 
             batch_rewards = val_batch["total_reward"].tolist()
             total_rewards.extend(batch_rewards)
-            total_length_tokens += gen_metrics["mean_gen_tokens_per_sample"] * len(
-                batch_rewards
-            )
+            mean_length = gen_metrics.get("mean_gen_tokens_per_sample")
+            if mean_length is None:
+                total_length_tokens = None
+            elif total_length_tokens is not None:
+                total_length_tokens += mean_length * len(batch_rewards)
 
             # Collect message logs for later display
             to_env = [
@@ -4715,9 +4772,11 @@ def validate(
             total_rewards, total_length_tokens, val_num_generations_per_prompt
         )
         accuracy = val_metrics[VALIDATION_ACCURACY_KEY]
-        avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
+        avg_length = val_metrics.get(VALIDATION_AVG_LENGTH_KEY)
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
+        if avg_length is None:
+            val_metrics.pop("mean_gen_tokens_per_sample", None)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
@@ -4743,7 +4802,8 @@ def validate(
     # Print summary of validation results
     print("\n📊 Validation Results:")
     print(f"    • Accuracy: {accuracy:.4f}")
-    print(f"    • Average response length: {avg_length:.1f} tokens")
+    if avg_length is not None:
+        print(f"    • Average response length: {avg_length:.1f} tokens")
     print(f"    • Samples processed: {len(total_rewards)}", flush=True)
 
     # Print timing information
@@ -4980,7 +5040,23 @@ def async_grpo_train(
             f"{max_num_steps} steps.",
             flush=True,
         )
-        checkpointer.shutdown()
+        try:
+            if master_config.grpo.val_at_start and master_config.grpo.val_at_resume:
+                _validate_initial_weights(
+                    policy,
+                    policy_generation,
+                    val_dataloader,
+                    tokenizer,
+                    val_task_to_env,
+                    logger,
+                    master_config,
+                    processor,
+                    step=step,
+                    stale=_initial_policy_generation_stale(policy_generation, step),
+                    discard_weights=False,
+                )
+        finally:
+            checkpointer.shutdown()
         return
 
     POLICY_GENERATION_STALE = _initial_policy_generation_stale(policy_generation, step)
@@ -4990,6 +5066,7 @@ def async_grpo_train(
     val_period = master_config.grpo.val_period
     val_start_at = master_config.grpo.val_start_at
     val_at_start = master_config.grpo.val_at_start
+    val_at_resume = master_config.grpo.val_at_resume
     val_at_end = master_config.grpo.val_at_end
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
@@ -5033,7 +5110,7 @@ def async_grpo_train(
         drop_incomplete_targets_on_restore=False,
     )
 
-    last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
+    last_checkpoint_path = _resolve_grpo_checkpoint(checkpointer, master_config.grpo)
     replay_buffer_restore_metadata: dict[str, Any] | None = None
     rollouts_state = None
     if last_checkpoint_path is not None:
@@ -5223,7 +5300,7 @@ def async_grpo_train(
     print("✅ Policy generation setup complete, proceeding to validation...")
 
     # Run validation at start if configured
-    if val_at_start and step == 0:
+    if val_at_start and (step == 0 or val_at_resume):
         print("\n🔍 Running initial validation...")
         # Pause trajectory collection during initial validation
         ray.get(trajectory_collector.pause.remote())
@@ -5235,7 +5312,7 @@ def async_grpo_train(
                 val_dataloader,
                 tokenizer,
                 val_task_to_env,
-                step=0,
+                step=step,
                 master_config=master_config,
                 logger=logger,
                 processor=processor,

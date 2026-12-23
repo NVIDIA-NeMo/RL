@@ -28,7 +28,7 @@ import warnings
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -571,6 +571,45 @@ def test_forest_restores_discovered_checkpoint(
         )
     else:
         resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("option", ["required", "never", "val_at_resume"])
+def test_single_controller_rejects_legacy_resume_options(
+    option: Literal["required", "never", "val_at_resume"],
+) -> None:
+    config = _make_forest_master_config()
+    assert config.grpo is not None
+    if option == "val_at_resume":
+        config.grpo.val_at_start = config.grpo.val_at_resume = True
+    else:
+        config.grpo.resume_mode = option
+    with pytest.raises(ValueError, match="grpo.resume_mode.*SingleController"):
+        check_single_controller(config)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.SINGLE_CONTROLLER, EntryPoint.PPO])
+def test_legacy_weights_only_option_is_not_ignored(entrypoint: EntryPoint) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.load_optimizer = False
+    with pytest.raises(ValueError, match=r"checkpointing\.load_optimizer=false"):
+        check_other(config, entrypoint=entrypoint)
+
+
+def test_grpo_weights_only_resume_is_rejected_before_setup(
+    patched_factories: dict[str, Any],
+) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.enabled = True
+    config.checkpointing.save_data_plane = True
+    config.checkpointing.load_optimizer = False
+
+    with pytest.raises(
+        ValueError, match=r"SingleController GRPO.*checkpointing\.load_optimizer=false"
+    ):
+        setup_single_controller(config, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_trainer"].assert_not_called()
 
 
 @pytest.mark.parametrize(

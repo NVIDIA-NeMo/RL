@@ -543,6 +543,19 @@ def test_sft_v2_rejects_unsupported_energon_packing(policy_overrides, message) -
         check_unsupported_feature(master_config, entrypoint=EntryPoint.SFT_V2)
 
 
+def test_sft_v2_supports_only_the_placed_training_cap() -> None:
+    policy = _valid_setup_config().policy
+    policy["train_max_physical_rows_per_dispatch"] = 8
+    policy["logprob_max_physical_rows_per_dispatch"] = None
+    config = MasterConfig.model_construct(policy=policy)
+    check_policy(config, entrypoint=EntryPoint.SFT_V2)
+    config.policy["logprob_max_physical_rows_per_dispatch"] = 8
+    with pytest.raises(
+        ValueError, match=r"policy\.logprob_max_physical_rows_per_dispatch"
+    ):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
 def test_sft_v2_rejects_non_megatron_policy() -> None:
     policy = _valid_setup_config().policy
     policy["megatron_cfg"]["enabled"] = False

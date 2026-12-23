@@ -15,7 +15,7 @@
 
 Capture observations retain each valid row's final reward until its group is
 consumed, allowing exact pooled medians, histograms and agent reward logging.
-Optional full-result JSON is retained only when full-result logging is enabled.
+With full-result tables off, only episode-end fields can persist alongside it.
 """
 
 from __future__ import annotations
@@ -457,11 +457,11 @@ class CaptureRewardSettings:
 
 @dataclass(frozen=True)
 class RewardLogContext:
-    """Attribution and optional full-result table data, without raw reward.
+    """Attribution and optional result data, without raw reward.
 
-    ``agent_name`` retains its checkpoint field name and holds the metric
-    namespace: the taskset for materialized tasks (``<taskset>/<agent>`` in a
-    multi-harness taskset) or the resolved agent name for flat rows.
+    ``agent_name`` holds the taskset, ``<taskset>/<agent>`` for multi-harness
+    tasks, or the flat row's agent name. With tables off, ``full_result_json``
+    contains only ``episode_end_*`` fields, or is None if none were reported.
     """
 
     agent_name: str
@@ -686,6 +686,11 @@ def capture_token_penalty_counts(
 
 CAPTURE_PENALTY_METRICS = {spec.name: spec.metric for spec in CAPTURE_PENALTIES}
 
+# Gym one-hot fields describing how an episode ended (e.g. OSWorld's
+# ``episode_end_forced_fail``); logged over each agent's reporting rows.
+# Check Gym's osworld_agent/app.py (_build_response) when updating the Gym pin.
+EPISODE_END_METRIC_PREFIX = "episode_end_"
+
 
 def aggregate_capture_reward_metrics(
     metrics: dict[str, list[float]],
@@ -695,7 +700,9 @@ def aggregate_capture_reward_metrics(
 
     ``metrics`` holds the per-group finalizer metrics of the consumed groups;
     ``observations`` holds one retained reward per valid row of those groups.
-    Rates are computed over valid rows, never averaged across groups.
+    Rates are pooled over each metric's applicable rows, never averaged
+    across groups. For each agent, each numeric episode-end field is averaged
+    only over that agent's valid rows that report the field.
     """
     count = len(observations)
     if not count:
@@ -725,6 +732,20 @@ def aggregate_capture_reward_metrics(
         result.update(
             calculate_single_metric(values, len(values), f"{agent_name}/reward")
         )
+    episode_ends: dict[str, list[float]] = {}
+    for row in observations:
+        if row.log_context is None or row.log_context.full_result_json is None:
+            continue
+        for key, value in json.loads(row.log_context.full_result_json).items():
+            if key.startswith(EPISODE_END_METRIC_PREFIX) and type(value) in (
+                int,
+                float,
+            ):
+                episode_ends.setdefault(
+                    f"{row.log_context.agent_name}/{key}", []
+                ).append(float(value))
+    for name, values in episode_ends.items():
+        result[name] = statistics.fmean(values)
     # finalize/truncated_count: pooled the same way into the termination rates.
     if "finalize/truncated_count" in metrics:
         truncated = sum(metrics["finalize/truncated_count"])

@@ -1933,9 +1933,7 @@ class MegatronPolicyWorkerImpl(
             "all_mb_metrics": [],
             "mb_losses": [],
             "total_num_microbatches": 0,
-            # One increment per train_microbatch call, i.e. the number of
-            # streaming chunks the controller has fed into this optimizer step
-            # so far.
+            # Count worker calls: one sampler chunk may span several dispatches.
             "num_chunks": 0,
             # Policy parameters/optimizer may be offloaded between PPO chunks;
             # accumulated gradients remain resident until the step closes.
@@ -2197,9 +2195,8 @@ class MegatronPolicyWorkerImpl(
                 state["local_valid_toks"].item(),
             )
 
-        # Build the per-call iterator. Each ``train_microbatches_from_meta``
-        # call carries one DP slice; the iterator subdivides into pipeline
-        # microbatches.
+        # Each dispatch carries one DP slice of its rows. The iterator
+        # subdivides that slice into pipeline microbatches.
         attach_media_token_validity_mask(data, self.media_placeholder_token_id)
         (
             data_iterator,

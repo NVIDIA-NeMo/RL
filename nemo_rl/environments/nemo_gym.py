@@ -791,6 +791,94 @@ _TOKEN_CAPTURE_CONTROL_ENV = "NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN"
 _CAPTURE_DRAIN_TIMEOUT_S = 300.0
 _CAPTURE_DRAIN_POLL_S = 5.0
 
+# Keep the preparation script and Gym's osworld_agent/trajectory.py in sync.
+_OSWORLD_LEGACY_IDENTITY_FIELDS = (
+    "context_compaction_contract_version",
+    "context_compaction_rollout_id",
+    "context_compaction_group_id",
+    "context_compaction_task_id",
+    "context_compaction_rollout_index",
+    "context_compaction_attempt_index",
+)
+
+
+def osworld_task_id(row: Mapping[str, Any]) -> str | None:
+    """Resolve OSWorld's task locations independently of the configured agent alias."""
+    metadata = row.get("verifier_metadata")
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+    task = metadata.get("osworld_task")
+    if not task and "osworld_task" in row:
+        task = row["osworld_task"]
+    legacy = row.get("context_compaction_task_id")
+    if not isinstance(task, Mapping) and legacy is None:
+        return None
+
+    sources = {
+        "context_compaction_task_id": legacy,
+        "verifier_metadata.task_id": metadata.get("task_id"),
+        "osworld_task.id": task.get("id") if isinstance(task, Mapping) else None,
+        "verifier_metadata.id": metadata.get("id"),
+    }
+    ids = {
+        key: value
+        for key, value in sources.items()
+        if isinstance(value, str) and value.strip()
+    }
+    owner = row.get(_NG_ROLLOUT_ID_BODY_KEY)
+    if not ids:
+        raise ValueError(f"OSWorld rollout {owner!r} is missing a non-empty task id")
+    if len(set(ids.values())) > 1:
+        details = ", ".join(f"{key}={value[:96]!r}" for key, value in ids.items())
+        raise ValueError(
+            f"OSWorld rollout {owner!r} has conflicting task ids: {details}"
+        )
+    return next(iter(ids.values()))
+
+
+def stamp_osworld_trajectory_identity(row: dict[str, Any]) -> None:
+    """Replace legacy dataset coordinates with the live capture identity."""
+    task_id = osworld_task_id(row)
+    if task_id is None:
+        return
+    if row.get("trajectory_identity") is not None:
+        raise ValueError(
+            "OSWorld trajectory_identity is runtime-owned and must not be present in dataset rows"
+        )
+    for field_name in _OSWORLD_LEGACY_IDENTITY_FIELDS:
+        row.pop(field_name, None)
+    row["trajectory_identity"] = {
+        "schema_version": 1,
+        "rollout_id": row[_NG_ROLLOUT_ID_BODY_KEY],
+        "group_id": row[NEMO_GYM_GROUP_ID_KEY],
+        "task_id": task_id,
+        "rollout_index": row[NEMO_GYM_ROLLOUT_INDEX_KEY],
+        "attempt_index": row[NEMO_GYM_GROUP_ATTEMPT_KEY],
+    }
+
+
+def refresh_osworld_trajectory_identity(row: dict[str, Any]) -> None:
+    """Keep a stamped identity on the row's current rollout id and attempt."""
+    identity = row["trajectory_identity"]
+    identity["rollout_id"] = row[_NG_ROLLOUT_ID_BODY_KEY]
+    identity["attempt_index"] = row[NEMO_GYM_GROUP_ATTEMPT_KEY]
+
+
+def _scored_context_stop(row: dict, result: dict) -> bool:
+    """Gym can score a context-limit stop even if no model response was captured."""
+    metadata = result.get("verifier_metadata")
+    reward = result.get("reward")
+    return (
+        row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True
+        and isinstance(metadata, Mapping)
+        and metadata.get("osworld_termination_reason") == "context_limit_reached"
+        and result.get("evaluation_completed") is True
+        and result.get("runtime_eligible") is True
+        and isinstance(reward, (float, int))
+        and not isinstance(reward, bool)
+        and math.isfinite(reward)
+    )
+
 
 def _mask_undrained_receipt(receipt: dict) -> dict:
     """Mask incomplete capture without claiming its pending writes stopped.
@@ -2300,11 +2388,7 @@ Depending on your data shape, you may want to change these values."""
 
     @staticmethod
     def _skipped_capture_result(nemo_gym_row: dict, nemo_gym_result: dict) -> dict:
-        """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
-
-        Gym captured none of its model calls, so there is no manifest to read.
-        SingleController validation reads the reward from ``full_result``.
-        """
+        """Preserve a scored validation rollout without a token trace or receipt."""
         return {
             "message_log": [],
             "input_message_log": [],
@@ -2383,6 +2467,7 @@ Depending on your data shape, you may want to change these values."""
 
         from nemo_rl.environments.call_selection import (
             LENGTH_FINISH_REASONS,
+            NoAcceptedCapturedGenerationsError,
             TerminalNotIdentified,
             resolve_scored_terminal,
             resolve_selection_policy,
@@ -2417,6 +2502,7 @@ Depending on your data shape, you may want to change these values."""
                 for f in parsed.failures
             )
         )
+        capture_failure_reason = "capture_incomplete"
         selected = []
         terminal_response_id = None
         terminal_failure = None
@@ -2443,6 +2529,14 @@ Depending on your data shape, you may want to change these values."""
                 # Mask the owner rather than fail the run; reported per step.
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
                 terminal_failure = str(error)
+            except NoAcceptedCapturedGenerationsError as error:
+                # Only an explicit empty selection is maskable. Contradictory
+                # history (e.g. a missing referenced call) stays a hard error.
+                capture_failed = True
+                capture_failure_reason = "capture_no_accepted_generations"
+                selected = []
+                terminal_response_id = None
+                print(f"Rollout {owner!r} masked: {error}", flush=True)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
         if any(r.response_status is None for r in selected):
@@ -2487,7 +2581,7 @@ Depending on your data shape, you may want to change these values."""
                         terminal_attribution_reason=attribution_reason or None,
                     )
         if capture_failed:
-            receipt.update(capture_poisoned=True, failure_reason="capture_incomplete")
+            receipt.update(capture_poisoned=True, failure_reason=capture_failure_reason)
         elif terminal_failure is not None:
             receipt.update(
                 capture_poisoned=True,
@@ -3053,6 +3147,8 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
                 output_item_dict["generation_str"] = generation_str
 
         if not nemo_rl_message_log:
+            if _scored_context_stop(nemo_gym_row, nemo_gym_result):
+                return self._skipped_capture_result(nemo_gym_row, nemo_gym_result)
             input_messages = nemo_gym_result["responses_create_params"]["input"]
             try:
                 prompt_token_ids = tokenizer.apply_chat_template(

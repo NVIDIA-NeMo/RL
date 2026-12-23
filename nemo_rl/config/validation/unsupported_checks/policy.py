@@ -344,6 +344,30 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported configurations for each training backend."""
     for path, policy in get_policy_configs(config):
+        # Only the policy goes through the bounded TQ dispatchers. Placed
+        # SFT v2 checks its train batch but never dispatches logprobs.
+        if entrypoint != EntryPoint.NONE:
+            controller_policy = (
+                path == "policy" and entrypoint == EntryPoint.SINGLE_CONTROLLER
+            )
+            placed_policy = path == "policy" and entrypoint == EntryPoint.SFT_V2
+            if policy.get("train_max_physical_rows_per_dispatch") is not None and not (
+                controller_policy or placed_policy
+            ):
+                raise_unsupported_feature(
+                    feature=f"{path}.train_max_physical_rows_per_dispatch",
+                    condition=f"using {entrypoint.value} with {path}",
+                    suggestion="leave this unset or null outside SingleController or SFT v2 policy training.",
+                )
+            if (
+                policy.get("logprob_max_physical_rows_per_dispatch") is not None
+                and not controller_policy
+            ):
+                raise_unsupported_feature(
+                    feature=f"{path}.logprob_max_physical_rows_per_dispatch",
+                    condition=f"using {entrypoint.value} with {path}",
+                    suggestion="leave this unset or null outside SingleController policy inference.",
+                )
         megatron = policy.get("megatron_cfg")
         automodel = policy.get("automodel_cfg")
         if (

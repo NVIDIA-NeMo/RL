@@ -3373,6 +3373,19 @@ def nemo_gym_rollout_hit_max_tokens(
     return incomplete_details.get("reason") in _LENGTH_LIMIT_INCOMPLETE_REASONS
 
 
+def _nemo_gym_result_tables(
+    agent_to_results: dict[str, list[dict]],
+) -> dict[str, Table]:
+    """Retain per-agent validation results even when token metrics are unavailable."""
+    return {
+        f"{agent}/full_result": Table(
+            data=[[json.dumps(r, separators=(",", ":"))] for r in agent_results],
+            columns=["Full result"],
+        )
+        for agent, agent_results in agent_to_results.items()
+    }
+
+
 def _postprocess_single_nemo_gym_group(
     nemo_gym_rows: list[dict],
     results: list[dict],
@@ -3397,12 +3410,15 @@ def _postprocess_single_nemo_gym_group(
     (``identity_num_generations``); the synchronous path hands the whole batch
     in as one call, so it may hold several prompt groups. Defaults to the batch.
     """
+    agent_to_results: dict[str, list[dict]] = defaultdict(list)
     for row, result in zip(nemo_gym_rows, results):
         attribution_key = get_nemo_gym_attribution_key(row)
         if attribution_key is None:
             raise ValueError("NeMo-Gym rollout has no attribution key")
         result["attribution_key"] = attribution_key
         result["agent_ref"] = None if is_nemo_gym_task(row) else row["agent_ref"]
+        namespace = harness_metric_namespace(attribution_key, result["full_result"])
+        agent_to_results[namespace].append(result["full_result"])
 
     # Length-based reward shaping for low-effort prompts
     shaping = _apply_effort_shaping(results, nemo_gym_rows, effort_config)
@@ -3411,6 +3427,29 @@ def _postprocess_single_nemo_gym_group(
         reward_penalty_config, tokenizer, thinking_tags=thinking_tags
     )
     penalty_counts = apply_reward_penalties(results, resolved_reward_penalty_config)
+
+    # A scored validation stop can lack the entire token trace. Keep its slot
+    # for pass@k, without treating missing token counts as measured zeroes.
+    if all(
+        row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True for row in nemo_gym_rows
+    ) and any(not result["input_message_log"] for result in results):
+        metrics: dict[str, Any] = _group_reward_diagnostics(results, group_size)
+        if log_full_result_tables:
+            metrics.update(_nemo_gym_result_tables(agent_to_results))
+        return NemoGymRolloutResult(
+            input_ids=torch.empty((len(results), 0), dtype=torch.long),
+            final_batch=BatchedDataDict(
+                {
+                    "message_log": [r["message_log"] for r in results],
+                    "total_reward": torch.tensor(
+                        [r["full_result"]["reward"] for r in results],
+                        dtype=torch.float32,
+                    ),
+                }
+            ),
+            rollout_metrics=metrics,
+            task_index=_nemo_gym_group_task_index(nemo_gym_rows, group_size),
+        )
 
     # Length penalties rewrite full_result["reward"] in place; keep the reward
     # as handed to the hook (``env_reward``) so training can still report the
@@ -3530,13 +3569,11 @@ def _postprocess_single_nemo_gym_group(
     # Namespace metrics by taskset for materialized rows or agent for flat rows,
     # and by agent within a multi-harness taskset.
     with timer.time(f"{timer_prefix}/per_agent_misc_metrics"):
-        agent_to_results: dict[str, list[dict]] = defaultdict(list)
         agent_to_sample_metrics: dict[str, list[dict]] = defaultdict(list)
         for result, sample_metrics in zip(results, all_sample_metrics):
             agent_name = harness_metric_namespace(
                 result["attribution_key"], result["full_result"]
             )
-            agent_to_results[agent_name].append(result["full_result"])
             agent_to_sample_metrics[agent_name].append(sample_metrics)
 
         per_agent_metrics: dict[str, Any] = {}
@@ -3585,13 +3622,8 @@ def _postprocess_single_nemo_gym_group(
                 )
             )
 
-            if log_full_result_tables:
-                to_log = [
-                    [json.dumps(r, separators=((",", ":")))] for r in agent_results
-                ]
-                per_agent_metrics[f"{agent_name}/full_result"] = Table(
-                    data=to_log, columns=["Full result"]
-                )
+        if log_full_result_tables:
+            per_agent_metrics.update(_nemo_gym_result_tables(agent_to_results))
 
         if group_size and multi_harness is not None:
             # A harness of a multi-harness taskset that ran no group counts 0.

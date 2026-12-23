@@ -52,9 +52,13 @@ from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    _NG_ROLLOUT_ID_BODY_KEY,
     as_nemo_gym_shard_set,
     build_reward_component_columns,
     extract_reward_components,
+    osworld_task_id,
+    refresh_osworld_trajectory_identity,
+    stamp_osworld_trajectory_identity,
 )
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
@@ -112,7 +116,11 @@ from nemo_rl.experience.metric_utils import (
     pct,
     resolve_rollout_category,
 )
-from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
+from nemo_rl.experience.reward_penalties import (
+    EPISODE_END_METRIC_PREFIX,
+    RewardLogContext,
+    compute_reward_checks,
+)
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
     PromptGroupRecoveryRecord,
@@ -1271,10 +1279,16 @@ class AsyncNemoGymRolloutImpl:
             rollout_ids=rollout_ids,
             generation_indices=generation_indices,
         )
+        # Stamping removes legacy task markers, so decide ownership from the
+        # original sample. Other Gym agents can supply their own identity.
+        source = input_sample["extra_env_info"]
         completions, prompt_message_log, rollout_metrics = await self._run_rollouts(
             rollout_inputs,
             timer,
             timer_prefix,
+            owns_osworld_identity=rollout_ids is not None
+            and source is not None
+            and osworld_task_id(source) is not None,
             on_completion=on_completion,
             recovery_granularity=recovery_granularity,
             gym_instance_id=environment_instance_id,
@@ -1513,7 +1527,8 @@ class AsyncNemoGymRolloutImpl:
                 # Opaque run-body carrier (Gym's _ng_rollout_id key): the agent
                 # derives the id from the run body and stamps /ng-rollout/<id>
                 # on every model call, so the TQ sample id IS the capture key.
-                row["_ng_rollout_id"] = rollout_ids[i]
+                row[_NG_ROLLOUT_ID_BODY_KEY] = rollout_ids[i]
+                stamp_osworld_trajectory_identity(row)
             rows.append(row)
         return rows
 
@@ -1734,20 +1749,24 @@ class AsyncNemoGymRolloutImpl:
                                 self._tokenizer,
                             ),
                         )
+                    logged_result = {
+                        key: value
+                        for key, value in result["full_result"].items()
+                        if key != "reward"
+                        and (
+                            self._log_full_result_tables
+                            or key.startswith(EPISODE_END_METRIC_PREFIX)
+                        )
+                    }
                     result["reward_log_context"] = RewardLogContext(
                         agent_name=harness_metric_namespace(
                             _nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
                             result["full_result"],
                         ),
                         full_result_json=json.dumps(
-                            {
-                                key: value
-                                for key, value in result["full_result"].items()
-                                if key != "reward"
-                            },
-                            separators=(",", ":"),
+                            logged_result, separators=(",", ":")
                         )
-                        if self._log_full_result_tables
+                        if logged_result
                         else None,
                     )
                 else:
@@ -1842,7 +1861,7 @@ class AsyncNemoGymRolloutImpl:
         if replaced is None:
             return
         for row in unreturned:
-            row["_ng_rollout_id"] = replaced.rollout_ids[row["_rowidx"]]
+            row[_NG_ROLLOUT_ID_BODY_KEY] = replaced.rollout_ids[row["_rowidx"]]
         if len(pending) == len(results) and all(result is None for result in results):
             # No row of the cohort came back, so the whole cohort is replaced.
             # GenRM keeps failed group attempts, so new rollout IDs alone would
@@ -1857,6 +1876,7 @@ class AsyncNemoGymRolloutImpl:
         timer: Timer,
         timer_prefix: str,
         *,
+        owns_osworld_identity: bool = False,
         on_completion: Optional[RolloutCompletionCallback] = None,
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         gym_instance_id: Optional[str] = None,
@@ -1935,6 +1955,9 @@ class AsyncNemoGymRolloutImpl:
                     if not pending:
                         break
                     if attempt > 1:
+                        if owns_osworld_identity:
+                            for row in pending:
+                                refresh_osworld_trajectory_identity(row)
                         print(
                             f"NeMo-Gym: re-dispatching {len(pending)}/{total_rows} "
                             f"row(s) (attempt {attempt}/{max_row_attempts})",

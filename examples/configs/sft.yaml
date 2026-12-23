@@ -26,6 +26,7 @@ checkpointing:
   save_period: 10
   checkpoint_must_save_by: null
   save_optimizer: true
+  # load_optimizer: true  # Shared default; only used by legacy GRPO.
   publish_hooks: []
   # pretrained_checkpoint: load weights from an existing megatron-bridge or
   # Megatron-LM checkpoint instead of converting from HuggingFace.
@@ -43,6 +44,9 @@ policy:
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
   train_global_batch_size: 32
   train_micro_batch_size: 1
+  # SFT v2 alone can reject oversized placed training batches; it never splits them.
+  # train_max_physical_rows_per_dispatch: null  # Set a positive row limit for SFT v2.
+  # logprob_max_physical_rows_per_dispatch: null  # Leave unset or null for SFT.
   max_total_sequence_length: 1024
   precision: "bfloat16"
 
