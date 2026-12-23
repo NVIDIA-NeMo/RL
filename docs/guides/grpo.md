@@ -408,39 +408,24 @@ This works for GRPO because [ClippedPGLossFn](../../nemo_rl/algorithms/loss/loss
 
 **How to enable:**
 
-For Megatron, add the following to your YAML file:
+Add the following to your Megatron config in your YAML file:
 
 ```yaml
 policy:
   megatron_cfg:
     enabled: true
     use_fused_linear_logprobs: true
-    fused_linear_logprobs_chunk_size: 256
+    fused_linear_logprobs_chunk_size: 256  # tokens per chunk; smaller = less memory, larger = more throughput
 ```
 
-For Qwen3 on AutoModel with TP=1 and PP=1, use these policy settings.
+**Notes:**
 
-```yaml
-policy:
-  automodel_cfg:
-    enabled: true
-    tensor_parallel_size: 1
-    pipeline_parallel_size: 1
-  use_fused_linear_logprobs: true
-  fused_linear_logprobs_chunk_size: 256
-```
-
-**Limitations:**
-
+- Only supported on the Megatron backend (`policy.megatron_cfg.enabled: true`).
 - Context parallelism is not supported when fused linear logprobs are enabled.
 - Sequence packing is not supported with fused linear logprobs; set `policy.sequence_packing.enabled: false`. The fused forward rolls labels over the whole packed sequence and would mix tokens across packed-sequence boundaries.
 - Online EAGLE-3 draft training (`policy.draft.enabled: true`) is not supported with fused linear logprobs: draft distillation needs the full next-token logits for the teacher distribution, which the fused path never materializes.
 - Top-k/top-p training-time filtering is not supported with fused linear logprobs (set `policy.generation.top_k: null` and `policy.generation.top_p: 1.0`), because the fused path gathers logprobs from the unfiltered logits.
 - A sampling temperature other than 1.0 is not supported with fused linear logprobs (set `policy.generation.temperature: 1.0`). Temperature scaling divides the model output, which on the fused path is the gathered logprob rather than the logits, so it would compute `log_softmax(z)[y] / T` instead of `log_softmax(z / T)[y]`.
-
-**Notes:**
-
-- Supported on the Megatron and AutoModel backends.
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
 
 ## Loss
