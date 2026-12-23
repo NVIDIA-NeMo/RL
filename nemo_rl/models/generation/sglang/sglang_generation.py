@@ -653,6 +653,8 @@ class SGLangGeneration(GenerationInterface):
         state["_async_loop"] = None
         state["_owns_engines"] = False
         state["cluster"] = None
+        # The synchronizer also holds the training cluster through the policy's worker group.
+        state["weight_synchronizer"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:

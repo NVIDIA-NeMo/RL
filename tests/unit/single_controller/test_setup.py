@@ -362,7 +362,7 @@ def patched_factories():
             sc_setup_mod,
             "resolve_generation_max_seq_len",
             return_value=32,
-        ),
+        ) as mock_max_seq_len,
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
         patch.object(
             sc_setup_mod, "validate_policy_failure_kinds"
@@ -377,6 +377,7 @@ def patched_factories():
             "_build_trainer": mock_trainer,
             "build_data_plane_client": mock_dp_client,
             "create_weight_synchronizer": mock_weight_sync,
+            "resolve_generation_max_seq_len": mock_max_seq_len,
             "_create_advantage_estimator": mock_adv,
             "ClippedPGLossFn": mock_loss,
             "dataloader": fake_dataloader,
@@ -4386,6 +4387,7 @@ class TestSetup:
             },
         }
         mc.token_capture.num_reassembler_workers = 3
+        patched_factories["resolve_generation_max_seq_len"].return_value = 8192
         if with_opd:
             mc.env["should_use_nemo_gym"] = True
             mc.grpo.adv_estimator = AdvEstimatorConfig(name="opd")
@@ -4432,6 +4434,7 @@ class TestSetup:
         assert actor_config.partition_id == "rollout_data"
         assert actor_config.staging_partition == mc.token_capture.staging_partition
         assert actor_config.pad_token_id == 9
+        assert actor_config.max_seq_len == 8192
         assert actor_config.capture_media is with_processor
         assert actor_config.effort_config == effort
         assert actor_config.forest_penalty_scope is None

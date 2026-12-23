@@ -27,6 +27,7 @@ Model: Qwen/Qwen3-0.6B
 
 import asyncio
 import gc
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -42,6 +43,9 @@ from nemo_rl.models.generation.sglang import (
     sglang_generation as sglang_generation_module,
 )
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.weight_sync.sglang_weight_synchronizer import (
+    SGLangColocatedWeightSynchronizer,
+)
 
 from .helpers import (
     make_generation_sampling_params,
@@ -78,7 +82,9 @@ EOS_TOKEN_ID = 151645
 # ---------------------------------------------------------------------------
 # SGLang config for SGLangGeneration (mirrors existing test pattern)
 # ---------------------------------------------------------------------------
-def _make_sglang_generation_cfg(pad_token_id=PAD_TOKEN_ID, tp_size=1):
+def _make_sglang_generation_cfg(
+    pad_token_id=PAD_TOKEN_ID, tp_size=1, *, context_length: int | None = 1024
+):
     return {
         "backend": "sglang",
         "colocated": {"enabled": True},
@@ -98,7 +104,7 @@ def _make_sglang_generation_cfg(pad_token_id=PAD_TOKEN_ID, tp_size=1):
             "model_path": MODEL_PATH,
             "dtype": "bfloat16",
             "random_seed": 42,
-            "context_length": 1024,
+            "context_length": context_length,
             "log_level": "info",
             "skip_server_warmup": True,
             "tp_size": tp_size,
@@ -257,8 +263,11 @@ def test_nemo_gym_url_uses_stable_router():
 
 
 @pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "with_synchronizer", [False, True], ids=["no_sync", "colocated"]
+)
 def test_pickle_copy_preserves_driver_placement_group(
-    monkeypatch: pytest.MonkeyPatch, ray_cluster: None
+    monkeypatch: pytest.MonkeyPatch, ray_cluster: None, with_synchronizer: bool
 ) -> None:
     cluster = RayVirtualCluster(
         bundle_ct_per_node_list=[1], use_gpus=False, num_gpus_per_node=0
@@ -269,7 +278,12 @@ def test_pickle_copy_preserves_driver_placement_group(
     owner.cfg = owner.sglang_cfg
     owner.context_length = 8192
     owner._health_monitor = None
-    owner.weight_synchronizer = None
+    owner.pause_generation_mode = "retract"
+    synchronizer = None
+    if with_synchronizer:
+        policy = SimpleNamespace(worker_group=SimpleNamespace(cluster=cluster))
+        synchronizer = SGLangColocatedWeightSynchronizer(policy, owner)
+    owner.weight_synchronizer = synchronizer
     owner.rollout_engine_lock = None
     owner.all_engines = []
     owner._router_actor = None
@@ -283,21 +297,31 @@ def test_pickle_copy_preserves_driver_placement_group(
         assert restored.context_length == 8192
         assert restored.pg.id == owner.pg.id
         assert restored.cluster is None
+        assert restored.weight_synchronizer is None
         restored.shutdown()
         del restored
         gc.collect()
         remove_group.assert_not_called()
         assert placement_group_table(owner.pg)["state"] == "CREATED"
         assert owner.cluster is cluster
+        assert owner.weight_synchronizer is synchronizer
     finally:
         owner.shutdown()
         cluster.shutdown()
 
 
-@pytest.mark.parametrize("configured_limit", [None, 1024])
-def test_context_length_is_resolved_at_startup(monkeypatch, configured_limit) -> None:
-    cfg = _make_sglang_generation_cfg()
-    cfg["sglang_cfg"]["context_length"] = configured_limit
+@pytest.mark.parametrize(
+    "configured_limit,omit_key",
+    [(None, True), (None, False), (1024, False)],
+    ids=["omitted", "null", "configured"],
+)
+def test_context_length_is_resolved_at_startup(
+    monkeypatch: pytest.MonkeyPatch, configured_limit: int | None, omit_key: bool
+) -> None:
+    cfg = _make_sglang_generation_cfg(context_length=configured_limit)
+    if omit_key:
+        del cfg["sglang_cfg"]["context_length"]
+    before = cfg["sglang_cfg"].copy()
     cluster = MagicMock()
     cluster.num_gpus_per_node = 2
     cluster._init_placement_groups.return_value = [object()]
@@ -326,7 +350,7 @@ def test_context_length_is_resolved_at_startup(monkeypatch, configured_limit) ->
     generation = SGLangGeneration(cluster, cfg)
     try:
         assert generation.context_length == (configured_limit or 8192)
-        assert cfg["sglang_cfg"]["context_length"] is configured_limit
+        assert cfg["sglang_cfg"] == before
         for engine in engines:
             assert engine.get_context_length.remote.call_count == int(
                 configured_limit is None
