@@ -908,14 +908,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # captured sampler head
-        if (
-            isinstance(top_logprobs, bool)
-            or not isinstance(top_logprobs, int)
-            or top_logprobs < 0
-        ):
-            raise ValueError(
-                "policy.generation.top_logprobs must be a nonnegative integer"
-            )
         if top_logprobs > 0 and not (score_centering or replay_enabled):
             raise ValueError(
                 "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "

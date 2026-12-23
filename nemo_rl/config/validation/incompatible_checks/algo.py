@@ -1292,25 +1292,21 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
                 validate_rewritten_history_compaction(gym)
 
-        # fixed microbatch sizes
+        # unpacked logprob passes
+        packing = policy.get("sequence_packing")
+        packing_enabled = bool(packing and packing["enabled"])
         logprobs_required = not (
             skip_policy_logprob(loss_fn, algo) and skip_reference_logprob(loss_fn, algo)
         )
-        for path, model in (("policy", policy), ("value", value)):
-            if model is None:
-                continue
-            packing = model.get("sequence_packing")
-            if packing and packing["enabled"]:
-                continue
-            sizes: list[int | None] = [model.get("train_micro_batch_size")]
-            if (path == "policy" and logprobs_required) or (
-                path == "value" and "logprob_batch_size" in model
-            ):
-                sizes.append(model.get("logprob_batch_size"))
-            if any(type(size) is not int or size < 1 for size in sizes):
-                raise ValueError(
-                    f"Forest {path} microbatch sizes must be positive integers"
-                )
+        if (
+            not packing_enabled
+            and logprobs_required
+            and "logprob_batch_size" not in policy
+        ):
+            raise ValueError(
+                "Forest requires policy.logprob_batch_size for policy or reference "
+                "logprob passes when sequence packing is disabled."
+            )
 
     # validation batch size
     if validation_enabled and grpo is not None:

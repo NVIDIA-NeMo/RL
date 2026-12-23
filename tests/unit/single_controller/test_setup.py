@@ -6916,7 +6916,7 @@ def test_forest_requires_token_capture(forest_config):
         check_single_controller_compatibility(forest_config)
 
 
-def _set_config_path(mc: MasterConfig, path: str, value: Any) -> None:
+def _set_config_path(mc: MasterConfig | dict, path: str, value: Any) -> None:
     obj = mc
     *parents, key = path.split(".")
     for name in parents:
@@ -6927,14 +6927,42 @@ def _set_config_path(mc: MasterConfig, path: str, value: Any) -> None:
         setattr(obj, key, value)
 
 
-@pytest.mark.parametrize("field", ["train_micro_batch_size", "logprob_batch_size"])
-@pytest.mark.parametrize("value", [0, -1, True, 1.5])
-def test_forest_row_multiple_rejects_invalid_microbatch_sizes(
-    forest_config, field, value
-):
-    forest_config.policy[field] = value
-    with pytest.raises(ValueError, match="positive integers"):
+@pytest.mark.parametrize(
+    "path,minimum",
+    [
+        ("policy.train_micro_batch_size", 1),
+        ("policy.logprob_batch_size", 1),
+        ("value.train_micro_batch_size", 1),
+        ("value.logprob_batch_size", 1),
+        ("policy.generation.top_logprobs", 0),
+    ],
+)
+def test_batch_sizes_and_top_logprobs_require_strict_integers(path, minimum):
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / "examples/configs/ppo_math_1B_megatron_single_controller.yaml"
+    config = OmegaConf.to_container(load_config(recipe), resolve=True)
+    assert isinstance(config, dict)
+    _set_config_path(config, path, minimum)
+    MasterConfig.model_validate(config)
+
+    for invalid in (minimum - 1, True, 1.0, 1.5, "1"):
+        _set_config_path(config, path, invalid)
+        with pytest.raises(ValidationError) as exc:
+            MasterConfig.model_validate(config)
+        assert [error["loc"] for error in exc.value.errors()] == [
+            tuple(path.split("."))
+        ]
+
+
+def test_forest_requires_logprob_batch_size_for_unpacked_logprob_passes(forest_config):
+    del forest_config.policy["logprob_batch_size"]
+    forest_config.loss_fn.force_on_policy_ratio = False
+    with pytest.raises(ValueError, match=r"policy\.logprob_batch_size"):
         check_single_controller_compatibility(forest_config)
+
+    forest_config.policy["sequence_packing"]["enabled"] = True
+    check_single_controller_compatibility(forest_config)
 
 
 @pytest.mark.parametrize("force_on_policy", [False, True])
@@ -7133,14 +7161,6 @@ def test_forest_ppo_startup_rejects_unsupported_setting(
     _set_config_path(mc, path, value)
     with pytest.raises(ValueError, match=reason):
         check_single_controller(mc)
-
-
-@pytest.mark.parametrize("field", ["train_micro_batch_size", "logprob_batch_size"])
-def test_forest_ppo_rejects_invalid_critic_microbatch_sizes(forest_config, field):
-    mc = _forest_ppo_config(forest_config)
-    mc.value[field] = 0
-    with pytest.raises(ValueError, match="positive integers"):
-        check_single_controller_compatibility(mc)
 
 
 @pytest.mark.parametrize("value_packing", [False, True])
@@ -7580,14 +7600,6 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     _, setup_kwargs = generation.setup_token_capture.call_args
     assert setup_kwargs.get("top_logprobs", 0) == top_logprobs
     assert mock_finalizers.call_args.args[1].top_logprobs == top_logprobs
-
-
-@pytest.mark.parametrize("count", [-1, 1.5, True])
-def test_score_centering_rejects_invalid_top_logprobs(count):
-    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
-    mc.policy["generation"]["top_logprobs"] = count
-    with pytest.raises(ValueError, match="nonnegative integer"):
-        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_generation_top_logprobs_requires_score_centering_or_replay():
