@@ -1151,8 +1151,9 @@ def validate_forest_objective(
         "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
         "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,
         "loss_fn.positive_example_nll_weight": loss.positive_example_nll_weight != 0,
-        # The loss filters physical rows; forest training masks whole owners.
-        "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss,
+        # PPO critic reads post-actor sample_mask; GRPO allows per-row in-loss filtering.
+        "loss_fn.seq_logprob_error_in_loss": (is_ppo or reinforce_pp)
+        and loss.seq_logprob_error_in_loss,
         f"{section}.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         f"{section}.reward_shaping.enabled": algo_cfg.reward_shaping.enabled,
         f"{section}.invalid_tool_call_advantage": algo_cfg.invalid_tool_call_advantage

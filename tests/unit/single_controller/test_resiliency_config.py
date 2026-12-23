@@ -309,15 +309,28 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
     assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
 
 
-def test_single_forward_threshold_rejected_for_forest_training() -> None:
+def test_single_forward_threshold_allowed_for_grpo_forest_training() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest.enabled requires token_capture.enabled"
-    # check cannot stand in for the in-loss rejection.
+    cfg.policy["dynamic_batching"] = {"enabled": False}
+    cfg.policy["sequence_packing"] = {"enabled": True}
     cfg.token_capture = TokenCaptureConfig.model_construct(
         enabled=True, forest=ForestConfig(enabled=True)
     )
+    validate_single_controller_config(cfg)
+    assert logprob_passes_required(cfg, cfg.grpo) == (False, False)
+
+
+def test_single_forward_threshold_rejected_for_ppo_forest_training() -> None:
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        PPOConfig,
+        validate_forest_objective,
+    )
+
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
-        validate_single_controller_config(cfg)
+        validate_forest_objective(
+            PPOConfig(),
+            ClippedPGLossConfig(seq_logprob_error_in_loss=True),
+        )
 
 
 def test_single_forward_threshold_requires_a_threshold() -> None:
