@@ -224,35 +224,6 @@ def _loader_config(value: Any) -> EnergonLoaderConfig:
         config = EnergonLoaderConfig.model_validate(value)
     except (TypeError, ValueError) as error:
         raise ValueError("Invalid Energon loader configuration.") from error
-    if config.topology_mapper != "default":
-        raise ValueError(
-            f"Unknown data-loader topology mapper {config.topology_mapper!r}."
-        )
-    if config.task_encoder.name == "generic_sft" and config.task_encoder.options:
-        raise ValueError(
-            f"Task encoder {config.task_encoder.name!r} has no configurable options."
-        )
-    if not config.cookers:
-        raise ValueError("At least one Energon cooker must be configured.")
-    fallback_cookers = [
-        index
-        for index, cooker in enumerate(config.cookers)
-        if cooker.has_subflavors is None
-    ]
-    if len(fallback_cookers) > 1:
-        raise ValueError(
-            "At most one Energon cooker can omit has_subflavors when several "
-            "cookers are configured."
-        )
-    if fallback_cookers and fallback_cookers[0] != len(config.cookers) - 1:
-        raise ValueError("An Energon fallback cooker must be the final cooker.")
-    filters = [
-        cooker.has_subflavors
-        for cooker in config.cookers
-        if cooker.has_subflavors is not None
-    ]
-    if any(current in filters[:index] for index, current in enumerate(filters)):
-        raise ValueError("Energon cooker has_subflavors filters must be unique.")
     TASK_ENCODER_REGISTRY.resolve_configured_for_model_family(
         config.task_encoder,
         model_family=config.model_family,
@@ -434,8 +405,6 @@ def build_energon_sft_loader(
     only_unmask_final: bool,
 ) -> EnergonSFTDataLoader:
     """Build one loader for an explicit logical data shard and split."""
-    if "energon" not in data_config:
-        raise ValueError("data.backend=energon requires a data.energon block.")
     if processor is None:
         raise ValueError("data.backend=energon requires a multimodal processor.")
     if batch_size <= 0:
@@ -472,13 +441,6 @@ def build_energon_sft_loader(
     )
 
     if split_role == "train":
-        if resolved_source.virtual_epoch_length <= 0:
-            raise ValueError(
-                "Energon training requires train.virtual_epoch_length in batches."
-            )
-        if not data_config["shuffle"]:
-            raise ValueError("Energon training requires shuffle=true.")
-
         dataset = get_train_dataset(
             resolved_source.path,
             split_part=resolved_source.split,

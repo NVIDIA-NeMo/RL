@@ -178,6 +178,7 @@ class AutomodelKwargs(TypedDict):
     # Use a CPU Gloo process group for DCP base-weight load planning so NCCL
     # does not retain rank-0 P2P buffers (Automodel default: false).
     load_metadata_with_gloo: NotRequired[bool]
+    attn_implementation: NotRequired[str | None]
 
 
 class AutomodelConfigDisabled(TypedDict):
@@ -216,7 +217,7 @@ class AutomodelConfig(TypedDict):
     # data_parallel_size is derived from world_size / (pp * tp * cp)
     tensor_parallel_size: int
     context_parallel_size: int
-    # See docs/design-docs/automodel-pipeline-parallel.md.
+    # See fern/versions/nightly/pages/design-docs/automodel-pipeline-parallel.md.
     pipeline_parallel_size: int
     pipeline: NotRequired[AutomodelPipelineConfig]
     expert_parallel_size: NotRequired[int]
@@ -268,7 +269,7 @@ class SequencePackingConfig(TypedDict):
 
 class RewardModelConfig(TypedDict):
     enabled: bool
-    reward_model_type: str
+    reward_model_type: Literal["bradley_terry", "regression"]
 
 
 class MegatronPeftConfigDisabled(TypedDict):

@@ -32,6 +32,7 @@ from nemo_rl.models.generation.trtllm.config import (
     role_engine_config,
 )
 from nemo_rl.models.generation.trtllm.trtllm_generation import TrtllmGeneration
+from tests.unit.models.generation.config_validation import check_generation
 
 pytestmark = pytest.mark.trtllm
 
@@ -109,22 +110,6 @@ def _bare_generation(*, colocated=True, dp_size=2, **trtllm_overrides):
             "must be divisible",
         ),
         (
-            _Cluster(world_size=4),
-            {
-                "tensor_parallel_size": 4,
-                "moe_tensor_parallel_size": 2,
-                "moe_expert_parallel_size": 1,
-            },
-            AssertionError,
-            "must equal tensor_parallel_size",
-        ),
-        (
-            _Cluster(),
-            {"async_engine": False},
-            AssertionError,
-            "requires trtllm_cfg.async_engine=true",
-        ),
-        (
             _Cluster(world_size=4, gpus_per_node=2),
             {"tensor_parallel_size": 4},
             AssertionError,
@@ -137,6 +122,27 @@ def test_invalid_async_engine_configuration_fails_before_worker_start(
 ):
     with pytest.raises(exc, match=error):
         TrtllmGeneration(cluster, _config(**config_update))
+
+
+def test_trtllm_requires_async_engine():
+    with pytest.raises(ValueError, match="requires trtllm_cfg.async_engine=true"):
+        check_generation(_config(async_engine=False))
+
+
+def test_disaggregation_requires_resident_engines():
+    with pytest.raises(ValueError, match="requires non-colocated generation"):
+        check_generation(_config(disaggregation={"enabled": True}))
+
+
+def test_moe_parallelism_must_match_engine_tp():
+    with pytest.raises(ValueError, match="must equal tensor_parallel_size"):
+        check_generation(
+            _config(
+                tensor_parallel_size=4,
+                moe_tensor_parallel_size=2,
+                moe_expert_parallel_size=1,
+            )
+        )
 
 
 def _placement_config(tp_size: int, *, colocated: bool = False) -> dict:
@@ -471,7 +477,7 @@ def test_the_layout_and_the_server_block_carry_disjoint_keys():
 
 def test_a_layout_key_under_disagg_server_is_rejected():
     with pytest.raises(ValueError, match="generation.disaggregation"):
-        resolve_disagg_server_config(_config(disagg_server={"num_prefill_engines": 2}))
+        check_generation(_config(disagg_server={"num_prefill_engines": 2}))
 
 
 def test_an_unforwarded_disagg_server_key_is_rejected():
@@ -611,7 +617,9 @@ def test_plan_engines_rejects_a_replica_without_both_roles(num_prefill, num_deco
 
 
 def _disagg_config(**trtllm_overrides):
-    return _config(disaggregation={"enabled": True}, **trtllm_overrides)
+    config = _config(disaggregation={"enabled": True}, **trtllm_overrides)
+    config["colocated"]["enabled"] = False
+    return config
 
 
 def test_a_role_block_resolves_to_its_whole_engine_config():
@@ -701,8 +709,6 @@ def test_role_blocks_are_left_as_written_without_disaggregation(disaggregation):
 @pytest.mark.parametrize("use_v2", [True, "auto"])
 @pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
 def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location):
-    from nemo_rl.models.generation import configure_generation_config
-
     kv_cfg = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
     if location == "shared":
         cfg = _disagg_config(in_flight_weight_updates=True)
@@ -713,14 +719,12 @@ def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location)
         )
 
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        configure_generation_config(cfg, _LoadFormatTokenizer())
+        check_generation(cfg)
 
 
 @pytest.mark.parametrize("runtime", ["PYTHON", "auto", "cpp"])
 @pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
 def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location):
-    from nemo_rl.models.generation import configure_generation_config
-
     tx_cfg = {"cache_transceiver_config": {"transceiver_runtime": runtime}}
     if location == "shared":
         cfg = _disagg_config(in_flight_weight_updates=True)
@@ -731,20 +735,15 @@ def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location)
         )
 
     with pytest.raises(ValueError, match="transceiver_runtime"):
-        configure_generation_config(cfg, _LoadFormatTokenizer())
+        check_generation(cfg)
 
 
 def test_aggregated_in_flight_rejects_explicit_kv_cache_manager_v2():
-    from nemo_rl.models.generation import configure_generation_config
-
     cfg = _config(in_flight_weight_updates=True)
     cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
 
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        configure_generation_config(cfg, _LoadFormatTokenizer())
-
-    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        TrtllmGeneration(_Cluster(), cfg)
+        check_generation(cfg)
 
 
 def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver():
@@ -762,6 +761,7 @@ def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver
         },
     }
 
+    check_generation(cfg)
     resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
 
     for role in ("prefill", "decode"):
@@ -781,6 +781,7 @@ def test_disagg_in_flight_allows_explicit_kv_cache_manager_v2_false():
         "cache_transceiver_config": {"transceiver_runtime": "CPP"},
     }
 
+    check_generation(cfg)
     resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
 
     for role in ("prefill", "decode"):
@@ -818,6 +819,82 @@ def test_configure_generation_config_forces_dummy_for_fp8() -> None:
         assert configured["trtllm_cfg"]["load_format"] == "dummy"
 
 
+@pytest.mark.parametrize(
+    ("in_flight", "recompute_kv", "expected"),
+    [
+        (False, False, True),
+        (True, True, True),
+        (True, False, False),
+    ],
+)
+def test_invalidate_kv_cache_respects_in_flight_recompute_flag(
+    in_flight: bool, recompute_kv: bool, expected: bool
+) -> None:
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    generation.cfg = {
+        "trtllm_cfg": {
+            "in_flight_weight_updates": in_flight,
+            "recompute_kv_cache_after_weight_updates": recompute_kv,
+        }
+    }
+    assert generation.invalidate_kv_cache() is expected
+
+
+def test_setup_token_capture_fans_out_to_disagg_actors(monkeypatch) -> None:
+    import ray
+
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    actors = [MagicMock(), MagicMock()]
+    actors[0].setup_token_capture.remote.return_value = "ref0"
+    actors[1].setup_token_capture.remote.return_value = "ref1"
+    generation._disagg_actors = actors
+    got = []
+    monkeypatch.setattr(ray, "get", lambda refs, **_kwargs: got.append(list(refs)))
+
+    dp_cfg = {"backend": "simple"}
+    assert generation.setup_token_capture(dp_cfg, "staging") is None
+    for actor in actors:
+        actor.setup_token_capture.remote.assert_called_once_with(dp_cfg, "staging")
+    assert got == [["ref0", "ref1"]]
+    generation._disagg_actors = []
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_match"),
+    [
+        ({"top_logprobs": 4}, "top_logprobs"),
+        ({"generation_prefix_cuts_enabled": True}, "generation-prefix"),
+    ],
+)
+def test_setup_token_capture_rejects_unsupported_options(
+    kwargs: dict, expected_match: str
+) -> None:
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    generation._disagg_actors = [MagicMock()]
+    with pytest.raises(NotImplementedError, match=expected_match):
+        generation.setup_token_capture({}, "staging", **kwargs)
+    generation._disagg_actors = []
+
+
+def test_set_rollout_weight_version_fans_out_to_disagg_actors(monkeypatch) -> None:
+    import ray
+
+    generation = TrtllmGeneration.__new__(TrtllmGeneration)
+    actors = [MagicMock(), MagicMock()]
+    actors[0].set_rollout_weight_version.remote.return_value = "vref0"
+    actors[1].set_rollout_weight_version.remote.return_value = "vref1"
+    generation._disagg_actors = actors
+    got = []
+    monkeypatch.setattr(ray, "get", lambda refs, **_kwargs: got.append(list(refs)))
+
+    generation.set_rollout_weight_version(7)
+
+    for actor in actors:
+        actor.set_rollout_weight_version.remote.assert_called_once_with(7)
+    assert got == [["vref0", "vref1"]]
+    generation._disagg_actors = []
+
+
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
 def test_configure_generation_config_load_format_reaches_both_disagg_engines(
     precision,
@@ -833,32 +910,32 @@ def test_configure_generation_config_load_format_reaches_both_disagg_engines(
 
 
 @pytest.mark.parametrize("filters", [{"top_p": 0.9, "top_k": 20}, {"top_k": 20}])
-def test_configure_generation_config_trtllm_requires_processed_logprobs_for_filtering(
+def test_trtllm_requires_processed_logprobs_for_filtering(
     filters: dict,
 ) -> None:
     """The trainer replays top-k/top-p filters, so TRT-LLM must report processed logprobs."""
-    from nemo_rl.models.generation import configure_generation_config
 
     cfg = _config()
     cfg.update(filters)
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
-        configure_generation_config(dict(cfg), _LoadFormatTokenizer())
+        check_generation(cfg)
 
-    # Evaluation has no trainer to match.
-    configure_generation_config(dict(cfg), _LoadFormatTokenizer(), is_eval=True)
+    # Evaluation skips filtering checks but requires a vLLM backend.
+    with pytest.raises(ValueError, match="running evaluation"):
+        check_generation(cfg, is_eval=True)
 
     cfg_raw = _config(logprobs_mode="raw_logprobs")
     cfg_raw.update(filters)
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
-        configure_generation_config(cfg_raw, _LoadFormatTokenizer())
+        check_generation(cfg_raw)
 
     cfg_processed = _config(logprobs_mode="processed_logprobs")
     cfg_processed.update(filters)
-    configure_generation_config(cfg_processed, _LoadFormatTokenizer())
+    check_generation(cfg_processed)
 
+
+def test_trtllm_rejects_invalid_logprobs_mode_without_filtering():
     with pytest.raises(
         ValueError, match="Unsupported generation.trtllm_cfg.logprobs_mode"
     ):
-        configure_generation_config(
-            _config(logprobs_mode="invalid"), _LoadFormatTokenizer()
-        )
+        check_generation(_config(logprobs_mode="invalid"))

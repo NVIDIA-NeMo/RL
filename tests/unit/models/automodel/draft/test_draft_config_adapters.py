@@ -26,6 +26,9 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.models.automodel.draft.setup import (
     _adapt_speculators_dspark_config,
     _adapt_speculators_eagle3_config,
@@ -148,10 +151,19 @@ def test_dflash_algo_rejects_next_token_layout():
 
 
 def test_dflash_validation_rejects_confidence_loss():
-    adapted = _adapt_speculators_dspark_config(_REDHAT_DFLASH_CONFIG, algo="dflash")
-    options = dict(_DSPARK_OPTIONS, confidence_loss_alpha=0.5)
+    policy = {
+        "automodel_cfg": {"enabled": True},
+        "draft": {
+            "enabled": True,
+            "speculator_type": "dflash",
+            "model_name": "draft",
+            "confidence_loss_alpha": 0.5,
+        },
+    }
     with pytest.raises(ValueError, match="confidence_loss_alpha"):
-        validate_dspark_draft_config(adapted, options, algo="dflash")
+        check_policy(
+            MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
+        )
 
 
 def test_eagle3_adapter_accepts_llama_layer_config():

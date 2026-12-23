@@ -17,10 +17,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from nemo_rl.data_plane.adapters.transfer_queue_env import NIXL_UCX_TLS
 from nemo_rl.models.generation.trtllm import ucx_env
-from nemo_rl.models.generation.trtllm.ucx_env import (
-    configure_kv_transfer_ucx_env,
+from nemo_rl.models.generation.trtllm.ucx_env import configure_kv_transfer_ucx_env
+from nemo_rl.utils import nixl as nixl_utils
+from nemo_rl.utils.nixl import (
+    NIXL_UCX_TLS,
     routable_roce_v2_gid_index,
     ucx_tls_enables_cuda,
 )
@@ -148,14 +149,14 @@ _OCI_RAIL_GIDS = [
 
 
 def test_the_routable_roce_v2_gid_is_found(monkeypatch, tmp_path):
-    monkeypatch.setattr(ucx_env, "_SYSFS_IB", tmp_path)
+    monkeypatch.setattr(nixl_utils, "_SYSFS_IB", tmp_path)
     _write_gid_table(tmp_path, "mlx5_0", _OCI_RAIL_GIDS)
 
     assert routable_roce_v2_gid_index("mlx5_0") == 3
 
 
 def test_a_rail_with_only_link_local_gids_has_no_index(monkeypatch, tmp_path):
-    monkeypatch.setattr(ucx_env, "_SYSFS_IB", tmp_path)
+    monkeypatch.setattr(nixl_utils, "_SYSFS_IB", tmp_path)
     _write_gid_table(
         tmp_path, "mlx5_0", _OCI_RAIL_GIDS[:2] + [("", "0000:" * 7 + "0000")]
     )
@@ -164,7 +165,7 @@ def test_a_rail_with_only_link_local_gids_has_no_index(monkeypatch, tmp_path):
 
 
 def test_an_unreadable_gid_slot_is_skipped(monkeypatch, tmp_path):
-    monkeypatch.setattr(ucx_env, "_SYSFS_IB", tmp_path)
+    monkeypatch.setattr(nixl_utils, "_SYSFS_IB", tmp_path)
     _write_gid_table(tmp_path, "mlx5_0", _OCI_RAIL_GIDS)
     # The kernel fails the type read of an empty GID slot; a directory fails it the same way.
     types_dir = tmp_path / "mlx5_0" / "ports" / "1" / "gid_attrs" / "types"
@@ -177,7 +178,7 @@ def test_an_unreadable_gid_slot_is_skipped(monkeypatch, tmp_path):
 def _fake_roce_host(monkeypatch, tmp_path, rails, tables):
     for rail, table in zip(rails, tables):
         _write_gid_table(tmp_path, rail, table)
-    monkeypatch.setattr(ucx_env, "_SYSFS_IB", tmp_path)
+    monkeypatch.setattr(nixl_utils, "_SYSFS_IB", tmp_path)
     monkeypatch.setattr(ucx_env, "rdma_rails", lambda: rails)
     monkeypatch.setattr(
         ucx_env, "rail_link_layers", lambda: dict.fromkeys(rails, "Ethernet")
