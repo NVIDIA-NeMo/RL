@@ -69,7 +69,7 @@ from nemo_rl.distributed.model_utils import (
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
     ProcessedMicrobatch,
-    _accepted_forward_kwargs,
+    accepted_forward_kwargs,
     drop_explicit_only_kwargs_not_in_forward,
     filter_multimodal_kwargs_for_model,
 )
@@ -110,7 +110,7 @@ def _build_model_batch(
 ) -> dict[str, Any]:
     """Build a model-facing batch from canonical inputs."""
     model_batch: dict[str, Any] = {"input_ids": processed_inputs.input_ids}
-    accepted_kwargs = _accepted_forward_kwargs(type(model))
+    accepted_kwargs = accepted_forward_kwargs(type(model))
     if accepted_kwargs is None or "use_cache" in accepted_kwargs:
         model_batch["use_cache"] = False
     if processed_inputs.attention_mask is not None:

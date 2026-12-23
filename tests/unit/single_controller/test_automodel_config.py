@@ -116,6 +116,15 @@ def test_rejects_unsupported_lora_refit(
         ("policy.generation.vllm_cfg.async_engine", False),
         ("policy.sequence_packing.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
+        (
+            "policy.automodel_cfg.moe_parallelizer.mp_policy",
+            dict(
+                param_dtype="bfloat16",
+                reduce_dtype="float32",
+                output_dtype=None,
+                cast_forward_inputs=False,
+            ),
+        ),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),

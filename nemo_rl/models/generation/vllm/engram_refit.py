@@ -92,3 +92,20 @@ def load_engram_rows(
     weight[first - lo : last - lo].copy_(values)
     scale[first - lo : last - lo].copy_(scales)
     return True
+
+
+def load_deepseek_v41_weights(
+    model: "DeepseekV41ForCausalLM", policy_weights: list[tuple[str, torch.Tensor]]
+) -> list[tuple[str, torch.Tensor]]:
+    """Load Engram shards and return weights for vLLM's standard HF loader."""
+    remaining = []
+    for name, tensor in policy_weights:
+        if name.endswith(".ffn.gate.bias_vl"):
+            # Text-only gates may have no visual router parameter.
+            (mapped,) = model.hf_to_vllm_mapper.apply_list([name])
+            gate = model.get_submodule(mapped.removesuffix(".bias_vl"))
+            if "bias_vl" not in dict(gate.named_parameters(recurse=False)):
+                continue
+        if not load_engram_rows(model, name, tensor):
+            remaining.append((name, tensor))
+    return remaining

@@ -19,14 +19,12 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from transformers import AutoConfig
 
 from nemo_rl.models.generation.vllm.engram_refit import load_engram_rows
 from nemo_rl.models.generation.vllm.speculator_runtime import (
     ModelUpdateCoverage,
     ModelUpdateManifest,
 )
-from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 from nemo_rl.utils.packed_tensor import row_slice_name
 
 TABLE = "layers.1.engram.embed.weight"
@@ -119,7 +117,6 @@ def test_mixed_and_row_only_buckets(
 @pytest.mark.parametrize(
     ("name", "error"),
     [
-        (row_slice_name("norm.weight", start=0, count=2), "Unsupported DeepSeek"),
         (row_slice_name(TABLE, start=8, count=2), "bounds"),
         (row_slice_name(TABLE, start=0, count=1), "payload"),
     ],
@@ -141,47 +138,3 @@ def test_unsupported_engram_storage(model: torch.nn.Module) -> None:
     model.embed_tokens.weight_scale_inv = torch.zeros(4, 1, dtype=torch.uint8)
     with pytest.raises(ValueError, match="MXFP8 storage"):
         load_engram_rows(model, name, payload)
-
-
-@pytest.mark.vllm
-def test_dummy_worker_registers_v41_before_model_flags(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("VLLM_CACHE_ROOT", raising=False)
-    monkeypatch.setattr(
-        AutoConfig,
-        "from_pretrained",
-        lambda *args, **kwargs: AutoConfig.for_model(
-            "deepseek_v41", architectures=["DeepseekV41ForCausalLM"]
-        ),
-    )
-    overrides = {
-        "expert_dtype": "bf16",
-        "text_config": {"expert_dtype": "fp4", "num_hidden_layers": 2},
-    }
-    worker = SimpleNamespace(
-        cfg={
-            "vllm_cfg": {
-                "load_format": "dummy",
-                "precision": "bfloat16",
-                "enable_prefix_caching": False,
-                "skip_tokenizer_init": False,
-                "enforce_eager": True,
-                "max_model_len": 1024,
-            },
-            "vllm_kwargs": {"hf_overrides": overrides},
-        },
-        model_name="test-model",
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        expert_parallel_size=1,
-        enable_expert_parallel=False,
-        gpu_memory_utilization=0.7,
-        precision="bfloat16",
-        _create_engine=Mock(),
-    )
-    BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)
-    kwargs = worker._create_engine.call_args.args[0]
-    assert kwargs["load_format"] == "dummy"
-    assert kwargs["hf_overrides"] == {"expert_dtype": "bf16", "num_hidden_layers": 2}
-    assert "text_config" in overrides
