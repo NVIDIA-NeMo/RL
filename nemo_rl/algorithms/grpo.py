@@ -74,6 +74,7 @@ from nemo_rl.algorithms.utils import (
     print_performance_metrics,
     set_seed,
 )
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
@@ -148,7 +149,6 @@ from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
@@ -209,7 +209,6 @@ from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
-from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # ===============================================================================
 # Configuration
@@ -1687,8 +1686,6 @@ def setup(
     nccl_reshard_refit_enabled = (
         generation_config.get("refit_transport") == "nccl_reshard"
     )
-    if nccl_reshard_refit_enabled:
-        check_nccl_reshard_refit_support(master_config)
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:

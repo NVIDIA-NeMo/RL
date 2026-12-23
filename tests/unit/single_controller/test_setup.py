@@ -106,7 +106,13 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.generation import (
+    check_generation as check_generation_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -384,6 +390,18 @@ def patched_factories():
             "fake_gen": fake_gen,
             "fake_policy": fake_policy,
         }
+
+
+def test_nccl_reshard_requires_non_colocated_generation() -> None:
+    config = _make_master_config(megatron_enabled=True, colocated=True)
+    generation = config.policy["generation"]
+    generation["refit_transport"] = "nccl_reshard"
+
+    with pytest.raises(ValueError, match=r"nccl_reshard refit.*colocated generation"):
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    generation["colocated"]["enabled"] = False
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_generation_passes_sglang_config():
@@ -6610,7 +6628,7 @@ class TestOPDFullValidation:
         config = _load_fullvocab_master_config()
         config.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
         with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-            _validate_opd_full_config(config, config.on_policy_distillation)
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_fused_packing_loss(self):
         """prepare_packed_loss_input only supports LossInputType.LOGPROB.
@@ -7966,7 +7984,6 @@ def test_spinup_gym_after_generation_propagates_build_failure():
         ("router_replay", "router_replay"),
         ("capture_router_replay", "router_replay"),
         ("router", "generation_router"),
-        ("sync_engine", "async_engine"),
         ("native_pd", "should_use_nemo_gym"),
         ("colocated", "colocated"),
     ],
@@ -7995,10 +8012,6 @@ def test_trtllm_unsupported_options_fail_before_resources(option, expected_match
         mc.policy["router_replay"] = {"enabled": True}
     elif option == "router":
         mc.async_rl.generation_router.enabled = True
-    elif option == "sync_engine":
-        mc.env["should_use_nemo_gym"] = False
-        mc.policy["generation"]["disaggregation"]["enabled"] = False
-        mc.policy["generation"]["trtllm_cfg"]["async_engine"] = False
     elif option == "native_pd":
         mc.env["should_use_nemo_gym"] = False
     elif option == "colocated":
@@ -8011,7 +8024,7 @@ def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
     mc = _trtllm_sc_config()
     mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
     mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
-    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(

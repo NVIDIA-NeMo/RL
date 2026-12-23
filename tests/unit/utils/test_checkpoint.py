@@ -100,28 +100,6 @@ def test_enabled_save_requires_metric_name_and_higher_is_better():
         CheckpointSaveConfig(enabled=True)
 
 
-def test_checkpoint_manager_rejects_top_level_automodel_fields(checkpoint_config):
-    legacy_fields = {
-        "model_save_format": "torch_save",
-        "save_consolidated": True,
-        "single_rank_consolidation": False,
-        "consolidation_timeout_minutes": 30,
-        "model_cache_dir": "/tmp/model-cache",
-        "model_repo_id": "org/model",
-        "is_peft": False,
-        "peft_config": None,
-        "is_async": True,
-    }
-    with pytest.raises(ValueError) as error:
-        # Legacy keys arrive through extra="allow" on the validated model.
-        CheckpointManager(
-            CheckpointingConfig(**checkpoint_config.model_dump(), **legacy_fields)
-        )
-
-    for field in legacy_fields:
-        assert field in str(error.value)
-
-
 def test_init_tmp_checkpoint(checkpoint_manager, checkpoint_dir):
     # Test creating a new checkpoint
     step = 1

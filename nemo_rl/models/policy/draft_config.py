@@ -23,7 +23,7 @@ backends read ``policy.draft`` the same way.
 
 import difflib
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal, Self, Union
+from typing import Annotated, Any, Literal, Union
 
 from pydantic import BaseModel, Discriminator, Field, Tag, TypeAdapter, model_validator
 
@@ -34,13 +34,6 @@ class DraftOptimizerConfig(BaseModel, extra="forbid"):
     lr: Annotated[float, Field(gt=0)]
     min_lr: Annotated[float, Field(ge=0)] | None = None
     weight_decay: Annotated[float, Field(ge=0)] | None = None
-
-    @model_validator(mode="after")
-    def validate_lr_range(self) -> Self:
-        """Require the draft minimum learning rate to fit its schedule."""
-        if self.min_lr is not None and self.min_lr > self.lr:
-            raise ValueError("draft optimizer min_lr must not exceed lr")
-        return self
 
 
 class _DraftConfigBase(BaseModel, extra="allow"):
@@ -120,12 +113,12 @@ class _BlockDraftConfig(_DraftConfigBase):
     # ~1e-6).
     learning_rate: float = 1.0e-4
     # Cross-entropy weight against the rollout tokens.
-    ce_loss_alpha: float = 0.1
+    ce_loss_alpha: Annotated[float, Field(ge=0)] = 0.1
     # Total-variation distillation weight against the policy's raw logits.
-    l1_loss_alpha: float = 0.9
+    l1_loss_alpha: Annotated[float, Field(ge=0)] = 0.9
     # Confidence-head BCE weight; requires the checkpoint's confidence head
     # (dflash checkpoints have none, so dflash overrides this to 0.0).
-    confidence_loss_alpha: float = 1.0
+    confidence_loss_alpha: Annotated[float, Field(ge=0)] = 1.0
     # Exponential per-block-position decay exp(-k / gamma) on the loss mask.
     loss_decay_gamma: float = 4.0
     # Train the draft's embed_tokens/lm_head (streamed on every refit) instead
@@ -147,7 +140,7 @@ class DFlashDraftConfig(_BlockDraftConfig):
     """
 
     speculator_type: Literal["dflash"] = "dflash"
-    confidence_loss_alpha: float = 0.0
+    confidence_loss_alpha: Annotated[float, Field(ge=0)] = 0.0
 
 
 def _speculator_type(v: Any) -> str:

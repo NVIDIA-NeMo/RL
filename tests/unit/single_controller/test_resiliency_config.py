@@ -57,6 +57,10 @@ from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_common as check_common_support,
 )
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.utils.checkpoint import (
     CheckpointingConfig,
     CheckpointSaveConfig,
@@ -127,6 +131,75 @@ class InheritedQueueRecycleSampler(QueueRecycleSampler):
 )
 def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
     return request.param
+
+
+@pytest.fixture
+def sglang_validation_config() -> MasterConfig:
+    cfg = _master_config()
+    cfg.grpo.val_at_end = True
+    cfg.env["should_use_nemo_gym"] = False
+    cfg.policy["generation"].update(
+        backend="sglang",
+        temperature=1.0,
+        top_p=1.0,
+        top_k=None,
+        val_temperature=0.7,
+        val_top_p=0.9,
+        val_top_k=12,
+    )
+    return cfg
+
+
+def test_sglang_validation_requires_native_noncolocated_rollouts(
+    sglang_validation_config: MasterConfig,
+) -> None:
+    cfg = sglang_validation_config
+    check_single_controller(cfg)
+    check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(cfg)
+
+    generation = cfg.policy["generation"]
+    generation["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match="non-colocated SGLang"):
+        check_single_controller(cfg)
+
+    generation["colocated"]["enabled"] = False
+    cfg.env["should_use_nemo_gym"] = True
+    with pytest.raises(ValueError, match="native environments"):
+        check_single_controller(cfg)
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("val_temperature", -0.1),
+        ("val_temperature", float("nan")),
+        ("val_temperature", float("inf")),
+        ("val_top_p", 0.0),
+        ("val_top_p", 1.1),
+        ("val_top_p", float("nan")),
+        ("val_top_k", 0),
+        ("val_top_k", -2),
+    ],
+)
+def test_sglang_validation_rejects_invalid_sampling_before_training(
+    sglang_validation_config: MasterConfig, field: str, invalid: float
+) -> None:
+    cfg = sglang_validation_config
+    cfg.policy["generation"][field] = invalid
+    with pytest.raises(ValueError, match=field):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("temperature", "top_k"), [(0.0, 0), (1e-7, -2), (0.7, None), (0.7, -1)]
+)
+def test_sglang_validation_accepts_greedy_or_unrestricted_top_k(
+    sglang_validation_config: MasterConfig, temperature: float, top_k: int | None
+) -> None:
+    cfg = sglang_validation_config
+    cfg.policy["generation"].update(val_temperature=temperature, val_top_k=top_k)
+    validate_single_controller_config(cfg)
 
 
 def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:

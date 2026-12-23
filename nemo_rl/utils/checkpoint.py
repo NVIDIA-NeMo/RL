@@ -337,21 +337,6 @@ class CheckpointingConfig(BaseModel, extra="allow"):
         return nest_flat_checkpointing_keys(data)
 
 
-_AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
-    {
-        "model_save_format",
-        "save_consolidated",
-        "single_rank_consolidation",
-        "consolidation_timeout_minutes",
-        "model_cache_dir",
-        "model_repo_id",
-        "is_peft",
-        "peft_config",
-        "is_async",
-    }
-)
-
-
 @dataclass(frozen=True)
 class PublishedCheckpoint:
     """A checkpoint that has just been published, as passed to publish hooks.
@@ -411,22 +396,6 @@ class CheckpointManager:
         Args:
             config (CheckpointingConfig)
         """
-        # These fields no longer exist on the schema, so legacy keys arrive via
-        # extra="allow" — check model_extra rather than the field set.
-        automodel_only_fields = sorted(
-            _AUTOMODEL_ONLY_CHECKPOINT_FIELDS.intersection(config.model_extra or {})
-        )
-        if automodel_only_fields:
-            raise ValueError(
-                "Automodel-only fields are not supported under the top-level "
-                f"checkpointing config: {', '.join(automodel_only_fields)}. "
-                "Configure model_save_format, save_consolidated, "
-                "single_rank_consolidation, and consolidation_timeout_minutes "
-                "under policy.automodel_cfg (and value.automodel_cfg for value "
-                "models); remove the remaining fields because they are managed "
-                "internally."
-            )
-
         save = config.save
         self.checkpoint_dir = as_path(config.checkpoint_dir)
         self._storage = make_storage(config.checkpoint_dir)

@@ -546,6 +546,7 @@ def test_preference_policy_rejects_dynamic_batching(mock_dpo_components, entrypo
 
 def test_preference_policy_sequence_packing(mock_dpo_components):
     master_config = mock_dpo_components["master_config"]
+    master_config.policy["reward_model_cfg"]["enabled"] = False
     master_config.policy["sequence_packing"] = {"enabled": True}
     master_config.policy["automodel_cfg"] = {
         "enabled": True,

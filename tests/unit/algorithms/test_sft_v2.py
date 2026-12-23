@@ -105,9 +105,8 @@ def _valid_setup_config(
         "train": {"path": "/data", "split": "train", "virtual_epoch_length": 1},
         "validation": None,
         "max_input_seq_length": 128,
-        "energon": SimpleNamespace(
-            task_encoder=SimpleNamespace(packing=None), topology_mapper="default"
-        ),
+        "shuffle": True,
+        "energon": EnergonLoaderConfig(model_family="qwen"),
     }
     data.update(data_overrides or {})
     policy = {
@@ -573,6 +572,29 @@ def test_sft_v2_rejects_policy_quantization() -> None:
             {"data_overrides": {"train": {"path": "/data", "split": "train"}}},
             "virtual_epoch_length",
         ),
+        (
+            {
+                "data_overrides": {
+                    "energon": EnergonLoaderConfig.model_validate(
+                        {
+                            "model_family": "qwen",
+                            "task_encoder": {
+                                "packing": {
+                                    "name": "greedy_knapsack",
+                                    "buffer_size": 10,
+                                    "options": {"balanced_knapsack_delta": 5},
+                                }
+                            },
+                        }
+                    )
+                },
+                "policy_overrides": {
+                    "sequence_packing": {"enabled": True, "fuse_loss": True}
+                },
+            },
+            "balanced_knapsack_delta",
+        ),
+        ({"data_overrides": {"shuffle": False}}, "requires shuffle=true"),
         ({"data_overrides": {"backend": "hf"}}, "requires data.backend=energon"),
         (
             {"policy_overrides": {"sequence_packing": {"enabled": True}}},
@@ -686,13 +708,17 @@ def test_sft_v2_rejects_invalid_energon_packing_config(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": max_sequence_length,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name=sequence_packing.get("algorithm", "greedy_knapsack"),
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig.model_validate(
+                {
+                    "model_family": "qwen",
+                    "task_encoder": {
+                        "packing": {
+                            "name": sequence_packing["algorithm"],
+                            "buffer_size": 64,
+                            "options": {},
+                        }
+                    },
+                }
             ),
         },
         policy_overrides={
@@ -808,13 +834,17 @@ def test_sft_v2_rejects_unsupported_energon_packing_layouts(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": 130,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name="greedy_knapsack",
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig.model_validate(
+                {
+                    "model_family": "qwen",
+                    "task_encoder": {
+                        "packing": {
+                            "name": "greedy_knapsack",
+                            "buffer_size": 64,
+                            "options": {},
+                        }
+                    },
+                }
             ),
         },
         policy_overrides={

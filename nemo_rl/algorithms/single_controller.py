@@ -54,6 +54,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
+from itertools import islice
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -177,7 +178,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
-from nemo_rl.data.interfaces import DatumSpec
+from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
 from nemo_rl.data_plane import (
@@ -213,7 +214,6 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
-from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
@@ -1217,7 +1217,8 @@ class SingleControllerActor:
 
     async def _run_validation(self) -> dict[str, Any]:
         """Evaluate the current generator without admitting training samples."""
-        if self._val_dataloader is None or self._val_env_handles is None:
+        val_dataloader = self._val_dataloader
+        if val_dataloader is None or self._val_env_handles is None:
             raise RuntimeError(
                 "SingleController validation data and environments are required"
             )
@@ -1235,55 +1236,59 @@ class SingleControllerActor:
         rewards: list[float] = []
         message_logs = []
         total_length: float | None = 0.0
-        prompts_seen = 0
-        max_inflight = self._async_cfg.max_inflight_prompts
+        max_inflight = (
+            self._async_cfg.max_inflight_val_prompts
+            or self._async_cfg.max_inflight_prompts
+        )
         started_at = time.monotonic()
+        # Keep only the logged fields while slower prompts finish.
+        by_row: dict[
+            int, list[tuple[float, LLMMessageLogType | VLMMessageLogType]]
+        ] = {}
 
-        async def run_validation_prompt(sample: DatumSpec) -> PromptGroupRecord:
-            record = await self._rollout_manager.run_rollout(
-                sample, validation=validation
-            )
-            self._validation_completed_prompts += 1
-            return record
+        def iter_samples() -> Iterator[DatumSpec]:
+            for batch in val_dataloader:
+                for row in range(batch.size):
+                    yield cast(
+                        DatumSpec, {key: value[row] for key, value in batch.items()}
+                    )
 
-        for batch in self._val_dataloader:
-            count = batch.size
-            if cfg.max_val_samples is not None:
-                count = min(count, cfg.max_val_samples - prompts_seen)
-            for start in range(0, count, max_inflight):
-                async with asyncio.TaskGroup() as tasks:
-                    rollouts = [
-                        tasks.create_task(
-                            run_validation_prompt(
-                                cast(
-                                    DatumSpec,
-                                    {key: value[row] for key, value in batch.items()},
-                                )
-                            )
-                        )
-                        for row in range(start, min(count, start + max_inflight))
-                    ]
-                for rollout in rollouts:
-                    record = rollout.result()
-                    rewards.extend(
-                        float(completion.reward) for completion in record.completions
-                    )
-                    mean_length = record.rollout_metrics.get(
-                        "mean_gen_tokens_per_sample"
-                    )
-                    if mean_length is None:
-                        total_length = None
-                    elif total_length is not None:
-                        total_length += mean_length * len(record.completions)
-                    message_logs.extend(
+        # Share one iterator so a free slot can take a prompt from the next batch.
+        samples = enumerate(islice(iter_samples(), cfg.max_val_samples))
+
+        async def worker() -> None:
+            nonlocal total_length
+            for idx, sample in samples:
+                record = await self._rollout_manager.run_rollout(
+                    sample, validation=validation
+                )
+                self._validation_completed_prompts += 1
+                mean_length = record.rollout_metrics.get("mean_gen_tokens_per_sample")
+                if mean_length is None:
+                    total_length = None
+                elif total_length is not None:
+                    total_length += mean_length * len(record.completions)
+                by_row[idx] = [
+                    (
+                        float(completion.reward),
                         get_keys_from_message_log(
                             completion.message_log, ["role", "content"]
-                        )
-                        for completion in record.completions
+                        ),
                     )
-            prompts_seen += count
-            if prompts_seen == cfg.max_val_samples:
-                break
+                    for completion in record.completions
+                ]
+                # Release token tensors before awaiting the next rollout.
+                del record
+
+        async with asyncio.TaskGroup() as tasks:
+            workers = [tasks.create_task(worker()) for _ in range(max_inflight)]
+        # TaskGroup permits a child to cancel itself. Propagate that before logging.
+        for task in workers:
+            task.result()
+        for idx in range(len(by_row)):
+            for reward, message_log in by_row.pop(idx):
+                rewards.append(reward)
+                message_logs.append(message_log)
 
         metrics = {
             **aggregate_validation_metrics(

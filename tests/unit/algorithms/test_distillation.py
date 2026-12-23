@@ -1360,6 +1360,7 @@ def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypat
                 "generation": {
                     "backend": "vllm",
                     "real_quant": True,
+                    "real_quant_export_cpu_offload": False,
                     "quant_cfg": None,
                     "refit_transport": None,
                     "colocated": {
