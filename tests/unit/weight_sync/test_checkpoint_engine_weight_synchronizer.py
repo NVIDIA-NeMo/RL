@@ -808,6 +808,14 @@ class TestCheckpointEngineWeightSynchronizer:
         assert policy.worker_group.calls == []
         mock_ray.get.assert_not_called()
 
+    def test_controller_handoff_preserves_vllm_driver_cleanup(self) -> None:
+        sync = _checkpoint_sync(MagicMock())
+        sync._generation.weight_synchronizer = sync
+
+        sync.handoff_to_controller()
+
+        assert sync._generation.weight_synchronizer is sync
+
     @patch("nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer.ray")
     def test_shutdown_after_terminal_latch_is_a_zero_rpc_noop(self, mock_ray):
         """Controller teardown reaches ``shutdown()`` directly; after a

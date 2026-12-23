@@ -403,6 +403,12 @@ class CheckpointEngineWeightSynchronizer(WeightSynchronizer):
         self._generation.prepare_for_generation(tags=["kv_cache"])
         self._generation.continue_generation()
 
+    def handoff_to_controller(self) -> None:
+        # Only the controller sees terminal transfer errors. A stale driver copy
+        # could queue finalize behind a blocked receiver before killing the engines.
+        if self._is_sglang() and self._generation.weight_synchronizer is self:
+            self._generation.weight_synchronizer = None
+
     def shutdown(self) -> None:
         if self._terminal_error is not None:
             # NIXL state is unknown after a terminal failure, so finalize is not safe.

@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
@@ -91,7 +91,21 @@ def _check_draft_refit(config: BaseModel) -> None:
 
         # resolve config
         generation = policy.get("generation")
-        refit_transport = generation.get("refit_transport") if generation else None
+        if generation is None:
+            continue
+        refit_transport = cast(str | None, generation.get("refit_transport"))
+
+        # SGLang's checkpoint-engine receiver cannot load draft.* tensors
+        if (
+            generation.get("backend") == "sglang"
+            and refit_transport is not None
+            and (refit_transport == "nixl" or ":" in refit_transport)
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.generation.refit_transport={refit_transport}",
+                condition="co-training a draft model with SGLang checkpoint-engine refit",
+                suggestion=f"set {path}.draft.enabled=false to use this transport.",
+            )
 
         # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
         # weights, leaving the serving draft stale

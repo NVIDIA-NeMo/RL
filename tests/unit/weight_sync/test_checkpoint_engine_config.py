@@ -18,7 +18,11 @@ import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
@@ -102,3 +106,37 @@ def test_sglang_checkpoint_engine_transport_validation(
     else:
         with pytest.raises(ValueError, match="refit_transport"):
             check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("backend", "transport", "draft_enabled", "supported"),
+    [
+        ("sglang", "nixl", True, False),
+        ("sglang", "package.engine:CustomCheckpointEngine", True, False),
+        ("sglang", "nixl", False, True),
+        ("sglang", "package.engine:CustomCheckpointEngine", False, True),
+        ("sglang", None, True, True),
+        ("vllm", "nixl", True, True),
+    ],
+)
+def test_checkpoint_engine_draft_refit_validation(
+    backend: str, transport: str | None, draft_enabled: bool, supported: bool
+) -> None:
+    config = MasterConfig.model_construct(
+        policy={
+            "draft": Eagle3DraftConfig(enabled=draft_enabled),
+            "generation": {
+                "backend": backend,
+                "colocated": {"enabled": False},
+                "refit_transport": transport,
+            },
+        }
+    )
+    if supported:
+        check_cross_section(config, entrypoint=EntryPoint.GRPO)
+    else:
+        with pytest.raises(
+            ValueError,
+            match=r"policy\.generation\.refit_transport=.*SGLang.*policy\.draft\.enabled=false",
+        ):
+            check_cross_section(config, entrypoint=EntryPoint.GRPO)

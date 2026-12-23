@@ -308,6 +308,7 @@ def run_single_controller(
             actor_args=actor_args,
             setup_timing_metrics=setup_timing_metrics,
         )
+        actor_args.weight_synchronizer.handoff_to_controller()
         result = run_with_controller_liveness_watch(sc, config.async_rl.stall_watchdog)
         print(f"SC run complete: {result}")
     finally:
