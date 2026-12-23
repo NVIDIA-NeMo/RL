@@ -2335,7 +2335,7 @@ class SingleControllerActor:
                                 sem.release()
                                 generation_permit_released = True
                             if captured is None:
-                                # Dropped within the infra budget: nothing was
+                                # Given up on within a budget: nothing was
                                 # committed, so the train pump will never release
                                 # this permit, and the step it was stamped for
                                 # must be allowed to close short.

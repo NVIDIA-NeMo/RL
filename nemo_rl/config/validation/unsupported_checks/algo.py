@@ -518,6 +518,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
             )
 
+        # replacement of a dropped prompt
+        if failure.on_dropped_prompt == "replace" and (
+            failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts
+        ):
+            raise_unsupported_feature(
+                feature="async_rl.rollout_failure.on_dropped_prompt='replace' with a nonzero drop budget",
+                condition="using token capture, where the controller substitutes no spare for a prompt that the dispatch gives up on",
+                suggestion="set on_dropped_prompt='shrink', or set max_skipped_prompts and max_consecutive_dropped_prompts to 0.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4073",
+            )
+
     # forest
     if token_capture.forest.enabled:
         # rewritten history invalidation

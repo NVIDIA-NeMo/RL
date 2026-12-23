@@ -287,8 +287,8 @@ class RolloutRetryPolicy:
     backoff_base_s: float = 1.0
     max_backoff_s: float = 30.0
     # Run-wide cap on prompts that may exhaust their data budget and be dropped,
-    # enforced across every generate_and_push call. 0 means none may be: the first
-    # exhaustion propagates the original failure.
+    # enforced across every generate_and_push and generate_for_finalization call.
+    # 0 means none may be: the first exhaustion propagates the original failure.
     max_skipped_prompts: int = 0
     # Cap on CONSECUTIVE prompts that may exhaust their infra budget and be dropped;
     # any commit resets the run of failures. 0 means none may be, so the first
@@ -2720,8 +2720,9 @@ class RolloutManager:
         self._canonical_output_tokens = 0
         self._recovery_siblings_reused = 0
         self._recovery_siblings_redispatched = 0
-        # Run-wide, shared across concurrent generate_and_push calls. Safe as a plain
-        # int: every caller runs on the SingleController's single event loop.
+        # Run-wide, shared across concurrent generate_and_push and
+        # generate_for_finalization calls. Safe as a plain int: every caller runs on
+        # the SingleController's single event loop.
         self._skipped_prompts: int = 0
         # Infra drops since the last commit. Shared for the same reason, and shared
         # deliberately: the question it answers -- "is the fleet still answering
@@ -3230,27 +3231,7 @@ class RolloutManager:
                     is_terminal_gym_episode_failure(error)
                     or data_attempts >= policy.max_data_attempts
                 ):
-                    self._stats.record_data_failure(reason)
-                    if self._skipped_prompts >= policy.max_skipped_prompts:
-                        # At the default of 0 this fires on the first exhaustion and the
-                        # original failure propagates unchanged -- one knob, and its
-                        # zero value is the old "fail_fast" without a second key to
-                        # contradict it.
-                        if policy.max_skipped_prompts == 0:
-                            raise
-                        raise RolloutDataFailure(
-                            f"skipped {self._skipped_prompts} prompts and this one also "
-                            f"exhausted its data budget, exceeding max_skipped_prompts="
-                            f"{policy.max_skipped_prompts}; the dataset or "
-                            "sequence-length configuration is likely wrong"
-                        ) from error
-                    self._skipped_prompts += 1
-                    print(
-                        f"skipping prompt idx={input_sample['idx']} after "
-                        f"{data_attempts} deterministic failure(s) ({reason}: {error})",
-                        flush=True,
-                    )
-                    self._stats.skipped += 1
+                    self._skip_exhausted_prompt(error, input_sample, data_attempts)
                     return RolloutOutcome.SKIPPED
                 print(
                     f"retrying prompt idx={input_sample['idx']} after deterministic "
@@ -3336,6 +3317,39 @@ class RolloutManager:
         self._stats.skipped += 1
         return RolloutOutcome.SKIPPED
 
+    def _skip_exhausted_prompt(
+        self, error: Exception, input_sample: DatumSpec, data_attempts: int
+    ) -> None:
+        """Count a prompt whose data budget ran out against ``max_skipped_prompts``.
+
+        Raises:
+            Exception: ``error`` itself when ``max_skipped_prompts`` is 0.
+            RolloutDataFailure: ``max_skipped_prompts`` prompts were already skipped.
+        """
+        policy = self._retry_policy
+        reason = type(error).__name__
+        self._stats.record_data_failure(reason)
+        if self._skipped_prompts >= policy.max_skipped_prompts:
+            # At the default of 0 this fires on the first exhaustion and the
+            # original failure propagates unchanged -- one knob, and its
+            # zero value is the old "fail_fast" without a second key to
+            # contradict it.
+            if policy.max_skipped_prompts == 0:
+                raise error
+            raise RolloutDataFailure(
+                f"skipped {self._skipped_prompts} prompts and this one also "
+                f"exhausted its data budget, exceeding max_skipped_prompts="
+                f"{policy.max_skipped_prompts}; the dataset or "
+                "sequence-length configuration is likely wrong"
+            ) from error
+        self._skipped_prompts += 1
+        print(
+            f"skipping prompt idx={input_sample['idx']} after "
+            f"{data_attempts} deterministic failure(s) ({reason}: {error})",
+            flush=True,
+        )
+        self._stats.skipped += 1
+
     async def generate_for_finalization(
         self,
         input_sample: DatumSpec,
@@ -3346,11 +3360,24 @@ class RolloutManager:
     ) -> Optional[tuple["ReassemblyRequest", dict[str, Any]]]:
         """Capture siblings with stable lineage and configured retry granularity.
 
-        Returns the metadata-only request and the group's rollout metrics, which
-        are empty unless the successful attempt dispatched every sibling. Returns
-        ``None`` when infrastructure retries are exhausted within the configured
-        drop budget. The caller then owns the backpressure permit and
-        target-step shortfall.
+        Returns:
+            The metadata-only request and the group's rollout metrics. The metrics
+            are empty unless the successful attempt dispatched every sibling. The
+            method returns ``None`` instead when it gives up on the prompt within a
+            budget: its infrastructure budget within
+            ``max_consecutive_dropped_prompts``, or its data budget within
+            ``max_skipped_prompts``. Before it returns ``None``, it discards a group
+            it reserved itself. The caller owns the backpressure permit, the
+            target-step shortfall and, if it passed ``lineage_group_id``, the
+            discard of that group.
+
+        Raises:
+            RolloutRedispatchExhausted: The infrastructure budget ran out, and more
+                than ``max_consecutive_dropped_prompts`` prompts in a row were
+                dropped.
+            RolloutDataFailure: The data budget ran out beyond ``max_skipped_prompts``.
+            Exception: The prompt's own error, when its data budget ran out and
+                ``max_skipped_prompts`` is 0.
         """
         assert self._tq_buffer is not None, (
             "generate_for_finalization requires tq_buffer to be set at __init__"
@@ -3418,8 +3445,12 @@ class RolloutManager:
                     is_terminal_gym_episode_failure(error)
                     or data_attempts >= policy.max_data_attempts
                 ):
-                    self._stats.record_data_failure(reason)
-                    raise
+                    self._skip_exhausted_prompt(error, input_sample, data_attempts)
+                    if owns_recovery_group:
+                        # Nobody above this method knows the group it reserved.
+                        async with self._recovery_mutation() as cut:
+                            await self.discard_recovery_group(cut, recovery_group_id)
+                    return None
                 print(
                     f"retrying prompt idx={input_sample['idx']} after deterministic "
                     f"failure {data_attempts}/{policy.max_data_attempts} "

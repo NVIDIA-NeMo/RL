@@ -1646,6 +1646,51 @@ class TestSetup:
         with pytest.raises(ValueError, match="message-level advantage"):
             check_single_controller(mc)
 
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_token_capture_rejects_replacing_a_dropped_prompt(self, budget):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        setattr(mc.async_rl.rollout_failure, budget, 1)
+
+        with pytest.raises(ValueError, match="on_dropped_prompt='replace'"):
+            check_single_controller(mc)
+
+    def test_replace_with_a_drop_budget_passes_without_token_capture(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.max_consecutive_dropped_prompts = 1
+
+        check_single_controller(mc)
+
+    def test_token_capture_allows_replace_without_a_drop_budget(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        mc.async_rl.rollout_failure.on_dropped_prompt = "replace"
+
+        check_single_controller(mc)
+
+    @pytest.mark.parametrize("token_capture", [False, True])
+    def test_the_floor_warning_advises_replace_only_without_token_capture(
+        self, patched_factories, token_capture
+    ):
+        mc = _make_master_config()
+        mc.env["should_use_nemo_gym"] = True
+        mc.token_capture.enabled = token_capture
+        mc.async_rl.rollout_failure.max_skipped_prompts = 1
+        mc.async_rl.rollout_failure.min_step_batch_fraction = 1.0
+
+        with pytest.warns(UserWarning, match="gives a floor of") as record:
+            validate_single_controller_config(mc)
+
+        (floor_warning,) = [
+            str(w.message) for w in record if "gives a floor of" in str(w.message)
+        ]
+        assert ("on_dropped_prompt='replace'" in floor_warning) is not token_capture
+
     def test_capture_allows_malformed_thinking_reward_penalty(self, patched_factories):
         mc = _make_master_config()
         mc.env["should_use_nemo_gym"] = True
