@@ -24,7 +24,6 @@ from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     MXFP8_SCALE_DTYPE,
     MXFP8_VALUE_DTYPE,
 )
-from nemo_rl.utils.packed_tensor import parse_row_slice_name
 
 if TYPE_CHECKING:
     # Avoid importing the CUDA model stack outside the vLLM worker.
@@ -37,13 +36,12 @@ def load_engram_rows(
     model: "DeepseekV41ForCausalLM", name: str, payload: torch.Tensor
 ) -> bool:
     """Consume a row slice on every TP rank, quantizing only locally owned rows."""
-    decoded = parse_row_slice_name(name)
-    if decoded is None:
+    base, marker, bounds = name.rpartition(".__nrl_rows_")
+    if not marker:
         return False
-
-    base, start, count = decoded
     if not re.fullmatch(r"layers\.\d+\.engram\.embed\.weight", base):
         raise ValueError(f"Unsupported DeepSeek V4.1 row slice: {name}")
+    start, count = map(int, bounds.split("_"))
     (mapped,) = model.hf_to_vllm_mapper.apply_list([base])
     table = cast(
         "ParallelEngramEmbedding", model.get_submodule(mapped.removesuffix(".weight"))
@@ -100,12 +98,9 @@ def load_deepseek_v41_weights(
     """Load Engram shards and return weights for vLLM's standard HF loader."""
     remaining = []
     for name, tensor in policy_weights:
-        if name.endswith(".ffn.gate.bias_vl"):
-            # Text-only gates may have no visual router parameter.
-            (mapped,) = model.hf_to_vllm_mapper.apply_list([name])
-            gate = model.get_submodule(mapped.removesuffix(".bias_vl"))
-            if "bias_vl" not in dict(gate.named_parameters(recurse=False)):
-                continue
+        # vLLM only allocates visual gate biases when it builds vision layers.
+        if name.endswith(".ffn.gate.bias_vl") and model.config.vision_n_layers == 0:
+            continue
         if not load_engram_rows(model, name, tensor):
             remaining.append((name, tensor))
     return remaining

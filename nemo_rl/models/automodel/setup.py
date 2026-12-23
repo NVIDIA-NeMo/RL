@@ -18,6 +18,7 @@ import importlib
 import inspect
 import json
 import os
+from dataclasses import replace
 from functools import partial
 from typing import Any, Optional, Union, cast
 
@@ -88,7 +89,6 @@ from nemo_rl.models.policy import (
     AutomodelConfig,
     AutomodelPipelineConfig,
     LoRAConfig,
-    MoEMixedPrecisionConfig,
     PolicyConfig,
     TokenizerConfig,
 )
@@ -506,11 +506,10 @@ def setup_distributed(
     fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
 
     # Extract parallelization config
-    automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
-    tp_size = automodel_cfg["tensor_parallel_size"]
-    cp_size = automodel_cfg["context_parallel_size"]
-    ep_size = automodel_cfg.get("expert_parallel_size", 1)
-    pp_size = automodel_cfg["pipeline_parallel_size"]
+    tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
+    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
+    ep_size = config["automodel_cfg"].get("expert_parallel_size", 1)
+    pp_size = cast(AutomodelConfig, config["automodel_cfg"])["pipeline_parallel_size"]
     dp_replicate_size = config["automodel_cfg"].get("dp_replicate_size", 1)
     sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
 
@@ -541,18 +540,14 @@ def setup_distributed(
         defer_fsdp_grad_sync=config["automodel_cfg"].get("defer_fsdp_grad_sync", True),
     )
 
-    moe_options = dict(automodel_cfg.get("moe_parallelizer", {}))
-    if "mp_policy" in moe_options:
-        policy = MoEMixedPrecisionConfig.model_validate(moe_options["mp_policy"])
-        moe_options["mp_policy"] = MixedPrecisionPolicy(
-            param_dtype=STRING_TO_DTYPE[policy.param_dtype],
-            reduce_dtype=STRING_TO_DTYPE[policy.reduce_dtype],
-            output_dtype=STRING_TO_DTYPE[policy.output_dtype]
-            if policy.output_dtype is not None
-            else None,
-            cast_forward_inputs=policy.cast_forward_inputs,
+    # Create MoEParallelizerConfig from nested moe_parallelizer options
+    moe_parallelizer_cfg = config["automodel_cfg"].get("moe_parallelizer", {})
+    moe_config = MoEParallelizerConfig(**moe_parallelizer_cfg)
+    if runtime_config.model_config.model_type == "deepseek_v41":
+        # Each block carries FP32 mHC coefficients alongside BF16 residuals.
+        moe_config.mp_policy = replace(
+            fsdp2_config.mp_policy, output_dtype=None, cast_forward_inputs=False
         )
-    moe_config = MoEParallelizerConfig(**moe_options)
 
     # Handle world_size=1 + cpu_offload
     if world_size == 1 and cpu_offload:

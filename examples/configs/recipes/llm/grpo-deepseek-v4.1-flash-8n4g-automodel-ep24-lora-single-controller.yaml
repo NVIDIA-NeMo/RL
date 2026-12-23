@@ -92,12 +92,6 @@ policy:
     moe_parallelizer:
       reshard_after_forward: true
       lm_head_precision: float32
-      # Preserve the model's FP32 mHC coefficients alongside BF16 residuals.
-      mp_policy:
-        param_dtype: bfloat16
-        reduce_dtype: float32
-        output_dtype: null
-        cast_forward_inputs: false
     automodel_kwargs:
       backend:
         _target_: nemo_automodel.components.models.common.BackendConfig

@@ -50,7 +50,6 @@ from nemo_rl.models.automodel.setup import (
     validate_and_prepare_config,
 )
 from nemo_rl.models.policy import AutomodelConfig, RewardModelConfig
-from nemo_rl.models.policy import MoEMixedPrecisionConfig
 
 
 @pytest.fixture
@@ -758,20 +757,13 @@ class TestSetupDistributed:
         assert result.fsdp2_config == mock_fsdp2_config_instance
         assert result.moe_config == mock_moe_config_instance
 
-    def test_explicit_moe_policy(
+    def test_deepseek_v41_preserves_mixed_block_activations(
         self,
         mock_config: dict,
         mock_runtime_config: RuntimeConfig,
         mock_device_mesh: MagicMock,
     ) -> None:
-        policy = MoEMixedPrecisionConfig(
-            param_dtype="bfloat16",
-            reduce_dtype="float32",
-            output_dtype=None,
-            cast_forward_inputs=False,
-        )
-        options = {"mp_policy": policy.model_dump(), "reshard_after_forward": True}
-        mock_config["automodel_cfg"]["moe_parallelizer"] = options
+        mock_runtime_config.model_config.model_type = "deepseek_v41"
         mock_config["automodel_cfg"]["expert_parallel_size"] = 2
         with (
             patch("nemo_rl.models.automodel.setup.torch.distributed") as dist,
@@ -788,9 +780,7 @@ class TestSetupDistributed:
         assert mp_policy.reduce_dtype == torch.float32
         assert mp_policy.output_dtype is None
         assert not mp_policy.cast_forward_inputs
-        assert context.moe_config.reshard_after_forward
         assert context.fsdp2_config.mp_policy.output_dtype == torch.float32
-        assert options["mp_policy"] == policy.model_dump()
 
     @pytest.mark.parametrize(
         "configured_dtype,expected_output_dtype",
