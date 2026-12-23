@@ -205,7 +205,12 @@ _UNSUPPORTED: dict[str, tuple[dict[str, Any], str]] = {
         "global_aux_loss in policy.megatron_cfg.moe_router_load_balancing_type",
     ),
     "peft": (
-        {"policy.megatron_cfg.peft": {"enabled": True}},
+        {
+            "policy.megatron_cfg.peft": {"enabled": True},
+            # The common checks run before the checks of the single controller.
+            # They refuse native LoRA refit for a policy with Megatron LoRA.
+            "policy.generation.lora_refit_mode": "merged",
+        },
         "policy.megatron_cfg.peft.enabled",
     ),
     "pipeline_model_parallel_size": (
