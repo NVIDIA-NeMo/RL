@@ -43,7 +43,7 @@ import os
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, Union
@@ -5572,20 +5572,22 @@ class TestMetricName:
 
     @pytest.mark.parametrize(
         ("training_limit", "validation_limit", "expected_peak"),
-        [(2, None, 2), (1, 2, 2), (4, 2, 2), (1, 8, 3)],
+        [(2, None, 2), (1, 2, 2), (4, 2, 2), (1, 8, 4)],
     )
+    @pytest.mark.parametrize("max_samples", [4, None])
     def test_validation_refills_slots_and_logs_in_prompt_order(
         self,
         tmp_path: Path,
         training_limit: int,
         validation_limit: int | None,
         expected_peak: int,
+        max_samples: int | None,
     ) -> None:
         mc = _actor_master_config(tmp_path)
         mc.async_rl.max_inflight_prompts = training_limit
         mc.async_rl.max_inflight_val_prompts = validation_limit
         mc.grpo.val_batch_size = 3
-        mc.grpo.max_val_samples = 4
+        mc.grpo.max_val_samples = max_samples
         mc.grpo.val_num_generations_per_prompt = 2
         mc.policy["generation"].update(
             val_temperature=0.5, val_top_p=1.0, val_top_k=None
@@ -5593,7 +5595,7 @@ class TestMetricName:
 
         async def check() -> None:
             rewards = [(0, 0), (1, 0), (0, 1), (1, 1)]
-            third_started = asyncio.Event()
+            next_batch_started = asyncio.Event()
             active = peak = 0
 
             async def rollout(
@@ -5603,11 +5605,11 @@ class TestMetricName:
                 idx = sample["idx"]
                 active += 1
                 peak = max(peak, active)
-                # Prompt 2 must start as soon as prompt 1 frees its slot.
+                # The next batch must start while prompt 0 is still running.
                 if idx == 0:
-                    await asyncio.wait_for(third_started.wait(), timeout=5)
-                elif idx == 2:
-                    third_started.set()
+                    await asyncio.wait_for(next_batch_started.wait(), timeout=5)
+                elif idx == 3:
+                    next_batch_started.set()
                 await asyncio.sleep(0)
                 active -= 1
                 return SimpleNamespace(
@@ -5623,11 +5625,13 @@ class TestMetricName:
                     rollout_metrics={"mean_gen_tokens_per_sample": idx + 1},
                 )
 
+            def batches() -> Iterator[BatchedDataDict]:
+                yield BatchedDataDict({"idx": [0, 1, 2]})
+                assert active > 0  # Fetch the next batch on demand.
+                yield BatchedDataDict({"idx": [3] if max_samples is None else [3, 4]})
+
             actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
-            actor._val_dataloader = [
-                BatchedDataDict({"idx": [0, 1, 2]}),
-                BatchedDataDict({"idx": [3, 4]}),
-            ]
+            actor._val_dataloader = batches()
             actor._val_env_handles = {}
             actor._logger = MagicMock()
             actor._rollout_manager.run_rollout = rollout

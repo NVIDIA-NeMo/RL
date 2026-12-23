@@ -54,6 +54,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
+from itertools import islice
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -1216,7 +1217,8 @@ class SingleControllerActor:
 
     async def _run_validation(self) -> dict[str, Any]:
         """Evaluate the current generator without admitting training samples."""
-        if self._val_dataloader is None or self._val_env_handles is None:
+        val_dataloader = self._val_dataloader
+        if val_dataloader is None or self._val_env_handles is None:
             raise RuntimeError(
                 "SingleController validation data and environments are required"
             )
@@ -1234,7 +1236,6 @@ class SingleControllerActor:
         rewards: list[float] = []
         message_logs = []
         total_length: float | None = 0.0
-        prompts_seen = 0
         max_inflight = (
             self._async_cfg.max_inflight_val_prompts
             or self._async_cfg.max_inflight_prompts
@@ -1245,14 +1246,19 @@ class SingleControllerActor:
             int, list[tuple[float, LLMMessageLogType | VLMMessageLogType]]
         ] = {}
 
-        async def worker(
-            batch: BatchedDataDict[DatumSpec], rows: Iterator[int]
-        ) -> None:
+        def iter_samples() -> Iterator[DatumSpec]:
+            for batch in val_dataloader:
+                for row in range(batch.size):
+                    yield cast(
+                        DatumSpec, {key: value[row] for key, value in batch.items()}
+                    )
+
+        # Share one iterator so a free slot can take a prompt from the next batch.
+        samples = enumerate(islice(iter_samples(), cfg.max_val_samples))
+
+        async def worker() -> None:
             nonlocal total_length
-            for row in rows:
-                sample = cast(
-                    DatumSpec, {key: value[row] for key, value in batch.items()}
-                )
+            for idx, sample in samples:
                 record = await self._rollout_manager.run_rollout(
                     sample, validation=validation
                 )
@@ -1262,7 +1268,7 @@ class SingleControllerActor:
                     total_length = None
                 elif total_length is not None:
                     total_length += mean_length * len(record.completions)
-                by_row[row] = [
+                by_row[idx] = [
                     (
                         float(completion.reward),
                         get_keys_from_message_log(
@@ -1274,27 +1280,15 @@ class SingleControllerActor:
                 # Release token tensors before awaiting the next rollout.
                 del record
 
-        for batch in self._val_dataloader:
-            count = batch.size
-            if cfg.max_val_samples is not None:
-                count = min(count, cfg.max_val_samples - prompts_seen)
-            # Workers share one iterator so a free slot can immediately take the next row.
-            rows = iter(range(count))
-            async with asyncio.TaskGroup() as tasks:
-                workers = [
-                    tasks.create_task(worker(batch, rows))
-                    for _ in range(min(count, max_inflight))
-                ]
-            # TaskGroup permits a child to cancel itself. Propagate that before logging.
-            for task in workers:
-                task.result()
-            for row in range(count):
-                for reward, message_log in by_row.pop(row):
-                    rewards.append(reward)
-                    message_logs.append(message_log)
-            prompts_seen += count
-            if prompts_seen == cfg.max_val_samples:
-                break
+        async with asyncio.TaskGroup() as tasks:
+            workers = [tasks.create_task(worker()) for _ in range(max_inflight)]
+        # TaskGroup permits a child to cancel itself. Propagate that before logging.
+        for task in workers:
+            task.result()
+        for idx in range(len(by_row)):
+            for reward, message_log in by_row.pop(idx):
+                rewards.append(reward)
+                message_logs.append(message_log)
 
         metrics = {
             **aggregate_validation_metrics(
