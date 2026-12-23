@@ -36,6 +36,9 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_other as check_other_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -2203,13 +2206,15 @@ def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
     assert value_kwargs["optimizer_path"] is None
 
 
-def test_ppo_rejects_mask_sample_rules_only_with_nemo_gym():
+def test_ppo_rejects_mask_sample_rules():
     config = _make_ppo_validation_config()
     config.ppo.async_ppo.enabled = False
     config.env["mask_sample_rules"] = [
         {"field": "evaluation_completed", "equals": False}
     ]
-    check_other(config, entrypoint=EntryPoint.PPO)
+    config.env["should_use_nemo_gym"] = False
+    with pytest.raises(ValueError, match="mask_sample_rules.*NeMo-Gym"):
+        check_other_compatibility(config, entrypoint=EntryPoint.PPO)
 
     config.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):

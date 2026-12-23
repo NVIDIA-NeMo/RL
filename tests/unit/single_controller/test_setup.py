@@ -6791,14 +6791,18 @@ def test_master_config_reports_the_reward_shaping_field_path(
     config[algorithm]["reward_shaping"] = {
         "enabled": True,
         "overlong_buffer_length": 512,
-        "overlong_buffer_penalty": float("inf"),
+        "overlong_buffer_penalty": -1.0,
         "max_response_length": 4096,
     }
 
     with pytest.raises(ValidationError) as error:
         MasterConfig(**config)
 
-    assert error.value.errors()[0]["loc"] == (algorithm, "reward_shaping")
+    assert error.value.errors()[0]["loc"] == (
+        algorithm,
+        "reward_shaping",
+        "overlong_buffer_penalty",
+    )
 
 
 def test_accepts_dapo_reward_shaping_on_a_grpo_run() -> None:

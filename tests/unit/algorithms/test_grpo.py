@@ -1507,12 +1507,14 @@ def test_reward_penalties_require_nemo_gym(grpo_validation_config, penalty_flag)
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_grpo_rejects_mask_sample_rules_only_with_nemo_gym(grpo_validation_config):
+def test_grpo_rejects_mask_sample_rules(grpo_validation_config):
     config = grpo_validation_config
     config.env["mask_sample_rules"] = [
         {"field": "evaluation_completed", "equals": False}
     ]
-    check_other(config, entrypoint=EntryPoint.GRPO)
+    config.env["should_use_nemo_gym"] = False
+    with pytest.raises(ValueError, match="mask_sample_rules.*NeMo-Gym"):
+        check_other_compatibility(config, entrypoint=EntryPoint.GRPO)
 
     config.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):

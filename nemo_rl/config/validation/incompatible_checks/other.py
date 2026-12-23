@@ -300,7 +300,7 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
     else:
         # sample masking
-        if entrypoint == EntryPoint.SINGLE_CONTROLLER and mask_sample_rules:
+        if mask_sample_rules:
             raise ValueError(
                 "env.mask_sample_rules requires the NeMo-Gym rollout path "
                 "(env.should_use_nemo_gym=true)."

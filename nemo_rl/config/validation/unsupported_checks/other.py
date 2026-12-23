@@ -182,6 +182,9 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 
 def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    if entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        return
+
     data_plane = getattr(config, "data_plane", None)
     if not (data_plane and data_plane.get("enabled")):
         return
