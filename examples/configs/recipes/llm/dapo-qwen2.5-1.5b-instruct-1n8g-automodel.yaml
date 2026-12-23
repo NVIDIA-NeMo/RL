@@ -30,10 +30,10 @@ data:
   max_input_seq_length: 1024
 checkpointing:
   enabled: true
-  checkpoint_dir: results/dapo-qwen2.5-1.5b-automodel-single-controller
+  checkpoint_dir: results/dapo-qwen2.5-1.5b-automodel
 logger:
-  log_dir: logs/dapo-qwen2.5-1.5b-automodel-single-controller
+  log_dir: logs/dapo-qwen2.5-1.5b-automodel
   wandb:
-    name: dapo-qwen2.5-1.5b-automodel-single-controller
+    name: dapo-qwen2.5-1.5b-automodel
 cluster:
   gpus_per_node: 8
