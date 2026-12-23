@@ -97,6 +97,7 @@ from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_common as check_common_support,
@@ -2578,14 +2579,13 @@ def test_should_use_async_rollouts_selects_backend_specific_config(
     assert should_use_async_rollouts(generation_config) is expected
 
 
-def test_should_use_async_rollouts_rejects_removed_megatron_async_engine():
-    with pytest.raises(AssertionError, match="async_engine was removed"):
-        should_use_async_rollouts(
-            {
-                "backend": "megatron",
-                "mcore_generation_config": {"async_engine": False},
-            }
-        )
+def test_outdated_config_rejects_removed_megatron_async_engine():
+    generation = {
+        "backend": "megatron",
+        "mcore_generation_config": {"async_engine": False},
+    }
+    with pytest.raises(ValueError, match="async_engine was removed"):
+        check_outdated_config({"policy": {"generation": generation}})
 
 
 def test_should_use_nemo_gym_accepts_megatron_always_async():
@@ -4298,7 +4298,11 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
     )
     master_config.policy["generation"].update(
         backend="megatron",
-        mcore_generation_config={"kv_cache_management_mode": kv_cache_mode},
+        refit_transport="mcore",
+        mcore_generation_config={
+            "kv_cache_management_mode": kv_cache_mode,
+            "refit_backend": "nccl",
+        },
     )
     if async_enabled and recompute != (kv_cache_mode == "recompute"):
         with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
@@ -4583,6 +4587,23 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     assert gym_kwargs["policy_api_key"] == "per-job-key"
 
 
+def test_noncolocated_opd_teachers_reject_automodel(grpo_validation_config):
+    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
+
+    config = grpo_validation_config
+    config.on_policy_distillation = OnPolicyDistillationConfig.model_validate(
+        {
+            "enabled": True,
+            "teacher_model_by_agent_name": {"a": "teacher"},
+            "non_colocated_teachers": {"enabled": True},
+        }
+    )
+    config.policy["megatron_cfg"] = {"enabled": False}
+    config.policy["automodel_cfg"] = {"enabled": True}
+    with pytest.raises(ValueError, match="non-colocated OPD teachers.*Automodel"):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
     mock_grpo_components,
 ):
@@ -4860,6 +4881,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
         "val_top_k": None,
         "backend": "vllm",
         "real_quant": True,
+        "real_quant_export_cpu_offload": False,
         "quant_cfg": None,
         "refit_transport": None,
         "colocated": {
@@ -8077,6 +8099,10 @@ class TestValidateFunction:
         generation["val_temperature"] = 0.6
         if entrypoint == EntryPoint.EVAL:
             config = config_class.model_construct(generation=generation)
+        elif entrypoint == EntryPoint.PPO:
+            config = config_class.model_construct(
+                policy=sampling_config.policy, loss_fn=sampling_config.loss_fn
+            )
         else:
             config = config_class.model_construct(policy=sampling_config.policy)
 
@@ -8096,7 +8122,10 @@ class TestValidateFunction:
         generation["colocated"]["enabled"] = False
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             config = SingleControllerMasterConfig.model_construct(
-                policy=config.policy, grpo=config.grpo, env=config.env
+                policy=config.policy,
+                grpo=config.grpo,
+                loss_fn=config.loss_fn,
+                env=config.env,
             )
 
         with pytest.raises(ValueError, match="set them equal to"):
@@ -8131,6 +8160,7 @@ class TestValidateFunction:
         sc = SingleControllerMasterConfig.model_construct(
             policy=config.policy,
             grpo=config.grpo,
+            loss_fn=config.loss_fn,
             env=config.env,
             async_rl=AsyncRLConfig(),
         )
@@ -9079,7 +9109,7 @@ def test_async_grpo_rejects_sglang(grpo_validation_config):
     config.grpo.async_grpo.enabled = True
     config.policy["generation"].update(
         backend="sglang",
-        sglang_cfg={},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
         colocated={"enabled": False, "resources": {"gpus_per_node": 1}},
     )
 

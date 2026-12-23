@@ -18,20 +18,37 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
+    get_policy_config,
     get_required_env_names,
+    is_automodel_enabled,
+    is_blockwise_fp8_param_storage,
+    is_lora_enabled,
+    is_megatron_enabled,
     is_validation_enabled,
     is_validation_sampling_overridden,
     uses_async_rollouts,
 )
+from nemo_rl.models import policy as policy_schema
+from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+from nemo_rl.models.generation.trtllm.config import (
+    resolve_role_overrides,
+    role_engine_config,
+)
+from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.trtllm.config import TrtllmConfig
+    from nemo_rl.models.generation.vllm.config import VllmConfig
+    from nemo_rl.models.policy import Fp8Config, PolicyConfig
 
 
 def _check_validation_sampling(
@@ -45,11 +62,10 @@ def _check_validation_sampling(
         return
 
     # resolve config
-    grpo = getattr(config, "grpo", None)
     validation_sampling_enabled = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and getattr(config, "ppo", None) is None
-        and is_validation_enabled(grpo)
+        and is_validation_enabled(config.grpo)
     )
 
     # unused validation sampling overrides
@@ -169,6 +185,324 @@ def _check_resources(
                 )
 
 
+def _check_lora_refit(
+    policy: PolicyConfig | None, generation: GenerationConfig | None
+) -> None:
+    """Check how the rollout engine receives the trainer's adapters."""
+    if policy is None or generation is None or not is_lora_enabled(policy):
+        return
+
+    # resolve config
+    automodel = policy.get("automodel_cfg")
+    lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
+    mode = generation.get("lora_refit_mode")
+
+    # refit mode
+    if "lora_refit_mode" not in generation:
+        raise ValueError(
+            "LoRA training with rollout requires policy.generation.lora_refit_mode."
+        )
+    if mode not in ("native", "merged"):
+        raise ValueError(
+            "policy.generation.lora_refit_mode must be 'native' or 'merged'."
+        )
+
+    # native refit
+    if (
+        mode == "native"
+        and generation["backend"] == "vllm"
+        and lora is not None
+        and lora["enabled"] is True
+    ):
+        generation = cast("VllmConfig", generation)
+        vllm = generation["vllm_cfg"]
+        vllm_kwargs = generation.get("vllm_kwargs") or {}
+
+        # adapter loading
+        if vllm_kwargs.get("enable_lora") is False:
+            raise ValueError(
+                "Native LoRA refit requires policy.generation.vllm_kwargs.enable_lora=true."
+            )
+
+        # target modules
+        if lora.get("match_all_linear") and (
+            lora.get("target_modules") or lora.get("exclude_modules")
+        ):
+            raise ValueError(
+                "Automodel LoRA match_all_linear=true cannot be combined with "
+                "target_modules or exclude_modules."
+            )
+
+        # adapter rank
+        rank = int(lora["dim"])
+        max_lora_rank = vllm_kwargs.get("max_lora_rank")
+        if max_lora_rank is not None and int(max_lora_rank) < rank:
+            raise ValueError(
+                f"vllm_kwargs.max_lora_rank={max_lora_rank} is smaller than the "
+                f"trainer LoRA rank {rank}."
+            )
+
+        # adapter precision
+        precision = policy["precision"]
+        lora_dtype = NATIVE_LORA_DTYPE_BY_PRECISION.get(precision)
+        rollout_precision = vllm.get("precision")
+        if lora_dtype is not None and (
+            not isinstance(rollout_precision, str)
+            or NATIVE_LORA_DTYPE_BY_PRECISION.get(rollout_precision) != lora_dtype
+        ):
+            raise ValueError(
+                "Native LoRA refit requires matching policy and vLLM precision, got "
+                f"policy={precision!r} and vLLM={rollout_precision!r}."
+            )
+        configured_lora_dtype = vllm_kwargs.get("lora_dtype")
+        if lora_dtype is not None and configured_lora_dtype not in (
+            None,
+            "auto",
+            lora_dtype,
+        ):
+            raise ValueError(
+                f"vllm_kwargs.lora_dtype={configured_lora_dtype!r} does not match "
+                f"policy precision {precision!r}."
+            )
+
+        # adapter capacity
+        max_loras = int(vllm_kwargs.get("max_loras", 1))
+        if max_loras < 1:
+            raise ValueError(
+                "vllm_kwargs.max_loras must be at least 1 for native LoRA."
+            )
+        max_cpu_loras = int(vllm_kwargs.get("max_cpu_loras", max_loras))
+        if max_cpu_loras < max_loras:
+            raise ValueError(
+                "vllm_kwargs.max_cpu_loras must be greater than or equal to "
+                "vllm_kwargs.max_loras."
+            )
+
+
+def _check_fp32_lm_head(
+    policy: PolicyConfig | None, generation: GenerationConfig | None
+) -> None:
+    """Require the trainer and rollout engine to use matching head precision."""
+    if policy is None or generation is None or generation.get("backend") != "vllm":
+        return
+    generation = cast("VllmConfig", generation)
+    vllm = generation.get("vllm_cfg")
+    if vllm is None:
+        return
+
+    # resolve config
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
+    megatron_fp32 = bool(megatron_fp32_value)
+    vllm_fp32 = bool(vllm.get("fp32_lm_head"))
+
+    # head dtype overrides
+    for name, overrides in (
+        ("policy.hf_config_overrides", policy.get("hf_config_overrides")),
+        (
+            "policy.generation.vllm_kwargs.hf_overrides",
+            (generation.get("vllm_kwargs") or {}).get("hf_overrides"),
+        ),
+    ):
+        if isinstance(overrides, dict) and "head_dtype" in overrides:
+            raise ValueError(
+                f"{name}.head_dtype is not supported; set "
+                "policy.generation.vllm_cfg.fp32_lm_head instead."
+            )
+
+    # matching the trainer and rollout LM-head dtypes reduces logprob drift
+    if megatron_enabled and megatron_fp32 != vllm_fp32:
+        raise ValueError(
+            "fp32 LM head must be enabled on both Megatron training and vLLM "
+            "generation or neither: "
+            f"policy.megatron_cfg.fp32_lm_head={megatron_fp32_value!r} but "
+            f"policy.generation.vllm_cfg.fp32_lm_head="
+            f"{vllm.get('fp32_lm_head')!r}. "
+            "A one-sided fp32 head increases the generation/training logprob "
+            "mismatch instead of reducing it."
+        )
+
+
+def _check_nvfp4_rollout(
+    policy: PolicyConfig | None, generation: GenerationConfig | None
+) -> None:
+    """Check the training backend for per-token NVFP4 rollout."""
+    if (
+        policy is None
+        or generation is None
+        or not generation.get("nvfp4_pertoken_rollout")
+    ):
+        return
+
+    # resolve config
+    rollout = parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation))
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+
+    # transformer engine precision settings
+    if rollout is not None and megatron_enabled:
+        fp4 = megatron.get("fp4_cfg")
+        if isinstance(fp4, dict):
+            fp4 = policy_schema.Fp4Config.model_validate(fp4)
+        required_env = {
+            "NVTE_NVFP4_ROW_SCALED_ACTIVATION": "1",
+            "NVTE_NVFP4_DISABLE_RHT": "1",
+            "NVTE_NVFP4_DISABLE_2D_QUANTIZATION": "1",
+            "NVTE_BACKWARD_OVERRIDE": "dequantized",
+        }
+        env_vars = megatron.get("env_vars") or {}
+        invalid_env = {
+            key: env_vars.get(key)
+            for key, expected in required_env.items()
+            if str(env_vars.get(key)) != expected
+        }
+        if (
+            fp4 is None
+            or not fp4.enabled
+            or fp4.fp4 != "e2m1"
+            or fp4.fp4_recipe != "nvfp4"
+            or fp4.fp4_param is not False
+            or policy.get("precision") != "bfloat16"
+            or policy.get("quant_cfg") is not None
+            or invalid_env
+            or not megatron.get("te_precision_config_file")
+        ):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires policy.precision="
+                "bfloat16, policy.quant_cfg=null (TE-only training), "
+                "megatron_cfg.fp4_cfg={enabled: true, fp4: e2m1, "
+                "fp4_recipe: nvfp4, fp4_param: false}, a routed-expert TE "
+                "precision recipe, and env_vars "
+                f"{', '.join(f'{key}={value}' for key, value in required_env.items())}; "
+                f"invalid env values: {invalid_env}"
+            )
+
+
+def _check_nccl_reshard_refit(
+    policy: PolicyConfig | None,
+    generation: GenerationConfig | None,
+) -> None:
+    """Check storage and parallelism requirements for nccl_reshard refit."""
+    if (
+        policy is None
+        or generation is None
+        or generation.get("refit_transport") != "nccl_reshard"
+    ):
+        return
+
+    # resolve config
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    backend = generation.get("backend")
+
+    # megatron training
+    if megatron_enabled:
+        # resolve config
+        fp8 = megatron.get("fp8_cfg") or {}
+        fp8_param = fp8.get("fp8_param", False)
+
+        # training storage
+        if fp8_param and not fp8.get("enabled", False):
+            raise ValueError(
+                "policy.megatron_cfg.fp8_cfg.fp8_param=True requires "
+                "policy.megatron_cfg.fp8_cfg.enabled=True."
+            )
+
+        # vllm destination precision
+        if backend == "vllm":
+            vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
+            gen_precision = vllm.get("precision")
+
+            # mxfp8 wire precision
+            if (
+                gen_precision == "fp8"
+                and vllm.get("is_mx", False)
+                and not fp8_param
+                and policy.get("precision") not in ("bfloat16", "float16")
+            ):
+                raise ValueError(
+                    "policy.generation.vllm_cfg.is_mx=True with unquantized training "
+                    "storage requires policy.precision='bfloat16' or 'float16' "
+                    f"(got {policy.get('precision')!r}); vLLM's MXFP8 quantizer "
+                    "rejects FP32 wire buffers."
+                )
+
+            # blockwise fp8 weights and scales
+            if is_blockwise_fp8_param_storage(cast("Fp8Config", fp8)) and (
+                gen_precision != "fp8" or vllm.get("is_mx", False)
+            ):
+                raise ValueError(
+                    "Blockwise FP8 training storage requires "
+                    "policy.generation.vllm_cfg.precision='fp8' and is_mx=False "
+                    "because the unchanged misc refit stream contains physical "
+                    "FP8 weights and scale_inv tensors."
+                )
+
+        # megatron destination storage
+        elif backend == "megatron":
+            mcore = cast("MCoreGenerationConfig", generation)
+            mcore_generation = {
+                **megatron,
+                **(mcore.get("mcore_generation_config") or {}),
+            }
+            gen_fp8 = mcore_generation.get("fp8_cfg") or {}
+
+            # blockwise fp8 storage
+            if (
+                gen_fp8.get("enabled")
+                and gen_fp8.get("fp8_recipe") == "blockwise"
+                and mcore_generation.get("transformer_impl") == "inference_optimized"
+            ):
+                raise ValueError(
+                    "Blockwise FP8 Megatron destinations require Transformer Engine "
+                    "storage. Set policy.generation.mcore_generation_config."
+                    "transformer_impl='transformer_engine'."
+                )
+
+            # refits do not reset the first-microbatch flag that refreshes the TE FP8 cache
+            if (
+                gen_fp8.get("enabled")
+                and gen_fp8.get("fp8_recipe") in ("mxfp8", "blockwise")
+                and not gen_fp8.get("fp8_param")
+                and mcore_generation.get("transformer_impl") != "inference_optimized"
+                and not (mcore_generation.get("model_overrides") or {}).get(
+                    "disable_parameter_transpose_cache"
+                )
+            ):
+                raise ValueError(
+                    "FP8 Megatron generation with Transformer Engine layers requires "
+                    "fp8_cfg.fp8_param=True or "
+                    "model_overrides.disable_parameter_transpose_cache=True in "
+                    "policy.generation.mcore_generation_config for nccl_reshard "
+                    "refit, so inference does not reuse stale cached FP8 weights. "
+                    "A generation-side model_overrides replaces "
+                    "policy.megatron_cfg.model_overrides, so copy those keys into it."
+                )
+
+    # each trtllm role needs full ep-local experts
+    if backend == "trtllm":
+        trtllm_generation = cast("TrtllmConfig", generation)
+        if resolve_disagg_layout(trtllm_generation).enabled:
+            # resolve per-role engine settings
+            resolved = resolve_role_overrides(trtllm_generation)
+            roles = {
+                f"trtllm_cfg.{role}_engine": role_engine_config(resolved, role)
+                for role in ("prefill", "decode")
+            }
+        else:
+            roles = {"trtllm_cfg": generation.get("trtllm_cfg", {}) or {}}
+        for label, kwargs in roles.items():
+            tp = int(kwargs.get("tensor_parallel_size", 1) or 1)
+            ep = int(kwargs.get("moe_expert_parallel_size", 1) or 1)
+            if ep != tp:
+                raise ValueError(
+                    f"policy.generation.{label}: "
+                    f"moe_expert_parallel_size ({ep}) must equal tensor_parallel_size "
+                    f"({tp}) for nccl_reshard_refit (pure expert parallelism)."
+                )
+
+
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check shared features whose compatibility depends on multiple config sections.
 
@@ -178,7 +512,12 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """
     # resolve config
     generation = get_generation_config(config)
+    policy = get_policy_config(config)
 
     # dispatch checks
     _check_validation_sampling(config, generation, entrypoint=entrypoint)
     _check_resources(config, generation, entrypoint=entrypoint)
+    _check_lora_refit(policy, generation)
+    _check_fp32_lm_head(policy, generation)
+    _check_nvfp4_rollout(policy, generation)
+    _check_nccl_reshard_refit(policy, generation)

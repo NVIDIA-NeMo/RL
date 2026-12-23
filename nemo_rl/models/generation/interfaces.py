@@ -263,7 +263,7 @@ class GenerationConfig(TypedDict):
         int
     ]  # Sampler candidates per token; 0 disables collection.
     # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM passes overrides per request. Gym vLLM/TRT-LLM servers use
+    # vLLM and SGLang pass overrides per request. Gym vLLM/TRT-LLM servers use
     # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
     val_temperature: float
     val_top_p: float
@@ -319,22 +319,7 @@ def should_use_async_rollouts(
     if backend == "vllm":
         return bool(generation_config.get("vllm_cfg", {}).get("async_engine", False))
 
-    if backend == "trtllm":
-        assert generation_config.get("trtllm_cfg", {}).get("async_engine", False), (
-            "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
-            "synchronous engine path (async_engine=false) is no longer supported."
-        )
-        return True
-
-    if backend == "megatron":
-        mcore_cfg = generation_config.get("mcore_generation_config", {})
-        assert mcore_cfg.get("async_engine") is None, (
-            "Megatron Inference always uses the async engine. The parameter "
-            "policy.generation.mcore_generation_config.async_engine was removed."
-        )
-        return True
-
-    return False
+    return backend in ("trtllm", "megatron")
 
 
 @dataclass
@@ -372,7 +357,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
-    - sampling_params: Optional per-sample override for native vLLM async generation
+    - sampling_params: Optional per-sample override for native vLLM async or SGLang generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:

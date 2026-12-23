@@ -77,7 +77,6 @@ from nemo_rl.models.automodel.pipeline_parallel import (
 from nemo_rl.models.automodel.router_replay import (
     enable_routing_replay_in_automodel_kwargs,
     require_automodel_moe_model,
-    validate_automodel_router_replay_config,
 )
 from nemo_rl.models.automodel.utils import (
     reference_model_state_items,
@@ -358,13 +357,7 @@ def validate_and_prepare_config(
 
     # Parse precision
     precision = config["precision"]
-    if precision not in STRING_TO_DTYPE:
-        raise ValueError(f"Unknown precision: {precision}")
     dtype = STRING_TO_DTYPE[precision]
-    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
-    if fsdp_output_dtype not in STRING_TO_DTYPE:
-        raise ValueError(f"Unknown FSDP output dtype: {fsdp_output_dtype}")
-
     # Get other configuration values
     cpu_offload = config["automodel_cfg"]["cpu_offload"]
     offload_optimizer_for_logprob = config.get("offload_optimizer_for_logprob", False)
@@ -382,11 +375,6 @@ def validate_and_prepare_config(
             raise ValueError(
                 "Sequence packing is not supported for VLM models. "
                 "Please set policy.sequence_packing.enabled = False to train VLM models."
-            )
-        if dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError(
-                "Sequence packing requires precision='float16' or 'bfloat16' "
-                "because FlashAttention does not support float32 inputs."
             )
         print(f"[Rank {rank}] Sequence packing is enabled for model {model_name}")
         print(f"[Rank {rank}] Using FlashAttention2 for sequence packing")
@@ -424,17 +412,6 @@ def validate_and_prepare_config(
     if is_reward_model:
         # Validate reward model configuration
         rm_type = config["reward_model_cfg"]["reward_model_type"]
-        if rm_type == "bradley_terry" and cp_size_cfg > 1:
-            raise NotImplementedError(
-                "Context parallelism is not supported for Bradley-Terry reward "
-                "models. Set context_parallel_size=1."
-            )
-        if enable_seq_packing and rm_type != "regression":
-            raise NotImplementedError(
-                "Sequence packing is only supported for token-level regression "
-                "reward models"
-            )
-
         if rm_type == "bradley_terry":
             model_class = NeMoAutoModelForSequenceClassification
             if model_config.num_labels != 1:
@@ -443,7 +420,7 @@ def validate_and_prepare_config(
                     "for the linear head of Bradley-Terry reward models."
                 )
                 model_config.num_labels = 1
-        elif rm_type == "regression":
+        else:
             model_class = NeMoAutoModelForTokenClassification
             if model_config.num_labels != 1:
                 print(
@@ -451,8 +428,6 @@ def validate_and_prepare_config(
                     "for the linear head of regression reward models."
                 )
                 model_config.num_labels = 1
-        else:
-            raise ValueError(f"Unknown reward model type: {rm_type}")
     else:
         model_class = resolve_model_class(model_config.model_type)
 
@@ -786,7 +761,6 @@ def setup_model_and_optimizer(
     moe_config = distributed_context.moe_config
     tp_size = distributed_context.tp_size
     cp_size = distributed_context.cp_size
-    sequence_parallel_enabled = fsdp2_config.sequence_parallel
     ep_size = config["automodel_cfg"].get("expert_parallel_size", 1)
 
     model_name = config["model_name"]
@@ -829,13 +803,6 @@ def setup_model_and_optimizer(
                 "docs/guides/models/gemma/gemma4.md."
             )
 
-        if tp_size > 1 and sequence_parallel_enabled:
-            raise AssertionError(
-                "It's a known issue that context parallel can't be used together with sequence parallel in the Automodel worker. "
-                "Please either set cp_size = 1 or disable sequence parallel. "
-                "See https://github.com/NVIDIA-NeMo/RL/issues/659 for more details."
-            )
-
         if is_vlm:
             raise AssertionError(
                 "Context parallel is yet not supported for VLM models. Please set cp_size = 1 to train VLM models."
@@ -854,17 +821,7 @@ def setup_model_and_optimizer(
     lora_cfg = config["automodel_cfg"].get("lora_cfg", None)
     peft_config = None
     lora_enabled = lora_cfg is not None and lora_cfg["enabled"]
-    if not lora_enabled and (lora_cfg or {}).get("restore_from"):
-        raise ValueError(
-            "automodel_cfg.lora_cfg.restore_from is set but "
-            "automodel_cfg.lora_cfg.enabled is False. Enable LoRA to warm start "
-            "from an adapter checkpoint."
-        )
     if lora_enabled:
-        if tp_size > 1:
-            assert not lora_cfg["use_triton"], (
-                "Triton is not supported when tensor_parallel_size > 1"
-            )
         # Always use float32 since FSDP requires all parameters to be in the same dtype
         cfg_dict_with_dtype = {**lora_cfg, "lora_dtype": "torch.float32"}
         peft_config = PeftConfig.from_dict(cfg_dict_with_dtype)
@@ -873,8 +830,6 @@ def setup_model_and_optimizer(
 
     # Prepare automodel kwargs
     automodel_kwargs = config["automodel_cfg"].get("automodel_kwargs", {})
-    if router_replay_enabled(config):
-        validate_automodel_router_replay_config(config)
     if automodel_kwargs.get("backend", None) is not None:
         backend_class = _resolve_target(
             automodel_kwargs.get("backend", None)["_target_"]
@@ -890,16 +845,7 @@ def setup_model_and_optimizer(
     # Recipe-level attn_implementation wins; pop it so it doesn't collide with
     # the explicit attn_implementation kwarg passed to from_pretrained() below.
     if "attn_implementation" in automodel_kwargs:
-        requested = automodel_kwargs.pop("attn_implementation")
-        # Sequence packing relies on flash_attention_2 to honor cu_seqlens; any
-        # other backend would silently run cross-document attention.
-        # Entrypoint validation rejects Automodel packing with cp_size > 1.
-        if runtime_config.enable_seq_packing and requested != "flash_attention_2":
-            raise ValueError(
-                "sequence_packing requires attn_implementation='flash_attention_2', "
-                f"but the recipe set automodel_kwargs.attn_implementation={requested!r}."
-            )
-        attn_impl = requested
+        attn_impl = automodel_kwargs.pop("attn_implementation")
 
     # Determine SDPA method for activation checkpointing and CP
     from torch.nn.attention import SDPBackend
@@ -1142,10 +1088,6 @@ def setup_model_and_optimizer(
                         )
                     )
                 else:
-                    assert "milestones" in scheduler_cfg, (
-                        "unknown scheduler config: ",
-                        scheduler_cfg,
-                    )
                     milestones: list[int] = scheduler_cfg["milestones"]
 
             scheduler = torch.optim.lr_scheduler.SequentialLR(
