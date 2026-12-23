@@ -47,14 +47,12 @@ if TYPE_CHECKING:
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # deferred checkpoint finalization
     if entrypoint == EntryPoint.SFT_V2 and config.sft.defer_async_checkpoint_finalize:
-        # resolve config
+        # async save
         policy = get_policy_config(config)
         megatron = policy.get("megatron_cfg") if policy else None
         checkpoint = (
             megatron.get("checkpoint") if is_megatron_enabled(megatron) else None
         )
-
-        # async save
         if not checkpoint or not checkpoint.get("async_save"):
             raise ValueError(
                 "sft.defer_async_checkpoint_finalize requires "
@@ -66,7 +64,6 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         config = cast("SingleControllerMasterConfig", config)
         rollout = config.rollout_checkpointing
-        recovery = config.rollout_recovery
 
         # checkpoint fingerprint exclusions
         invalid = [
@@ -96,6 +93,7 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # rollout snapshots need the trainer checkpoint before the next step
+            recovery = config.rollout_recovery
             if rollout.snapshot_attempt_interval_s is not None or (
                 recovery.turn_checkpointing_enabled
                 and rollout.snapshot_on_trainer_checkpoint
@@ -168,8 +166,6 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         return
 
     # resolve config
-    backend = data.get("backend")
-    energon = data.get("energon")
     multiple_dataloaders = data.get("use_multiple_dataloader")
 
     # legacy grpo multiple dataloaders
@@ -226,8 +222,10 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # energon
+    backend = data.get("backend")
     if backend == "energon":
         # energon loader
+        energon = data.get("energon")
         if energon is None:
             raise ValueError("data.backend=energon requires a data.energon block.")
 
@@ -324,19 +322,14 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         return
 
-    # resolve config
     use_nemo_gym = bool(env.get("should_use_nemo_gym"))
-    mask_sample_rules = env.get("mask_sample_rules")
-
     if use_nemo_gym:
-        # resolve config
+        # rollout turns
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             section = "ppo" if is_ppo_run(config) else "grpo"
         else:
             section = entrypoint.value
         algo = getattr(config, section)
-
-        # rollout turns
         if algo.max_rollout_turns != 1:
             raise ValueError(
                 f"env.should_use_nemo_gym=true requires {section}.max_rollout_turns=1 "
@@ -344,6 +337,7 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
     else:
         # sample masking
+        mask_sample_rules = env.get("mask_sample_rules")
         if mask_sample_rules:
             raise ValueError(
                 "env.mask_sample_rules requires the NeMo-Gym rollout path "
@@ -359,9 +353,7 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
     config = cast("SingleControllerMasterConfig", config)
     failure = config.async_rl.rollout_failure
     watchdog = config.async_rl.stall_watchdog
-    rollout_timeout_s = failure.nemo_gym.rollout_timeout_s
     recovery = config.rollout_recovery
-    rollout = config.rollout_checkpointing
     token_capture = config.token_capture
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
@@ -394,6 +386,7 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
         )
 
     # watchdog and rollout deadlines
+    rollout_timeout_s = failure.nemo_gym.rollout_timeout_s
     for name, deadline in (
         ("nemo_gym.rollout_timeout_s", rollout_timeout_s),
         ("native.generation_timeout_s", failure.native.generation_timeout_s),
@@ -483,6 +476,7 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
             )
 
         # environment snapshots
+        rollout = config.rollout_checkpointing
         if (
             rollout.snapshot_attempt_interval_s is None
             and not rollout.snapshot_on_trainer_checkpoint
@@ -516,7 +510,6 @@ def _check_logger(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint == EntryPoint.EVAL:
         return
 
-    # resolve config
     logger = getattr(config, "logger", None)
     if logger is None:
         return

@@ -79,9 +79,11 @@ For a new feature, follow these steps in order and stop at the first match.
 
 Define helpers before callers. Within each function, use the following order and omit any step that does not apply.
 
-1. `# resolve config` — Read the settings the checks need into local variables.
+1. `# resolve config` — Resolve only settings and derived values shared by multiple checks or helpers.
 2. `# dispatch checks` — Call the relevant helpers.
 3. Check the features handled directly by this function. Start each independent block with a short lowercase comment naming the feature or config key, without a final period. Separate blocks with a blank line.
+
+**Keep setup used by only one check block directly under that block's comment.** For example, read and parse `fp4_cfg` in the block that checks FP4. Build the list of policy and OPD teacher Megatron settings immediately before the loop that checks them.
 
 For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
 

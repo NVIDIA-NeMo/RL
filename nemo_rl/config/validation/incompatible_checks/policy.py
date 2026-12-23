@@ -47,23 +47,12 @@ def _check_automodel(
 
     # resolve config
     pp_size = automodel.get("pipeline_parallel_size", 1)
-    pipeline = automodel.get("pipeline")
-    if isinstance(pipeline, dict):
-        pipeline = policy_schema.AutomodelPipelineConfig.model_validate(pipeline)
-    packing = policy.get("sequence_packing")
-    packing_enabled = bool(packing and packing["enabled"])
-    automodel_kwargs = automodel.get("automodel_kwargs") or {}
-    attn_implementation = automodel_kwargs.get(
-        "attn_implementation", "flash_attention_2"
-    )
     precision = policy.get("precision")
-    fsdp_output_dtype = automodel.get("fsdp_output_dtype", "float32")
-    lora = automodel.get("lora_cfg")
     draft = get_draft_config(policy)
-    reward_model = policy.get("reward_model_cfg")
-    dynamic_batching = policy.get("dynamic_batching")
+    supported_dtypes = ("float32", "float16", "bfloat16")
 
     # value head
+    reward_model = policy.get("reward_model_cfg")
     if path == "value" and (
         not reward_model
         or not reward_model["enabled"]
@@ -75,11 +64,11 @@ def _check_automodel(
         )
 
     # precision
-    supported_dtypes = ("float32", "float16", "bfloat16")
     if precision is not None and precision not in supported_dtypes:
         raise ValueError(f"Unknown precision for {path}: {precision}")
 
     # fsdp output dtype
+    fsdp_output_dtype = automodel.get("fsdp_output_dtype", "float32")
     if fsdp_output_dtype not in supported_dtypes:
         raise ValueError(
             f"Unknown FSDP output dtype for {path}.automodel_cfg.fsdp_output_dtype: {fsdp_output_dtype}"
@@ -92,6 +81,9 @@ def _check_automodel(
         )
 
     # pipeline schedule
+    pipeline = automodel.get("pipeline")
+    if isinstance(pipeline, dict):
+        pipeline = policy_schema.AutomodelPipelineConfig.model_validate(pipeline)
     if pp_size > 1 and path != "value":
         if pipeline is None:
             raise ValueError(
@@ -131,6 +123,8 @@ def _check_automodel(
             )
 
     # sequence packing
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
     if packing_enabled:
         if precision is not None and precision not in ("float16", "bfloat16"):
             raise ValueError(
@@ -139,6 +133,10 @@ def _check_automodel(
             )
 
         # packing relies on FlashAttention 2 honoring cu_seqlens at document boundaries
+        automodel_kwargs = automodel.get("automodel_kwargs") or {}
+        attn_implementation = automodel_kwargs.get(
+            "attn_implementation", "flash_attention_2"
+        )
         if attn_implementation != "flash_attention_2":
             raise ValueError(
                 f"{path}.sequence_packing requires attn_implementation='flash_attention_2', "
@@ -146,6 +144,7 @@ def _check_automodel(
             )
 
     # single controller dynamic batching
+    dynamic_batching = policy.get("dynamic_batching")
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and path == "policy"
@@ -154,14 +153,9 @@ def _check_automodel(
     ):
         # resolve config
         sequence_round = dynamic_batching["sequence_length_round"]
-        alignment = policy["make_sequence_length_divisible_by"]
-        algo = get_algo_config(config)
-        logprobs_required = not (
-            skip_policy_logprob(config.loss_fn, algo)
-            and skip_reference_logprob(config.loss_fn, algo)
-        )
 
         # sequence alignment
+        alignment = policy["make_sequence_length_divisible_by"]
         if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
             raise ValueError(
                 "AutoModel SC dynamic sequence_length_round must be positive and "
@@ -170,6 +164,11 @@ def _check_automodel(
             )
 
         # padded token budgets
+        algo = get_algo_config(config)
+        logprobs_required = not (
+            skip_policy_logprob(config.loss_fn, algo)
+            and skip_reference_logprob(config.loss_fn, algo)
+        )
         length = policy["max_total_sequence_length"]
         padded_max = (length + sequence_round - 1) // sequence_round * sequence_round
         budgets: dict[str, int | None] = {
@@ -185,6 +184,7 @@ def _check_automodel(
                 )
 
     # lora warm start
+    lora = automodel.get("lora_cfg")
     if lora and lora.get("restore_from") and not lora["enabled"]:
         raise ValueError(
             f"{path}.automodel_cfg.lora_cfg.restore_from is set but "
@@ -221,11 +221,8 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
     Do not copy this pattern. Follow the contributing skill and add checks
     to the existing backend function without creating standalone helpers.
     """
-    # resolve config
-    overrides = megatron.get("model_overrides")
-    fp8 = megatron.get("fp8_cfg")
-
     # model overrides
+    overrides = megatron.get("model_overrides")
     if overrides:
         first_class_fields = (
             set(policy_schema.MegatronConfig.__annotations__) | set(megatron)
@@ -241,6 +238,7 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
             )
 
     # low precision
+    fp8 = megatron.get("fp8_cfg")
     fp4 = megatron.get("fp4_cfg")
     if isinstance(fp4, dict):
         fp4 = policy_schema.Fp4Config.model_validate(fp4)
@@ -265,17 +263,10 @@ def _check_megatron(
     assert is_megatron_enabled(megatron)
 
     # resolve config
-    rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
-    optimizer = megatron.get("optimizer")
-    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
-    peft = megatron.get("peft")
-    packing = policy.get("sequence_packing")
-    packing_enabled = bool(packing and packing["enabled"])
-    chunk_size = policy.get("logprob_chunk_size")
-    chunking_enabled = chunk_size is not None and chunk_size > 0
     generation = policy.get("generation")
 
     # yarn
+    rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
     if rope_scaling.get("rope_type") == "yarn":
         required_fields = (
             "factor",
@@ -294,6 +285,7 @@ def _check_megatron(
             )
 
     # peft warm start
+    peft = megatron.get("peft")
     if peft and peft.get("restore_from") and not peft["enabled"]:
         raise ValueError(
             f"{path}.megatron_cfg.peft.restore_from is set but {path}.megatron_cfg.peft.enabled "
@@ -301,6 +293,7 @@ def _check_megatron(
         )
 
     # optimizer cpu offloading
+    optimizer = megatron.get("optimizer")
     if optimizer and optimizer.get("optimizer_cpu_offload"):
         # offload fraction
         if not 0 < optimizer["optimizer_offload_fraction"] <= 1:
@@ -332,6 +325,7 @@ def _check_megatron(
         needs_logits = config.loss_fn.score_centering or replay_enabled
 
         # fused linear logprobs
+        use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
         if needs_logits and use_fused_linear_logprobs:
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
@@ -363,6 +357,10 @@ def _check_megatron(
         validate_zero_train_gen_kl(policy, check_environment=False)
 
     # shared policy and opd teacher settings
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
+    chunk_size = policy.get("logprob_chunk_size")
+    chunking_enabled = chunk_size is not None and chunk_size > 0
     opd_megatron_configs: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
     if path == "policy":
         opd_megatron_configs.extend(
@@ -370,16 +368,11 @@ def _check_megatron(
             for teacher in get_opd_teachers(config)
         )
     for model_path, model in opd_megatron_configs:
-        # resolve config
-        tp_enabled = model.get("tensor_model_parallel_size", 1) > 1
-        cp_enabled = model.get("context_parallel_size", 1) > 1
-        offload_modules = model.get("offload_modules")
-        hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(model)
-
         # dispatch checks
         check_megatron_model(model, path=f"{model_path}.megatron_cfg")
 
         # hybridep input prepadding
+        hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(model)
         if hybridep_prepadding_enabled:
             if model.get("moe_token_dispatcher_type") != "flex":
                 raise ValueError(
@@ -393,12 +386,14 @@ def _check_megatron(
                 )
 
         # context parallelism splits and reassembles shards per packed sequence
+        cp_enabled = model.get("context_parallel_size", 1) > 1
         if cp_enabled and not packing_enabled:
             raise ValueError(
                 f"Megatron context parallelism requires {model_path}.sequence_packing.enabled=true."
             )
 
         # inference-optimized layers
+        tp_enabled = model.get("tensor_model_parallel_size", 1) > 1
         if (
             model.get("transformer_impl") == "inference_optimized"
             and tp_enabled
@@ -410,6 +405,7 @@ def _check_megatron(
             )
 
         # activation offloading
+        offload_modules = model.get("offload_modules")
         if model.get("fine_grained_activation_offloading") and (
             not isinstance(offload_modules, list) or not offload_modules
         ):
@@ -459,18 +455,17 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             continue
 
         # resolve config
-        megatron_enabled = is_megatron_enabled(megatron)
-        dynamic_batching = policy.get("dynamic_batching")
         packing = policy.get("sequence_packing")
-        draft = get_draft_config(policy)
 
         # dispatch checks
+        megatron_enabled = is_megatron_enabled(megatron)
         if megatron_enabled:
             _check_megatron(config, policy, path=path, entrypoint=entrypoint)
         else:
             _check_automodel(config, policy, path=path, entrypoint=entrypoint)
 
         # dynamic batching and sequence packing
+        dynamic_batching = policy.get("dynamic_batching")
         if (
             dynamic_batching
             and dynamic_batching["enabled"]
@@ -498,6 +493,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
         # draft optimizer
+        draft = get_draft_config(policy)
         if draft and draft.speculator_type == "eagle3" and draft.optimizer:
             optimizer = draft.optimizer
             if optimizer.min_lr is not None and optimizer.min_lr > optimizer.lr:

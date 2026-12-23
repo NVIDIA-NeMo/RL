@@ -74,34 +74,24 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     vllm = generation["vllm_cfg"]
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     is_mx = vllm.get("is_mx")
-    patterns = vllm.get("quantization_ignore_patterns")
-    policy = get_policy_config(config)
     env = get_env_config(config)
     transport = generation.get("refit_transport")
     vllm_kwargs = generation.get("vllm_kwargs") or {}
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     async_engine = uses_async_rollouts(config, generation)
-    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     expose_http_server = enable_nemo_gym or vllm.get("expose_http_server")
     api_server_count = vllm.get("http_api_server_count", 1)
-    scheduling_policy = vllm_kwargs.get("scheduling_policy")
-    aging_s = vllm.get("turn_priority_aging_s")
-    budget_ms = vllm.get("output_loop_yield_budget_ms")
     interval_ms = vllm.get("actor_gil_switch_interval_ms")
     threshold = vllm.get("actor_gc_threshold")
     refit_prequantize = vllm.get("refit_prequantize")
     colocated = generation.get("colocated")
-    tp_size = vllm.get("tensor_parallel_size")
-    ep_size = vllm.get("expert_parallel_size")
-    pp_size = vllm.get("pipeline_parallel_size", 1)
-    top_k = generation.get("top_k")
-    top_p = generation.get("top_p")
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
 
     # async ppo generation
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     if async_ppo_enabled and not async_engine:
         raise ValueError(
             f"Async PPO with vLLM requires {path}.vllm_cfg.async_engine=true."
@@ -136,6 +126,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
 
     # real quantization
+    policy = get_policy_config(config)
     if (
         entrypoint
         in (EntryPoint.GRPO, EntryPoint.DISTILLATION, EntryPoint.SINGLE_CONTROLLER)
@@ -175,6 +166,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise ValueError("vllm_cfg.is_mx=True requires precision='fp8'")
 
     # quantization exclusions
+    patterns = vllm.get("quantization_ignore_patterns")
     if patterns is not None:
         # mxfp8 requirement
         if not is_mx:
@@ -207,12 +199,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # pipeline parallelism
+    pp_size = vllm.get("pipeline_parallel_size", 1)
     if pp_size > 1 and not async_engine:
         raise ValueError(
             "When pipeline_parallel_size > 1, async_engine must be set to True in the vLLM configuration."
         )
 
     # expert parallelism
+    tp_size = vllm.get("tensor_parallel_size")
+    ep_size = vllm.get("expert_parallel_size")
     if (
         ep_size is not None
         and ep_size > 1
@@ -224,12 +219,14 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # top-k sampling
+    top_k = generation.get("top_k")
     if top_k is not None and top_k != -1 and top_k < 1:
         raise ValueError(
             f"top_k valid values: i) None or -1: no filtering. ii) >= 1: top-k filtering. Got top_k={top_k}."
         )
 
     # top-p sampling
+    top_p = generation.get("top_p")
     if top_p is not None and (top_p <= 0 or top_p > 1.0):
         raise ValueError(
             f"top_p valid values: i) 1.0: no filtering. ii) (0, 1]: top-p filtering. Got top_p={top_p}."
@@ -295,6 +292,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # scheduling policy
+    scheduling_policy = vllm_kwargs.get("scheduling_policy")
     if (
         vllm.get("prioritize_later_turns")
         and scheduling_policy != "priority"
@@ -307,6 +305,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # turn priority aging
+    aging_s = vllm.get("turn_priority_aging_s")
     if aging_s is not None:
         if not vllm.get("prioritize_later_turns"):
             raise ValueError(
@@ -328,6 +327,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # output loop yield budget
+    budget_ms = vllm.get("output_loop_yield_budget_ms")
     if budget_ms is not None:
         if not async_engine:
             raise ValueError(
@@ -442,15 +442,11 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
     megatron = policy.get("megatron_cfg") if policy else None
-    megatron_enabled = is_megatron_enabled(megatron)
-    layout: dict[str, Any] = {**(megatron or {}), **mcore}
     refit_transport = generation.get("refit_transport")
-    refit_backend = mcore.get("refit_backend")
-    batch_bytes = mcore.get("refit_execution_batch_bytes")
     colocated = generation.get("colocated")
-    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # megatron trainer
+    megatron_enabled = is_megatron_enabled(megatron)
     if policy is not None and not megatron_enabled:
         raise ValueError(
             "policy.generation.backend='megatron' requires the Megatron trainer "
@@ -479,6 +475,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # kv cache recomputation
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER:
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             path = "async_rl"
@@ -500,6 +497,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # inference-optimized layers
+    layout: dict[str, Any] = {**(megatron or {}), **mcore}
     if layout.get("transformer_impl") == "inference_optimized" and not layout.get(
         "sequence_parallel"
     ):
@@ -519,6 +517,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # native mcore refit
+    refit_backend = mcore.get("refit_backend")
     if refit_transport == "mcore":
         if refit_backend not in ("gloo", "nccl", "nccl_m2n", "nvshmem"):
             raise ValueError(
@@ -542,6 +541,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # refit staging
+    batch_bytes = mcore.get("refit_execution_batch_bytes")
     if batch_bytes is not None and batch_bytes <= 0:
         raise ValueError(
             "policy.generation.mcore_generation_config.refit_execution_batch_bytes must be positive or null."
@@ -568,17 +568,17 @@ def _check_sglang(generation: GenerationConfig) -> None:
 
     # resolve config
     sglang = cast("SGLangConfig", generation)["sglang_cfg"]
-    router = sglang.get("sglang_router_config") or {}
-    quantization = sglang.get("quantization")
-    quantization_scheme = quantization.get("scheme") if quantization else None
 
     # weight synchronization
+    quantization = sglang.get("quantization")
+    quantization_scheme = quantization.get("scheme") if quantization else None
     if quantization_scheme != "bf16":
         raise ValueError(
             f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
         )
 
     # managed router retry budgets
+    router = sglang.get("sglang_router_config") or {}
     if not router.get("use_external_router"):
         for key in ("retry_max_retries", "cb_failure_threshold"):
             if key in router:
@@ -597,21 +597,11 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     trtllm = generation["trtllm_cfg"]
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     in_flight_weight_updates = bool(trtllm.get("in_flight_weight_updates"))
-    logprobs_mode = trtllm.get("logprobs_mode")
-    disagg_server = as_dict(trtllm.get("disagg_server"))
     resolved = resolve_role_overrides(generation)
-    async_engine = uses_async_rollouts(config, generation)
-    colocated = generation.get("colocated")
     disagg_enabled = resolve_disagg_layout(resolved).enabled
-    if disagg_enabled:
-        engines = [
-            (f"trtllm_cfg.{role}_engine", role_engine_config(resolved, role))
-            for role in ("prefill", "decode")
-        ]
-    else:
-        engines = [("trtllm_cfg", cast(dict[str, Any], resolved["trtllm_cfg"]))]
 
     # logprobs mode
+    logprobs_mode = trtllm.get("logprobs_mode")
     if logprobs_mode not in (None, "processed_logprobs", "raw_logprobs"):
         raise ValueError(
             f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}. "
@@ -619,6 +609,7 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # async engine
+    async_engine = uses_async_rollouts(config, generation)
     if not async_engine:
         raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
 
@@ -654,6 +645,7 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # disaggregation layout
+    disagg_server = as_dict(trtllm.get("disagg_server"))
     misplaced = sorted(disagg_server.keys() & DisaggConfig.model_fields.keys())
     if misplaced:
         raise ValueError(
@@ -663,6 +655,7 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # disaggregated engines must stay resident during training
+    colocated = generation.get("colocated")
     if disagg_enabled and colocated and colocated["enabled"]:
         raise ValueError(
             "PD disaggregation requires non-colocated generation. Set colocated.enabled=false "
@@ -670,9 +663,14 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # each role can override parallelism and cache settings
+    if disagg_enabled:
+        engines = [
+            (f"trtllm_cfg.{role}_engine", role_engine_config(resolved, role))
+            for role in ("prefill", "decode")
+        ]
+    else:
+        engines = [("trtllm_cfg", cast(dict[str, Any], resolved["trtllm_cfg"]))]
     for label, engine in engines:
-        moe_tp = engine.get("moe_tensor_parallel_size")
-        moe_ep = engine.get("moe_expert_parallel_size")
         kwargs = (
             engine.get("trtllm_kwargs")
             if disagg_enabled
@@ -720,6 +718,8 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     )
 
         # moe parallelism
+        moe_tp = engine.get("moe_tensor_parallel_size")
+        moe_ep = engine.get("moe_expert_parallel_size")
         if moe_tp is not None or moe_ep is not None:
             product = (moe_tp or 1) * (moe_ep or 1)
             engine_tp = int(engine["tensor_parallel_size"])
@@ -769,9 +769,9 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         path = "generation"
     else:
         path = "policy.generation"
-    extra_cli_args = dynamo_cfg(generation).frontend_args.extra_cli_args
 
     # frontend chat processing
+    extra_cli_args = dynamo_cfg(generation).frontend_args.extra_cli_args
     for flag in (
         "--dyn-chat-processor",
         "--dyn-chat-processor-config",
@@ -798,9 +798,6 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # dynamo frontend
         vllm = cast("VllmConfig", generation).get("vllm_cfg")
         if vllm is not None:
-            api_server_count = vllm.get("http_api_server_count", 1)
-            colocated = generation.get("colocated")
-
             # http server authentication
             if vllm.get("http_server_api_key_required"):
                 raise ValueError(
@@ -811,6 +808,7 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # multiple http servers
+            api_server_count = vllm.get("http_api_server_count", 1)
             if api_server_count > 1:
                 raise ValueError(
                     f"{path}.vllm_cfg.http_api_server_count > 1 is not "
@@ -821,6 +819,7 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # colocation
+            colocated = generation.get("colocated")
             if colocated is not None and colocated["enabled"]:
                 raise ValueError(
                     f"{path}.dynamo=true requires non-colocated generation "
@@ -859,7 +858,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-    disaggregation = generation.get("disaggregation")
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
     top_k = generation.get("top_k")
@@ -867,16 +865,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     top_k_enabled = top_k is not None and top_k > 0
     top_p_enabled = top_p is not None and top_p != 1.0
     filtered = top_k_enabled or top_p_enabled
-    transport = generation.get("refit_transport")
-    checkpoint_engine = transport == "nixl" or (
-        isinstance(transport, str) and ":" in transport
-    )
-    buffer_size = policy.get("refit_buffer_size_gb") if policy else None
-    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
-    if entrypoint == EntryPoint.EVAL:
-        path = "generation"
-    else:
-        path = "policy.generation"
 
     # dispatch checks
     if dynamo:
@@ -896,9 +884,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         async_rl = config.async_rl
         top_logprobs = generation.get("top_logprobs", 0)
         score_centering = config.loss_fn.score_centering
-        fleet_health = async_rl.generation_fleet_health
         router = async_rl.generation_router
-        rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
 
         # refit actor placement
         if async_rl.refit_actor.enabled and generation["colocated"]["enabled"]:
@@ -964,6 +950,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # fleet health probes
+        fleet_health = async_rl.generation_fleet_health
         if fleet_health.probe_timeout_s >= fleet_health.probe_interval_s:
             raise ValueError(
                 f"async_rl.generation_fleet_health.probe_timeout_s ({fleet_health.probe_timeout_s}) "
@@ -985,6 +972,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # router timeouts
+        rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
         if router.connect_timeout_s > router.backend_timeout_s:
             raise ValueError(
                 f"async_rl.generation_router.connect_timeout_s ({router.connect_timeout_s}) "
@@ -1009,6 +997,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # async grpo generation
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if (
         async_grpo_enabled
         and backend in ("vllm", "trtllm")
@@ -1020,6 +1009,10 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # unused dynamo config
     if generation.get("dynamo_cfg") is not None and not dynamo:
+        if entrypoint == EntryPoint.EVAL:
+            path = "generation"
+        else:
+            path = "policy.generation"
         raise ValueError(
             f"{path}.dynamo_cfg is set but {path}.dynamo is not "
             f"true, so it would be ignored. Set {path}.dynamo=true to "
@@ -1067,6 +1060,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # only NeMo-Gym reaches disaggregated frontends over HTTP
+    disaggregation = generation.get("disaggregation")
     if (
         entrypoint == EntryPoint.GRPO
         and disaggregation is not None
@@ -1078,6 +1072,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # refit buffer
+    transport = generation.get("refit_transport")
+    checkpoint_engine = transport == "nixl" or (
+        isinstance(transport, str) and ":" in transport
+    )
+    buffer_size = policy.get("refit_buffer_size_gb") if policy else None
     if not checkpoint_engine and buffer_size is not None and buffer_size <= 0:
         raise ValueError("policy.refit_buffer_size_gb must be > 0")
 

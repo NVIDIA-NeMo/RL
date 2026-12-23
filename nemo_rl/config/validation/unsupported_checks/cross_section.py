@@ -103,12 +103,10 @@ def _check_draft_refit(config: BaseModel) -> None:
         if draft is None or not draft.enabled:
             continue
 
-        # resolve config
-        generation = policy.get("generation")
-        refit_transport = generation.get("refit_transport") if generation else None
-
         # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
         # weights, leaving the serving draft stale
+        generation = policy.get("generation")
+        refit_transport = generation.get("refit_transport") if generation else None
         if (
             refit_transport == "nccl_reshard"
             or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
@@ -257,11 +255,9 @@ def _check_fp32_lm_head(
     if not (vllm and vllm.get("fp32_lm_head")):
         return
 
-    # resolve config
+    # fp32 lm head
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
-
-    # fp32 lm head
     if automodel_enabled:
         raise_unsupported_feature(
             feature="policy.generation.vllm_cfg.fp32_lm_head=true",
@@ -283,14 +279,9 @@ def _check_nvfp4_rollout(
     if parse_nvfp4_pertoken_rollout(generation) is None:
         return
 
-    # resolve config
-    megatron = policy.get("megatron_cfg") if policy else None
-    megatron_enabled = is_megatron_enabled(megatron)
-    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
-    vllm_kwargs = generation.get("vllm_kwargs") or {}
-    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
-
     # vllm rollout
+    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
+    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
     if vllm is not None:
         if entrypoint == EntryPoint.EVAL:
             raise_unsupported_feature(
@@ -311,6 +302,7 @@ def _check_nvfp4_rollout(
             )
 
         # speculative decoding
+        vllm_kwargs = generation.get("vllm_kwargs") or {}
         speculative = vllm_kwargs.get("speculative_config")
         if speculative and not (
             isinstance(speculative, dict)
@@ -323,6 +315,8 @@ def _check_nvfp4_rollout(
             )
 
     # training backend
+    megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
     if policy is not None and not megatron_enabled:
         raise_unsupported_feature(
             feature="policy.generation.nvfp4_pertoken_rollout",
@@ -344,13 +338,8 @@ def _check_nccl_reshard_refit(
     # resolve config
     path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
     megatron = policy.get("megatron_cfg") if policy else None
-    automodel = policy.get("automodel_cfg") if policy else None
-    megatron_enabled = is_megatron_enabled(megatron)
-    automodel_enabled = is_automodel_enabled(automodel)
     backend = generation.get("backend")
-    colocated = generation.get("colocated")
     vllm_kwargs = cast("VllmConfig", generation).get("vllm_kwargs") or {}
-    speculative = vllm_kwargs.get("speculative_config")
 
     # legacy ppo
     if entrypoint == EntryPoint.PPO:
@@ -375,6 +364,7 @@ def _check_nccl_reshard_refit(
         )
 
     # colocation
+    colocated = generation.get("colocated")
     if colocated and colocated["enabled"]:
         raise_unsupported_feature(
             feature="nccl_reshard refit",
@@ -401,6 +391,9 @@ def _check_nccl_reshard_refit(
         )
 
     # training backend
+    automodel = policy.get("automodel_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+    automodel_enabled = is_automodel_enabled(automodel)
     if not megatron_enabled or automodel_enabled:
         raise_unsupported_feature(
             feature="nccl_reshard refit",
@@ -417,6 +410,7 @@ def _check_nccl_reshard_refit(
         )
 
     # refit finalizes only the target model
+    speculative = vllm_kwargs.get("speculative_config")
     if isinstance(speculative, dict):
         # vLLM can infer the method from the draft checkpoint
         method = speculative.get("method")
@@ -494,9 +488,9 @@ def _check_nccl_reshard_refit(
     if backend == "vllm":
         # resolve config
         vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
-        precision = vllm.get("precision")
 
         # weight precision
+        precision = vllm.get("precision")
         if precision not in (
             None,
             "auto",
@@ -535,7 +529,6 @@ def _check_nccl_reshard_refit(
         # resolve config
         mcore = cast("MCoreGenerationConfig", generation)
         mcore_generation = {**megatron, **(mcore.get("mcore_generation_config") or {})}
-        gen_fp8 = mcore_generation.get("fp8_cfg") or {}
 
         # pipeline parallelism
         if mcore_generation.get("pipeline_model_parallel_size", 1) != 1:
@@ -546,6 +539,7 @@ def _check_nccl_reshard_refit(
             )
 
         # fp8 recipe
+        gen_fp8 = mcore_generation.get("fp8_cfg") or {}
         if gen_fp8.get("enabled") and gen_fp8.get("fp8_recipe") not in (
             "mxfp8",
             "blockwise",

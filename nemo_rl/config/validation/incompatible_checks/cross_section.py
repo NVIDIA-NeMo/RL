@@ -89,13 +89,18 @@ def _check_validation_sampling(
         and validation_sampling_enabled
         and generation["backend"] == "sglang"
     ):
+        # val_temperature
         val_temperature = generation["val_temperature"]
-        val_top_k = generation["val_top_k"]
         if not math.isfinite(val_temperature) or val_temperature < 0:
             raise ValueError("SGLang val_temperature must be finite and nonnegative")
+
+        # val_top_p
         if not 0 < generation["val_top_p"] <= 1:
             raise ValueError("SGLang val_top_p must be in (0, 1]")
+
+        # val_top_k
         # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
+        val_top_k = generation["val_top_k"]
         if (
             val_temperature >= 1e-6
             and val_top_k is not None
@@ -122,11 +127,6 @@ def _check_resources(
         return
 
     # resolve config
-    opd = getattr(config, "on_policy_distillation", None)
-    value = getattr(config, "value", None)
-    teachers = opd.non_colocated_teachers if opd is not None and opd.enabled else None
-    teachers_enabled = teachers is not None and teachers.enabled
-    dedicated_value = bool(value and value.get("dedicated"))
     reward_model_enabled = uses_reward_model(config, entrypoint=entrypoint)
     reward_model = get_reward_model_config(config) if reward_model_enabled else None
     colocated = generation["colocated"]
@@ -195,6 +195,9 @@ def _check_resources(
             )
 
     # non-colocated teachers
+    opd = getattr(config, "on_policy_distillation", None)
+    teachers = opd.non_colocated_teachers if opd is not None and opd.enabled else None
+    teachers_enabled = teachers is not None and teachers.enabled
     if (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and teachers_enabled
@@ -225,6 +228,8 @@ def _check_resources(
             )
 
     # dedicated critic
+    value = getattr(config, "value", None)
+    dedicated_value = bool(value and value.get("dedicated"))
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and dedicated_value:
         # resolve config
         resources = value.get("resources")
@@ -328,8 +333,6 @@ def _check_lora_refit(
         return
 
     # resolve config
-    automodel = policy.get("automodel_cfg")
-    lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
     mode = generation.get("lora_refit_mode")
 
     # refit mode
@@ -343,6 +346,8 @@ def _check_lora_refit(
         )
 
     # native refit
+    automodel = policy.get("automodel_cfg")
+    lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
     if (
         mode == "native"
         and generation["backend"] == "vllm"
@@ -350,7 +355,6 @@ def _check_lora_refit(
         and lora["enabled"] is True
     ):
         generation = cast("VllmConfig", generation)
-        vllm = generation["vllm_cfg"]
         vllm_kwargs = generation.get("vllm_kwargs") or {}
 
         # adapter loading
@@ -378,6 +382,7 @@ def _check_lora_refit(
             )
 
         # adapter precision
+        vllm = generation["vllm_cfg"]
         precision = policy["precision"]
         lora_dtype = NATIVE_LORA_DTYPE_BY_PRECISION.get(precision)
         rollout_precision = vllm.get("precision")
@@ -461,13 +466,6 @@ def _check_fp32_lm_head(
 
     # training with vllm rollouts
     if policy is not None and vllm is not None:
-        # resolve config
-        megatron = policy.get("megatron_cfg")
-        megatron_enabled = is_megatron_enabled(megatron)
-        megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
-        megatron_fp32 = bool(megatron_fp32_value)
-        vllm_fp32 = bool(vllm.get("fp32_lm_head"))
-
         # head dtype overrides
         for name, overrides in (
             ("policy.hf_config_overrides", policy.get("hf_config_overrides")),
@@ -480,6 +478,11 @@ def _check_fp32_lm_head(
                 )
 
         # matching the trainer and rollout LM-head dtypes reduces logprob drift
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+        megatron_fp32_value = megatron.get("fp32_lm_head") if megatron_enabled else None
+        megatron_fp32 = bool(megatron_fp32_value)
+        vllm_fp32 = bool(vllm.get("fp32_lm_head"))
         if megatron_enabled and megatron_fp32 != vllm_fp32:
             raise ValueError(
                 "fp32 LM head must be enabled on both Megatron training and vLLM "
@@ -502,13 +505,8 @@ def _check_nvfp4_rollout(
     if parse_nvfp4_pertoken_rollout(generation) is None:
         return
 
-    # resolve config
-    megatron = policy.get("megatron_cfg") if policy else None
-    megatron_enabled = is_megatron_enabled(megatron)
-    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
-    transport = generation.get("refit_transport")
-
     # vllm rollout
+    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
     if vllm is not None:
         # quantization
         if generation.get("quant_cfg") is not None or generation.get("real_quant"):
@@ -518,6 +516,7 @@ def _check_nvfp4_rollout(
             )
 
         # refit transport
+        transport = generation.get("refit_transport")
         if transport is not None:
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout requires refit_transport=null"
@@ -536,6 +535,8 @@ def _check_nvfp4_rollout(
             )
 
     # transformer engine precision settings
+    megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
     if policy is not None and megatron_enabled:
         fp4 = megatron.get("fp4_cfg")
         if isinstance(fp4, dict):
@@ -587,11 +588,11 @@ def _check_nccl_reshard_refit(
         return
 
     # resolve config
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
     backend = generation.get("backend")
 
     # megatron training
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
     if megatron_enabled:
         # resolve config
         fp8 = megatron.get("fp8_cfg") or {}
