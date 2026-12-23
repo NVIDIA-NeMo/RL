@@ -43,9 +43,6 @@ from nemo_rl.models.generation.trtllm.config import (
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import (
-        MasterConfig as SingleControllerMasterConfig,
-    )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
@@ -206,17 +203,8 @@ def _check_resources(
     # dedicated critic
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and dedicated_value:
         # resolve config
-        config = cast("SingleControllerMasterConfig", config)
-        megatron = config.policy.get("megatron_cfg")
-        megatron_enabled = is_megatron_enabled(megatron)
         resources = value.get("resources")
         value_nodes = resources.num_nodes if resources is not None else None
-
-        # policy backend
-        if not megatron_enabled:
-            raise ValueError(
-                "value.dedicated=true requires policy.megatron_cfg.enabled=true"
-            )
 
         # generation placement
         if colocated["enabled"]:

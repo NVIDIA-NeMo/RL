@@ -921,22 +921,19 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
                 "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
             )
-        if top_logprobs > 0:
-            if backend != "vllm":
-                raise ValueError(
-                    "policy.generation.top_logprobs requires the vllm generation backend"
-                )
-            if not config.token_capture.enabled:
-                raise ValueError(
-                    "policy.generation.top_logprobs requires token_capture.enabled=true"
-                )
+        if top_logprobs > 0 and not config.token_capture.enabled:
+            raise ValueError(
+                "policy.generation.top_logprobs requires token_capture.enabled=true"
+            )
 
         # score centering
-        if score_centering:
-            if top_logprobs == 0:
-                raise ValueError(
-                    "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
-                )
+        if score_centering and top_logprobs == 0:
+            raise ValueError(
+                "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
+            )
+
+        # vllm sampler distribution
+        if score_centering and backend == "vllm":
             temperature = generation["temperature"]
             logprobs_mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
             if temperature <= 0 or not math.isfinite(temperature):

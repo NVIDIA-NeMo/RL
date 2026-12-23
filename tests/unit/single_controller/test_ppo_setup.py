@@ -336,6 +336,7 @@ class TestPPOValidation:
 
         if invalid_setting == "policy_backend":
             mc.policy["megatron_cfg"]["enabled"] = False
+            mc.policy["automodel_cfg"] = {"enabled": True}
         elif invalid_setting == "colocated":
             mc.policy["generation"]["colocated"]["enabled"] = True
         elif invalid_setting == "missing_value_nodes":
@@ -355,6 +356,7 @@ class TestPPOValidation:
 
         with pytest.raises(ValueError, match=message):
             check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize(
         "make_config",

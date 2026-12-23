@@ -639,6 +639,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
+    top_logprobs = generation.get("top_logprobs", 0)
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     async_rl_enabled = async_grpo_enabled or async_ppo_enabled
@@ -849,6 +850,18 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=suggestion,
             )
 
+    # sampler head backend
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and top_logprobs > 0
+        and backend != "vllm"
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.top_logprobs > 0",
+            condition=f"using {backend} generation in SingleController",
+            suggestion="set policy.generation.backend=vllm.",
+        )
+
     # sampler replay backend
     if replay_enabled and entrypoint != EntryPoint.EVAL and backend != "vllm":
         raise_unsupported_feature(
@@ -873,7 +886,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # unused sampler candidates
-        if generation.get("top_logprobs", 0) > 0:
+        if top_logprobs > 0:
             raise_unsupported_feature(
                 feature="policy.generation.top_logprobs > 0",
                 condition=condition,

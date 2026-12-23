@@ -182,19 +182,32 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 
 def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    # resolve config
     data_plane = getattr(config, "data_plane", None)
+    if not (data_plane and data_plane.get("enabled")):
+        return
+
+    # resolve config
+    simple = data_plane.get("simple")
 
     # legacy grpo
-    if entrypoint == EntryPoint.GRPO and data_plane and data_plane.get("enabled"):
+    if entrypoint == EntryPoint.GRPO:
         raise_unsupported_feature(
             feature="data_plane.enabled=true",
             condition="using legacy GRPO",
             suggestion="use SingleController or set data_plane.enabled=false.",
         )
 
-    # data plane snapshots
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and data_plane:
+    # single controller
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # async checkpointing
+        if simple and simple.async_checkpoint and simple.ssd_offload.enabled:
+            raise_unsupported_feature(
+                feature="SimpleStorage async checkpointing",
+                condition="using SSD offload",
+                suggestion="set data_plane.simple.async_checkpoint=false or data_plane.simple.ssd_offload.enabled=false.",
+            )
+
+        # data plane snapshots
         if (
             config.checkpointing.save_data_plane or rollout_snapshots_enabled(config)
         ) and not data_plane_supports_checkpointing(data_plane):

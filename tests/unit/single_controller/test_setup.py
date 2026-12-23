@@ -1327,8 +1327,9 @@ def test_token_capture_top_logprobs_rejects_megatron_generation():
     )
     mc.token_capture.enabled = True
     mc.policy["generation"]["top_logprobs"] = 4
-    with pytest.raises(ValueError, match="vllm generation backend"):
-        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="top_logprobs.*megatron generation"):
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -3061,6 +3062,7 @@ class TestSetup:
         with pytest.raises(ValueError, match=match):
             check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
             check_single_controller_compatibility(mc)
+            check_single_controller(mc)
 
     def test_mopd_global_baseline_requires_one_streaming_chunk_per_step(
         self, patched_factories
@@ -7425,14 +7427,29 @@ def test_minf_image_preprocessing_emits_float32_pixels():
     assert imgs_sizes.tolist() == [[4, 4]]
 
 
-def test_score_centering_rejects_logits_storage_reuse():
+@pytest.mark.parametrize(
+    "score_centering", [True, False], ids=["score-centering", "sampler-replay"]
+)
+def test_sampler_head_scoring_rejects_logits_storage_reuse(score_centering):
     mc = _make_master_config(
-        megatron_enabled=True, loss_cfg=ClippedPGLossConfig(score_centering=True)
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=score_centering),
     )
-    check_single_controller_compatibility(mc)
+    mc.policy["dynamic_batching"]["enabled"] = False
+    mc.policy["sequence_packing"] = {"enabled": True, "fuse_loss": True}
+    mc.policy["logprob_chunk_size"] = 128
+    mc.policy["megatron_cfg"]["defer_fp32_logits"] = True
+    mc.policy["generation"].update(
+        top_k=None,
+        top_p=1.0,
+        sampler_replay=SamplerReplayConfig(enabled=not score_centering),
+    )
+    check_policy_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     mc.policy["megatron_cfg"]["reuse_logits_storage"] = True
-    with pytest.raises(ValueError, match="loss_fn.score_centering"):
-        check_single_controller_compatibility(mc)
+    with pytest.raises(
+        ValueError, match="original packed logits.*reuse_logits_storage"
+    ):
+        check_policy_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def _fused_linear_logprobs_config() -> MasterConfig:

@@ -431,23 +431,27 @@ def _check_megatron(
             f"{path}.megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
         )
 
-    # fused linear logprobs
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and path == "policy"
-        and use_fused_linear_logprobs
-    ):
+    # single controller policy logits
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         # resolve config
         generation = policy.get("generation")
         replay = generation.get("sampler_replay") if generation else None
         replay_enabled = replay is not None and replay.enabled
+        needs_logits = config.loss_fn.score_centering or replay_enabled
 
-        # trainer logits
-        if config.loss_fn.score_centering or replay_enabled:
+        # fused linear logprobs
+        if needs_logits and use_fused_linear_logprobs:
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
+            )
+
+        # logits storage reuse
+        if needs_logits and megatron.get("reuse_logits_storage"):
+            raise ValueError(
+                "loss_fn.score_centering and sampler replay need the original packed logits. Disable "
+                "policy.megatron_cfg.reuse_logits_storage"
             )
 
     # zero train-gen mismatch

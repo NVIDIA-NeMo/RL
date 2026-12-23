@@ -231,16 +231,11 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     config = cast("SingleControllerMasterConfig", config)
     data_plane = config.data_plane
-    simple = data_plane.get("simple") if data_plane else None
     recovery = config.rollout_recovery
 
     # rollout storage
     if not data_plane or not data_plane.get("enabled"):
         raise ValueError("SingleController requires data_plane.enabled=True.")
-
-    # async checkpointing
-    if simple and simple.async_checkpoint and simple.ssd_offload.enabled:
-        raise ValueError("SimpleStorage async_checkpoint does not support SSD offload")
 
     # prefix writers
     if recovery.prefix_writers > 1 and not (

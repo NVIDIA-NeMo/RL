@@ -460,6 +460,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
 
+    # dedicated critic
+    if value and value.get("dedicated") and not megatron_enabled:
+        raise_unsupported_feature(
+            feature="value.dedicated=true",
+            condition="using SingleController without a Megatron policy",
+            suggestion="set policy.megatron_cfg.enabled=true or value.dedicated=false.",
+        )
+
     # only the Megatron critic implements setup_data_plane via TQWorkerMixin
     if value_automodel_enabled:
         raise_unsupported_feature(
@@ -575,6 +583,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="effort shaping",
                 condition="using GDPO",
                 suggestion="remove env.nemo_gym.effort_levels.",
+            )
+
+    # non-colocated teachers
+    if on_policy_distillation is not None and on_policy_distillation.enabled:
+        teachers = on_policy_distillation.non_colocated_teachers
+        if teachers is None or not teachers.enabled:
+            raise_unsupported_feature(
+                feature="MOPD without non-colocated teachers",
+                condition="using SingleController",
+                suggestion="set on_policy_distillation.non_colocated_teachers.enabled=true.",
             )
 
     # ppo critic batch size

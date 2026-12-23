@@ -927,9 +927,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     forest = token_capture.forest
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-    score_centering = loss_fn.score_centering
-    replay = generation.get("sampler_replay")
-    replay_enabled = replay is not None and replay.enabled
     async_rl = config.async_rl
     sampler = async_rl.sampler
     warmup = getattr(sampler, "warmup_lookahead_versions", None)
@@ -1232,11 +1229,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
         # teacher routing
-        teachers = opd.non_colocated_teachers
-        if teachers is None or not teachers.enabled:
-            raise ValueError(
-                "SingleController MOPD currently requires on_policy_distillation.non_colocated_teachers.enabled=true."
-            )
         if not enable_nemo_gym:
             raise ValueError(
                 "on_policy_distillation requires env.should_use_nemo_gym=true for teacher routing."
@@ -1326,17 +1318,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise ValueError("Validation batch size must be positive")
         if grpo.max_val_samples is not None and grpo.max_val_samples < 1:
             raise ValueError("max_val_samples must be positive or null")
-
-    # logits storage reuse
-    if (
-        (score_centering or replay_enabled)
-        and megatron_enabled
-        and megatron.get("reuse_logits_storage")
-    ):
-        raise ValueError(
-            "loss_fn.score_centering and sampler replay need the original packed logits. Disable "
-            "policy.megatron_cfg.reuse_logits_storage"
-        )
 
 
 def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:

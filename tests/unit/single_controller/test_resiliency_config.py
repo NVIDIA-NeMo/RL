@@ -225,8 +225,8 @@ def test_async_checkpoint_rejects_ssd_offload() -> None:
         async_checkpoint=True,
         ssd_offload=SsdOffloadConfig(enabled=True, path="/tmp/tq"),
     )
-    with pytest.raises(ValueError, match="does not support SSD"):
-        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="async checkpointing.*SSD offload"):
+        check_other_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("backend", ["wandb", "swanlab", "tensorboard", "mlflow"])
