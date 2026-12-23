@@ -747,8 +747,6 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
-    env = get_env_config(config)
-    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -820,22 +818,6 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                         "Disable async_rl.generation_router.enabled with policy.generation.dynamo=true. "
                         "NeMo-Gym calls the Dynamo frontends, each of which routes to the whole fleet."
                     )
-
-            # gym tokenization
-            if (
-                entrypoint
-                in (
-                    EntryPoint.GRPO,
-                    EntryPoint.DISTILLATION,
-                    EntryPoint.SINGLE_CONTROLLER,
-                )
-                and enable_nemo_gym
-                and vllm.get("skip_tokenizer_init")
-            ):
-                raise ValueError(
-                    "vllm_cfg.skip_tokenizer_init=true does not work with NeMo-Gym "
-                    "and policy.generation.dynamo=true. The engine must detokenize replies."
-                )
 
 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:

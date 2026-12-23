@@ -27,6 +27,7 @@ from typing import (
     AsyncGenerator,
     Optional,
     Union,
+    cast,
 )
 
 import numpy as np
@@ -92,6 +93,7 @@ from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 from nemo_rl.weight_sync.membership import RefitMembership
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.models.generation.dynamo.managed_runtime import ManagedDynamoRuntime
@@ -208,6 +210,21 @@ class VllmGeneration(GenerationInterface):
     # defaults, so shutdown() also works when __init__ failed before starting them.
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
     dynamo_frontend_urls: tuple[str, ...] = ()
+
+    @classmethod
+    def validate_settings(cls, master_config: "MasterConfig") -> None:
+        """Check vLLM settings derived during SingleController setup."""
+        generation_config = cast(VllmConfig, master_config.policy["generation"])
+        assert_reload_refit_config_supported(generation_config)
+        if dynamo_enabled(generation_config):
+            if master_config.env.get("should_use_nemo_gym") and generation_config[
+                "vllm_cfg"
+            ].get("skip_tokenizer_init"):
+                raise ValueError(
+                    "vllm_cfg.skip_tokenizer_init=true does not work with NeMo-Gym "
+                    "and policy.generation.dynamo=true: the engine detokenizes the "
+                    "replies Gym's chat calls get through the frontend."
+                )
 
     @staticmethod
     def init_cluster_placement_groups(

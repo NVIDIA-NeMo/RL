@@ -4349,9 +4349,6 @@ def _dynamo_master_config(
         ({}, None),
         ({"router": True}, "each of which routes to the whole fleet"),
         ({"fleet_health": True}, "generation_fleet_health.enabled.*dynamo=true"),
-        # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
-        ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
-        ({"skip_tokenizer_init": True}, None),
     ],
 )
 def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
@@ -4361,6 +4358,24 @@ def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
         return
     with pytest.raises(ValueError, match=error):
         check_single_controller_generation(master_config)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"gym": True, "skip_tokenizer_init": False}, None),
+        # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
+        ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
+        ({"skip_tokenizer_init": True}, None),
+    ],
+)
+def test_vllm_validate_settings_rejects_what_dynamo_cannot_serve(settings, error):
+    master_config = _dynamo_master_config(**settings)
+    if error is None:
+        VllmGeneration.validate_settings(master_config)
+        return
+    with pytest.raises(ValueError, match=error):
+        VllmGeneration.validate_settings(master_config)
 
 
 @pytest.mark.parametrize("announced", [True, False])
