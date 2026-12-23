@@ -188,19 +188,18 @@ def test_bootstrap_anchor_mismatch_names_redacted_config_paths(tmp_path: Path) -
     assert "custom-secret-one" not in manifest
 
 
+@pytest.mark.parametrize("option", ["log_staleness_buckets", "log_group_rewards"])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
-    tmp_path: Path, enabled: bool
+def test_old_bootstrap_anchor_accepts_logging_options(
+    tmp_path: Path, option: str, enabled: bool
 ) -> None:
     sampler = {"name": "windowed", "max_staleness_versions": 3}
     original = _DumpedConfig({"async_rl": {"sampler": sampler}})
     legacy = bootstrap_compatibility_identity(cast(Any, original))
     # The exclusion list is itself stored in every bootstrap anchor.
-    assert "async_rl.log_staleness_buckets" not in legacy.excluded_paths
+    assert f"async_rl.{option}" not in legacy.excluded_paths
     anchor = ensure_bootstrap_anchor(tmp_path, identity=legacy)
-    resumed = _DumpedConfig(
-        {"async_rl": {"sampler": sampler, "log_staleness_buckets": enabled}}
-    )
+    resumed = _DumpedConfig({"async_rl": {"sampler": sampler, option: enabled}})
     validate_bootstrap_anchor(
         anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
     )

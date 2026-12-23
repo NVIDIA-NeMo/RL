@@ -320,10 +320,10 @@ def group_token_mean_weights(
         sample_mask: ``[B]`` nonnegative per-response loss weights.
         group_indices: ``[B]`` ``torch.long`` prompt-group index per row,
             local to this batch (see ``group_index_column``).
-        expected_group_size: When set, every nonempty group must have exactly
-            this many rows; the advantage stage passes
-            ``num_generations_per_prompt`` so a partial group fails loudly.
-            ``None`` disables that check.
+        expected_group_size: Required rows per nonempty group. Ordinary GRPO
+            passes ``num_generations_per_prompt``. Forest checks logical rollout
+            counts before reduction and passes ``None`` because a rollout can
+            span multiple rows.
 
     Returns:
         ``[B]`` float32 detached weights; ``sum_i valid_toks_i * w_i`` equals

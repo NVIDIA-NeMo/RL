@@ -17,6 +17,7 @@ import errno
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -574,36 +575,82 @@ def _has_nan_generation_logprobs(result: dict) -> bool:
 
 
 def _typed_gym_failure(error: Exception) -> Optional[Exception]:
-    """Map a NeMo-Gym HTTP failure onto a typed, PICKLABLE failure, or None if not one.
+    """Return a typed failure, or None if the exception has no HTTP status.
 
-    Classification has to happen here, on the raising side, because ``run_rollouts`` runs
-    inside the ``NemoGym`` Ray actor and the exception must survive the actor boundary to
-    reach the retry policy on the driver.
-
-    It does not survive. aiohttp's ``raise_for_status`` passes ``headers=self.headers``,
-    and those are a ``CIMultiDictProxy``, which cloudpickle cannot serialize -- so Ray
-    drops the cause and the driver receives a bare ``RayTaskError`` with no type and no
-    ``.status``. Every gym HTTP failure then classified DATA, capping the gym path at
-    ``max_data_attempts_per_prompt`` (2) and leaving ``max_attempts_per_prompt`` (5)
-    unreachable on the very path whose dead-endpoint scenario motivates it. Two things
-    made that the dominant case rather than a corner: Gym's middleware turns inner-server
-    failures into 500 -- exactly the status the INFRA branch is for -- and its transport
-    layer retries disconnects in an uncapped loop, so those never arrive at all.
-
-    ``GymTransportError`` and ``RolloutDataFailure`` take a single str, so they pickle
-    cleanly and ``classify_rollout_failure``'s explicit-class fast path wins on the far
-    side.
-
-    Returns None when the exception carries no HTTP status, leaving the caller to
-    re-raise it untouched.
+    Classify in the Gym actor so the driver can select the retry budget even
+    when Ray cannot pickle the original aiohttp headers.
     """
     status = getattr(error, "status", None)
     if not isinstance(status, int):
         return None
-    detail = f"NeMo-Gym /run failed with HTTP {status}: {error}"
+    return _gym_http_failure(status, getattr(error, "response_content", None), error)
+
+
+def _gym_http_failure(
+    status: int, body: object, message: object
+) -> GymTransportError | RolloutDataFailure:
+    """Apply the same HTTP retry policy to direct exceptions and sidecar rows."""
+    prefix = f"NeMo-Gym /run failed with HTTP {status}"
+    if status == 422:
+        # A nested exception or task output can include headers. Only expose
+        # recognized reasons, including for failures returned in sidecar rows.
+        detail = _gym_validation_detail(body)
+        if isinstance(detail, Mapping):
+            code = detail.get("code")
+            if code == "webarena_initial_setup_failed":
+                return RolloutDataFailure(f"{prefix}: webarena_initial_setup_failed")
+            if code == "webarena_seed_unavailable":
+                return GymTransportError(f"{prefix}: WebArena seed failed")
+        elif isinstance(detail, str) and _is_legacy_webarena_seed_outage(detail):
+            return GymTransportError(f"{prefix}: WebArena seed failed")
+        return RolloutDataFailure(prefix)
+    detail_message = f"{prefix}: {message}"
     if http_status_is_infra(status):
-        return GymTransportError(detail)
-    return RolloutDataFailure(detail)
+        return GymTransportError(detail_message)
+    return RolloutDataFailure(detail_message)
+
+
+def _gym_validation_detail(body: object) -> object:
+    """Unwrap structured HTTP 422 details without flattening schema errors to text."""
+    if not isinstance(body, (str, bytes)):
+        return None
+    if isinstance(body, bytes):
+        body = body.decode(errors="replace")
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return body
+    return payload.get("detail") if isinstance(payload, Mapping) else payload
+
+
+_WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
+
+
+def _is_legacy_webarena_seed_outage(detail: str) -> bool:
+    """Older Gym versions only report repr(exc) and lose the inner HTTP body."""
+    text = detail.lower()
+    if "webarena seed failed" not in text or "initial_setup failed" in text:
+        return False
+    if _WEBARENA_SEED_5XX_RE.search(text) is not None:
+        return True
+    return any(
+        marker in text
+        for marker in (
+            "clientconnectorerror",
+            "clientconnectionerror",
+            "clientoserror",
+            "clientpayloaderror",
+            "serverdisconnectederror",
+            "timeouterror",
+            "connect call failed",
+            "err_connection_refused",
+            "err_connection_reset",
+            "err_connection_timed_out",
+            "err_timed_out",
+            "connection refused",
+            "connection reset",
+        )
+    )
 
 
 def _gym_error_code(response_body: object) -> Optional[str]:
@@ -687,10 +734,7 @@ def _gym_failure_row_error(
     # Gym stamps the reply's own status when only its body failed, so a 200
     # here is a transport failure, not a data one.
     if isinstance(status, int) and status >= 400:
-        detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
-        if http_status_is_infra(status):
-            return GymTransportError(detail)
-        return RolloutDataFailure(detail)
+        return _gym_http_failure(status, body, message)
     failure_type = result.get("_ng_failure_type")
     detail = f"NeMo-Gym /run failed without an HTTP reply ({failure_type}): {message}"
     if failure_type == "JSONDecodeError":
@@ -2111,13 +2155,15 @@ Depending on your data shape, you may want to change these values."""
             try:
                 nemo_gym_row, nemo_gym_result = await task
             except Exception as error:
+                typed = _typed_gym_failure(error)
                 if hasattr(error, "response_content"):
                     print(
                         "EXCEPTION RESULT",
-                        error.response_content,
+                        typed
+                        if getattr(error, "status", None) == 422
+                        else error.response_content,
                         file=sys.stderr,
                     )
-                typed = _typed_gym_failure(error)
                 if typed is not None:
                     # `from None`, deliberately: chaining the original would put the
                     # unpicklable exception back on the wire as __cause__ and undo
@@ -2142,11 +2188,12 @@ Depending on your data shape, you may want to change these values."""
                         result[HARNESS_RESULT_KEY] = harness
                 return nemo_gym_row, result
             if not isinstance(failure, GymAdmissionClosed):
-                # A refusal is expected while a checkpoint is open; only a real
-                # failure is worth its body on stderr.
+                # A 422 may wrap another HTTP exception with its headers.
                 print(
                     "EXCEPTION RESULT",
-                    nemo_gym_result.get("_ng_failure_response_body"),
+                    failure
+                    if nemo_gym_result.get("_ng_failure_http_status") == 422
+                    else nemo_gym_result.get("_ng_failure_response_body"),
                     file=sys.stderr,
                 )
             # Returned, not raised: the other rows' /runs keep going in Gym, so

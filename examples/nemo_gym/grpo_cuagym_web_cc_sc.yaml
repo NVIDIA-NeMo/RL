@@ -1,0 +1,228 @@
+# CUA-Gym / WebArena SingleController GRPO with token capture, Forest training
+# and router replay. See fern/versions/nightly/pages/guides/context-compaction.md.
+#
+# Export NANO_OMNI_MODEL_NAME (checkpoint directory with chat_template.jinja),
+# CUAGYM_CC_DATA_PATH (training JSONL) and CC_RUN_ROOT (writable run directory).
+# Export CUA_GYM_HUB_URL without a port (e.g. http://hub) and set
+# CUA_GYM_HUB_BASE_PORT (default 8000). Each browser node must reach all app ports.
+# Start CUA-Gym-Hub with `LC_ALL=C ./deploy-all.sh` so app ports match Gym.
+#
+# Slurm: export CONTAINER, MOUNTS (shared repo and paths above) and SETUP_COMMAND.
+# Each node must finish setup before starting Ray locally. Export CC_RAY_BIN
+# if the in-container Ray executable is not on PATH. Submit from the repo root:
+#   export COMMAND='uv run --extra nemo_gym python examples/run_single_controller.py --config examples/nemo_gym/grpo_cuagym_web_cc_sc.yaml'
+#   RAY_STRICT_SETUP=1 sbatch --export=ALL --account="$ACCOUNT" --partition="$PARTITION" --nodes=4 --gres=gpu:8 ray.sub
+#
+# ray.sub runs COMMAND as written. To resize, append cluster.num_nodes and
+# policy.generation.colocated.resources.num_nodes overrides to COMMAND.
+# Match --nodes to the total and keep the learner DP a divisor of the global batch.
+defaults: grpo_nanov3.yaml
+
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
+  val_num_generations_per_prompt: 1
+  max_rollout_turns: 1              # Gym owns the web agent's internal turns.
+  max_num_epochs: 100
+  max_num_steps: 100
+  val_period: 0                     # Gym validation skips token capture, which WebArena context history requires.
+  val_at_start: false
+  val_at_end: false
+  overlong_filtering: false
+  seq_logprob_error_threshold: null
+  async_grpo: null
+  # Masked rollouts still vote in their group's baseline/std (never trainable).
+  masked_reward_policy: include
+  calculate_advantages_on_gpu: false   # forest training requirement
+  skip_reference_policy_logprobs_calculation: true
+
+loss_fn:
+  reference_policy_kl_penalty: 0
+  use_importance_sampling_correction: true
+  sequence_level_importance_ratios: false
+  # Each group with valid tokens shares its unit weight across those tokens.
+  normalization: group_token_mean
+  truncated_importance_sampling_ratio: 5.0
+  truncated_importance_sampling_ratio_min: 0.5
+  truncated_importance_sampling_type: icepop
+
+reward_penalties:
+  penalize_malformed_think_tag: true
+
+checkpointing:
+  enabled: false
+  checkpoint_dir: ${oc.env:CC_RUN_ROOT}/checkpoints
+  save_period: 10
+  keep_top_k: 20
+  metric_name: null
+  checkpoint_must_save_by: "00:03:45:00"  # Stops the run even without saves; set null to use only the step limit.
+  save_data_plane: true             # SC requirement whenever checkpointing is enabled
+
+policy:
+  model_name: ${oc.env:NANO_OMNI_MODEL_NAME}
+  is_vlm: true
+  tokenizer:
+    chat_template: ${policy.model_name}/chat_template.jinja
+    chat_template_kwargs:
+      enable_thinking: true
+      truncate_history_thinking: false
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 32768
+  logprob_chunk_size: null
+  make_sequence_length_divisible_by: 8
+  router_replay:
+    enabled: true
+  sequence_packing:
+    enabled: false
+  dynamic_batching:
+    enabled: false
+  megatron_cfg:
+    tensor_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    expert_model_parallel_size: 8
+    pipeline_model_parallel_size: 1
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 1
+    sequence_parallel: true
+    activation_checkpointing: true
+    radio_force_cpe_eval_mode: true
+    clear_memory_caches_before_refit: true
+    freeze_moe_router: true
+    moe_router_enable_expert_bias: true   # keep the checkpoint's aux-loss-free balancing bias loaded
+    # Forest training requires dropless routing; keep the router bias frozen at
+    # its checkpoint value during RL training.
+    moe_router_bias_update_rate: 0
+    distributed_data_parallel_config:
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    optimizer:
+      lr: 1e-5
+      min_lr: 1e-5
+    scheduler:
+      lr_decay_style: constant
+      lr_warmup_iters: 0
+    checkpoint:
+      async_save: false
+  generation:
+    max_new_tokens: 2048
+    bad_words: ["<image>", "<img>", "</img>"]
+    vllm_cfg:
+      tensor_parallel_size: 8
+      pipeline_parallel_size: 1
+      expert_parallel_size: 8
+      gpu_memory_utilization: 0.85
+      max_model_len: 32768
+      enforce_eager: true             # run eager to avoid CUDA-graph capture overhead on multimodal generation workers
+      enable_prefix_caching: true     # vLLM requires this to return routed experts for router replay.
+      skip_tokenizer_init: false
+      load_format: dummy
+      logprobs_mode: raw_logprobs
+      async_engine: true
+      reasoning_parser_plugin: null
+      http_server_serving_chat_kwargs:
+        # webarena_agent drives the browser through structured function calls with
+        # tool_choice=auto, so the serving layer must parse tool calls (vLLM 400s
+        # otherwise). qwen3_coder / qwen3 are vLLM built-ins matching the
+        # Nemotron web policy's wire format.
+        enable_auto_tools: true
+        tool_parser: qwen3_coder
+        reasoning_parser: qwen3
+        chat_template_content_format: string
+        chat_template: ${policy.tokenizer.chat_template}
+        default_chat_template_kwargs:
+          enable_thinking: true
+          truncate_history_thinking: false
+    vllm_kwargs:
+      # Select the triton MoE backend explicitly so refit and routed-expert
+      # capture (router replay) remain consistent across architectures.
+      moe_backend: triton
+      attention_backend: FLASH_ATTN
+      limit_mm_per_prompt: {image: 16}
+      mm_processor_cache_gb: 0
+      max_num_batched_tokens: 32768
+      mamba_ssm_cache_dtype: float32
+      enable_chunked_prefill: true
+    colocated:
+      enabled: false                # SingleController runs vLLM on separate GPUs.
+      resources:
+        gpus_per_node: 8
+        num_nodes: 2
+
+data:
+  max_input_seq_length: 32768
+  shuffle: true
+  train:
+    data_path: ${oc.env:CUAGYM_CC_DATA_PATH}
+  validation:
+    data_path: ${oc.env:CUAGYM_CC_VAL_DATA_PATH,${oc.env:CUAGYM_CC_DATA_PATH}}
+
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: false
+  should_mask_flagged_samples: true
+  nemo_gym:
+    skip_venv_if_present: true
+    # Mount the Gym venvs at the same path on every node. Browser actors need
+    # Xvfb on PATH and headed Chromium (cuagym venv: python -m playwright install chromium).
+    uv_venv_dir: ${oc.env:CC_GYM_VENV_DIR,/opt/gym_venvs}
+    config_paths:
+      - responses_api_models/vllm_model/configs/vllm_model.yaml
+      - resources_servers/cuagym/configs/${oc.env:CC_AUTHORITY_YAML,cuagym_cc_authority_n2k2.yaml}
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          uses_reasoning_parser: true   # serving runs the qwen3 reasoning parser
+          # Gym's HTTP chat requests bypass the native sampler settings.
+          extra_body:
+            bad_words: ${policy.generation.bad_words}
+
+token_capture:
+  enabled: true
+  forest:
+    enabled: true
+    selection_policy: returned_history
+    penalty_scope: all_segments
+  defer_routed_experts_to_policy: false
+  num_reassembler_workers: 1
+
+data_plane:
+  enabled: true
+  impl: transfer_queue
+  backend: simple
+  claim_meta_poll_interval_s: 0.5
+  simple:
+    num_storage_units: ${mul:2, ${cluster.num_nodes}}
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}  # Train on one full step.
+  max_groups_for_streaming_train: null # cap on groups per streaming train chunk (learner memory); null = uncapped
+  # Two active groups of eight fill the default 16-browser pool. Scale with
+  # available browsers, independently of the number of prompts in a step.
+  max_inflight_prompts: 2
+  max_buffered_rollouts: 256
+  log_group_rewards: true              # per-task GROUP_REWARDS lines from the advantage stage
+  rollout_failure:
+    # One retry for a nonterminal data failure. Exhaustion stops the run.
+    max_data_attempts_per_prompt: 2
+    min_step_batch_fraction: 1
+
+logger:
+  log_dir: ${oc.env:CC_RUN_ROOT}
+  wandb_enabled: true
+  wandb:
+    project: ${oc.env:WANDB_PROJECT,cc-web-rl}
+    name: ${oc.env:CC_WANDB_NAME,cuagym-cc-v2}
+    log_nemo_gym_full_result_tables: false
+  tensorboard_enabled: false
+  monitor_gpus: true
+
+cluster:
+  gpus_per_node: 8
+  # Bridge checks batch divisibility at startup: two TP8 learner nodes give DP2.
+  num_nodes: 4                      # Two learner nodes plus two vLLM nodes.

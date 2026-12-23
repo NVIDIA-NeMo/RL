@@ -2233,3 +2233,68 @@ def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
         for sample_id in result.meta.sample_ids
     ]
     assert sample_mask == [1.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("parents", "cap", "expected_rows"),
+    [([None], None, 1), ([None, 0, 0], None, 2), ([None, 0, 0], 1, 1)],
+    ids=["single", "shared-scored-parent", "shared-parent-capped"],
+)
+@pytest.mark.parametrize(
+    ("finish_reason", "expected_reward", "expected_penalty"),
+    [
+        ("length", 1.0, 0),
+        ("max_output_tokens", 1.0, 0),
+        ("stop", 0.0, 1),
+    ],
+)
+def test_forest_unclosed_think_tag_exemption_requires_length_truncation(
+    forest: ForestCapture,
+    parents: list[int | None],
+    cap: int | None,
+    expected_rows: int,
+    finish_reason: str,
+    expected_reward: float,
+    expected_penalty: int,
+) -> None:
+    class _ThinkTokenizer:
+        def decode(self, token_ids: list[int], **_: Any) -> str:
+            return "".join(
+                {11: "<think>", 9999: "</think>"}.get(token, "x") for token in token_ids
+            )
+
+    # Call 0 is scored even when two workers continue it. Both paths see the
+    # same truncated generation, including the path checked only for penalties.
+    records, _ = forest.capture(parents)
+    row_receipt = receipt(records, terminal=records[0])
+    row_receipt["manifest"][0]["finish_reason"] = finish_reason
+    finalizer = RolloutReassembler(
+        forest.plane,
+        partition_id="canonical",
+        staging_partition="staged",
+        pad_token_id=0,
+        max_seq_len=1024,
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids={"think_open": 11, "think_close": 9999},
+        ),
+        tokenizer=_ThinkTokenizer(),
+        thinking_tags=("<think>", "</think>"),
+        forest_penalty_scope="all_segments",
+    )
+    result = finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [row_receipt],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=cap)],
+    )
+    assert result.valid_row_count == expected_rows
+    assert [obs.reward for obs in result.reward_observations] == [expected_reward]
+    assert (
+        result.metrics["finalize/penalty_count/malformed_think_tag"] == expected_penalty
+    )

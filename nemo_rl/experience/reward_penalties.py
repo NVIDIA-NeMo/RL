@@ -128,6 +128,7 @@ def has_malformed_think_tag(
     thinking_tags: Sequence[str],
     decode: Callable[[Sequence[int]], str],
     template_closed: bool = False,
+    allow_unclosed: bool = False,
 ) -> bool:
     """Check one captured turn using the tag rules from ``apply_reward_penalties``.
 
@@ -143,6 +144,8 @@ def has_malformed_think_tag(
         decode: Converts the sampled tokens to text.
         template_closed: Only capture can count a template close once for this
             length-limited turn after verifying it in the next prompt.
+        allow_unclosed: Accept a missing close only for a scored Forest
+            terminal generation that reached its output limit.
     """
     if think_tag_ids is not None:
         think_open, think_close = think_tag_ids
@@ -154,7 +157,10 @@ def has_malformed_think_tag(
         else:
             return True
         closes = generation.count(think_close) + int(template_closed)
-        if (generation.count(think_open), closes) != expected:
+        counts = (generation.count(think_open), closes)
+        if counts != expected and not (
+            allow_unclosed and expected == (0, 1) and counts == (0, 0)
+        ):
             return True
     text = decode(generation)
     return (
@@ -556,14 +562,12 @@ def finalize_capture_reward(
     thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
+    scored_call_id: str | None = None,
 ) -> tuple[float, dict[str, int], dict[str, float]]:
     """Shape, then penalize. Token IDs and spans must already be verified by Gym.
 
-    Token-scoped penalties walk the verified (carry, generation) spans, the
-    capture-path equivalent of the echo path's (user, assistant) message pairs.
-    The malformed-think-tag check needs ``decode`` and the resolved
-    ``thinking_tags``; the echo path's message-level ``has_malformed_thinking``
-    flag has no capture source and is not consulted.
+    Capture has no message-level ``has_malformed_thinking`` flag. Check the
+    verified generations using ``decode`` and the resolved ``thinking_tags``.
     """
     counts = {spec.name: 0 for spec in CAPTURE_PENALTIES}
     metrics: dict[str, float] = {}
@@ -601,6 +605,7 @@ def finalize_capture_reward(
                 thinking_markers=thinking_markers,
                 decode=decode,
                 thinking_tags=thinking_tags,
+                scored_call_id=scored_call_id,
             )
         )
     return (0.0 if any(counts.values()) else reward), counts, metrics
@@ -615,11 +620,13 @@ def capture_token_penalty_counts(
     thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
+    scored_call_id: str | None = None,
 ) -> dict[str, int]:
     """Count token-level penalties over the generated spans of one captured row.
 
-    Text penalties are rollout-scoped and read the final result instead. The
-    malformed-think-tag check needs ``decode`` and the open/close ``thinking_tags``.
+    Text penalties are rollout-scoped and read the final result instead.
+    A length-limited scored call can be a shared ancestor, not the last span
+    of every path. Only that call may lack a close without a verified continuation.
     """
     counts: dict[str, int] = {}
     unwanted_ids: list[int] | None = None
@@ -677,6 +684,8 @@ def capture_token_penalty_counts(
                     thinking_tags=thinking_tags,
                     decode=decode,
                     template_closed=template_closed,
+                    allow_unclosed=call_id == scored_call_id
+                    and call_id in cutoff_call_ids,
                 )
             )
             previous_template_close = template_closed
