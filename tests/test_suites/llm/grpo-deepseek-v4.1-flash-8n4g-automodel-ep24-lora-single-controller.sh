@@ -17,12 +17,11 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 source "$SCRIPT_DIR/common.env"
 
 # ===== BEGIN CONFIG =====
-NUM_NODES=18
+NUM_NODES=8
 GPUS_PER_NODE=4
-# Slurm segments the whole allocation; SC places the 16 training nodes first.
-SEGMENT_SIZE=18
-STEPS_PER_RUN=3
-MAX_STEPS=3
+SEGMENT_SIZE=8
+STEPS_PER_RUN=20
+MAX_STEPS=20
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))
 NUM_MINUTES=120
 # ===== END CONFIG =====
@@ -32,8 +31,29 @@ cd "$PROJECT_ROOT"
 uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
+    checkpointing.enabled=true \
+    checkpointing.save_period="$MAX_STEPS" \
+    checkpointing.checkpoint_dir="$CKPT_DIR" \
     logger.log_dir="$LOG_DIR" \
     "$@" 2>&1 | tee "$RUN_LOG"
+
+POLICY_DIR="$CKPT_DIR/step_$MAX_STEPS/policy"
+test -s "$POLICY_DIR/weights/model/adapter_config.json"
+test -s "$POLICY_DIR/optimizer/optim/.metadata"
+uv run python - "$POLICY_DIR/weights/model/adapter_model.safetensors" <<'PYTHON'
+import sys
+
+from safetensors import safe_open
+
+# A nonzero B factor confirms that both expert families received updates.
+with safe_open(sys.argv[1], framework="pt", device="cpu") as adapter:
+    for family, rank in (("experts", 4), ("shared_experts", 24)):
+        keys = [k for k in adapter.keys() if f".{family}." in k and ".lora_B." in k]
+        if not keys or any(rank not in adapter.get_slice(k).get_shape() for k in keys):
+            raise SystemExit(f"Missing or incorrect rank-{rank} adapters for {family}")
+        if not any(0 < adapter.get_tensor(k).abs().amax().item() < float("inf") for k in keys):
+            raise SystemExit(f"No updated adapters for {family}")
+PYTHON
 
 # Only publish metrics for the retry guard after all steps pass.
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
@@ -45,5 +65,8 @@ uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     'all_finite(data["train/gen_kl_error"])' \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
-    'set(data["train/weight_version_lag_max"].values()) == {0}'
+    'max(data["train/skipped_step"]) == 0' \
+    'max(data["train/grad_norm"]) > 0'  \
+    'max(data["train/weight_version_lag_max"]) <= 1' \
+    'median(data["train/gen_kl_error"]) < 0.005'
 mv "$JSON_METRICS.pending" "$JSON_METRICS"

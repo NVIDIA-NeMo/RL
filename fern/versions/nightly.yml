@@ -162,6 +162,9 @@ navigation:
         - page: DeepSeek V4 Flash
           path: ./nightly/pages/guides/models/deepseek/deepseek-v4-flash.md
           slug: deepseek-v4-flash
+        - page: DeepSeek V4.1 Flash
+          path: ./nightly/pages/guides/models/deepseek/deepseek-v4-1-flash.md
+          slug: deepseek-v4-1-flash
         slug: deepseek
       - section: Flint
         path: ./nightly/pages/guides/models/flint/index.md
