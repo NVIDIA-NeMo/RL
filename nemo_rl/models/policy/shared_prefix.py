@@ -29,18 +29,7 @@ _OPTION = "policy.sequence_packing.share_prefixes"
 
 
 def validate_shared_prefix_config(master_config: MasterConfig) -> None:
-    """Reject a config that ``policy.sequence_packing.share_prefixes`` cannot run with.
-
-    ``validate_single_controller_config`` runs it on the driver, before any worker
-    starts. With the option off, it rejects only the same key on the value model.
-
-    Args:
-        master_config: The single-controller config.
-
-    Raises:
-        ValueError: If the value model sets the option, or if the option is on and
-            another setting does not meet its requirements.
-    """
+    """Validate driver-side requirements for ``policy.sequence_packing.share_prefixes``."""
     value_config = master_config.value
     if value_config is not None:
         value_packing_config = value_config.get("sequence_packing")
@@ -61,20 +50,41 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
 
     if not sequence_packing_config["enabled"]:
         raise ValueError(f"{_OPTION} requires policy.sequence_packing.enabled=true.")
+    if sequence_packing_config.get("pair_grouping_key") is not None:
+        raise ValueError(
+            f"{_OPTION} is incompatible with policy.sequence_packing.pair_grouping_key."
+        )
     max_depth = sequence_packing_config.get("share_prefixes_max_depth", 1)
-    if not isinstance(max_depth, int) or max_depth < 1:
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
         raise ValueError(
             f"{_OPTION}_max_depth must be an integer of at least 1, got {max_depth!r}."
         )
-    # A row reads every row of its chain of parents: uncapped multi-level packs of
-    # forest rows read tens of millions of tokens in one microbatch.
+    min_saving = sequence_packing_config.get("share_prefixes_min_saving", 0.25)
     if (
-        max_depth > 1
-        and sequence_packing_config.get("share_prefixes_max_reads") is None
+        isinstance(min_saving, bool)
+        or not isinstance(min_saving, (int, float))
+        or not (0.0 <= float(min_saving) < 1.0)
     ):
+        raise ValueError(f"{_OPTION}_min_saving must be in [0, 1), got {min_saving!r}.")
+    max_reads = sequence_packing_config.get("share_prefixes_max_reads")
+    if max_depth > 1 and max_reads is None:
         raise ValueError(
             f"{_OPTION}_max_depth above 1 requires {_OPTION}_max_reads to be set."
         )
+    if max_reads is not None:
+        min_cap = max(
+            sequence_packing_config.get("train_mb_tokens") or 0,
+            sequence_packing_config.get("logprob_mb_tokens") or 0,
+        )
+        if (
+            isinstance(max_reads, bool)
+            or not isinstance(max_reads, int)
+            or max_reads < max(1, min_cap)
+        ):
+            raise ValueError(
+                f"{_OPTION}_max_reads must be an integer >= max(train_mb_tokens, "
+                f"logprob_mb_tokens) ({min_cap}), got {max_reads!r}."
+            )
     megatron_config = policy_config.get("megatron_cfg")
     if megatron_config is None or not megatron_config["enabled"]:
         raise ValueError(f"{_OPTION} requires policy.megatron_cfg.enabled=true.")
@@ -150,27 +160,7 @@ def validate_shared_prefix_model(
     model_is_hybrid: bool,
     model_keeps_prefix_on_cp_layouts: bool = False,
 ) -> None:
-    """Reject a model that ``policy.sequence_packing.share_prefixes`` cannot run on.
-
-    Runs once in every policy worker, after the model is built.
-
-    Args:
-        policy_cfg: The worker's policy config, with the Megatron backend enabled.
-        model_mtp_num_layers: The number of MTP layers in the built model's config.
-        model_slices_inputs: Whether the model slices its own inputs for context
-            parallelism.
-        model_is_hybrid: Whether Megatron Bridge built the model through
-            ``HybridModelProvider``.
-        model_keeps_prefix_on_cp_layouts: Whether a model that slices its own inputs
-            preserves shared-prefix fields on each context-parallel layout
-            (``keeps_shared_prefix_on_cp_layouts``).
-
-    Raises:
-        NotImplementedError: If the model slices its own inputs and does not keep the
-            fields on its layouts, or if it is not a hybrid model.
-        ValueError: If ``policy.megatron_cfg.mtp_num_layers`` is not the number of MTP
-            layers of the model.
-    """
+    """Validate worker-side model and Megatron-LM support for ``share_prefixes``."""
     # The fields that describe a shared prefix to Megatron-LM (NVIDIA/Megatron-LM#8156).
     import dataclasses
 

@@ -118,16 +118,13 @@ if TYPE_CHECKING:
 
 
 def prefix_block_digests(token_ids: torch.Tensor) -> list[int]:
-    """Digest of the first ``k * PREFIX_BLOCK`` tokens for every whole block ``k``.
-
-    One running BLAKE2b over the int64 tokens, 56 bits per digest, as the prompt digest.
-    """
-    data = token_ids.to(torch.int64).numpy().tobytes()
+    """Rolling 56-bit BLAKE2b digest for each whole ``PREFIX_BLOCK``-token prefix."""
+    view = memoryview(token_ids.to(torch.int64).numpy().tobytes())
     step = PREFIX_BLOCK * 8
     running = hashlib.blake2b(digest_size=7)
     digests = []
-    for start in range(0, len(data) - step + 1, step):
-        running.update(data[start : start + step])
+    for start in range(0, len(view) - step + 1, step):
+        running.update(view[start : start + step])
         digests.append(int.from_bytes(running.copy().digest(), "big"))
     return digests
 

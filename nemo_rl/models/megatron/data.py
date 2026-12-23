@@ -282,15 +282,20 @@ def make_processed_microbatch_iterator(
             data_dict.pop(SHARED_PREFIX_PARENT, None)
         shared_prefix = data_dict[SHARED_PREFIX] if SHARED_PREFIX in data_dict else None
         shared_prefix_parent = data_dict.get(SHARED_PREFIX_PARENT)
+        shared_prefix_halo = (cfg["megatron_cfg"].get("mtp_num_layers") or 0) + 1
         if shared_prefix is not None:
-            if delegate_pack_to_model or direct_packed_metadata is not None:
+            if (
+                not pack_sequences
+                or delegate_pack_to_model
+                or direct_packed_metadata is not None
+            ):
                 raise NotImplementedError(
                     "Shared prefixes require NeMo-owned sequence packing."
                 )
             _check_shared_prefix_rows(
                 data_dict,
                 shared_prefix,
-                halo=(cfg["megatron_cfg"].get("mtp_num_layers") or 0) + 1,
+                halo=shared_prefix_halo,
                 parent=shared_prefix_parent,
                 lengths=data_dict[seq_length_key],
             )
@@ -324,7 +329,7 @@ def make_processed_microbatch_iterator(
             packed_seq_params = _with_shared_prefix_fields(
                 packed_seq_params,
                 shared_prefix,
-                halo=(cfg["megatron_cfg"].get("mtp_num_layers") or 0) + 1,
+                halo=shared_prefix_halo,
                 parent=shared_prefix_parent,
             )
 
@@ -362,8 +367,8 @@ def _with_shared_prefix_fields(
     if parent is None:
         rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
         parent = torch.cummax(rows * (shared_prefix == 0), dim=0).values
-    # Rotary positions run to the end of a row, past what the row stores.
-    reach = int((shared_prefix + packed_seq_params.cu_seqlens_q.diff()).max())
+    # Rotary positions run to the end of each padded row, past what the row stores.
+    reach = int((shared_prefix + packed_seq_params.cu_seqlens_q_padded.diff()).max())
     # pyrefly: ignore  # bad-specialization
     return replace(
         packed_seq_params,
@@ -394,57 +399,47 @@ def _check_shared_prefix_rows(
     parent: Optional[torch.Tensor] = None,
     lengths: Optional[torch.Tensor] = None,
 ) -> None:
-    """Raise if a row may not leave its leading tokens to an earlier row.
-
-    Args:
-        data_dict: The microbatch before its rows are shifted.
-        shared_prefix: Per row, the count of leading tokens it leaves to its parent.
-        halo: Tokens that a row stores after the ones it leaves, before its loss.
-        parent: Per row, the position of its parent in the microbatch, -1 for none.
-            Without it the parent is the nearest earlier row that leaves none.
-        lengths: Per row, its length (read with ``parent`` only).
-
-    Raises:
-        ValueError: If a row leaves tokens and has no valid parent, if the tokens a
-            row leaves differ from the first tokens of its parent (with ``parent``,
-            also the ``halo`` tokens after them), if the row or its parent is
-            excluded from the expert-bias statistics, or if ``token_mask`` is
-            nonzero on the tokens a row leaves or on the ``halo`` tokens after them.
-            With ``parent``, a valid parent is an earlier row that leaves fewer
-            tokens and has ``halo`` tokens after the ones that the row leaves.
-    """
+    """Validate parent pointers, token/halo equality, and loss/router masks before row shifting."""
     input_ids = data_dict["input_ids"]
     rows = torch.arange(len(shared_prefix), device=shared_prefix.device)
     dependent = shared_prefix > 0
     if parent is None:
         holds = torch.cummax(rows * (shared_prefix == 0), dim=0).values
-        # A row with no earlier row that leaves none gets row 0 from the line above.
         lacks_holder = dependent & (shared_prefix[holds] > 0)
         if lacks_holder.any():
             raise ValueError(
                 f"Rows {lacks_holder.nonzero().flatten().tolist()} of a microbatch "
                 "leave leading tokens to an earlier row, but no earlier row of the "
-                "microbatch stores all its tokens. The driver pairs rows by their "
-                "tags and the worker pairs them by position."
+                "microbatch stores all its tokens."
             )
+        if lengths is not None:
+            too_short = dependent & (
+                (shared_prefix + halo > lengths)
+                | (shared_prefix + halo > lengths[holds])
+            )
+            if too_short.any():
+                raise ValueError(
+                    f"Rows {too_short.nonzero().flatten().tolist()} of a microbatch "
+                    "leave tokens past row or holder length minus halo."
+                )
         compared = shared_prefix
     else:
-        # Clamped so that a bad position raises below, not in an index kernel.
+        if lengths is None:
+            raise ValueError(
+                "lengths is required for multi-level shared-prefix checks."
+            )
         holds = parent.clamp(0, len(parent) - 1)
-        # Megatron-LM's multi-level rules: s reads p < s, from p's own rows, and p
-        # keeps halo rows after the fork.
         invalid = dependent & (
             (parent < 0)
             | (parent >= rows)
             | (shared_prefix[holds] >= shared_prefix)
+            | (shared_prefix + halo > lengths)
             | (shared_prefix + halo > lengths[holds])
         )
         if invalid.any():
             raise ValueError(
                 f"Rows {invalid.nonzero().flatten().tolist()} of a microbatch leave "
-                "leading tokens to a parent row that is not earlier in the microbatch, "
-                "leaves as many tokens itself, or ends within the halo after them. "
-                "The driver writes each parent's position in the microbatch."
+                "leading tokens to an invalid parent or past row/parent length minus halo."
             )
         # An MTP depth of the parent's last held row reads the halo tokens after it.
         compared = shared_prefix + halo

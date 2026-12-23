@@ -137,11 +137,15 @@ def shard_meta_for_dp(
             META_IDX: torch.arange(n, dtype=torch.int64),
         }
     )
-    if meta.tags and all(PROMPT_DIGEST_TAG in tag for tag in meta.tags):
+    if (
+        sequence_packing_args is not None
+        and sequence_packing_args.get("shared_prefix_halo")
+        and meta.tags
+        and all(PROMPT_DIGEST_TAG in tag for tag in meta.tags)
+    ):
         for key in (PROMPT_LENGTH_TAG, PROMPT_DIGEST_TAG):
             skeleton[key] = torch.tensor([tag[key] for tag in meta.tags])
         if all(PREFIX_BLOCKS_TAG in tag for tag in meta.tags):
-            # Ragged: one list of block digests per row (see PREFIX_BLOCKS_TAG).
             skeleton[PREFIX_BLOCKS_TAG] = [tag[PREFIX_BLOCKS_TAG] for tag in meta.tags]
 
     if dynamic_batching_args is not None:

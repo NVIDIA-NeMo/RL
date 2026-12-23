@@ -11,18 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests of the Megatron microbatch iterator with ``sequence_packing.share_prefixes``.
-
-``test_shared_prefix_parity.py`` checks what the iterator emits for the rows that it
-runs through a model. This file holds what a parity run does not reach: the guards
-that raise, a microbatch without a dependent row, ``shift_rows`` on values that no
-row of a run holds, the router padding mask, a pack that is padded at its end, and
-four context-parallel ranks. No model runs.
-
-The iterator moves each microbatch to CUDA, so its tests need one GPU. A test skips
-without one. With ``NRL_REQUIRE_SHARED_PREFIX_TESTS=1``, which the Megatron lanes
-set, it fails instead.
-"""
+"""Unit tests for the Megatron microbatch iterator with ``sequence_packing.share_prefixes``."""
 
 from collections.abc import Sequence
 from typing import Any

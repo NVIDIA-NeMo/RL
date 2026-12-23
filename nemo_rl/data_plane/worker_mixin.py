@@ -398,13 +398,14 @@ def _scatter_token_rows(
     *,
     seq_shape: tuple[int, int],
     name: str,
+    shifts: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Place per-row next-token values back in batch order.
 
     Each row holds next-token values ``[L - 1]`` for a row the worker saw with
-    width ``L``, and ``rows[i]`` belongs to batch row ``row_index[i]``. The result
-    uses the ``get_logprobs`` layout: ``[B, S]`` with a zero at position 0 and
-    zeros past each row's width.
+    width ``L``, and ``rows[i]`` belongs to batch row ``row_index[i]``. When
+    ``shifts`` is given, row ``dest`` was shifted left by ``shifts[dest]``
+    columns before packing and is placed back starting at ``1 + shifts[dest]``.
     """
     indices = row_index.tolist()
     if len(rows) != len(indices) or len(indices) != seq_shape[0]:
@@ -413,8 +414,13 @@ def _scatter_token_rows(
             f"{len(indices)} sharded rows of a {seq_shape[0]}-row batch"
         )
     values = torch.zeros(seq_shape, dtype=torch.float32)
+    width = seq_shape[1]
+    shift_list = shifts.tolist() if shifts is not None else None
     for index, row in zip(indices, rows):
-        values[index, 1 : 1 + row.numel()] = row
+        shift = int(shift_list[index]) if shift_list is not None else 0
+        count = min(row.numel(), max(width - 1 - shift, 0))
+        if count > 0:
+            values[index, 1 + shift : 1 + shift + count] = row[:count]
     return values
 
 
@@ -1429,6 +1435,11 @@ class TQWorkerMixin:
                 )
             if rows and isinstance(rows[0], torch.Tensor):
                 width = data[INPUT_IDS].shape[1]
+                shifts = (
+                    data[SHARED_PREFIX].detach().cpu()
+                    if SHARED_PREFIX in data
+                    else None
+                )
                 # A microbatch may be padded wider than the batch; those tail
                 # positions are padding, not tokens of the row.
                 fields[name] = _scatter_token_rows(
@@ -1436,6 +1447,7 @@ class TQWorkerMixin:
                     row_index,
                     seq_shape=(len(meta.sample_ids), width),
                     name=name,
+                    shifts=shifts,
                 )
             else:
                 values = torch.empty(len(meta.sample_ids), dtype=torch.float32)

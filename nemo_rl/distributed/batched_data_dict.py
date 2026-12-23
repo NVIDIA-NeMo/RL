@@ -838,71 +838,80 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 self.data[SHARED_PREFIX] = torch.tensor(shared_prefix)
             if shared_prefix_parent:
                 self.data[SHARED_PREFIX_PARENT] = torch.tensor(shared_prefix_parent)
-            # The ragged digests were only for the packer; shards do not carry them.
-            self.data.pop(PREFIX_BLOCKS_TAG, None)
-
-            # create shards with the packed bins
-            sharded_data: list[list[dict]] = [[] for _ in range(shards)]
-            sharded_micro_indices: list = [[] for _ in range(shards)]
-            sharded_micro_lengths: list = [[] for _ in range(shards)]
-            sharded_elem_counts_per_gb: list = [[] for _ in range(shards)]
-            global_indices_per_shard: list[list[int]] = [[] for _ in range(shards)]
-            for chunk_idx in range(num_chunks):
-                chunk_sharded_micro_indices: list[list[list[int]]] = [
-                    [] for _ in range(shards)
-                ]
-                chunk_sharded_micro_lengths: list[list[int]] = [
-                    [] for _ in range(shards)
-                ]
-
-                chunk_start = chunk_idx * batch_size
-                chunk_padded_seqlens = all_chunk_padded_seqlens[chunk_idx]
-                for shard_idx in range(shards):
-                    # Keep the packer's round-robin bin-to-rank assignment.
-                    # Only execution order within each rank is configurable.
-                    shard_bin_assignments = all_chunk_bin_assignments[chunk_idx][
-                        shard_idx::shards
+            # Exclude ragged block digests from shards without leaving self.data mutated.
+            saved_prefix_blocks = self.data.pop(PREFIX_BLOCKS_TAG, None)
+            try:
+                # create shards with the packed bins
+                sharded_data: list[list[dict]] = [[] for _ in range(shards)]
+                sharded_micro_indices: list = [[] for _ in range(shards)]
+                sharded_micro_lengths: list = [[] for _ in range(shards)]
+                sharded_elem_counts_per_gb: list = [[] for _ in range(shards)]
+                global_indices_per_shard: list[list[int]] = [[] for _ in range(shards)]
+                for chunk_idx in range(num_chunks):
+                    chunk_sharded_micro_indices: list[list[list[int]]] = [
+                        [] for _ in range(shards)
                     ]
-                    if microbatch_order == "largest_first":
-                        # Establish the largest token-scaled allocations first so
-                        # smaller microbatches can reuse their cached segments.
-                        shard_bin_assignments = sorted(
-                            shard_bin_assignments,
-                            key=lambda bin_indices: sum(
+                    chunk_sharded_micro_lengths: list[list[int]] = [
+                        [] for _ in range(shards)
+                    ]
+
+                    chunk_start = chunk_idx * batch_size
+                    chunk_padded_seqlens = all_chunk_padded_seqlens[chunk_idx]
+                    for shard_idx in range(shards):
+                        # Keep the packer's round-robin bin-to-rank assignment.
+                        # Only execution order within each rank is configurable.
+                        shard_bin_assignments = all_chunk_bin_assignments[chunk_idx][
+                            shard_idx::shards
+                        ]
+                        if microbatch_order == "largest_first":
+                            # Establish the largest token-scaled allocations first so
+                            # smaller microbatches can reuse their cached segments.
+                            shard_bin_assignments = sorted(
+                                shard_bin_assignments,
+                                key=lambda bin_indices: sum(
+                                    chunk_padded_seqlens[i] for i in bin_indices
+                                ),
+                                reverse=True,
+                            )
+
+                        for bin_indices in shard_bin_assignments:
+                            global_bin_indices = [i + chunk_start for i in bin_indices]
+                            sharded_data[shard_idx].append(
+                                self.select_indices(global_bin_indices)
+                            )
+                            global_indices_per_shard[shard_idx].extend(
+                                global_bin_indices
+                            )
+                            bin_seqlen = sum(
                                 chunk_padded_seqlens[i] for i in bin_indices
-                            ),
-                            reverse=True,
-                        )
-
-                    for bin_indices in shard_bin_assignments:
-                        global_bin_indices = [i + chunk_start for i in bin_indices]
-                        sharded_data[shard_idx].append(
-                            self.select_indices(global_bin_indices)
-                        )
-                        global_indices_per_shard[shard_idx].extend(global_bin_indices)
-                        bin_seqlen = sum(chunk_padded_seqlens[i] for i in bin_indices)
-
-                        if chunk_sharded_micro_indices[shard_idx] == []:
-                            chunk_sharded_micro_indices[shard_idx].append(
-                                [0, len(bin_indices)]
                             )
-                        else:
-                            prev_bin_end = chunk_sharded_micro_indices[shard_idx][-1][1]
-                            chunk_sharded_micro_indices[shard_idx].append(
-                                [prev_bin_end, prev_bin_end + len(bin_indices)]
-                            )
-                        chunk_sharded_micro_lengths[shard_idx].append(bin_seqlen)
 
-                for shard_idx in range(shards):
-                    sharded_micro_indices[shard_idx].append(
-                        chunk_sharded_micro_indices[shard_idx]
-                    )
-                    sharded_micro_lengths[shard_idx].append(
-                        chunk_sharded_micro_lengths[shard_idx]
-                    )
-                    sharded_elem_counts_per_gb[shard_idx].append(
-                        chunk_sharded_micro_indices[shard_idx][-1][1]
-                    )
+                            if chunk_sharded_micro_indices[shard_idx] == []:
+                                chunk_sharded_micro_indices[shard_idx].append(
+                                    [0, len(bin_indices)]
+                                )
+                            else:
+                                prev_bin_end = chunk_sharded_micro_indices[shard_idx][
+                                    -1
+                                ][1]
+                                chunk_sharded_micro_indices[shard_idx].append(
+                                    [prev_bin_end, prev_bin_end + len(bin_indices)]
+                                )
+                            chunk_sharded_micro_lengths[shard_idx].append(bin_seqlen)
+
+                    for shard_idx in range(shards):
+                        sharded_micro_indices[shard_idx].append(
+                            chunk_sharded_micro_indices[shard_idx]
+                        )
+                        sharded_micro_lengths[shard_idx].append(
+                            chunk_sharded_micro_lengths[shard_idx]
+                        )
+                        sharded_elem_counts_per_gb[shard_idx].append(
+                            chunk_sharded_micro_indices[shard_idx][-1][1]
+                        )
+            finally:
+                if saved_prefix_blocks is not None:
+                    self.data[PREFIX_BLOCKS_TAG] = saved_prefix_blocks
 
             # flatten global_indices_per_shard
             batch_sorted_indices = []
