@@ -132,6 +132,15 @@ requires = []
 build-backend = "_backend"
 backend-path = ["."]
 
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "_backend.py" },
+  { file = "../../tools/build-custom-trtllm.sh" },
+  { env = "BUILD_CUSTOM_TRTLLM_ARCH" },
+  { env = "NIXL_VERSION" },
+]
+
 [tool.trtllm]
 # Single source of truth for which TensorRT-LLM fork/commit the custom wheel
 # builds. _backend.py reads these, folds them into the wheel cache key, and

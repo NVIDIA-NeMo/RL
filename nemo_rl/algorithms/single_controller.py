@@ -231,6 +231,7 @@ from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.trtllm import TrtllmGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
@@ -277,7 +278,9 @@ if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
-Generation = Union[VllmGeneration, SGLangGeneration, MegatronGeneration]
+Generation = Union[
+    VllmGeneration, SGLangGeneration, MegatronGeneration, TrtllmGeneration
+]
 
 # Named `log` rather than `logger` to keep it distinct from the experiment
 # Logger this module also uses as `self._logger`.
@@ -523,12 +526,6 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
-                    generation_workers = actor_args.gen_handle.worker_group
-                    checkpoint_workers.extend(
-                        generation_workers.workers[index]
-                        for index in generation_workers.dp_leader_worker_indices
-                    )
                 checkpoint_workers.extend(actor_args.finalizer_actors)
                 checkpoint_workers.extend(actor_args.storage_units)
                 # Advantage actors write the advantages column through their own
@@ -2338,7 +2335,7 @@ class SingleControllerActor:
                                 sem.release()
                                 generation_permit_released = True
                             if captured is None:
-                                # Dropped within the infra budget: nothing was
+                                # Given up on within a budget: nothing was
                                 # committed, so the train pump will never release
                                 # this permit, and the step it was stamped for
                                 # must be allowed to close short.
@@ -3304,7 +3301,7 @@ class SingleControllerActor:
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
-                self._gen, (VllmGeneration, MegatronGeneration)
+                self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
             ):
                 maybe_gpu_profile_step(self._gen, self._train_steps + 1)
             version_during_step = self._trainer_version
