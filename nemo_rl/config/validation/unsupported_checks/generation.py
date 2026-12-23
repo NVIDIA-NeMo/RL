@@ -432,6 +432,21 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion="use vLLM, Megatron or TRT-LLM generation.",
         )
 
+    # single controller sglang kv cache
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend == "sglang":
+        # Every SGLang refit invalidates the KV cache (_SGLangWeightSynchronizer._refit).
+        async_rl = cast("SingleControllerMasterConfig", config).async_rl
+        if not async_rl.recompute_kv_cache_after_weight_updates:
+            raise_unsupported_feature(
+                feature="async_rl.recompute_kv_cache_after_weight_updates=false",
+                condition="using SGLang generation",
+                suggestion=(
+                    "set async_rl.recompute_kv_cache_after_weight_updates=true: every "
+                    "SGLang refit invalidates the KV cache, so KV entries from the "
+                    "previous weights are never kept."
+                ),
+            )
+
     # evaluation backend
     if entrypoint == EntryPoint.EVAL and backend != "vllm":
         raise_unsupported_feature(
