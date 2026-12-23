@@ -3178,6 +3178,44 @@ class TestSetup:
         ):
             check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+    def test_nemo_gym_accepts_top_k_for_supported_backends(self, backend):
+        if backend == "trtllm":
+            mc = _trtllm_sc_config()
+        else:
+            mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["top_k"] = 20
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize("top_k", [20, -1])
+    def test_megatron_top_k_requires_native_rollouts(self, top_k):
+        mc = _make_master_config(backend="megatron", megatron_enabled=True)
+        mc.policy["generation"]["top_k"] = top_k
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = True
+        with pytest.raises(ValueError, match="policy.generation.top_k"):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.policy["generation"]["top_k"] = None
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize("section", ["grpo", "ppo"])
+    def test_nemo_gym_requires_one_rollout_turn(self, section):
+        mc = _make_master_config(megatron_enabled=True)
+        if section == "ppo":
+            mc = _forest_ppo_config(mc)
+        algo = getattr(mc, section)
+        algo.max_rollout_turns = 2
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = True
+        with pytest.raises(ValueError, match=rf"{section}\.max_rollout_turns=1"):
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        algo.max_rollout_turns = 1
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_streaming_minimum_exceeds_step_size(self):
         mc = _make_master_config()
         mc.async_rl.min_groups_for_streaming_train = mc.grpo.num_prompts_per_step + 1

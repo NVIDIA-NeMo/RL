@@ -741,27 +741,33 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # single controller with nemo gym
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and enable_nemo_gym
-        and backend not in ("vllm", "megatron", "trtllm")
-    ):
-        raise_unsupported_feature(
-            feature=f"{backend} generation",
-            condition="using SingleController with NeMo Gym",
-            suggestion="use vLLM, Megatron or TRT-LLM generation.",
-        )
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and enable_nemo_gym:
+        if backend not in ("vllm", "megatron", "trtllm"):
+            raise_unsupported_feature(
+                feature=f"{backend} generation",
+                condition="using SingleController with NeMo Gym",
+                suggestion="use vLLM, Megatron or TRT-LLM generation.",
+            )
+
+        # gym omits top_k from requests, so the server must apply it
+        if generation.get("top_k") and backend not in ("vllm", "trtllm"):
+            raise_unsupported_feature(
+                feature="policy.generation.top_k",
+                condition=f"using SingleController with NeMo-Gym and {backend} generation",
+                suggestion="set policy.generation.top_k=null or use vLLM or TRT-LLM generation.",
+            )
 
     # single controller generation backends
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend not in (
         "vllm",
         "megatron",
         "sglang",
+        "trtllm",
     ):
         raise_unsupported_feature(
             feature=f"{backend} generation",
             condition="using SingleController",
-            suggestion="use vLLM, Megatron or SGLang generation.",
+            suggestion="use vLLM, Megatron, SGLang or TRT-LLM generation.",
         )
 
     # refit actor transport

@@ -218,9 +218,9 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
 
-def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
-    if env is None:
+    if not (env and env.get("should_use_nemo_gym")):
         return
 
     # resolve config
@@ -281,5 +281,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
-    _check_env(config, entrypoint=entrypoint)
+    _check_nemogym(config, entrypoint=entrypoint)
     _check_fault_tolerance(config, entrypoint=entrypoint)

@@ -1018,10 +1018,13 @@ def test_check_vocab_equality_config_vocab_size_mismatch_raises(
         check_vocab_equality(student_tokenizer, "student-model", "teacher-model")
 
 
-def test_distillation_rejects_mask_sample_rules():
+def test_distillation_rejects_mask_sample_rules_only_with_nemo_gym():
     config = MasterConfig.model_construct(
         env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
     )
+    check_other(config, entrypoint=EntryPoint.DISTILLATION)
+
+    config.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
         check_other(config, entrypoint=EntryPoint.DISTILLATION)
 

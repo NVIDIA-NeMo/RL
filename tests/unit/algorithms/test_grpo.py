@@ -97,6 +97,9 @@ from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_other as check_other_compatibility,
+)
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import (
@@ -1504,14 +1507,40 @@ def test_reward_penalties_require_nemo_gym(grpo_validation_config, penalty_flag)
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_grpo_rejects_mask_sample_rules(grpo_validation_config):
+def test_grpo_rejects_mask_sample_rules_only_with_nemo_gym(grpo_validation_config):
     config = grpo_validation_config
-    check_other(config, entrypoint=EntryPoint.GRPO)
     config.env["mask_sample_rules"] = [
         {"field": "evaluation_completed", "equals": False}
     ]
+    check_other(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
         check_other(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    "entrypoint,config_type",
+    [
+        (EntryPoint.GRPO, MasterConfig),
+        (EntryPoint.PPO, PPOMasterConfig),
+        (EntryPoint.DISTILLATION, DistillationMasterConfig),
+    ],
+)
+@pytest.mark.parametrize("val_at_start", [False, True])
+def test_legacy_nemo_gym_rollout_turns(entrypoint, config_type, val_at_start):
+    algo = SimpleNamespace(
+        max_rollout_turns=2, val_period=0, val_at_start=val_at_start, val_at_end=False
+    )
+    config = config_type.model_construct(env={}, **{entrypoint.value: algo})
+    check_other_compatibility(config, entrypoint=entrypoint)
+
+    config.env["should_use_nemo_gym"] = True
+    with pytest.raises(ValueError, match=rf"{entrypoint.value}\.max_rollout_turns=1"):
+        check_other_compatibility(config, entrypoint=entrypoint)
+
+    algo.max_rollout_turns = 1
+    check_other_compatibility(config, entrypoint=entrypoint)
 
 
 def test_length_penalty_requires_nemo_gym(grpo_validation_config):

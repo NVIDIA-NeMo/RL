@@ -32,6 +32,7 @@ from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_policy_config,
     is_megatron_enabled,
+    is_ppo_run,
     is_validation_enabled,
     rollout_snapshots_enabled,
 )
@@ -266,24 +267,44 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
 
-def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
     if env is None:
         return
 
+    if entrypoint not in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        return
+
     # resolve config
+    use_nemo_gym = bool(env.get("should_use_nemo_gym"))
     mask_sample_rules = env.get("mask_sample_rules")
 
-    # sample masking
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and mask_sample_rules
-        and not env.get("should_use_nemo_gym")
-    ):
-        raise ValueError(
-            "env.mask_sample_rules requires the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true)."
-        )
+    if use_nemo_gym:
+        # resolve config
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            section = "ppo" if is_ppo_run(config) else "grpo"
+        else:
+            section = entrypoint.value
+        algo = getattr(config, section)
+
+        # rollout turns
+        if algo.max_rollout_turns != 1:
+            raise ValueError(
+                f"env.should_use_nemo_gym=true requires {section}.max_rollout_turns=1 "
+                f"because NeMo-Gym manages turn limits. Got {algo.max_rollout_turns}."
+            )
+    else:
+        # sample masking
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER and mask_sample_rules:
+            raise ValueError(
+                "env.mask_sample_rules requires the NeMo-Gym rollout path "
+                "(env.should_use_nemo_gym=true)."
+            )
 
 
 def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -478,6 +499,6 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
-    _check_env(config, entrypoint=entrypoint)
+    _check_nemogym(config, entrypoint=entrypoint)
     _check_fault_tolerance(config, entrypoint=entrypoint)
     _check_logger(config, entrypoint=entrypoint)
