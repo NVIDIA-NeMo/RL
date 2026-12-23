@@ -193,7 +193,7 @@ These ride the normal `http/protobuf` OTLP path and reach the same backend as ev
 
 ## Host memory (`rl.host.memory.*`)
 
-Every raylet publishes its node's memory on its own Prometheus endpoint. `HostMemoryMonitor` in `nemo_rl/telemetry/host_metrics.py` scrapes all of them from the driver on a timer and records one point per node — the same source `RayGpuMonitorLogger` already reads for the W&B `ray/node.*.mem_gb` rows, but keeping the node's identity instead of flattening it into the metric name.
+Every raylet publishes its node's memory on its own Prometheus endpoint. `HostMemoryMonitor` in `nemo_rl/telemetry/host_memory.py` scrapes all of them from the driver on a timer and records one point per node — the same source `RayGpuMonitorLogger` already reads for the W&B `ray/node.*.mem_gb` rows, but keeping the node's identity instead of flattening it into the metric name.
 
 The two series, `rl.host.memory.used` and `rl.host.memory.total`, are observable gauges declared in `HOST_MEMORY_RECORDED_METRICS` in the same module, read from the raylet's `RAY_NODE_MEM_USED` / `RAY_NODE_MEM_TOTAL` series and labelled with `host.name` and `rl.worker_groups`.
 

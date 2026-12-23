@@ -586,6 +586,19 @@ def test_stopping_releases_the_monitor_so_a_later_run_can_start_one(monkeypatch)
     assert host_metrics._MONITOR is None
 
 
+def test_stopping_clears_the_gpu_snapshot_so_its_gauges_stop_exporting(monkeypatch):
+    """The callbacks outlive the monitor, so a stale GPU point would keep exporting."""
+    _fake_ray(monkeypatch, [])
+    start_host_memory_monitoring(collection_interval=60.0)
+    host_metrics._GPU_SNAPSHOT[("host-a", "none", "0", "NVIDIA H100")] = {
+        host_metrics._GPU_UTIL_KEY: 42.0
+    }
+
+    stop_host_memory_monitoring()
+
+    assert host_metrics._GPU_SNAPSHOT == {}
+
+
 def test_stopping_without_a_monitor_is_a_no_op():
     """Every worker calls ``shutdown_telemetry``, and none of them started one."""
     stop_host_memory_monitoring()

@@ -255,6 +255,17 @@ One known gap follows from the same property. `RewardModelEnvironment` is a Ray 
 
 Group on it to decide *which* hosts to look at; read `host.name` for the number itself. There is no breakdown inside `ray_node_mem_used`: getting one means per-process sampling (`psutil` RSS from inside each worker, where `rl.worker_group` and `nv.dl.rank` are already on the resource and nothing has to be inferred), and attributing a single process's RSS to tensors versus pinned buffers versus allocator arenas is a profiler's job, not a metric's.
 
+## GPU utilization and memory (`rl.gpu.*`)
+
+The same raylet endpoint that publishes host memory publishes per-device GPU series. The same monitor reads them in the same scrape and records one point per device:
+
+- `rl.gpu.utilization` (`%`, 0–100): compute utilization of the device, from Ray's `ray_node_gpus_utilization`.
+- `rl.gpu.memory.used` (`By`): device memory in use, from Ray's `ray_node_gram_used`. Ray reports this in MiB, and the monitor converts it to bytes.
+
+Each point carries `host.name` and `rl.worker_groups`, the same as the host series and with the same caveats, plus `nv.gpu.index` (the device's index on its host) and `nv.gpu.model` (Ray's `GpuDeviceName` label). `nv.gpu.model` is omitted when Ray reports no name.
+
+These are observable gauges, declared in `HOST_MEMORY_RECORDED_METRICS` in `nemo_rl/telemetry/host_metrics.py` and read from the same snapshot pattern described above, so a GPU that stops being scraped ends its series rather than holding a stale value. Like the host series, they are gated on telemetry exporting and not on `logger.monitor_gpus`.
+
 ## Metric vs span tag vs resource attribute
 
 The one rule that trips people up. Classify each value before you emit it:

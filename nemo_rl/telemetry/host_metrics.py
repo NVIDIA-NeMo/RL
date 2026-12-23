@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host memory per node, scraped from Ray and exported through lens.
+"""Host memory and per-GPU utilization and memory, scraped from Ray and exported through lens.
 
-Same source as the W&B path: every raylet publishes ``ray_node_mem_used`` and
-``ray_node_mem_total`` on its own Prometheus endpoint, and
-``RayGpuMonitorLogger`` in :mod:`nemo_rl.utils.logger` already reads them.
+Same source as the W&B path: every raylet publishes ``ray_node_mem_used``,
+``ray_node_mem_total``, ``ray_node_gpus_utilization`` and ``ray_node_gram_used``
+on its own Prometheus endpoint, and ``RayGpuMonitorLogger`` in
+:mod:`nemo_rl.utils.logger` already reads them.
 Nothing else in NeMo-RL reports host memory -- ``utils/memory_tracker.py``
 samples the driver's own RSS, prints it, and is wired only into PPO -- so
 without this a run's OTel stream has GPU-side numbers and no host-side ones.
@@ -664,3 +665,4 @@ def stop_host_memory_monitoring() -> None:
     # Outside the guard: the callbacks outlive the monitor and would export this.
     with _SNAPSHOT_LOCK:
         _SNAPSHOT.clear()
+        _GPU_SNAPSHOT.clear()
