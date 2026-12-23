@@ -4298,7 +4298,11 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
     )
     master_config.policy["generation"].update(
         backend="megatron",
-        mcore_generation_config={"kv_cache_management_mode": kv_cache_mode},
+        refit_transport="mcore",
+        mcore_generation_config={
+            "kv_cache_management_mode": kv_cache_mode,
+            "refit_backend": "nccl",
+        },
     )
     if async_enabled and recompute != (kv_cache_mode == "recompute"):
         with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
@@ -9105,7 +9109,7 @@ def test_async_grpo_rejects_sglang(grpo_validation_config):
     config.grpo.async_grpo.enabled = True
     config.policy["generation"].update(
         backend="sglang",
-        sglang_cfg={},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
         colocated={"enabled": False, "resources": {"gpus_per_node": 1}},
     )
 
