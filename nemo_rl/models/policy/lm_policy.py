@@ -72,6 +72,7 @@ from nemo_rl.utils.multimodal_payload_metrics import (
 )
 from nemo_rl.utils.path_utils import checkpoint_abspath
 from nemo_rl.utils.timer import Timer
+from nemo_rl.weight_sync.nccl_reshard_utils import check_misc_buffer_bytes_agree
 
 PathLike = Union[str, "os.PathLike[Any]"]
 
@@ -1348,6 +1349,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             layout_index=layout_index,
         )
         results = ray.get(futures)
+        check_misc_buffer_bytes_agree(results)
         return results[0]
 
     def nccl_reshard_refit(

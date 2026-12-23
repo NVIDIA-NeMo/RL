@@ -35,6 +35,18 @@ def test_producer_rejects_nonpositive_buffer_size(buffer_size_bytes):
         )
 
 
+@pytest.mark.parametrize("buffer_size_bytes", [0, -1])
+def test_consumer_rejects_nonpositive_buffer_size(buffer_size_bytes):
+    with pytest.raises(ValueError, match="buffer_size_bytes must be > 0"):
+        packed_broadcast_consumer(
+            iterator=iter([]),
+            group=None,
+            src=0,
+            post_unpack_func=lambda batch: None,
+            buffer_size_bytes=buffer_size_bytes,
+        )
+
+
 class MockCommunicationGroup:
     """Mock communication group for testing broadcast operations."""
 
@@ -459,3 +471,45 @@ def test_packed_broadcast_producer_carries_export_dependency_across_streams(
             "next buffer's stream did not wait on an export event recorded on the "
             "previous stream before the previous broadcast"
         )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_explicit_buffer_size_gives_identical_sender_and_receiver_batches():
+    """Sender and receiver cut identical batches from the shared plan size,
+    even when their local NRL_REFIT_BUFFER_MEMORY_RATIO defaults disagree."""
+    params = [
+        (f"weight_{i}", torch.randn(10, 10, dtype=torch.float32).cuda())
+        for i in range(6)
+    ]
+    shared_size = 900  # each tensor is 400 B: batches of [400, 400, 400] x2
+    producer_group = MockCommunicationGroup()
+    with patch(
+        "nemo_rl.utils.packed_tensor.get_target_packed_tensor_size",
+        return_value=10_000,  # sender env would pack everything in one batch
+    ):
+        packed_broadcast_producer(
+            iterator=iter(params),
+            group=producer_group,
+            src=0,
+            post_iter_func=lambda x: x[1],
+            buffer_size_bytes=shared_size,
+        )
+    consumer_group = MockConsumerCommunicationGroup(producer_group.broadcasted_tensors)
+    received = {}
+    with patch(
+        "nemo_rl.utils.packed_tensor.get_target_packed_tensor_size",
+        return_value=100,  # receiver env would expect one batch per tensor
+    ):
+        packed_broadcast_consumer(
+            iterator=iter((n, (t.shape, t.dtype)) for n, t in params),
+            group=consumer_group,
+            src=0,
+            post_unpack_func=lambda batch: received.update(batch),
+            buffer_size_bytes=shared_size,
+        )
+
+    assert producer_group.broadcast_count == 2
+    assert [t.numel() for t in producer_group.broadcasted_tensors] == [1200, 1200]
+    assert consumer_group.current_index == producer_group.broadcast_count
+    for name, tensor in params:
+        assert torch.equal(received[name], tensor)

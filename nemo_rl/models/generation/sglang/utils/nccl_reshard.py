@@ -175,6 +175,14 @@ class SGLangNcclReshardReceiver:
                 "Set NRL_XFERDTENSOR_GOLDEN identically on the Megatron and "
                 "SGLang workers."
             )
+        # The misc broadcast is cut into batches at this size; using the
+        # trainer's value keeps the batch boundaries identical on both ends.
+        misc_buffer_bytes = refit_info["misc_buffer_bytes"]
+        if not isinstance(misc_buffer_bytes, int) or misc_buffer_bytes <= 0:
+            raise ValueError(
+                "The refit plan's misc_buffer_bytes must be a positive int, got "
+                f"{misc_buffer_bytes!r}."
+            )
         restored = restore_refit_info_placements(refit_info)
         mapping = build_sglang_refit_param_map(
             self.model, restored, tp_size=self.tp_size
@@ -220,6 +228,7 @@ class SGLangNcclReshardReceiver:
                     iterator=iter(misc.items()),
                     group=self.model_update_group,
                     src=0,
+                    buffer_size_bytes=refit_info["misc_buffer_bytes"],
                     post_unpack_func=cast(
                         Callable[[list[tuple[str, torch.Tensor]]], None],
                         self.model.load_weights,

@@ -182,6 +182,7 @@ def test_refit_receives_into_live_weights_before_loading_misc(monkeypatch) -> No
     plan = _metadata()
     plan["source_uses_real_reshard_op"] = False
     plan["source_uses_golden"] = False
+    plan["misc_buffer_bytes"] = 1024
     plan["misc_meta"] = {"norm.weight": {"shape": [4], "dtype": "torch.bfloat16"}}
     for info in plan["per_layer_params"]["model.layers.0"]:
         shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
@@ -220,7 +221,11 @@ def test_refit_receives_into_live_weights_before_loading_misc(monkeypatch) -> No
 
     norm = torch.ones(4, dtype=torch.bfloat16)
 
-    def receive_misc(*, iterator, group, src, post_unpack_func) -> None:
+    def receive_misc(
+        *, iterator, group, src, buffer_size_bytes, post_unpack_func
+    ) -> None:
+        # Batches are cut at the trainer's size from the plan, not this env's.
+        assert buffer_size_bytes == 1024
         stream.synchronize.assert_called_once_with()
         device_sync.assert_not_called()
         assert list(iterator) == [("norm.weight", ((4,), torch.bfloat16))]
@@ -258,6 +263,7 @@ def test_refit_deadline_aborts_bulk_and_misc_groups(monkeypatch) -> None:
     plan = _metadata()
     plan["source_uses_real_reshard_op"] = False
     plan["source_uses_golden"] = False
+    plan["misc_buffer_bytes"] = 1024
     plan["misc_meta"] = {}
     for info in plan["per_layer_params"]["model.layers.0"]:
         shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
@@ -631,6 +637,7 @@ def test_receiver_requires_matching_golden_selection(
         **_metadata(),
         "source_uses_real_reshard_op": False,
         "source_uses_golden": source_golden,
+        "misc_buffer_bytes": 1024,
     }
     for info in plan["per_layer_params"]["model.layers.0"]:
         shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
@@ -765,3 +772,145 @@ def test_reshard_http_timeout_follows_refit_deadline(
     worker._make_request = MagicMock(return_value={"success": True})
     assert worker.nccl_reshard_command(operation, payload)
     assert worker._make_request.call_args.kwargs["timeout"] == expected
+
+
+def _prepared_plan(**overrides) -> dict:
+    plan = {
+        **_metadata(),
+        "source_uses_real_reshard_op": False,
+        "source_uses_golden": False,
+        "misc_buffer_bytes": 1024,
+        **overrides,
+    }
+    for info in plan["per_layer_params"]["model.layers.0"]:
+        shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
+        info.update(
+            src_mesh_info={"mesh": [0]},
+            src_placements=[{}],
+            dst_mesh_info={"mesh": [1, 2]},
+            dst_placements=[{"dim": shard_dim}],
+        )
+    return plan
+
+
+@pytest.mark.parametrize("misc_buffer_bytes", [0, -1, 1.5, None])
+def test_receiver_rejects_invalid_misc_buffer_bytes(
+    monkeypatch, misc_buffer_bytes
+) -> None:
+    monkeypatch.setattr("nemo_rl.weight_sync.xferdtensor._reshard", None)
+    monkeypatch.delenv("NRL_XFERDTENSOR_GOLDEN", raising=False)
+    model = _model(tp_size=2)
+    model.config = SimpleNamespace(model_type="qwen2")
+    receiver = SGLangNcclReshardReceiver(model, tp_rank=0, tp_size=2)
+    with pytest.raises(ValueError, match="misc_buffer_bytes"):
+        receiver.prepare(refit_info=_prepared_plan(misc_buffer_bytes=misc_buffer_bytes))
+    assert receiver.refit_info is None
+
+
+def test_trainer_misc_buffer_sizes_must_agree() -> None:
+    from nemo_rl.weight_sync.nccl_reshard_utils import check_misc_buffer_bytes_agree
+
+    assert (
+        check_misc_buffer_bytes_agree(
+            [{"misc_buffer_bytes": 4096}, None, {"misc_buffer_bytes": 4096}]
+        )
+        == 4096
+    )
+    with pytest.raises(ValueError, match="NRL_REFIT_BUFFER_MEMORY_RATIO"):
+        check_misc_buffer_bytes_agree(
+            [{"misc_buffer_bytes": 4096}, {"misc_buffer_bytes": 8192}]
+        )
+    with pytest.raises(ValueError, match="positive int"):
+        check_misc_buffer_bytes_agree([{"misc_buffer_bytes": 0}])
+
+
+def test_mismatched_trainer_buffer_ratios_are_rejected(monkeypatch) -> None:
+    """Two trainers with different NRL_REFIT_BUFFER_MEMORY_RATIO cannot refit."""
+    from nemo_rl.utils import packed_tensor
+    from nemo_rl.weight_sync.nccl_reshard_utils import check_misc_buffer_bytes_agree
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _device: SimpleNamespace(total_memory=10 * 1024**3),
+    )
+    plans = []
+    for ratio in ("0.02", "0.04"):
+        monkeypatch.setenv("NRL_REFIT_BUFFER_MEMORY_RATIO", ratio)
+        packed_tensor.get_target_packed_tensor_size.cache_clear()
+        plans.append(
+            {"misc_buffer_bytes": packed_tensor.get_target_packed_tensor_size()}
+        )
+    packed_tensor.get_target_packed_tensor_size.cache_clear()
+    assert plans[0] != plans[1]
+    with pytest.raises(ValueError, match="disagree"):
+        check_misc_buffer_bytes_agree(plans)
+
+
+def test_policy_rejects_disagreeing_trainer_plans(monkeypatch) -> None:
+    from nemo_rl.models.policy import lm_policy
+
+    policy = lm_policy.Policy.__new__(lm_policy.Policy)
+    policy.worker_group = MagicMock()
+    plans = [{"misc_buffer_bytes": 4096}, {"misc_buffer_bytes": 8192}]
+    monkeypatch.setattr(lm_policy.ray, "get", lambda _futures: plans)
+    with pytest.raises(ValueError, match="disagree"):
+        policy.prepare_nccl_reshard_refit_info({}, {}, 1, 2)
+    plans[1] = {"misc_buffer_bytes": 4096}
+    assert policy.prepare_nccl_reshard_refit_info({}, {}, 1, 2) is plans[0]
+
+
+def _tie_config(monkeypatch, tied_by_source: dict[str, bool], **policy_updates) -> dict:
+    def fake_from_pretrained(source, trust_remote_code=True, **overrides):
+        return SimpleNamespace(
+            model_type=overrides.get("model_type", "qwen2"),
+            tie_word_embeddings=tied_by_source[source],
+        )
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", fake_from_pretrained)
+    config = _config()
+    config["model_name"] = "policy-ckpt"
+    config.update(policy_updates)
+    return config
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_setup_accepts_matching_tied_embeddings(monkeypatch, tied: bool) -> None:
+    config = _tie_config(monkeypatch, {"policy-ckpt": tied, "serve-ckpt": tied})
+    config["generation"]["sglang_cfg"]["model_path"] = "serve-ckpt"
+    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+@pytest.mark.parametrize("train_tied", [True, False])
+def test_setup_rejects_tied_embedding_mismatch(monkeypatch, train_tied: bool) -> None:
+    config = _tie_config(
+        monkeypatch, {"policy-ckpt": train_tied, "serve-ckpt": not train_tied}
+    )
+    config["generation"]["sglang_cfg"]["model_path"] = "serve-ckpt"
+    with pytest.raises(ValueError, match="tied embeddings"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+def test_setup_uses_trainer_tie_override_over_checkpoint(monkeypatch) -> None:
+    """A model override that unties the trainer conflicts with a tied checkpoint."""
+    config = _tie_config(monkeypatch, {"policy-ckpt": True})
+    config["megatron_cfg"]["model_overrides"] = {
+        "share_embeddings_and_output_weights": False
+    }
+    with pytest.raises(ValueError, match="model_overrides"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+    config["megatron_cfg"]["model_overrides"] = {
+        "share_embeddings_and_output_weights": True
+    }
+    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+def test_setup_uses_hf_tie_override_over_checkpoint(monkeypatch) -> None:
+    config = _tie_config(
+        monkeypatch,
+        {"policy-ckpt": False},
+        hf_config_overrides={"tie_word_embeddings": True},
+    )
+    with pytest.raises(ValueError, match="hf_config_overrides"):
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))

@@ -1007,6 +1007,61 @@ def _sglang_nccl_reshard_model_type_violations(
     return violations
 
 
+def _sglang_nccl_reshard_tied_embedding_violations(
+    policy: Any, generation: Any
+) -> list[str]:
+    """Reject a trainer/serving mismatch in tied input/output embeddings.
+
+    The trainer only sends ``lm_head.weight`` when its embeddings are untied,
+    and a serving checkpoint with ``tie_word_embeddings`` drops a received
+    ``lm_head.weight`` (or never receives one it needs) while still reporting
+    success, so the two sides must agree before any transfer.
+    """
+    policy_model = policy.get("model_name")
+    serving_model = generation["sglang_cfg"].get("model_path") or policy_model
+    if not serving_model:
+        return []
+    hf_overrides = dict(policy.get("hf_config_overrides") or {})
+    model_overrides = dict(policy["megatron_cfg"].get("model_overrides") or {})
+
+    from transformers import AutoConfig
+
+    loaded: dict[str, Any] = {}
+
+    def tied(source: str) -> bool:
+        if source not in loaded:
+            loaded[source] = AutoConfig.from_pretrained(source, trust_remote_code=True)
+        return bool(getattr(loaded[source], "tie_word_embeddings", False))
+
+    try:
+        if "share_embeddings_and_output_weights" in model_overrides:
+            train_tied = bool(model_overrides["share_embeddings_and_output_weights"])
+            train_source = "policy.megatron_cfg.model_overrides.share_embeddings_and_output_weights"
+        elif "tie_word_embeddings" in hf_overrides:
+            train_tied = bool(hf_overrides["tie_word_embeddings"])
+            train_source = "policy.hf_config_overrides.tie_word_embeddings"
+        elif policy_model:
+            train_tied = tied(policy_model)
+            train_source = f"policy.model_name={policy_model!r}"
+        else:
+            return []
+        serving_tied = tied(serving_model)
+    except Exception as exc:
+        return [
+            "SGLang NCCL reshard could not verify tie_word_embeddings for "
+            f"{serving_model!r}: {exc}"
+        ]
+    if train_tied != serving_tied:
+        return [
+            "SGLang NCCL reshard requires the trainer and the SGLang checkpoint to "
+            "agree on tied embeddings: the trainer has "
+            f"share_embeddings_and_output_weights={train_tied} (from {train_source}) "
+            f"but {serving_model!r} has tie_word_embeddings={serving_tied}, so "
+            "lm_head.weight would be dropped or left stale. Make them match."
+        ]
+    return []
+
+
 def sglang_nccl_reshard_violations(
     policy: Any, generation: Any, *, check_model_config: bool = True
 ) -> list[str]:
@@ -1054,10 +1109,36 @@ def sglang_nccl_reshard_violations(
     if config["sglang_fault_tolerance_config"].get("use_fault_tolerance"):
         violations.append("SGLang NCCL reshard engine recovery is not supported yet.")
     if check_model_config:
-        violations.extend(
-            _sglang_nccl_reshard_model_type_violations(policy, generation)
+        model_violations = _sglang_nccl_reshard_model_type_violations(
+            policy, generation
         )
+        if not model_violations:
+            model_violations = _sglang_nccl_reshard_tied_embedding_violations(
+                policy, generation
+            )
+        violations.extend(model_violations)
     return violations
+
+
+def check_misc_buffer_bytes_agree(plans: list[Optional[dict[str, Any]]]) -> int:
+    """Return the shared packed misc-broadcast size of the trainers' plans.
+
+    Each trainer computes ``misc_buffer_bytes`` from its own
+    ``NRL_REFIT_BUFFER_MEMORY_RATIO`` and GPU memory. The packed broadcast cuts
+    batches at that size, so trainers that disagree would split the stream
+    differently and hang or corrupt the collective.
+    """
+    sizes = {plan["misc_buffer_bytes"] for plan in plans if plan is not None}
+    if len(sizes) != 1:
+        raise ValueError(
+            "NCCL reshard trainers disagree on the packed misc-broadcast size "
+            f"(misc_buffer_bytes={sorted(sizes)}). Set NRL_REFIT_BUFFER_MEMORY_RATIO "
+            "identically on every trainer."
+        )
+    (size,) = sizes
+    if not isinstance(size, int) or size <= 0:
+        raise ValueError(f"misc_buffer_bytes must be a positive int, got {size!r}.")
+    return size
 
 
 def build_nccl_reshard_refit_info(
