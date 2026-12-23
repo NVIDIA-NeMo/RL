@@ -406,6 +406,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using SingleController",
                 suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
             )
+        dapo = grpo is not None and grpo.use_dynamic_sampling
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
@@ -414,7 +415,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
             ),
-            "grpo.use_dynamic_sampling": grpo is not None and grpo.use_dynamic_sampling,
+            # Even full-batch DAPO can exhaust the data and defer normalization
+            # for a short step, which pipeline parallelism does not support.
+            "policy.automodel_cfg.pipeline_parallel_size": (
+                dapo and automodel["pipeline_parallel_size"] != 1
+            ),
             "token_capture.enabled": token_capture.enabled,
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
@@ -427,7 +432,10 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using SingleController with Automodel",
-                suggestion="use GRPO with in_order sampling and no prompt drops, or switch to Megatron.",
+                suggestion=(
+                    "use GRPO with in_order sampling and no prompt drops, or switch to Megatron. "
+                    "AutoModel DAPO requires PP=1."
+                ),
             )
 
     # streaming ppo
@@ -475,11 +483,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # token capture
     if token_capture.enabled and algo is not None:
         # generation backend
-        if backend not in ("vllm", "megatron"):
+        if backend not in ("vllm", "megatron", "trtllm"):
             raise_unsupported_feature(
                 feature="token capture",
                 condition=f"using {backend} generation",
-                suggestion="use vLLM or Megatron generation.",
+                suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
         # deferred routed experts
@@ -509,6 +517,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="message-level advantage overrides",
                 condition="using token capture, which does not emit per-message masks",
                 suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
+            )
+
+        # replacement of a dropped prompt
+        if failure.on_dropped_prompt == "replace" and (
+            failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts
+        ):
+            raise_unsupported_feature(
+                feature="async_rl.rollout_failure.on_dropped_prompt='replace' with a nonzero drop budget",
+                condition="using token capture, where the controller substitutes no spare for a prompt that the dispatch gives up on",
+                suggestion="set on_dropped_prompt='shrink', or set max_skipped_prompts and max_consecutive_dropped_prompts to 0.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4073",
             )
 
     # forest

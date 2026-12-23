@@ -581,6 +581,79 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     assert [list(tool) for tool in rendered["tools"]] == [["type", "function"]]
 
 
+@pytest.mark.parametrize(
+    ("required_prefix_ids", "expected_model_prefix"),
+    [
+        (None, [10, 11]),
+        ([], []),
+        ([5, 6], [5, 6]),
+    ],
+)
+def test_build_spliced_prompt_ids_required_prefix_tri_state(
+    monkeypatch, required_prefix_ids, expected_model_prefix
+):
+    import asyncio
+    import sys
+    import types
+
+    from nemo_rl.models.generation.trtllm import trtllm_http_server
+
+    async def fake_mm():
+        return (None, None)
+
+    fake_chat_utils = types.ModuleType("tensorrt_llm.serve.chat_utils")
+    fake_chat_utils.parse_chat_messages_coroutines = lambda messages, model_config: (
+        messages,
+        fake_mm(),
+    )
+    monkeypatch.setitem(sys.modules, "tensorrt_llm", types.ModuleType("tensorrt_llm"))
+    monkeypatch.setitem(
+        sys.modules, "tensorrt_llm.serve", types.ModuleType("tensorrt_llm.serve")
+    )
+    monkeypatch.setitem(sys.modules, "tensorrt_llm.serve.chat_utils", fake_chat_utils)
+    monkeypatch.setattr(
+        trtllm_http_server,
+        "_build_prompt_token_ids",
+        lambda *a, **k: [10, 11, 12],
+    )
+    monkeypatch.setattr(
+        trtllm_http_server,
+        "_compute_splice_inputs",
+        lambda *a, **k: ([10, 11], [10, 11]),
+    )
+    captured = {}
+
+    def fake_replace_prefix_tokens(**kwargs):
+        captured.update(kwargs)
+        return list(kwargs["model_prefix_token_ids"]) + [99]
+
+    monkeypatch.setattr(
+        trtllm_http_server, "replace_prefix_tokens", fake_replace_prefix_tokens
+    )
+
+    result = asyncio.run(
+        trtllm_http_server.build_spliced_prompt_ids(
+            messages=[
+                {"role": "user", "content": "hi"},
+                {
+                    "role": "assistant",
+                    "content": "ok",
+                    "prompt_token_ids": [10],
+                    "generation_token_ids": [11],
+                },
+            ],
+            tools=None,
+            tokenizer=SimpleNamespace(eos_token_id=0),
+            model_config=object(),
+            template_kwargs={},
+            required_prefix_ids=required_prefix_ids,
+        )
+    )
+
+    assert captured["model_prefix_token_ids"] == expected_model_prefix
+    assert result == expected_model_prefix + [99]
+
+
 _TRAIN = {"temperature": 1.0, "top_p": 1.0, "top_k": None}
 _VAL = {"temperature": 0.6, "top_p": 0.95, "top_k": None}
 

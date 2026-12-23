@@ -22,12 +22,16 @@ and every per-microbatch metric of each optimizer step.
 
 import itertools
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import pytest
 import ray
 import torch
 from torch.distributed.tensor import DTensor
+from transformers import AutoConfig
 
 pytest.importorskip("nemo_automodel")
 
@@ -41,7 +45,10 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
-from tests.unit.models.policy.test_automodel_worker import create_test_config
+from tests.unit.models.policy.test_automodel_worker import (
+    create_test_config,
+    update_lora_config,
+)
 
 pytestmark = pytest.mark.automodel
 
@@ -98,6 +105,10 @@ def _make_policy(
     sequence_length: int = SEQ_LEN,
     sequence_length_round: int = 4,
     optimizer: PytorchOptimizerConfig | None = None,
+    lora_targets: tuple[str, ...] = (),
+    router_replay: bool = False,
+    donor: Path | None = None,
+    resume: Path | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -111,9 +122,13 @@ def _make_policy(
         cp=context_parallel_size,
         precision=precision,
         expert_parallel_size=expert_parallel_size,
+        activation_checkpointing=bool(lora_targets),
     )
     if optimizer is not None:
         config["optimizer"] = optimizer
+    if router_replay:
+        config["router_replay"] = {"enabled": True}
+        config["generation"].update(backend="vllm", vllm_cfg={})
     automodel_cfg = config["automodel_cfg"]
     if pipeline_parallel_size > 1:
         automodel_cfg["pipeline_parallel_size"] = pipeline_parallel_size
@@ -121,6 +136,15 @@ def _make_policy(
         automodel_cfg["pipeline"] = {
             "microbatches_per_step": microbatches_per_step or pipeline_parallel_size
         }
+    if lora_targets:
+        update_lora_config(
+            config,
+            target_modules=list(lora_targets),
+            match_all_linear=False,
+            use_triton=False,
+        )
+        if donor is not None:
+            automodel_cfg["lora_cfg"]["restore_from"] = str(donor)
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
         del automodel_cfg["expert_parallel_size"]
@@ -182,7 +206,9 @@ def _make_policy(
         cluster=cluster,
         config=config,
         tokenizer=tokenizer,
-        init_reference_model=dynamic_batching,
+        init_reference_model=dynamic_batching or bool(lora_targets),
+        weights_path=resume / "weights" if resume else None,
+        optimizer_path=resume / "optimizer" if resume else None,
         **extra,
     )
     return policy, cluster
@@ -218,9 +244,10 @@ def _make_grpo_batch(
 
 
 def _logprob_inputs(data: BatchedDataDict) -> BatchedDataDict:
-    return BatchedDataDict(
-        {key: data[key] for key in ("input_ids", "input_lengths", "attention_mask")}
-    )
+    keys = ["input_ids", "input_lengths", "attention_mask"]
+    if "routed_experts" in data:
+        keys.append("routed_experts")
+    return BatchedDataDict({key: data[key] for key in keys})
 
 
 def _add_logprobs(policy: Policy, data: BatchedDataDict) -> None:
@@ -249,10 +276,12 @@ def _loss_fns() -> list[ClippedPGLossFn]:
     ]
 
 
-def _run_sync(policy: Policy, data: BatchedDataDict) -> list[dict[str, Any]]:
+def _run_sync(
+    policy: Policy, data: BatchedDataDict, *, gbs: int | None = None
+) -> list[dict[str, Any]]:
     policy.prepare_for_training()
     return [
-        policy.train(data, loss_fn)
+        policy.train(data, loss_fn, gbs=gbs)
         for loss_fn in _loss_fns()
         for _step in range(NUM_STEPS)
     ]
@@ -347,6 +376,8 @@ def _run_split(
             if interleaved_logprobs:
                 policy.prepare_for_lp_inference(keep_train_buffers=True)
                 policy.get_logprobs(_logprob_inputs(data))
+                if policy.cfg["automodel_cfg"]["lora_cfg"]["enabled"]:
+                    policy.get_reference_policy_logprobs(_logprob_inputs(data))
                 policy.prepare_for_training()
             finish_results = ray.get(
                 worker_group.run_all_workers_single_data("finish_train_step_presharded")
@@ -533,7 +564,149 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
 
 
 @pytest.mark.timeout(900)
-def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
+def test_exhausted_tail_matches_direct_accepted_rows(
+    tiny_fp32_model_path: Path,
+) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(tiny_fp32_model_path)
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dapo-tail-sync",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        batch_size=8,
+    )
+    accepted_rows = policy.cfg["train_global_batch_size"] // 2
+    data = _make_grpo_batch(accepted_rows)
+    try:
+        _add_logprobs(policy, data)
+        sync_results = _run_sync(policy, data, gbs=accepted_rows)
+        sync_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dapo-tail-split",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        batch_size=8,
+    )
+    try:
+        split_results = _run_split(policy, data)
+        split_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    _assert_step_metrics_match(sync_results, split_results)
+    for expected, actual in zip(sync_weights, split_weights, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.timeout(900)
+def test_lora_warm_start_split_and_resume(
+    tiny_fp32_model_path: Path, tmp_path: Path
+) -> None:
+    """Replay a nonzero donor and verify that resume preserves the reference."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    donor = tmp_path / "donor"
+    checkpoint = tmp_path / "checkpoint"
+
+    @contextmanager
+    def run(
+        name: str, *, warm_start: bool, resume: Path | None = None
+    ) -> Iterator[Policy]:
+        policy, cluster = _make_policy(
+            str(tiny_fp32_model_path),
+            name,
+            expert_parallel_size=1,
+            logprob_chunk_size=None,
+            precision="float32",
+            lora_targets=("*_proj",),
+            donor=donor if warm_start else None,
+            resume=resume,
+        )
+        try:
+            yield policy
+        finally:
+            policy.shutdown()
+            cluster.shutdown()
+
+    with run("lora-donor", warm_start=False) as policy:
+        data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+        _add_logprobs(policy, data)
+        base = data["prev_logprobs"]
+        policy.prepare_for_training()
+        policy.train(data, _loss_fns()[0])
+        policy.prepare_for_lp_inference()
+        reference = policy.get_reference_policy_logprobs(_logprob_inputs(data))
+        torch.testing.assert_close(reference["reference_logprobs"].float().cpu(), base)
+        anchor = policy.get_logprobs(_logprob_inputs(data))["logprobs"].float().cpu()
+        assert not torch.equal(anchor, base)
+        policy.save_checkpoint(str(donor), is_final_checkpoint=True)
+        policy.finalize_async_save()
+
+    with run("lora-sync", warm_start=True) as policy:
+        _add_logprobs(policy, data)
+        torch.testing.assert_close(data["prev_logprobs"], anchor)
+        data["reference_policy_logprobs"] = anchor
+        expected = _run_sync(policy, data)
+        expected_weights = _local_weights(policy)
+
+    with run("lora-full-batch", warm_start=True) as policy:
+        _assert_step_metrics_match(expected, _run_split(policy, data))
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+
+    with run("lora-streaming", warm_start=True) as policy:
+        actual = _run_split(policy, data, partial_dispatch=True)
+        _assert_step_metrics_match(expected, actual, partial_dispatch=True)
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+        policy.save_checkpoint(
+            str(checkpoint / "weights"),
+            str(checkpoint / "optimizer"),
+            is_final_checkpoint=False,
+        )
+        policy.finalize_async_save()
+        policy.train(data, _loss_fns()[0])
+        uninterrupted = _local_weights(policy)
+
+    with run("lora-resume", warm_start=True, resume=checkpoint) as policy:
+        policy.prepare_for_lp_inference()
+        reference = policy.get_reference_policy_logprobs(_logprob_inputs(data))
+        torch.testing.assert_close(
+            reference["reference_logprobs"].float().cpu(), anchor
+        )
+        live = policy.get_logprobs(_logprob_inputs(data))["logprobs"].cpu()
+        assert not torch.equal(live, anchor)
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+        policy.prepare_for_training()
+        policy.train(data, _loss_fns()[0])
+        torch.testing.assert_close(
+            _local_weights(policy), uninterrupted, rtol=RTOL, atol=ATOL
+        )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "lora_targets",
+    [(), ("*_proj",), ("*_proj", "*experts")],
+    ids=["full", "projections", "projections_and_experts"],
+)
+def test_partial_dispatch_moe_ep2(
+    tiny_moe_model_path: Path, lora_targets: tuple[str, ...]
+) -> None:
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
     policy, cluster = _make_policy(
@@ -542,11 +715,23 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
         expert_parallel_size=2,
         logprob_chunk_size=None,
         torch_moe=True,
+        lora_targets=lora_targets,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     try:
+        policy.run_all_workers_single_data("validate_sc_moe_gates")
+        if lora_targets:
+            policy.run_all_workers_single_data("validate_sc_lora")
         _add_logprobs(policy, data)
         results = _run_split(policy, data, partial_dispatch=True)
+        if "*experts" in lora_targets:
+            # Expert B matrices start at zero; projection gradients alone cannot pass.
+            assert any(
+                tensor.count_nonzero() > 0
+                for shard in _local_weights(policy)
+                for name, tensor in shard.items()
+                if name.endswith("lora_down_B")
+            )
     finally:
         policy.shutdown()
         cluster.shutdown()
@@ -559,9 +744,35 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
     )
 
 
+CP_CASES = pytest.mark.parametrize(
+    "expert_parallel_size,lora_targets",
+    [
+        pytest.param(1, (), id="dense"),
+        pytest.param(2, (), id="moe_ep2"),
+        pytest.param(1, ("*_proj",), id="dense_lora"),
+        pytest.param(2, ("*experts",), id="moe_ep2_lora"),
+    ],
+)
+
+
+def _save_initial_adapter(policy: Policy, tmp_path: Path) -> Path | None:
+    """Share the random LoRA A initialization across independently created workers."""
+    if not policy.cfg["automodel_cfg"]["lora_cfg"]["enabled"]:
+        return None
+    adapter = tmp_path / "initial_adapter"
+    policy.save_checkpoint(str(adapter), is_final_checkpoint=True)
+    policy.finalize_async_save()
+    return adapter
+
+
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
-def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) -> None:
+@CP_CASES
+def test_full_batch_split_cp2_matches_cp1(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    expert_parallel_size: int,
+    lora_targets: tuple[str, ...],
+) -> None:
     """Chunked CP=2 matches unchunked CP=1 for dense and MoE/EP full-batch SC."""
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
@@ -573,6 +784,7 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         )
     )
     case = f"ep{expert_parallel_size}"
+    router_replay = expert_parallel_size > 1 and bool(lora_targets)
 
     policy, cluster = _make_policy(
         model_path,
@@ -580,9 +792,23 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=1,
+        lora_targets=lora_targets,
+        router_replay=router_replay,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     try:
+        if router_replay:
+            # BF16 roundoff can flip top-k across CP layouts. Share expert IDs
+            # while each policy still computes its own routing weights.
+            config = AutoConfig.from_pretrained(model_path)
+            scores = torch.rand(
+                *data["input_ids"].shape,
+                config.num_hidden_layers,
+                config.num_experts,
+                generator=torch.Generator().manual_seed(731),
+            )
+            data["routed_experts"] = scores.topk(config.num_experts_per_tok).indices
+        adapter = _save_initial_adapter(policy, tmp_path)
         _add_logprobs(policy, data)
         cp1_results = _run_split(policy, data)
     finally:
@@ -595,6 +821,9 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=16,
         context_parallel_size=2,
+        lora_targets=lora_targets,
+        router_replay=router_replay,
+        donor=adapter,
     )
     try:
         cp2_results = _run_split(policy, data)
@@ -611,9 +840,12 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+@CP_CASES
 def test_streaming_split_cp2_matches_full_batch_cp2(
-    request, expert_parallel_size: int
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    expert_parallel_size: int,
+    lora_targets: tuple[str, ...],
 ) -> None:
     """Streaming SC with CP=2 matches full-batch SC with CP=2 across changing seqlens."""
     if torch.cuda.device_count() < NUM_GPUS:
@@ -633,6 +865,7 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=2,
+        lora_targets=lora_targets,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     # Make the first chunk strictly shorter than the second chunk so streaming
@@ -647,6 +880,7 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
     data["token_mask"] = data["attention_mask"].clone()
     data["token_mask"][:, :8] = 0
     try:
+        adapter = _save_initial_adapter(policy, tmp_path)
         _add_logprobs(policy, data)
         full_results = _run_split(policy, data, partial_dispatch=False)
     finally:
@@ -659,6 +893,8 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=2,
+        lora_targets=lora_targets,
+        donor=adapter,
     )
     try:
         stream_results = _run_split(

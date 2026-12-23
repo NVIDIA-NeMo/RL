@@ -20,11 +20,13 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-With `PP=1`, dynamic batching supports both full-batch and streaming execution. Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches.
-Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
+AutoModel supports text GRPO on dense and MoE models with full-parameter training or [LoRA](#automodel-lora) using FSDP2, TP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
+AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
+With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
+Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
+Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
-Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
+Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
@@ -53,7 +55,7 @@ The same full-batch lifecycle and gradient clipping operate on AutoModel's exper
 
 One full-batch dispatch still runs multiple backend forward/backward passes.
 The optimizer and scheduler advance once, in `finish_train_step`.
-A failed dispatch or commit ends the run, which is then restarted from a checkpoint; in this stage `abort_train_step` is exercised only by unit tests.
+If a dispatch or commit fails, restart from a checkpoint.
 The existing synchronous AutoModel training path retains its broader configuration support.
 
 Run the checkpoint/resume integration smoke on two GPUs:
@@ -77,11 +79,28 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 
 See the [AutoModel full-batch design](/design-docs/automodel-single-controller-full-batch) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
 
+### AutoModel LoRA
+
+For full-batch or streaming GRPO, use the [LoRA exemplar](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml) on one training GPU and one rollout GPU:
+
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml
+```
+
+The FSDP2 trainer (TP=PP=1) updates only the adapters. For models that support context parallelism, set `policy.automodel_cfg.context_parallel_size` to the desired CP degree. Set `policy.generation.lora_refit_mode: merged` so the rollout engine receives full weights at startup and after each update. [Merged refit](/guides/lora#grpo) can round small adapter updates away in reduced precision. Native adapter refit and DoRA are unsupported. For expert weights, SC LoRA supports only `unquantized`, the default for `policy.automodel_cfg.lora_cfg.expert_weight_format`.
+
+- The exemplar targets `["*_proj"]` with `match_all_linear: false`. Do not adapt `lm_head` when the model ties it to the input embeddings.
+- To include grouped MoE experts, use `["*_proj", "*experts"]` with a compatible AutoModel expert backend. Set `gate_bias_update_factor` to zero: adapter checkpoints do not save dynamic router bias.
+- To start from an existing adapter, set `policy.automodel_cfg.lora_cfg.restore_from` to its PEFT directory or `step_N/policy/weights`. Use a fresh checkpoint directory. On resume, keep the same `restore_from`: the live policy and optimizer resume from the run checkpoint, while the KL reference stays at the initial adapter (or the base model for a fresh start).
+
+Run `bash tests/functional/automodel_sc_full_batch_smoke.sh --lora` to test checkpoint/resume and then warm-start a streaming run from the saved adapter with lookahead one.
+
 ### AutoModel streaming
 
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
-Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
+The trainer processes ready prompt groups while the remaining groups generate. The optimizer and scheduler advance once per trained step, followed by one refit.
 With static batching, the sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
 With dynamic batching, chunks need only align to the DP split. Each dispatch is divided into synchronized token-budget microbatches.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
@@ -141,6 +160,8 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
             num_nodes: 1
             gpus_per_node: 1  # inference GPUs; remainder go to training
     ```
+
+    TensorRT-LLM generation (`backend: "trtllm"`) is supported in non-colocated mode (`colocated.enabled: false`) with `trtllm_cfg.async_engine: true` and `trtllm_cfg.expose_http_server: true` for NeMo-Gym rollouts. Prefill-decode (PD) disaggregation requires NeMo-Gym, and token capture is text-only and hosted on the PD frontends with `frontend_tokenize: true`. TRT-LLM runs with a fixed fleet: shard restart, refit deadline, generation router, and router replay are not supported. See [examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml).
 
     For default non-colocated vLLM refit, the SingleController entrypoint uses the same vLLM generation path as legacy GRPO/PPO, so you can opt into vLLM's native reload API with:
 
@@ -522,6 +543,8 @@ With data-plane checkpointing, completed groups retain their queue order, select
 
 ## Dynamic sampling
 
+For [AutoModel](#automodel-full-batch-baseline), the [Qwen2.5-1.5B recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses fixed microbatches. To use token budgets, set `policy.dynamic_batching.enabled=true` as in the [Gemma 4 E2B recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-gemma4-e2b-it-1n8g-automodel-single-controller.yaml).
+
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](/guides/dapo). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 
 - `grpo.dynamic_sampling_max_gen_batches >= 1` (default `10`). A step may consume this many generation batches in total, the batch it was admitted with included, counted in prompts. Past that the run raises, as v1 does: a step that cannot be filled within its allowance means the filter is rejecting faster than the data can refill it. This is a separate budget from `async_rl.rollout_failure.max_replacement_attempts`, which covers rollout failures only; neither drop spends the other's allowance.
@@ -540,7 +563,7 @@ The sampler's `uses_pooled_replacements` flag declares whether it uses pool-base
 
 Expect fewer training steps than `grpo.max_num_steps`. `in_order` and `ready_first` draw replacements from dataloader batches diverted into a filtering pool; `windowed` consumes later ordinary dispatches. `max_num_steps` is clamped to `grpo.max_num_epochs * len(dataloader)`. Each committed group costs `1 / (1 - p)` prompts at drop rate `p`, so a single epoch yields about `(1 - p)` of the steps it otherwise would. The run then ends cleanly either way: a step left short because the data ran out is trained or skipped according to `min_step_batch_fraction`. Raise `grpo.max_num_epochs` to absorb the shorter epoch if the run needs its full step budget, or set it to `null` for no epoch limit at all, in which case nothing clamps `max_num_steps` and the loader wraps.
 
-`grpo.batch_multiplier` is rejected outright, filter or no filter, because the SC dataloader batches `num_prompts_per_step` directly and a run sized around an over-generating multiplier would quietly train on a fraction of the batch it asked for. Filtered groups are counted separately from rollout failures and do not use up `max_skipped_prompts` or `max_consecutive_dropped_prompts`. This section covers GRPO only: SC rejects `ppo.use_dynamic_sampling` on every PPO run, Forest included, because zero within-group reward variance does not imply zero PPO advantage.
+SC requires `grpo.batch_multiplier=1` because the dataloader reads `grpo.num_prompts_per_step` prompts per batch. Filtered groups are counted separately from rollout failures and do not use up `max_skipped_prompts` or `max_consecutive_dropped_prompts`. This section covers GRPO only: SC rejects `ppo.use_dynamic_sampling` on every PPO run, Forest included, because zero within-group reward variance does not imply zero PPO advantage.
 
 `reward` stays the mean over the trained rows, which only hold groups with reward spread, so it can stay flat while the policy still improves. Watch `unfiltered_reward` (or `first_attempt_reward`) for the pre-filter progress signal instead. These per-step metrics are also reported. A group from a sampler that stamps no step is counted under the step being assembled when it finishes:
 
@@ -699,11 +722,11 @@ The SC path is still under active development. Feature gaps are tracked in [issu
     - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
 - Train backend: Megatron supports the configurations described in this guide.
   AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
-- Generation backend: vLLM, Megatron and SGLang generation are supported.
+- Generation backend: vLLM, Megatron, SGLang, and TRT-LLM generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
-  - TRT-LLM has not been tested on SC.
+  - TRT-LLM: non-colocated only (`trtllm_cfg.async_engine: true`) with Megatron policy workers only (AutoModel is not supported); colocated inference, fleet health/shard restart, refit deadline, VLM token capture, `top_logprobs` with `token_capture`, router replay, and generation router are not supported.
 - [Training-time validation](#training-time-validation) is supported for GRPO with direct, non-colocated vLLM (native environments or NeMo Gym) or non-colocated SGLang (native environments).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
