@@ -22,7 +22,7 @@ hour three of a run.
 
 import warnings
 from contextlib import AbstractContextManager, nullcontext
-from typing import get_args
+from typing import Literal, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -322,6 +322,12 @@ def test_single_forward_threshold_allowed_for_grpo_forest_row_scope() -> None:
     validate_single_controller_config(cfg)
     assert logprob_passes_required(cfg, cfg.grpo) == (False, False)
 
+    cfg.token_capture = TokenCaptureConfig.model_construct(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
+        validate_single_controller_config(cfg)
+
 
 @pytest.mark.parametrize(
     "algo_cfg, scope",
@@ -333,13 +339,13 @@ def test_single_forward_threshold_allowed_for_grpo_forest_row_scope() -> None:
     ids=["grpo_owner_scope", "reinforce_pp", "ppo"],
 )
 def test_single_forward_threshold_rejected_for_unsupported_forest_modes(
-    algo_cfg: GRPOConfig | PPOConfig, scope: str
+    algo_cfg: GRPOConfig | PPOConfig, scope: Literal["owner", "row"]
 ) -> None:
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_forest_objective(
             algo_cfg,
             ClippedPGLossConfig(seq_logprob_error_in_loss=True),
-            owner_failure_scope=scope,  # type: ignore[arg-type]
+            owner_failure_scope=scope,
         )
 
 

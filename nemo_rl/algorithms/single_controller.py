@@ -6168,7 +6168,7 @@ class SingleControllerActor:
             validate_forest_objective(
                 self._algo_cfg,
                 self._master_config.loss_fn,
-                owner_failure_scope=self._master_config.token_capture.forest.owner_failure_scope,
+                owner_failure_scope=self._advantage_stage_config.owner_failure_scope,
             )
         if self._advantage_estimator is None:
             return meta, True
