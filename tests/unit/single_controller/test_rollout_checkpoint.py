@@ -206,6 +206,32 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     )
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_old_bootstrap_anchor_checks_fused_logprobs_only_when_enabled(
+    tmp_path: Path, enabled: bool
+) -> None:
+    policy = {"model_name": "model-a"}
+    original = _DumpedConfig({"policy": policy})
+    anchor = ensure_bootstrap_anchor(
+        tmp_path, identity=bootstrap_compatibility_identity(cast(Any, original))
+    )
+    resumed = _DumpedConfig(
+        {
+            "policy": {
+                **policy,
+                "use_fused_linear_logprobs": enabled,
+                "fused_linear_logprobs_chunk_size": 256,
+            }
+        }
+    )
+    identity = bootstrap_compatibility_identity(cast(Any, resumed))
+    if enabled:
+        with pytest.raises(ValueError, match=r"policy\.use_fused_linear_logprobs"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},
