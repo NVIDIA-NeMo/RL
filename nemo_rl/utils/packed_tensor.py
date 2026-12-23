@@ -233,9 +233,7 @@ def _packed_broadcast_consumer_batches(
     packing_tensor_meta_data = [[] for _ in range(num_buffers)]
     packing_tensor_sizes = [0 for _ in range(num_buffers)]
     offsets = [0 for _ in range(num_buffers)]
-    packed_tensors = [
-        torch.empty(0, dtype=torch.uint8, device="cuda") for _ in range(num_buffers)
-    ]
+    packed_tensors: list[torch.Tensor | None] = [None] * num_buffers
 
     try:
         while True:
@@ -270,17 +268,21 @@ def _packed_broadcast_consumer_batches(
                         offsets[buffer_idx] += tensor_size
                         if packing_tensor_sizes[buffer_idx] > target_packed_tensor_size:
                             break
+                    # Drop this slot's previous buffer before allocating its
+                    # replacement; otherwise both are live during the allocation.
+                    # The slot's stream was synchronized above.
+                    packed_tensors[buffer_idx] = None
                     # Create a packed tensor and broadcast it
-                    packed_tensors[buffer_idx] = torch.empty(
+                    packed = torch.empty(
                         packing_tensor_sizes[buffer_idx],
                         dtype=torch.uint8,
                         device="cuda",
                     )
-                    group.broadcast(packed_tensors[buffer_idx], src=src)
-                    yield unpack_tensor(
-                        packed_tensors[buffer_idx],
-                        packing_tensor_meta_data[buffer_idx],
-                    )
+                    packed_tensors[buffer_idx] = packed
+                    group.broadcast(packed, src=src)
+                    yield unpack_tensor(packed, packing_tensor_meta_data[buffer_idx])
+                    # The slot owns the buffer now; the drain below may free it.
+                    del packed
                     if (
                         len(packing_tensor_meta_data[buffer_idx]) == 1
                         and packing_tensor_sizes[buffer_idx] > target_packed_tensor_size
@@ -288,22 +290,22 @@ def _packed_broadcast_consumer_batches(
                         for idx, stream in enumerate(streams):
                             stream.synchronize()
                             packing_tensor_meta_data[idx].clear()
-                            packed_tensors[idx] = torch.empty(
-                                0, dtype=torch.uint8, device="cuda"
-                            )
+                            packed_tensors[idx] = None
                 except StopIteration:
                     # Do the last broadcast if there are remaining tensors.
                     if len(packing_tensor_meta_data[buffer_idx]) > 0:
-                        packed_tensors[buffer_idx] = torch.empty(
+                        packed_tensors[buffer_idx] = None
+                        packed = torch.empty(
                             packing_tensor_sizes[buffer_idx],
                             dtype=torch.uint8,
                             device="cuda",
                         )
-                        group.broadcast(packed_tensors[buffer_idx], src=src)
+                        packed_tensors[buffer_idx] = packed
+                        group.broadcast(packed, src=src)
                         yield unpack_tensor(
-                            packed_tensors[buffer_idx],
-                            packing_tensor_meta_data[buffer_idx],
+                            packed, packing_tensor_meta_data[buffer_idx]
                         )
+                        del packed
                     break
     finally:
         # Join all recv/unpack/load side streams before returning. Without this,
@@ -351,8 +353,10 @@ def packed_broadcast_consumer(
         def weight_iterator() -> Iterator[tuple[str, torch.Tensor]]:
             try:
                 for batch in batches:
-                    for weight in batch:
-                        yield weight
+                    yield from batch
+                    # Release the batch's views of its receive buffer before the
+                    # next one is allocated (see the callback loop below).
+                    del batch
             finally:
                 close_batches = getattr(batches, "close", None)
                 if close_batches is not None:
@@ -364,4 +368,9 @@ def packed_broadcast_consumer(
         raise ValueError("post_unpack_func is required when return_iterator is False")
     for batch in batches:
         post_unpack_func(batch)
+        # The loop variable would otherwise keep this batch's views, and so its
+        # whole receive buffer, alive while the generator allocates the next
+        # one. With an oversized tensor (e.g. a full MoE expert stack) that
+        # doubles the peak.
+        del batch
     return None
