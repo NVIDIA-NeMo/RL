@@ -391,7 +391,9 @@ def bootstrap_compatibility_identity(
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
     # Preserve the fingerprint and exclusion list stored by earlier versions.
-    dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    async_rl = dumped.get("async_rl", {})
+    async_rl.pop("log_staleness_buckets", None)
+    async_rl.pop("max_inflight_val_prompts", None)
     policy = dumped.get("policy")
     if policy is not None and not policy.get("use_fused_linear_logprobs", False):
         policy.pop("use_fused_linear_logprobs", None)

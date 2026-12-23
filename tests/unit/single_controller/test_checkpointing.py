@@ -43,7 +43,7 @@ import os
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, Union
@@ -151,7 +151,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointNotReady,
     GymCheckpointOperationError,
 )
-from nemo_rl.experience.rollout_manager import RolloutManager
+from nemo_rl.experience.rollout_manager import RolloutManager, ValidationRollout
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
     ROLLOUT_RECOVERY_STATE_FILENAME,
@@ -5569,6 +5569,117 @@ class TestMetricName:
 
         with pytest.raises(ValueError, match="require validation to be enabled"):
             validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("training_limit", "validation_limit", "expected_peak"),
+        [(2, None, 2), (1, 2, 2), (4, 2, 2), (1, 8, 4)],
+    )
+    @pytest.mark.parametrize("max_samples", [4, None])
+    def test_validation_refills_slots_and_logs_in_prompt_order(
+        self,
+        tmp_path: Path,
+        training_limit: int,
+        validation_limit: int | None,
+        expected_peak: int,
+        max_samples: int | None,
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.async_rl.max_inflight_prompts = training_limit
+        mc.async_rl.max_inflight_val_prompts = validation_limit
+        mc.grpo.val_batch_size = 3
+        mc.grpo.max_val_samples = max_samples
+        mc.grpo.val_num_generations_per_prompt = 2
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            rewards = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            next_batch_started = asyncio.Event()
+            active = peak = 0
+
+            async def rollout(
+                sample: dict[str, int], *, validation: ValidationRollout
+            ) -> SimpleNamespace:
+                nonlocal active, peak
+                idx = sample["idx"]
+                active += 1
+                peak = max(peak, active)
+                # The next batch must start while prompt 0 is still running.
+                if idx == 0:
+                    await asyncio.wait_for(next_batch_started.wait(), timeout=5)
+                elif idx == 3:
+                    next_batch_started.set()
+                await asyncio.sleep(0)
+                active -= 1
+                return SimpleNamespace(
+                    completions=[
+                        SimpleNamespace(
+                            reward=rewards[idx][i],
+                            message_log=[
+                                {"role": "assistant", "content": f"{idx}-{i}"}
+                            ],
+                        )
+                        for i in range(validation.num_generations_per_prompt)
+                    ],
+                    rollout_metrics={"mean_gen_tokens_per_sample": idx + 1},
+                )
+
+            def batches() -> Iterator[BatchedDataDict]:
+                yield BatchedDataDict({"idx": [0, 1, 2]})
+                assert active > 0  # Fetch the next batch on demand.
+                yield BatchedDataDict({"idx": [3] if max_samples is None else [3, 4]})
+
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = batches()
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = rollout
+            try:
+                metrics = await actor._run_validation()
+                assert peak == expected_peak
+                assert actor._validation_completed_prompts == 4
+                assert metrics == {
+                    "accuracy": 0.5,
+                    "pass_k": 0.75,
+                    "num_samples": 8,
+                    "avg_length": 2.5,
+                }
+                logged = actor._logger.log_batched_dict_as_jsonl.call_args.args[0]
+                assert logged["rewards"] == [0, 0, 1, 0, 0, 1, 1, 1]
+                assert [log[0]["content"] for log in logged["content"]] == [
+                    f"{idx}-{i}" for idx in range(4) for i in range(2)
+                ]
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_validation_cancelled_prompt_does_not_publish_metrics(
+        self, tmp_path: Path
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = [BatchedDataDict({"idx": [0]})]
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = AsyncMock(
+                side_effect=asyncio.CancelledError
+            )
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await actor._run_validation()
+                actor._logger.log_metrics.assert_not_called()
+                actor._logger.log_batched_dict_as_jsonl.assert_not_called()
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
 
     def test_validation_truncates_prompt_batch_and_omits_unknown_length(self, tmp_path):
         mc = _actor_master_config(tmp_path)

@@ -29,9 +29,15 @@ except ImportError:
 
 import torch
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
+from pydantic import TypeAdapter
 
-from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks.policy import _check_automodel
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
 from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
 from nemo_rl.models.automodel.config import DistributedContext
 from nemo_rl.models.automodel.setup import (
@@ -45,6 +51,7 @@ from nemo_rl.models.automodel.setup import (
     setup_reference_model_state,
     validate_and_prepare_config,
 )
+from nemo_rl.models.policy import AutomodelConfig, RewardModelConfig
 
 
 class _MockDeviceMesh:
@@ -95,6 +102,7 @@ def mock_config():
         "offload_optimizer_for_logprob": False,
         "sequence_packing": {"enabled": False},
         "automodel_cfg": {
+            "enabled": True,
             "cpu_offload": False,
             "tensor_parallel_size": 1,
             "context_parallel_size": 1,
@@ -232,45 +240,18 @@ class TestValidateAndPrepareConfig:
         assert result.model_config is not None
         assert isinstance(result.allow_flash_attn_args, bool)
 
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.resolve_model_class")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_precision_validation_invalid(
-        self,
-        mock_dynamo,
-        mock_resolve_class,
-        mock_autoconfig_class,
-        mock_config,
-    ):
-        """Test that invalid precision raises ValueError."""
+    def test_precision_validation_invalid(self, mock_config):
         mock_config["precision"] = "invalid_precision"
-
         with pytest.raises(ValueError, match="Unknown precision"):
-            validate_and_prepare_config(
-                config=mock_config,
-                processor=None,
-                rank=0,
+            check_policy(
+                MasterConfig.model_construct(policy=mock_config),
+                entrypoint=EntryPoint.GRPO,
             )
 
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.resolve_model_class")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_fsdp_output_dtype_validation_invalid(
-        self,
-        mock_dynamo,
-        mock_resolve_class,
-        mock_autoconfig_class,
-        mock_config,
-    ):
-        """Test that an invalid fsdp_output_dtype raises ValueError."""
+    def test_fsdp_output_dtype_validation_invalid(self, mock_config):
         mock_config["automodel_cfg"]["fsdp_output_dtype"] = "invalid_dtype"
-
-        with pytest.raises(ValueError, match="Unknown FSDP output dtype"):
-            validate_and_prepare_config(
-                config=mock_config,
-                processor=None,
-                rank=0,
-            )
+        with pytest.raises(ValueError, match="fsdp_output_dtype"):
+            TypeAdapter(AutomodelConfig).validate_python(mock_config["automodel_cfg"])
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")
     @patch("nemo_rl.models.automodel.setup.resolve_model_class")
@@ -329,21 +310,17 @@ class TestValidateAndPrepareConfig:
         assert result.is_reward_model is True
 
     @pytest.mark.parametrize("cp_size", [2, 4])
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_context_parallel_bradley_terry_raises_error(
-        self, mock_dynamo, mock_autoconfig_class, mock_config, mock_autoconfig, cp_size
-    ):
-        """Sequence-level reward heads cannot use token-level CP restoration."""
-        mock_autoconfig_class.from_pretrained.return_value = mock_autoconfig
+    def test_context_parallel_bradley_terry_raises_error(self, mock_config, cp_size):
         mock_config["automodel_cfg"]["context_parallel_size"] = cp_size
         mock_config["reward_model_cfg"] = {
             "enabled": True,
             "reward_model_type": "bradley_terry",
         }
-
-        with pytest.raises(NotImplementedError, match="Bradley-Terry reward models"):
-            validate_and_prepare_config(mock_config, None, 0)
+        with pytest.raises(ValueError, match="Bradley-Terry reward models"):
+            check_policy_support(
+                MasterConfig.model_construct(policy=mock_config),
+                entrypoint=EntryPoint.GRPO,
+            )
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")
     @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
@@ -600,34 +577,16 @@ class TestValidateAndPrepareConfig:
         result = validate_and_prepare_config(mock_config, None, 0)
         assert result.allow_flash_attn_args is False
 
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.resolve_model_class")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_sequence_packing_with_reward_model_raises_error(
-        self,
-        mock_dynamo,
-        mock_resolve_class,
-        mock_autoconfig_class,
-        mock_config,
-        mock_autoconfig,
-    ):
-        """Test that sequence packing with reward model raises NotImplementedError."""
-        mock_autoconfig_class.from_pretrained.return_value = mock_autoconfig
+    def test_sequence_packing_with_reward_model_raises_error(self, mock_config):
         mock_config["sequence_packing"]["enabled"] = True
-        mock_config["precision"] = "bfloat16"
         mock_config["reward_model_cfg"] = {
             "enabled": True,
             "reward_model_type": "bradley_terry",
         }
-
-        with pytest.raises(
-            NotImplementedError,
-            match="Sequence packing is only supported for token-level regression reward models",
-        ):
-            validate_and_prepare_config(
-                config=mock_config,
-                processor=None,
-                rank=0,
+        with pytest.raises(ValueError, match="non-regression reward models"):
+            check_policy_support(
+                MasterConfig.model_construct(policy=mock_config),
+                entrypoint=EntryPoint.GRPO,
             )
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")
@@ -659,29 +618,10 @@ class TestValidateAndPrepareConfig:
         assert result.enable_seq_packing is True
         assert result.allow_flash_attn_args is True
 
-    @patch("nemo_rl.models.automodel.setup.AutoConfig")
-    @patch("nemo_rl.models.automodel.setup.resolve_model_class")
-    @patch("nemo_rl.models.automodel.setup.configure_dynamo_cache")
-    def test_unknown_reward_model_type_raises_error(
-        self,
-        mock_dynamo,
-        mock_resolve_class,
-        mock_autoconfig_class,
-        mock_config,
-        mock_autoconfig,
-    ):
-        """Test that unknown reward model type raises ValueError."""
-        mock_autoconfig_class.from_pretrained.return_value = mock_autoconfig
-        mock_config["reward_model_cfg"] = {
-            "enabled": True,
-            "reward_model_type": "unknown_type",
-        }
-
-        with pytest.raises(ValueError, match="Unknown reward model type: unknown_type"):
-            validate_and_prepare_config(
-                config=mock_config,
-                processor=None,
-                rank=0,
+    def test_unknown_reward_model_type_raises_error(self):
+        with pytest.raises(ValueError, match="reward_model_type"):
+            TypeAdapter(RewardModelConfig).validate_python(
+                {"enabled": True, "reward_model_type": "unknown_type"}
             )
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")
@@ -1335,30 +1275,15 @@ class TestSetupModelAndOptimizer:
         # Verify config= is NOT passed (avoids duplicate arg for custom models)
         assert "config" not in call_kwargs
 
-    @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
-    def test_restore_from_without_lora_enabled_raises(
-        self,
-        mock_get_rank,
-        mock_config,
-        mock_runtime_config,
-        mock_distributed_context,
-        mock_checkpoint_manager,
-        mock_tokenizer,
-    ):
-        """restore_from with LoRA disabled must fail loudly, not silently no-op."""
-        mock_get_rank.return_value = 0
+    def test_restore_from_without_lora_enabled_raises(self, mock_config):
         mock_config["automodel_cfg"]["lora_cfg"] = {
             "enabled": False,
-            "restore_from": "/donor/step_5/policy/weights",
+            "restore_from": "/donor",
         }
-
         with pytest.raises(ValueError, match="lora_cfg.restore_from is set"):
-            setup_model_and_optimizer(
-                config=mock_config,
-                tokenizer=mock_tokenizer,
-                runtime_config=mock_runtime_config,
-                distributed_context=mock_distributed_context,
-                checkpoint_manager=mock_checkpoint_manager,
+            check_policy(
+                MasterConfig.model_construct(policy=mock_config),
+                entrypoint=EntryPoint.GRPO,
             )
 
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
@@ -1949,49 +1874,16 @@ class TestSetupModelAndOptimizer:
                 is_vlm=True,
             )
 
-    @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
-    @patch("nemo_rl.models.automodel.setup.get_class")
-    def test_setup_model_with_cp_and_sp_raises_error(
-        self,
-        mock_get_class,
-        mock_get_rank,
-        mock_config,
-        mock_runtime_config,
-        mock_checkpoint_manager,
-        mock_tokenizer,
-    ):
-        """Test that CP with sequence parallel raises AssertionError."""
-        mock_get_rank.return_value = 0
-        mock_fsdp2_config = MagicMock()
-        mock_fsdp2_config.sequence_parallel = True  # SP enabled
-        distributed_context = DistributedContext(
-            device_mesh=MagicMock(),
-            moe_mesh=MagicMock(),
-            fsdp2_config=mock_fsdp2_config,
-            moe_config=MagicMock(),
-            dp_size=1,
-            tp_size=2,  # TP enabled
-            cp_size=2,  # CP enabled
-            pp_size=1,
+    def test_setup_model_with_cp_and_sp_raises_error(self, mock_config):
+        mock_config["automodel_cfg"].update(
+            context_parallel_size=2, tensor_parallel_size=2, sequence_parallel=True
         )
-
-        mock_model = MagicMock()
-        mock_model.state_dict.return_value = {}
-        mock_model.config = MagicMock()
-        mock_model.config.pad_token_id = 0
-        mock_runtime_config.model_class.from_pretrained.return_value = mock_model
-        mock_runtime_config.model_config.architectures = ["GPT2LMHeadModel"]
-
         with pytest.raises(
-            AssertionError,
-            match="context parallel can't be used together with sequence parallel",
+            ValueError, match="context parallelism with sequence parallelism"
         ):
-            setup_model_and_optimizer(
-                config=mock_config,
-                tokenizer=mock_tokenizer,
-                runtime_config=mock_runtime_config,
-                distributed_context=distributed_context,
-                checkpoint_manager=mock_checkpoint_manager,
+            check_policy_support(
+                MasterConfig.model_construct(policy=mock_config),
+                entrypoint=EntryPoint.GRPO,
             )
 
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")

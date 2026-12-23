@@ -55,7 +55,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
 from nemo_rl.algorithms.metric_utils import (
     VALIDATION_ACCURACY_KEY,
@@ -101,8 +100,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import DynamicBatchingConfig, MegatronConfig, PolicyConfig
-from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
+from nemo_rl.models.policy import DynamicBatchingConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -575,6 +573,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
+    # Validation may need more prompts to saturate generation when it samples fewer completions per prompt.
+    max_inflight_val_prompts: Optional[PositiveInt] = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -1383,17 +1383,6 @@ def _validate_opd_full_config(
             "teacher payload and the distributed reverse-KL kernels both run on "
             "the vocabulary-parallel logit path."
         )
-    # Narrowed by the check above: megatron_cfg.enabled true means this is a
-    # MegatronConfig, so its parallelism fields can be read directly.
-    megatron_cfg = cast(MegatronConfig, policy_config["megatron_cfg"])
-    if megatron_cfg.get("use_fused_linear_logprobs", False):
-        raise ValueError(
-            "on_policy_distillation.full is incompatible with "
-            "megatron_cfg.use_fused_linear_logprobs: the fused forward bypasses "
-            "output_layer, so the teacher hidden-state hook never fires and the "
-            "student never exposes full-vocabulary logits."
-        )
-
     sequence_packing_config = policy_config.get("sequence_packing", {})
     if sequence_packing_config.get("enabled", False) and sequence_packing_config.get(
         "fuse_loss", False
@@ -2253,15 +2242,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    loss_config = master_config.loss_fn
-    reduction = make_objective_reduction(loss_config.resolved_normalization)
-    # Also checked in ClippedPGLossFn.__init__; here it fails before the cluster starts.
-    reduction.validate_loss_options(
-        sequence_level_importance_ratios=loss_config.sequence_level_importance_ratios,
-        opd_full=opd_module.get_opd_full_config(master_config) is not None,
-        positive_example_nll_weight=loss_config.positive_example_nll_weight,
-        seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
-    )
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
@@ -2497,13 +2477,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
             )
         _validate_automodel_dynamic_batching(master_config)
-        validate_automodel_pipeline_policy_config(
-            master_config.policy,
-            is_vlm=bool(
-                master_config.policy.get("is_vlm")
-                or master_config.policy["tokenizer"].get("use_processor")
-            ),
-        )
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
             f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
@@ -2577,6 +2550,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
+        if generation_cfg["backend"] == "sglang":
+            temperature = generation_cfg["val_temperature"]
+            if not math.isfinite(temperature) or temperature < 0:
+                raise ValueError(
+                    "SGLang val_temperature must be finite and nonnegative"
+                )
+            if not 0 < generation_cfg["val_top_p"] <= 1:
+                raise ValueError("SGLang val_top_p must be in (0, 1]")
+            # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
+            top_k = generation_cfg["val_top_k"]
+            if temperature >= 1e-6 and top_k is not None and top_k != -1 and top_k < 1:
+                raise ValueError("SGLang val_top_k must be null, -1 or positive")
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
         ):

@@ -29,6 +29,7 @@ import requests
 from nemo_rl.distributed.virtual_cluster import _get_free_port_local
 from nemo_rl.models.generation.sglang import sglang_router
 from nemo_rl.models.generation.sglang.sglang_router import RouterActor, _start_router
+from tests.unit.models.generation.config_validation import check_generation
 
 from . import (
     helpers,  # noqa: F401  — installs env vars + module stubs before nemo_rl imports
@@ -71,21 +72,17 @@ def test_router_retry_options_preserve_defaults_and_forward_overrides(
 
 @pytest.mark.parametrize("key", ["retry_max_retries", "cb_failure_threshold"])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", None])
-def test_router_retry_options_reject_invalid_values_before_launch(
-    monkeypatch, key, value
-):
-    options = Mock()
-    monkeypatch.setattr(RouterActor, "options", options)
+def test_router_retry_options_reject_invalid_values_before_launch(key, value):
     with pytest.raises(ValueError, match=f"{key} must be a positive integer"):
-        _start_router({key: value})
-    options.assert_not_called()
-
-    router = RouterActor.__ray_metadata__.modified_class()
-    start = Mock()
-    monkeypatch.setattr(router, "start", start)
-    with pytest.raises(ValueError, match=f"{key} must be a positive integer"):
-        router.init({key: value})
-    start.assert_not_called()
+        check_generation(
+            {
+                "backend": "sglang",
+                "sglang_cfg": {
+                    "quantization": {"scheme": "bf16"},
+                    "sglang_router_config": {key: value},
+                },
+            }
+        )
 
 
 def test_external_router_does_not_apply_managed_retry_options(monkeypatch):

@@ -22,6 +22,9 @@ import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import (
+    check_policy as check_policy_settings,
+)
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.utils import validate_automodel_pipeline_config
@@ -52,9 +55,9 @@ def _config(**automodel_overrides: Any) -> dict[str, Any]:
 
 
 def _validate(config: dict[str, Any], *, is_vlm: bool = False, model_config=None):
-    check_policy(
-        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
-    )
+    master = MasterConfig.model_construct(policy=config)
+    check_policy_settings(master, entrypoint=EntryPoint.GRPO)
+    check_policy(master, entrypoint=EntryPoint.GRPO)
     validate_automodel_pipeline_config(config, is_vlm=is_vlm, model_config=model_config)
 
 
@@ -88,7 +91,7 @@ def test_non_pipeline_accepts_periodic_cache_clearing(interval):
     ("overrides", "message"),
     [
         ({"pipeline_parallel_size": 0}, "must be >= 1"),
-        ({"pipeline": None}, "valid dictionary"),
+        ({"pipeline": None}, "pipeline.microbatches_per_step"),
         (
             {"pipeline": {"microbatches_per_step": 1}},
             "must be >= pipeline_parallel_size",
@@ -142,6 +145,14 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
     config["logprob_batch_size"] = 4
     with pytest.raises(ValueError, match="logprob_batch_size"):
         _validate(config)
+
+
+def test_reward_model_has_no_training_microbatch_size():
+    reward_model = _config()
+    del reward_model["train_micro_batch_size"]
+    master = MasterConfig.model_construct(env={"reward_model": reward_model})
+
+    check_policy_settings(master, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
