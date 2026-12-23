@@ -62,6 +62,7 @@ from typing import (
     Awaitable,
     Callable,
     Optional,
+    Sequence,
     Union,
     cast,
 )
@@ -379,8 +380,10 @@ def _selected_group_staleness_metrics(
 class SingleControllerActor:
     """CPU-only Ray actor that orchestrates the RL training loop.
 
-    Owns three concurrent asyncio tasks:
-      - _rollout_pump:  dispatches prompts to GenerationWorkerActor
+    Runs concurrent asyncio pumps:
+      - _rollout_pump: dispatches prompts and commits completed groups
+      - _train_data_prep_pump: optionally runs post-write processors without
+                        holding rollout concurrency permits
       - _train_pump:    claims DataPlane meta, trains, clears consumed rows,
                         then runs _sync_weights (drain gate + weight
                         synchronization) inline after each optimizer step
@@ -425,6 +428,10 @@ class SingleControllerActor:
     # Privileged value prefix cache, declared on the class for the same
     # reason: an instance built without __init__ runs with a blind critic.
     _privilege_store: Optional[PrivilegePrefixStore] = None
+
+    _train_data_prep_processors: Sequence[
+        Callable[[KVBatchMeta, dict[str, Any] | None], Awaitable[KVBatchMeta]]
+    ] = ()
 
     # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
     _admission_gate_wait_started: Optional[float] = None
@@ -661,14 +668,12 @@ class SingleControllerActor:
                 ),
                 on_policy_distillation_cfg=opd_module._opd_cfg(master_config),
             )
-            self._buffer.add_post_write_enricher(self._teacher_coordinator.enrich)
         else:
             self._teacher_coordinator = None
         # Privileged value: stamp each group with its reference-block prefix
         # before it becomes selectable.
         self._privilege_store = getattr(actor_args, "privilege_store", None)
-        if self._privilege_store is not None:
-            self._buffer.add_post_write_enricher(self._privilege_store.enrich)
+        self.register_train_data_prep_processor()
         if self._value is not None:
             self._trainer.add_data_plane_snapshot_fn(
                 _worker_group_snapshots(self._value.worker_group)
@@ -990,9 +995,66 @@ class SingleControllerActor:
         # try/finally as a path that can fall off the end of the function.
         return result
 
+    def register_train_data_prep_processor(self) -> None:
+        """Configure post-write processors in execution order."""
+        self._train_data_prep_processors = []
+
+        if self._teacher_coordinator is not None:
+            self._train_data_prep_processors.append(self._teacher_coordinator.enrich)
+
+        if self._privilege_store is not None:
+            self._train_data_prep_processors.append(self._privilege_store.enrich)
+
+        self._buffer.train_data_prep_enabled = bool(self._train_data_prep_processors)
+
+    async def _train_data_prep_pump(self, rollout_task: asyncio.Task[None]) -> None:
+        """Drain committed groups and wait for all processors after rollout ends."""
+
+        async def _process_one_group(
+            group_id: str,
+            meta: KVBatchMeta,
+            env_info: dict[str, Any] | None,
+        ) -> None:
+            self._rollout_trace.emit("train_data_prep_claimed", group_id=group_id)
+            for processor in self._train_data_prep_processors:
+                meta = await processor(meta, env_info)
+            await self._buffer.complete_train_data_prep(group_id, meta)
+            self._rollout_trace.emit(
+                "group_published", group_id=group_id, fields=meta.fields
+            )
+
+        try:
+            async with asyncio.TaskGroup() as work:
+                while True:
+                    item = self._buffer.claim_train_data_prep()
+                    if item is not None:
+                        work.create_task(_process_one_group(*item))
+                    elif rollout_task.done():
+                        return
+                    else:
+                        await asyncio.sleep(0.005)
+        except BaseException as exc:
+            await self._buffer.data_plane_checkpoint_barrier.abort_train_data_prep(exc)
+            raise
+
+    async def _cleanup_train_data_prep(self) -> None:
+        try:
+            count = await self._buffer.discard_pending_train_data_prep()
+            if not self._buffer.queue_recycle_enabled:
+                for _ in range(count):
+                    self._buffer_capacity.release()
+            if self._privilege_store is not None:
+                self._privilege_store.retain(
+                    set(self._buffer.group_ids)
+                    | self._buffer.training_owned_group_ids()
+                )
+        except Exception as e:  # teardown must not mask the original failure
+            print(f"Error cleaning up pending train data prep: {e}", flush=True)
+
     async def _run_pumps(self) -> dict[str, Any]:
-        """Start the rollout / train / watchdog pumps and run until one finishes."""
+        """Run the pumps, letting training drain after rollout and optional prep."""
         tasks: list[asyncio.Task[Any]] = []
+        prep_task = None
 
         def start_health_monitors() -> tuple[
             asyncio.Task[None], asyncio.Task[None] | None
@@ -1042,10 +1104,32 @@ class SingleControllerActor:
 
             self._maybe_start_trainer_warmup()
 
-            # Start the rollout and train pumps, plus the watchdog
+            if self._rollout_trace.enabled:
+                self._rollout_trace.emit(
+                    "train_data_prep_processor_registered",
+                    processors=[
+                        p.__qualname__ for p in self._train_data_prep_processors
+                    ],
+                )
+            buffer = getattr(self, "_buffer", None)
+            if (
+                buffer is not None
+                and bool(self._train_data_prep_processors)
+                != buffer.train_data_prep_enabled
+            ):
+                raise RuntimeError(
+                    "Train-data-prep configuration mismatch between controller "
+                    "processors and TQReplayBuffer.train_data_prep_enabled"
+                )
             rollout_task = asyncio.create_task(self._rollout_pump())
+            tasks.append(rollout_task)
+            if self._train_data_prep_processors:
+                prep_task = asyncio.create_task(
+                    self._train_data_prep_pump(rollout_task)
+                )
+                tasks.append(prep_task)
             train_task = asyncio.create_task(self._train_pump())
-            tasks.extend((rollout_task, train_task))
+            tasks.append(train_task)
             if watchdog_task is None:
                 watchdog_task, probe_task = start_health_monitors()
             telemetry_interval_s = (
@@ -1067,14 +1151,22 @@ class SingleControllerActor:
             )
             if rollout_telemetry_task is not None:
                 tasks.append(rollout_telemetry_task)
-            done, _ = await asyncio.wait(
-                set(tasks), return_when=asyncio.FIRST_COMPLETED
-            )
-            if done == {rollout_task}:
-                await rollout_task
-                done, _ = await asyncio.wait(
-                    set(tasks) - {rollout_task}, return_when=asyncio.FIRST_COMPLETED
+            # A producer finishing normally is not a stop request. Keep watching
+            # training, checkpoints and health monitors while the others drain.
+            producers = {rollout_task}
+            if prep_task is not None:
+                producers.add(prep_task)
+            pending = set(tasks)
+            while True:
+                done, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED
                 )
+                for producer in done & producers:
+                    await producer
+                if prep_task is not None and prep_task in done:
+                    self._rollout_exhausted.set()
+                if done - producers:
+                    break
             stop_after_rollout_checkpoint = False
             if rollout_checkpoint_task is not None and rollout_checkpoint_task in done:
                 await rollout_checkpoint_task
@@ -1106,10 +1198,6 @@ class SingleControllerActor:
                 # a stall or an unhealthy environment. Surface that ahead of the
                 # pumps, whose own symptom would just be "waiting".
                 await watchdog_task
-            if not stop_after_rollout_checkpoint and rollout_task in done:
-                # Propagate rollout failures immediately. A normally exhausted
-                # rollout pump leaves the train pump to drain committed groups.
-                await rollout_task
             if not stop_after_rollout_checkpoint:
                 await train_task
         finally:
@@ -1118,6 +1206,8 @@ class SingleControllerActor:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if prep_task is not None:
+                await self._cleanup_train_data_prep()
             try:
                 # With the train pump stopped, publish a save that
                 # defer_async_checkpoint_finalize left pending: a failure ends the
@@ -1749,7 +1839,7 @@ class SingleControllerActor:
     async def _finalized_env_info(
         self, request: "ReassemblyRequest"
     ) -> Optional[dict[str, Any]]:
-        """The ``extra_env_info`` the replay buffer's enricher sees for a finalized group.
+        """The ``extra_env_info`` passed to train-data-prep processors for a finalized group.
 
         Routing metadata comes from the finalized request. A privileged critic
         also needs the prompt's own env info, which the metadata-only request
@@ -2008,7 +2098,9 @@ class SingleControllerActor:
                     # group; keep only unfinished work in the lineage sidecar.
                     ledger.discard_group(cut, request.group_id)
                     self._rollout_trace.emit(
-                        "group_published",
+                        "finalizer_handoff"
+                        if self._train_data_prep_processors
+                        else "group_published",
                         group_id=request.group_id,
                         tokens_by_version=tokens_by_version,
                     )
@@ -2259,7 +2351,9 @@ class SingleControllerActor:
           3. Wait for _rollout_permitted (paused during weight sync)
           4. Call rollout_manager.generate_and_push(prompt) — local async
              RolloutManager reserves a slot, runs the rollout, then commits the
-             group via TQReplayBuffer (→ dp_client.put_samples + mark ready).
+             group via TQReplayBuffer (→ dp_client.put_samples, marking ready
+             directly or handing off to _train_data_prep_pump when post-write
+             processors are registered).
              In token-capture mode (finalizer actors present) the rollout is run
              via generate_for_finalization instead and its metadata-only request
              is submitted to the finalizer actor pool.
@@ -2271,11 +2365,16 @@ class SingleControllerActor:
 
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
+
+        With post-write processors, `_run_pumps` signals exhaustion only
+        after the prep pump drains.
         """
         print("rollout_pump: starting", flush=True)
         if isinstance(self._sampler, QueueRecycleSampler):
             try:
                 await self._queue_recycle_rollout_pump()
+                if not self._train_data_prep_processors:
+                    self._rollout_exhausted.set()
             finally:
                 print(
                     f"rollout_pump: stopped after {self._current_epoch} completed epoch(s)",
@@ -2781,7 +2880,8 @@ class SingleControllerActor:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
 
-        self._rollout_exhausted.set()
+        if not self._train_data_prep_processors:
+            self._rollout_exhausted.set()
         print(f"rollout_pump: completed {self._current_epoch} epoch(s)", flush=True)
 
     def _iter_prompt_batches(self) -> Iterator[BatchedDataDict[DatumSpec]]:
@@ -5393,6 +5493,9 @@ class SingleControllerActor:
                 "admission_gate_wait_seconds_total": admission_wait_seconds,
                 "checkpoint_barrier_active": float(barrier.checkpoint_active),
                 "checkpoint_active_mutations": float(barrier.active_mutations),
+                "checkpoint_pending_train_data_prep_handoffs": float(
+                    barrier.pending_train_data_prep_handoffs
+                ),
                 "checkpoint_waiting_mutations": float(barrier.waiting_mutations),
                 "checkpoint_max_simultaneous_waiters": float(
                     barrier.max_waiting_mutations
@@ -5401,6 +5504,9 @@ class SingleControllerActor:
                     sum(barrier.blocked_by_kind.values())
                 ),
                 "buffer_occupancy_groups": float(len(self._buffer)),
+                "buffer_train_data_prep_groups": float(
+                    getattr(self._buffer, "train_data_prep_group_count", 0)
+                ),
                 "buffer_ready_groups": float(sum(self._buffer.ready_list)),
             }
         )

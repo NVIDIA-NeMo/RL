@@ -42,6 +42,7 @@ import asyncio
 import os
 from dataclasses import replace
 from typing import Any, Callable, Collection, Iterable, Optional, Sequence
+from weakref import WeakValueDictionary
 
 import torch
 from hydra.utils import get_method
@@ -90,7 +91,7 @@ def _only_group_id(meta: KVBatchMeta) -> str:
 class PrivilegePrefixStore:
     """Controller-side cache of one tokenized reference block per prompt.
 
-    Installed as a post-write enricher of the replay buffer, so every group is
+    Registered with the controller train-data-prep pump, so every group is
     stamped before it becomes selectable. Sibling rollouts of a prompt share one
     byte-identical prefix: the privilege is constant within a prompt group, so
     it cannot introduce a within-group confound. A prefix is dropped once no
@@ -101,10 +102,24 @@ class PrivilegePrefixStore:
         self._tokenizer = tokenizer
         self._cfg = cfg
         self._build_prefix: PrivilegePrefixBuilder = get_method(cfg.prefix_builder_fqn)
+        self._render_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         self._prefixes: dict[str, torch.Tensor] = {}
         self._stats: dict[str, dict[str, Any]] = {}
         self._group_keys: dict[str, str] = {}
         self._refcounts: dict[str, int] = {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        # The SC driver cloudpickles this store into the controller actor, and a
+        # WeakValueDictionary holds weakref callbacks that cannot be pickled.
+        state = self.__dict__.copy()
+        del state["_render_locks"]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._render_locks = WeakValueDictionary()
 
     def _render(
         self, key: str, extra_env_info: dict[str, Any]
@@ -146,9 +161,8 @@ class PrivilegePrefixStore:
     ) -> KVBatchMeta:
         """Cache the group's prefix and stamp every row tag with its key and length.
 
-        The replay buffer runs this on both commit paths: ``commit`` passes the
-        prompt's ``extra_env_info``, and the controller passes it to
-        ``commit_finalized`` for token-capture groups.
+        The controller's train-data-prep pump passes the original prompt context
+        for both ordinary and token-capture groups.
 
         Raises:
             ValueError: The builder returned an empty block or incomplete stats,
@@ -159,9 +173,12 @@ class PrivilegePrefixStore:
         assert meta.tags is not None  # _only_group_id read the group from them
         key = f"prompt{meta.tags[0][PROMPT_IDX_TAG]}"
         if key not in self._prefixes:
-            self._prefixes[key], self._stats[key] = await asyncio.to_thread(
-                self._render, key, extra_env_info or {}
-            )
+            lock = self._render_locks.setdefault(key, asyncio.Lock())
+            async with lock:
+                if key not in self._prefixes:
+                    self._prefixes[key], self._stats[key] = await asyncio.to_thread(
+                        self._render, key, extra_env_info or {}
+                    )
         if group_id not in self._group_keys:
             self._group_keys[group_id] = key
             self._refcounts[key] = self._refcounts.get(key, 0) + 1
