@@ -104,7 +104,7 @@ def _find_legacy_agent_incompatibilities(
         reasons: list[str] = []
         if simple_cfg.get("execute_tools") is False:
             reasons.append("execute_tools=False")
-        if "resources_server" in simple_cfg and simple_cfg["resources_server"] is None:
+        if simple_cfg.get("resources_server") is None:
             reasons.append("resources_server=None")
         if reasons:
             violations.append(
@@ -133,7 +133,7 @@ def _iter_nemo_gym_configs(config_path: str) -> list[tuple[str, Mapping[str, Any
             del ng_node[rl_only_key]
     try:
         ng = OmegaConf.to_container(ng_node, resolve=True)
-    except Exception:
+    except InterpolationResolutionError:
         ng = OmegaConf.to_container(ng_node, resolve=False)
     if not isinstance(ng, Mapping):
         return []
@@ -156,6 +156,20 @@ def test_shipped_configs_no_legacy_agent_for_execute_tools_false_simple_agent(
     """Every shipped RL config with env.nemo_gym must not pair legacy_agent with execute_tools=false simple_agent."""
     pytest.importorskip("nemo_gym")
     monkeypatch.setenv("HF_HOME", "/tmp/hf_home")
+    # Satisfy Gym's mm_coding_training configs when tests/unit/conftest.py sets MM_CODING_BASE_CONFIG.
+    for env_var in (
+        "MM_CODING_SANDBOX_IMAGE",
+        "MM_CODING_JUDGE_MODEL",
+        "MM_CODING_OPENCODE_PATH",
+        "MM_CODING_OPENCODE_SHA256",
+        "MM_CODING_RG_PATH",
+        "MM_CODING_RG_SHA256",
+        "MM_CODING_PLUGIN_BUNDLE_PATH",
+        "MM_CODING_PLUGIN_BUNDLE_SHA256",
+        "MM_CODING_RG_SOURCE",
+        "MM_CODING_PLUGIN_BUNDLE_SOURCE",
+    ):
+        monkeypatch.setenv(env_var, "dummy")
 
     checked = 0
     all_violations: list[str] = []
@@ -207,3 +221,29 @@ def test_legacy_agent_compatibility_check_flags_and_allows_expected_cases():
     violations = _find_legacy_agent_incompatibilities(broken_cfg)
     assert len(violations) == 1
     assert "execute_tools=False" in violations[0]
+
+    valid_cfg = deepcopy(broken_cfg)
+    valid_cfg["swe_pivot_single_step_tool_use_with_argument_comparison_agent"] = {
+        "responses_api_agents": {
+            "simple_agent": {
+                "execute_tools": True,
+            }
+        }
+    }
+    assert _find_legacy_agent_incompatibilities(valid_cfg) == []
+
+    null_rs_cfg = deepcopy(valid_cfg)
+    null_rs_cfg["swe_pivot_single_step_tool_use_with_argument_comparison_agent"][
+        "responses_api_agents"
+    ]["simple_agent"]["resources_server"] = None
+    violations = _find_legacy_agent_incompatibilities(null_rs_cfg)
+    assert len(violations) == 1
+    assert "resources_server=None" in violations[0]
+
+    omitted_rs_cfg = deepcopy(valid_cfg)
+    omitted_rs_cfg["swe_pivot_single_step_tool_use_with_argument_comparison_agent"][
+        "responses_api_agents"
+    ]["simple_agent"]["_delete_key"] = "resources_server"
+    violations = _find_legacy_agent_incompatibilities(omitted_rs_cfg)
+    assert len(violations) == 1
+    assert "resources_server=None" in violations[0]
