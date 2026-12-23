@@ -1523,9 +1523,8 @@ def _move_synchronizer_to_refit_actor(
 ) -> WeightSynchronizer:
     """Hand an initialized synchronizer to a RefitActor (async_rl.refit_actor.enabled).
 
-    Done after ``init_communicator`` and the setup-time refit, so setup itself is
-    unchanged; from here on every call goes through the returned proxy. The supported
-    transports are checked from config by ``validate_single_controller_config``.
+    validate_config checks transport support at startup. After init_communicator
+    and the initial refit, all calls go through the returned proxy.
     """
     remote = RemoteWeightSynchronizer(weight_synchronizer, generation)
     generation.weight_synchronizer = remote

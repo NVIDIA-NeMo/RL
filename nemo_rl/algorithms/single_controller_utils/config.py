@@ -92,10 +92,9 @@ from nemo_rl.utils.logger import LoggerConfig
 
 
 class NativeRolloutFTConfig(BaseModel, extra="allow"):
-    """Fault-tolerance knobs read only by ``AsyncRolloutImpl`` (the native GRPO path).
+    """Timeouts for native GRPO rollouts.
 
-    Setting these on a NeMo-Gym run does nothing; ``validate_single_controller_config``
-    rejects that rather than letting it pass silently.
+    validate_config rejects non-default native timeouts on NeMo-Gym runs.
     """
 
     # Deadline for a single generate_async turn. None disables.
@@ -105,10 +104,9 @@ class NativeRolloutFTConfig(BaseModel, extra="allow"):
 
 
 class NemoGymRolloutFTConfig(BaseModel, extra="allow"):
-    """Fault-tolerance knobs read only by ``AsyncNemoGymRolloutImpl``.
+    """Fault tolerance settings for NeMo-Gym rollouts.
 
-    Setting these on a native run does nothing; ``validate_single_controller_config``
-    rejects that rather than letting it pass silently.
+    validate_config rejects non-default NeMo-Gym settings on native runs.
     """
 
     # Deadline for one whole prompt-group rollout, re-dispatches included. It spans the

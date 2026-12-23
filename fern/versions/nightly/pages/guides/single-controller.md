@@ -179,7 +179,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
     This reload API path has the same limitations described in [Weight Refit](/guides/refit#vllm-reload-api).
 
-3. **One RL step = one training batch.** The batch a step trains on is the whole step (see `validate_single_controller_config` in [nemo_rl/algorithms/single_controller_utils/config.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/single_controller_utils/config.py)). A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently; the exemplar defaults the critic count to `${ppo.ppo_epochs}`.
+3. **One RL step = one training batch.** [`validate_config`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/config/validation/__init__.py) checks at startup that the training batch covers the entire step. A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently. The exemplar defaults the critic count to `${ppo.ppo_epochs}`.
 
     ```python
     num_prompts_per_step * num_generations_per_prompt == policy.train_global_batch_size

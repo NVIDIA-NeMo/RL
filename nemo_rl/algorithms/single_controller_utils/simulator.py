@@ -231,9 +231,8 @@ def validate_simulator_config(
 ) -> None:
     """Refuse the recipes a rollout-only run cannot serve faithfully.
 
-    Runs after ``validate_single_controller_config``, so the SC-wide rules
-    (such as one optimizer step per RL step) are
-    already enforced and only the trainer-less gaps are named here.
+    validate_config enforces the shared SingleController rules at startup.
+    This function checks additional restrictions for runs without a trainer.
     """
     if is_ppo_run(master_config):
         raise NotImplementedError(

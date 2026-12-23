@@ -207,13 +207,28 @@ def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
 
 
 @pytest.mark.mcore
+def test_megatron_eval_reports_unsupported_backend() -> None:
+    with pytest.raises(
+        ValueError, match=r"running evaluation.*generation\.backend=vllm"
+    ):
+        check_generation(
+            {"backend": "megatron", "mcore_generation_config": {}}, is_eval=True
+        )
+
+
+@pytest.mark.mcore
 def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["colocated"]["enabled"] = True
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    master = GenerationTestConfig(policy={"generation": config["generation"]})
+    master = GenerationTestConfig(
+        policy={
+            "generation": config["generation"],
+            "megatron_cfg": config["megatron_cfg"],
+        }
+    )
     incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
 
     with pytest.raises(

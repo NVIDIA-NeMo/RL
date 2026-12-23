@@ -466,7 +466,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # megatron trainer
-    if not megatron_enabled:
+    if policy is not None and not megatron_enabled:
         raise ValueError(
             "policy.generation.backend='megatron' requires the Megatron trainer "
             "(policy.megatron_cfg.enabled=true)."

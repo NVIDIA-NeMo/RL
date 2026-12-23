@@ -511,7 +511,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             if full is not None and full.enabled:
                 raise ValueError(
                     "on_policy_distillation.full is incompatible with policy.sequence_packing.fuse_loss. "
-                    "Set policy.sequence_packing.fuse_loss=false to preserve the teacher logits."
+                    "Set policy.sequence_packing.fuse_loss=false to preserve student logits."
                 )
 
         # draft optimizer

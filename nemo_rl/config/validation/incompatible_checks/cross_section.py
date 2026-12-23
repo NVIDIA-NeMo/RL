@@ -146,7 +146,9 @@ def _check_resources(
             pp = automodel.get("pipeline_parallel_size", 1)
             if min(tp, cp, pp) <= 0:
                 raise ValueError(
-                    "env.reward_model.automodel_cfg parallel sizes must be positive."
+                    "env.reward_model.automodel_cfg parallel sizes must be positive. "
+                    f"Got tensor_parallel_size={tp}, context_parallel_size={cp}, "
+                    f"pipeline_parallel_size={pp}."
                 )
             model_parallel_size = tp * cp * pp
             rm_dp_size = rm_nodes * rm_gpus // model_parallel_size
@@ -223,22 +225,28 @@ def _check_resources(
         # critic nodes
         if value_nodes is None or value_nodes < 1:
             raise ValueError(
-                "value.dedicated=true requires value.resources.num_nodes >= 1"
+                f"value.dedicated=true requires value.resources.num_nodes >= 1, got {value_nodes}."
             )
 
         # generation nodes
         inference = colocated.get("resources") or {}
-        if inference.get("gpus_per_node") != cluster.gpus_per_node:
+        inference_gpus = inference.get("gpus_per_node")
+        if inference_gpus != cluster.gpus_per_node:
             raise ValueError(
-                "value.dedicated=true requires generation to use full nodes"
+                "value.dedicated=true requires generation to use full nodes. "
+                f"Got policy.generation.colocated.resources.gpus_per_node={inference_gpus}, "
+                f"cluster.gpus_per_node={cluster.gpus_per_node}."
             )
 
         # policy nodes
         inference_nodes = inference.get("num_nodes") or 1
-        if policy_nodes - value_nodes - inference_nodes < 1:
+        remaining_policy_nodes = policy_nodes - value_nodes - inference_nodes
+        if remaining_policy_nodes < 1:
             raise ValueError(
                 "cluster.num_nodes must leave at least one full policy node after "
-                "reserving nodes for generation, the dedicated critic and any reward model."
+                "reserving nodes for generation, the dedicated critic and any reward model. "
+                f"Got cluster.num_nodes={cluster.num_nodes}, remaining_policy_nodes={remaining_policy_nodes}, "
+                f"value_nodes={value_nodes}, inference_nodes={inference_nodes}, reward_nodes={reward_nodes}."
             )
 
     # non-colocated generation
