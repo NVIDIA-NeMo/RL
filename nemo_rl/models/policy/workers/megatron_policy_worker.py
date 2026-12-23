@@ -1143,7 +1143,7 @@ class MegatronPolicyWorkerImpl(
         )
         mtp_num_layers = self._get_model_config().mtp_num_layers
         self.mtp_enabled = mtp_num_layers is not None and mtp_num_layers > 0
-        if self.cfg["sequence_packing"].get("share_prefixes"):
+        if (self.cfg.get("sequence_packing") or {}).get("share_prefixes"):
             validate_shared_prefix_model(
                 self.cfg,
                 model_mtp_num_layers=mtp_num_layers,

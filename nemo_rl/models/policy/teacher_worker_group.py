@@ -206,7 +206,7 @@ class TeacherWorkerGroup:
         # TQ fetch does not carry routed_experts, so replay must stay off.
         if "router_replay" in cfg:
             cfg["router_replay"]["enabled"] = False
-        if "sequence_packing" in cfg:
+        if cfg.get("sequence_packing") is not None:
             cfg["sequence_packing"]["share_prefixes"] = False
         # A student `pretrained_checkpoint` rides along on the copied config and
         # would be loaded as the teacher's own weights. Resume keeps student

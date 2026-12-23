@@ -118,7 +118,9 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         raise ValueError(
             f"{_OPTION} requires policy.megatron_cfg.batch_invariant_mode=false."
         )
-    if "global_aux_loss" in megatron_config["moe_router_load_balancing_type"]:
+    if "global_aux_loss" in (
+        megatron_config.get("moe_router_load_balancing_type") or ""
+    ):
         raise ValueError(
             f"{_OPTION} requires a policy.megatron_cfg.moe_router_load_balancing_type "
             "without global_aux_loss."
@@ -137,13 +139,13 @@ def validate_shared_prefix_config(master_config: MasterConfig) -> None:
         raise ValueError(f"{_OPTION} requires loss_fn.score_centering=false.")
     if master_config.loss_fn.positive_example_nll_weight != 0:
         raise ValueError(f"{_OPTION} requires loss_fn.positive_example_nll_weight=0.")
-    if megatron_config["pipeline_model_parallel_size"] != 1:
+    if megatron_config.get("pipeline_model_parallel_size", 1) != 1:
         raise ValueError(
             f"{_OPTION} requires policy.megatron_cfg.pipeline_model_parallel_size=1."
         )
     # Inlined check (driver does not import Megatron-LM).
     if (
-        megatron_config["moe_token_dispatcher_type"] == "flex"
+        megatron_config.get("moe_token_dispatcher_type") == "flex"
         and megatron_config.get("moe_flex_dispatcher_backend") == "hybridep"
     ):
         raise ValueError(

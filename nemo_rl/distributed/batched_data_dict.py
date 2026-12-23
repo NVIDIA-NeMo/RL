@@ -777,6 +777,7 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                         ),
                         halo=shared_prefix_halo,
                         pad_multiple=pad_multiple,
+                        max_reads=sequence_packing_args.get("shared_prefix_max_reads"),
                     )
                     chunk_padded_seqlens_list = [
                         _get_padded_seqlen(length - left)

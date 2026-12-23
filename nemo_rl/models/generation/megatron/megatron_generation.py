@@ -371,7 +371,7 @@ class MegatronGeneration(GenerationInterface):
             **deepcopy(config),
             "megatron_cfg": self.effective_megatron_cfg(config),
         }
-        if "sequence_packing" in self._policy_config:
+        if self._policy_config.get("sequence_packing") is not None:
             self._policy_config["sequence_packing"]["share_prefixes"] = False
         # Reserve GPUs before Policy workers grab them, to prevent disjoint NVLS domains.
         self.init_cluster_placement_groups(cluster, self._policy_config)

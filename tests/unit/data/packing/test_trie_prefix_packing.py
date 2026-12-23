@@ -447,3 +447,36 @@ def test_shard_by_batch_size_does_not_mutate_shared_prefix_keys() -> None:
     assert SHARED_PREFIX in shards[0] and SHARED_PREFIX_PARENT in shards[0]
     assert SHARED_PREFIX not in batch and SHARED_PREFIX_PARENT not in batch
     assert PREFIX_BLOCKS_TAG in batch
+
+
+def test_common_prefix_zero_padded_savings_bin_unshares() -> None:
+    rows = [_BASE[:200], _BASE[:200], _BASE[:257]]
+    bins, held = get_packer(
+        "modified_first_fit_decreasing", bin_capacity=512
+    ).pack_common_prefixes(
+        sequence_lengths=[200, 200, 257],
+        prompt_lengths=[128, 128, 128],
+        prefix_blocks=[prefix_block_digests(torch.tensor(r)) for r in rows],
+        block=PREFIX_BLOCK,
+        halo=1,
+        pad_multiple=256,
+        min_saving=0.2,
+        max_reads=1024,
+    )
+    for b in bins:
+        if len(b) == 2 and sorted(b) == [0, 1]:
+            assert [held[r] for r in b] == [0, 0]
+
+
+def test_prompt_digest_fallback_respects_max_reads() -> None:
+    bins, held = get_packer(
+        "modified_first_fit_decreasing", bin_capacity=128
+    ).pack_shared_prefixes(
+        sequence_lengths=[96, 96],
+        prompts=[(80, 1), (80, 1)],
+        halo=1,
+        pad_multiple=1,
+        max_reads=128,
+    )
+    assert bins == [[0], [1]]
+    assert held == [0, 0]

@@ -206,6 +206,7 @@ class SequencePacker(ABC):
         prompts: List[Tuple[int, int]],
         halo: int,
         pad_multiple: int,
+        max_reads: Optional[int] = None,
     ) -> Tuple[List[List[int]], List[int]]:
         """Pack next-fit, storing each prompt once per bin.
 
@@ -217,6 +218,7 @@ class SequencePacker(ABC):
             prompts: Per sequence, its prompt length and a key that equal prompts share.
             halo: Prompt tokens a sequence stores even when another one holds its prompt.
             pad_multiple: Each stored sequence is padded to a multiple of this value.
+            max_reads: Optional per-bin cap on total unshared (read) padded tokens.
 
         Returns:
             The bins, as from ``pack``, and per sequence the prompt tokens it leaves
@@ -229,17 +231,31 @@ class SequencePacker(ABC):
             return -(-length // pad_multiple) * pad_multiple
 
         self._validate_sequence_lengths([stored(i, False) for i in range(len(prompts))])
+        read_limit = max_reads if max_reads is not None else float("inf")
+        assert read_limit >= self.bin_capacity
         bins: List[List[int]] = []
         here: set[Tuple[int, int]] = set()
         room = -1
+        read_room: float = -1
         for index in sorted(range(len(prompts)), key=prompts.__getitem__):
             cost = stored(index, prompts[index] in here)
-            if cost > room or len(bins[-1]) == self.max_sequences_per_bin:
+            read_cost = stored(index, False)
+            if (
+                cost > room
+                or read_cost > read_room
+                or len(bins[-1]) == self.max_sequences_per_bin
+            ):
                 bins.append([])
-                here, room, cost = set(), self.bin_capacity, stored(index, False)
+                here, room, read_room, cost = (
+                    set(),
+                    self.bin_capacity,
+                    read_limit,
+                    read_cost,
+                )
             bins[-1].append(index)
             here.add(prompts[index])
             room -= cost
+            read_room -= read_cost
         # A sequence moved to a bin of its own stores its prompt whole there.
         bins = self._adjust_bin_count(bins)
         held = [0] * len(prompts)
@@ -454,7 +470,11 @@ class SequencePacker(ABC):
                 held[bin_indices[0]] = 0
             whole = reads(bin_indices)
             stored = size(bin_indices)
-            if 0 < whole - stored < min_saving * whole and whole <= self.bin_capacity:
+            if (
+                any(held[r] > 0 for r in bin_indices)
+                and whole - stored < min_saving * whole
+                and whole <= self.bin_capacity
+            ):
                 for row in bin_indices:
                     held[row] = 0
         return bins, held
