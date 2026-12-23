@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Annotated, Any, ClassVar, Literal, Self
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -46,7 +46,6 @@ class EnergonPackingConfig(BaseModel, extra="forbid"):
 class _EnergonComponentConfig(BaseModel, extra="allow"):
     """Shared selection fields for built-in and file-backed Energon plugins."""
 
-    _label: ClassVar[str]
     name: str | None
     python_file: str | None = None
     object_name: str | None = None
@@ -63,25 +62,10 @@ class _EnergonComponentConfig(BaseModel, extra="allow"):
             return {**value, "name": None}
         return value
 
-    @model_validator(mode="after")
-    def _validate_component_reference(self) -> Self:
-        if self.name is not None:
-            if self.python_file is not None or self.object_name is not None:
-                raise ValueError(
-                    f"{self._label} must use either name or python_file and object_name."
-                )
-            return self
-        if not self.python_file or not self.object_name:
-            raise ValueError(
-                f"File-backed {self._label.lower()}s require python_file and object_name."
-            )
-        return self
-
 
 class EnergonTaskEncoderConfig(_EnergonComponentConfig):
     """One built-in or file-backed task encoder and optional packing."""
 
-    _label: ClassVar[str] = "Task encoder"
     name: str | None = "generic_sft"
     packing: EnergonPackingConfig | None = None
 
@@ -89,7 +73,6 @@ class EnergonTaskEncoderConfig(_EnergonComponentConfig):
 class EnergonCookerConfig(_EnergonComponentConfig):
     """One built-in or file-backed source cooker."""
 
-    _label: ClassVar[str] = "Cooker"
     name: str | None = "generic_conversation"
     has_subflavors: dict[str, str | int | float | bool | None] | None = None
 
@@ -122,7 +105,7 @@ class EnergonLoaderConfig(BaseModel, extra="allow"):
         default_factory=EnergonTaskEncoderConfig
     )
     cookers: list[EnergonCookerConfig] = Field(
-        default_factory=lambda: [EnergonCookerConfig()]
+        default_factory=lambda: [EnergonCookerConfig()], min_length=1
     )
     seed_offset: int = 0
     prefetch_factor: Annotated[int, Field(ge=1)] = 2

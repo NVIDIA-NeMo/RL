@@ -28,6 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
@@ -385,6 +386,7 @@ def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(
     config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
     config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
     master = MasterConfig(**config)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
 
@@ -443,6 +445,7 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
     mutate(config)
     master = MasterConfig(**config)
     with pytest.raises(ValueError, match=match):
+        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         validate_single_controller_config(master)
 

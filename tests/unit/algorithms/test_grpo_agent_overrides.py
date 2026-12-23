@@ -22,6 +22,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig, _apply_async_sample_masks
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     agent_override_rows,
 )
@@ -65,6 +66,7 @@ def test_agent_override_leaves_unset_fields_to_the_run():
 def _check_agent_overrides(**kwargs):
     config = MasterConfig.model_construct(
         grpo=GRPOConfig(**kwargs),
+        loss_fn=ClippedPGLossConfig(),
         policy={
             "megatron_cfg": {"enabled": True},
             "generation": {"backend": "vllm", "vllm_cfg": {}},
