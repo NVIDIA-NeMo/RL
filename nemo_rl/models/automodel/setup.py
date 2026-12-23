@@ -865,8 +865,8 @@ def setup_model_and_optimizer(
             assert not lora_cfg["use_triton"], (
                 "Triton is not supported when tensor_parallel_size > 1"
             )
-        # Always use float32 since FSDP requires all parameters to be in the same dtype
-        cfg_dict_with_dtype = {**lora_cfg, "lora_dtype": "torch.float32"}
+        # Keep adapters with their base weights in FSDP dtype groups.
+        cfg_dict_with_dtype = {**lora_cfg, "lora_dtype": load_dtype}
         peft_config = PeftConfig.from_dict(cfg_dict_with_dtype)
 
     print(f"[Rank {rank}] Initializing model via from_pretrained...")

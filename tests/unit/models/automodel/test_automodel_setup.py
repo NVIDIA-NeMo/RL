@@ -1143,6 +1143,8 @@ class TestSetupModelAndOptimizer:
             "te-fp16-master",
         ],
     )
+    @pytest.mark.parametrize("lora_enabled", [False, True])
+    @patch("nemo_rl.models.automodel.setup.PeftConfig")
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     @patch("nemo_rl.models.automodel.setup.get_class")
@@ -1151,6 +1153,7 @@ class TestSetupModelAndOptimizer:
         mock_get_class,
         mock_get_rank,
         mock_lambda_lr,
+        mock_peft_config,
         mock_config,
         mock_runtime_config,
         mock_distributed_context,
@@ -1158,6 +1161,7 @@ class TestSetupModelAndOptimizer:
         mock_tokenizer,
         monkeypatch,
         use_te,
+        lora_enabled: bool,
         optimizer_kwargs,
         expected_dtype,
     ):
@@ -1188,6 +1192,11 @@ class TestSetupModelAndOptimizer:
             SimpleNamespace(FusedAdam=mock_get_class.return_value) if use_te else None,
         )
 
+        mock_config["automodel_cfg"]["lora_cfg"] = {
+            "enabled": lora_enabled,
+            "use_triton": False,
+        }
+
         result = setup_model_and_optimizer(
             config=mock_config,
             tokenizer=mock_tokenizer,
@@ -1204,6 +1213,11 @@ class TestSetupModelAndOptimizer:
         mock_runtime_config.model_class.from_pretrained.assert_called_once()
         call_kwargs = mock_runtime_config.model_class.from_pretrained.call_args[1]
         assert call_kwargs["torch_dtype"] == expected_dtype
+        if lora_enabled:
+            peft_kwargs = mock_peft_config.from_dict.call_args.args[0]
+            assert peft_kwargs["lora_dtype"] == expected_dtype
+        else:
+            mock_peft_config.from_dict.assert_not_called()
         for legacy_kwarg in (
             "device_mesh",
             "moe_mesh",
