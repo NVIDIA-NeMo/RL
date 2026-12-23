@@ -892,7 +892,9 @@ def emit_job_config(master_config: Any) -> bool:
     try:
         from nemo.lens import emit_job_config_event
     except ImportError:
-        logger.debug("nemo-lens: installed version has no job-config capture")
+        logger.warning(
+            "nemo-lens: installed version has no job-config capture; the run config will not be recorded"
+        )
         return False
 
     try:

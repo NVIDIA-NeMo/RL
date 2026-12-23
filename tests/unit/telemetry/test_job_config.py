@@ -195,3 +195,39 @@ class TestEmission:
 
         assert emit_job_config(_master_config()) is False
         assert not recorder.spans
+
+
+class TestInitTelemetryDriverWiring:
+    def test_calls_emit_job_config_when_exporting(self, monkeypatch):
+        from nemo_rl.telemetry import setup as setup_mod
+
+        called = []
+        fake_handle = SimpleNamespace(is_exporting=True, shutdown=lambda **kw: None)
+        monkeypatch.setenv("NEMO_RL_OTEL_ENABLED", "true")
+        monkeypatch.setattr("nemo.lens.setup_telemetry", lambda *a, **kw: fake_handle)
+        monkeypatch.setattr(
+            setup_mod, "emit_job_config", lambda cfg: called.append(cfg) or True
+        )
+        monkeypatch.setattr(
+            "nemo_rl.telemetry.host_memory.start_host_memory_monitoring",
+            lambda *a, **kw: None,
+        )
+
+        cfg = _master_config()
+        setup_mod.init_telemetry_driver(cfg, algorithm="grpo")
+        assert called == [cfg]
+
+    def test_skips_emit_job_config_when_not_exporting(self, monkeypatch):
+        from nemo_rl.telemetry import setup as setup_mod
+
+        called = []
+        fake_handle = SimpleNamespace(is_exporting=False, shutdown=lambda **kw: None)
+        monkeypatch.setenv("NEMO_RL_OTEL_ENABLED", "true")
+        monkeypatch.setattr("nemo.lens.setup_telemetry", lambda *a, **kw: fake_handle)
+        monkeypatch.setattr(
+            setup_mod, "emit_job_config", lambda cfg: called.append(cfg) or True
+        )
+
+        cfg = _master_config()
+        setup_mod.init_telemetry_driver(cfg, algorithm="grpo")
+        assert called == []
