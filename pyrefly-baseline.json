@@ -2991,41 +2991,6 @@
       "severity": "error"
     },
     {
-      "column": 17,
-      "path": "nemo_rl/environments/code_environment.py",
-      "name": "bad-argument-count",
-      "concise_description": "Expected 0 positional arguments, got 1 in function `object.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 34,
-      "path": "nemo_rl/environments/code_environment.py",
-      "name": "bad-argument-count",
-      "concise_description": "Expected 0 positional arguments, got 1 in function `object.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 41,
-      "path": "nemo_rl/environments/code_environment.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `list[stmt]` is not assignable to parameter `ast_obj` with type `AST` in function `ast.unparse`",
-      "severity": "error"
-    },
-    {
-      "column": 9,
-      "path": "nemo_rl/environments/code_environment.py",
-      "name": "bad-override",
-      "concise_description": "Class member `CodeEnvironment.step` overrides parent class `EnvironmentInterface` in an inconsistent manner",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "nemo_rl/environments/code_environment.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `list[list[str]]` is not assignable to parameter `next_stop_strings` with type `list[list[str] | None] | list[None]` in function `nemo_rl.environments.interfaces.EnvironmentReturn.__new__`",
-      "severity": "error"
-    },
-    {
       "column": 50,
       "path": "nemo_rl/environments/dapo_math_verifier.py",
       "name": "bad-argument-type",

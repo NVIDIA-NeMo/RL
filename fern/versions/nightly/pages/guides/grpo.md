@@ -354,7 +354,7 @@ Ensure you provide a mapping of tasks to their processors so the dataset knows w
 
 ## Environments
 
-GRPO supports various types of environments for different tasks, including **[Math](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/math_environment.py)**, **[Code](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/code_environment.py)**, and **[Reward Model](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/reward_model_environment.py)** environments. Each environment provides a standardized interface for reward computation and evaluation, enabling consistent training across diverse domains.
+GRPO supports various types of environments for different tasks, including **[Math](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/math_environment.py)**, **[Code Jaccard](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/code_jaccard_environment.py)**, and **[Reward Model](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/environments/reward_model_environment.py)** environments. Each environment provides a standardized interface for reward computation and evaluation, enabling consistent training across diverse domains.
 
 For more information about environments, see the [Environments Guide](/guides/environments).
 
