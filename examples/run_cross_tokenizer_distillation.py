@@ -99,11 +99,7 @@ def main() -> None:
         for teacher in config.teachers
     ]
 
-    # `env_configs=None` skips the env-creation block (no rollout path);
-    # `setup_response_data` then handles dataset construction, the optional
-    # train/val split via `split_validation_size`, `data.default` merging,
-    # and validation-from-config — features the prior manual route silently
-    # dropped.
+    # Off-policy distillation needs no rollout environments.
     train_dataset, val_dataset = setup_response_data(
         student_tokenizer, config.data, env_configs=None
     )

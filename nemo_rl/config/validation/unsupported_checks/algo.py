@@ -354,10 +354,8 @@ def check_sft(config: SFTMasterConfig) -> None:
     )
     # data
     data = config.data
-    data_default = data.get("default")
-    default_dataset_name = data_default.get("dataset_name") if data_default else None
     direct_packing = any(
-        dict(dataset).get("dataset_name", default_dataset_name) == "megatron_sft_packed"
+        dict(dataset).get("dataset_name") == "megatron_sft_packed"
         for split in (data["train"], data.get("validation"))
         if split is not None
         for dataset in (split if isinstance(split, list) else [split])

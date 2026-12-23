@@ -93,20 +93,6 @@
       "severity": "error"
     },
     {
-      "column": 39,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_config` with type `dict[str, Any]` in function `nemo_rl.models.generation.vllm.config.materialize_vllm_video_config`",
-      "severity": "error"
-    },
-    {
-      "column": 54,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[str, Any]` in function `nemo_rl.models.generation.vllm.config.materialize_vllm_video_config`",
-      "severity": "error"
-    },
-    {
       "column": 55,
       "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
       "name": "bad-argument-type",
@@ -282,20 +268,6 @@
       "severity": "error"
     },
     {
-      "column": 42,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `str | ResponseDatasetConfig | tuple[str, Any]` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 47,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
       "column": 9,
       "path": "examples/run_sft.py",
       "name": "bad-argument-type",
@@ -317,20 +289,6 @@
       "severity": "error"
     },
     {
-      "column": 46,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `str | ResponseDatasetConfig | tuple[str, Any]` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 51,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
       "column": 13,
       "path": "examples/run_sft.py",
       "name": "bad-argument-type",
@@ -342,20 +300,6 @@
       "path": "examples/run_sft.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `dict[Unknown, tuple[Unknown, partial[Unknown]]]` is not assignable to parameter `task_data_processors` with type `TaskDataProcessFnCallable | dict[str, tuple[TaskDataSpec, TaskDataProcessFnCallable]]` in function `nemo_rl.data.datasets.processed_dataset.AllTaskProcessedDataset.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 39,
-      "path": "examples/run_vlm_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_config` with type `dict[str, Any]` in function `nemo_rl.models.generation.vllm.config.materialize_vllm_video_config`",
-      "severity": "error"
-    },
-    {
-      "column": 54,
-      "path": "examples/run_vlm_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[str, Any]` in function `nemo_rl.models.generation.vllm.config.materialize_vllm_video_config`",
       "severity": "error"
     },
     {
@@ -2550,20 +2494,6 @@
       "severity": "error"
     },
     {
-      "column": 42,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `str | ResponseDatasetConfig | tuple[str, Any]` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 47,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
       "column": 38,
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
@@ -2609,20 +2539,6 @@
       "column": 46,
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
-      "concise_description": "Argument `str | ResponseDatasetConfig | tuple[str, Any]` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 51,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 46,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
       "concise_description": "Argument `str | ResponseDatasetConfig | tuple[str, Any]` is not assignable to parameter `data_config` with type `ResponseDatasetConfig` in function `nemo_rl.data.datasets.response_datasets.load_response_dataset`",
       "severity": "error"
     },
@@ -2645,20 +2561,6 @@
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `None` is not assignable to parameter `default_task_data_spec` with type `TaskDataSpec` in function `nemo_rl.data.datasets.processed_dataset.AllTaskProcessedDataset.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 38,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `EnergonSourceConfig | list[ResponseDatasetConfig] | PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 60,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig | None` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
       "severity": "error"
     },
     {
@@ -2687,20 +2589,6 @@
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `None` is not assignable to parameter `default_task_data_spec` with type `TaskDataSpec` in function `nemo_rl.data.datasets.processed_dataset.AllTaskProcessedDataset.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 17,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `EnergonSourceConfig | list[ResponseDatasetConfig] | PreferenceDatasetConfig | ResponseDatasetConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
-      "severity": "error"
-    },
-    {
-      "column": 44,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PreferenceDatasetConfig | ResponseDatasetConfig | None` is not assignable to parameter `default_data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.update_single_dataset_config`",
       "severity": "error"
     },
     {

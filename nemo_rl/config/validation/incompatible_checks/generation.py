@@ -438,6 +438,33 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     f"vllm_s3_sparse requires {path}.refit_cfg.sparse.storage.s3_bucket."
                 )
 
+    # video sampling
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and vllm.get("video") is not None
+    ):
+        if generation.get("vllm_kwargs") is None:
+            raise ValueError(
+                f"{path}.vllm_kwargs is required when vllm_cfg.video is set."
+            )
+        limit = vllm_kwargs.get("limit_mm_per_prompt")
+        if not isinstance(limit, dict):
+            raise ValueError(
+                f"{path}.vllm_kwargs.limit_mm_per_prompt must configure video."
+            )
+        if not isinstance(limit.get("video"), dict):
+            raise ValueError(
+                f"{path}.vllm_kwargs.limit_mm_per_prompt.video must be a mapping."
+            )
+
+        media_io = vllm_kwargs.get("media_io_kwargs", {})
+        if not isinstance(media_io, dict):
+            raise ValueError(f"{path}.vllm_kwargs.media_io_kwargs must be a mapping.")
+        if not isinstance(media_io.get("video", {}), dict):
+            raise ValueError(
+                f"{path}.vllm_kwargs.media_io_kwargs.video must be a mapping."
+            )
+
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check Megatron generation prerequisites."""

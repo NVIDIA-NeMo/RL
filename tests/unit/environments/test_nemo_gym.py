@@ -29,6 +29,7 @@ from PIL import Image
 from yaml import safe_load
 
 from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config.validation.config_overrides import apply_data_overrides
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.multimodal_utils import (
     MULTIMODAL_CONTENT_TYPES,
@@ -896,6 +897,7 @@ def test_recipe_video_defaults_reach_nemo_gym_data_processor(monkeypatch, tmp_pa
         tokenizer=SimpleNamespace(bos_token_id=None),
     )
 
+    apply_data_overrides({"data": data_config})
     train_dataset, _ = setup_response_data(
         processor,
         data_config,

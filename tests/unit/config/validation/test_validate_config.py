@@ -19,6 +19,8 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from nemo_rl.config import EntryPoint, validate_config, validation
+from nemo_rl.config.validation import config_overrides
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -74,11 +76,13 @@ def test_every_entrypoint_validates_config(entrypoint):
             "check_outdated_config",
             "check_incompatible_config",
             "check_unsupported_feature",
+            "apply_config_overrides",
         }, f"{path} must not call {name} directly"
 
 
 def test_validation_order(monkeypatch):
     stages = Mock()
+    monkeypatch.setattr(validation, "apply_config_overrides", stages.overrides)
     monkeypatch.setattr(validation, "check_outdated_config", stages.outdated)
     monkeypatch.setattr(validation, "check_incompatible_config", stages.incompatible)
     monkeypatch.setattr(validation, "check_unsupported_feature", stages.unsupported)
@@ -93,6 +97,7 @@ def test_validation_order(monkeypatch):
     entrypoint = EntryPoint.GRPO
     model = validate_config(raw, entrypoint=entrypoint, config_type=Config)
     assert stages.mock_calls == [
+        call.overrides(raw, entrypoint=entrypoint),
         call.outdated(raw),
         call.schema(3),
         call.incompatible(model, entrypoint=entrypoint),
@@ -126,3 +131,102 @@ def test_non_string_key_raises_validation_error():
         validate_config(
             {"steps": 3, 1: "invalid"}, entrypoint=EntryPoint.EVAL, config_type=Config
         )
+
+
+def test_dataset_overrides_fill_only_missing_fields():
+    data = {
+        "default": {"dataset_name": "sft", "prompt_file": "default.txt", "seed": 42},
+        "train": [{"prompt_file": None}, {"dataset_name": "custom", "seed": 0}],
+        "validation": {},
+    }
+    validation.apply_config_overrides({"data": data}, entrypoint=EntryPoint.SFT)
+
+    assert data["train"] == [
+        {"dataset_name": "sft", "prompt_file": None, "seed": 42},
+        {"dataset_name": "custom", "prompt_file": "default.txt", "seed": 0},
+    ]
+    assert data["validation"] == data["default"]
+
+
+def test_vllm_video_overrides_run_before_data_overrides(monkeypatch):
+    stages = Mock()
+    monkeypatch.setattr(config_overrides, "apply_vllm_video_overrides", stages.video)
+    monkeypatch.setattr(config_overrides, "apply_data_overrides", stages.data)
+
+    config = {}
+    validation.apply_config_overrides(config, entrypoint=EntryPoint.GRPO)
+
+    assert stages.mock_calls == [
+        call.video(config, entrypoint=EntryPoint.GRPO),
+        call.data(config),
+    ]
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+def test_video_overrides_share_sampling_settings(entrypoint):
+    video = {
+        "num_frames": 64,
+        "sampling_style": "nemotron_vl",
+        "temporal_patch_size": 2,
+    }
+    kwargs = {"limit_mm_per_prompt": {"video": {"count": 1, "num_frames": 8}}}
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"video": video},
+        "vllm_kwargs": kwargs,
+    }
+    policy = {"generation": generation, "tokenizer": {}}
+    data = {
+        "default": {"num_frames": 8},
+        "train": {},
+        "validation": [{"num_frames": 16}],
+    }
+    validation.apply_config_overrides(
+        {"policy": policy, "data": data}, entrypoint=entrypoint
+    )
+
+    assert policy["tokenizer"]["video"]["num_frames"] == 64
+    assert kwargs["limit_mm_per_prompt"]["video"] == {"count": 1, "num_frames": 64}
+    assert kwargs["media_io_kwargs"]["video"]["num_frames"] == 64
+    assert data["train"] == {
+        "num_frames": 64,
+        "video_sampling_style": "nemotron_vl",
+        "video_temporal_patch_size": 2,
+    }
+    assert data["validation"][0]["num_frames"] == 16
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        (None, "vllm_kwargs is required"),
+        ({}, "limit_mm_per_prompt must configure video"),
+        ({"limit_mm_per_prompt": {}}, "limit_mm_per_prompt.video must be a mapping"),
+        (
+            {"limit_mm_per_prompt": {"video": {}}, "media_io_kwargs": None},
+            "media_io_kwargs must be a mapping",
+        ),
+        (
+            {"limit_mm_per_prompt": {"video": {}}, "media_io_kwargs": {"video": 1}},
+            "media_io_kwargs.video must be a mapping",
+        ),
+    ],
+)
+def test_vllm_video_requires_request_mappings(kwargs, message):
+    class Config(BaseModel):
+        policy: dict
+
+    video = {
+        "num_frames": 64,
+        "sampling_style": "nemotron_vl",
+        "temporal_patch_size": 2,
+    }
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"video": video},
+        "vllm_kwargs": kwargs,
+    }
+    raw = {"policy": {"generation": generation, "tokenizer": {}}}
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match=message):
+        check_generation(Config(policy=raw["policy"]), entrypoint=EntryPoint.GRPO)

@@ -51,6 +51,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
@@ -227,6 +228,8 @@ def _check_required_keys(
         )
 
     # Validate the entire config using the appropriate MasterConfig
+    if entrypoint is not None:
+        apply_config_overrides(config_dict, entrypoint=entrypoint)
     master_config = _validate_config_section(
         config_dict, master_config_class, config_file
     )
@@ -328,6 +331,7 @@ def _check_single_controller_config(config: DictConfig) -> ClippedPGLossFn:
         pytest.skip("Not a SingleController config")
 
     # Validate the SingleController config
+    apply_config_overrides(config_dict, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     master_config = SingleControllerMasterConfig.model_validate(config_dict)
     validate_single_controller_config(master_config)
 

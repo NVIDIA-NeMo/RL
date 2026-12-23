@@ -52,7 +52,6 @@ from nemo_rl.models.generation import (
     configure_generation_config,
     draft_full_refit_enabled,
 )
-from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
 from nemo_rl.models.policy.draft_config import draft_refit_enabled
 from nemo_rl.utils.config import (
     load_config,
@@ -154,7 +153,6 @@ def main() -> None:
         config = validate_config(
             config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
         )
-        materialize_vllm_video_config(config.policy, config.data)
         print("Applied CLI overrides")
 
     # Get the next experiment directory with incremented ID

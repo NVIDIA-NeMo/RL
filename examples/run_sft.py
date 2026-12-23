@@ -29,7 +29,6 @@ from nemo_rl.data.datasets import (
     AllTaskProcessedDataset,
     load_response_dataset,
     merge_datasets,
-    update_single_dataset_config,
 )
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.policy import MegatronConfig, PolicyConfig
@@ -91,8 +90,6 @@ def setup_data(
 
     for cfg in data_config["train"]:
         # load dataset
-        if "default" in data_config and data_config["default"] is not None:
-            update_single_dataset_config(cfg, data_config["default"])
         data = _load_sft_response_dataset(cfg, policy_config)
         if (
             data.task_name == "megatron_sft_packed"
@@ -149,8 +146,6 @@ def setup_data(
 
         for cfg in data_config["validation"]:
             # load dataset
-            if "default" in data_config and data_config["default"] is not None:
-                update_single_dataset_config(cfg, data_config["default"])
             val_data = _load_sft_response_dataset(cfg, policy_config)
             if (
                 val_data.task_name == "megatron_sft_packed"

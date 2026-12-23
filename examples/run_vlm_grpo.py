@@ -31,7 +31,6 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config
-from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -78,10 +77,6 @@ def main() -> None:
         config = validate_config(
             config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
         )
-        # Materialize the video sampling contract before constructing the
-        # processor or vLLM workers.  In particular, this overrides vLLM
-        # VideoMediaIO's independent 32-frame default for 64-frame recipes.
-        materialize_vllm_video_config(config.policy, config.data)
         if config.env.get("should_use_nemo_gym"):
             raise ValueError(
                 "env.should_use_nemo_gym=true: run this config with "

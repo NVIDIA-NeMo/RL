@@ -14,10 +14,7 @@ from PIL import Image
 
 from nemo_rl.environments.nemotron_utils import _nemotron_video_target_resolution
 from nemo_rl.models.generation.vllm import video_utils as utils
-from nemo_rl.models.generation.vllm.config import (
-    materialize_vllm_video_config,
-    resolve_vllm_video_config,
-)
+from nemo_rl.models.generation.vllm.config import resolve_vllm_video_config
 
 
 def test_nemotron_vl_timestamps_use_rounded_uniform_frame_indices():
@@ -289,57 +286,6 @@ def test_nemotron_target_resolution_matches_vllm(
         downsample_ratio=0.5,
         maintain_aspect_ratio=maintain_aspect_ratio,
     ) == (expected_width, expected_height)
-
-
-def test_materialize_video_config_is_single_source_of_sampling_values():
-    generation = {
-        "backend": "vllm",
-        "vllm_cfg": {
-            "video": {
-                "sampling_style": "nemotron_vl",
-                "num_frames": 32,
-                "temporal_patch_size": 2,
-            }
-        },
-        "vllm_kwargs": {
-            "limit_mm_per_prompt": {"video": {"count": 1, "num_frames": 8}}
-        },
-    }
-    policy = {"generation": generation, "tokenizer": {}}
-    data = {}
-
-    materialize_vllm_video_config(policy, data)
-
-    resolved = resolve_vllm_video_config(generation)
-    assert resolved is not None
-    assert policy["tokenizer"]["video"]["num_frames"] == 32
-    assert data["default"] == {
-        "num_frames": 32,
-        "video_sampling_style": "nemotron_vl",
-        "video_temporal_patch_size": 2,
-    }
-    assert generation["vllm_kwargs"]["limit_mm_per_prompt"]["video"]["num_frames"] == 32
-    assert generation["vllm_kwargs"]["media_io_kwargs"]["video"]["num_frames"] == 32
-
-
-def test_materialize_video_config_requires_video_limit_mapping():
-    policy = {
-        "generation": {
-            "backend": "vllm",
-            "vllm_cfg": {
-                "video": {
-                    "sampling_style": "nemotron_vl",
-                    "num_frames": 32,
-                    "temporal_patch_size": 2,
-                }
-            },
-            "vllm_kwargs": {"limit_mm_per_prompt": {}},
-        },
-        "tokenizer": {},
-    }
-
-    with pytest.raises(ValueError, match="limit_mm_per_prompt.video"):
-        materialize_vllm_video_config(policy, {})
 
 
 def test_video_config_rejects_unknown_sampling_fields():

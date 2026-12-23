@@ -25,7 +25,6 @@ from nemo_rl.data.datasets import (
     load_preference_dataset,
     load_response_dataset,
     merge_datasets,
-    update_single_dataset_config,
 )
 from nemo_rl.data.interfaces import (
     NemoGymSourceIdentity,
@@ -228,8 +227,6 @@ def setup_response_data(
 
     for cfg in data_config["train"]:
         # load dataset
-        if "default" in data_config and data_config["default"] is not None:
-            update_single_dataset_config(cfg, data_config["default"])
         data = load_response_dataset(cfg)
         data_list.append(data)
         print(
@@ -317,8 +314,6 @@ def setup_response_data(
 
         for cfg in data_config["validation"]:
             # load dataset
-            if "default" in data_config and data_config["default"] is not None:
-                update_single_dataset_config(cfg, data_config["default"])
             val_data = load_response_dataset(cfg)
             val_data_list.append(val_data.dataset)
             val_agent_name_source_sets.append(
@@ -380,8 +375,6 @@ def setup_preference_data(
     """
     print("\n▶ Setting up data...")
     # setup train dataset
-    if "default" in data_config:
-        update_single_dataset_config(data_config["train"], data_config["default"])
     data = load_preference_dataset(data_config["train"])
     typed_processor_fn = cast(TaskDataProcessFnCallable, processor_fn)
     task_data_processors = {data.task_name: (data.task_spec, typed_processor_fn)}
@@ -449,10 +442,6 @@ def setup_preference_data(
             )
 
     elif "validation" in data_config and data_config["validation"] is not None:
-        if "default" in data_config:
-            update_single_dataset_config(
-                data_config["validation"], data_config["default"]
-            )
         val_data = load_preference_dataset(data_config["validation"])
         val_task_data_processors = {
             val_data.task_name: (val_data.task_spec, typed_processor_fn)
