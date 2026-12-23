@@ -456,6 +456,10 @@ def _stub_gym_spinup(run_helper):
     # Gym keeps the head server on the port RL picked (5000 below).
     global_config = types.ModuleType("nemo_gym.global_config")
     global_config.get_global_config_dict = lambda: {"head_server": {"port": 5000}}
+    global_config.GlobalConfigDictParserConfig = MagicMock
+    global_config.GlobalConfigDictParser = lambda: types.SimpleNamespace(
+        parse=lambda *_, **__: {}
+    )
     rollout_collection = types.ModuleType("nemo_gym.rollout_collection")
     rollout_collection.RolloutCollectionHelper = MagicMock
     server_utils = types.ModuleType("nemo_gym.server_utils")
@@ -469,6 +473,7 @@ def _stub_gym_spinup(run_helper):
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
                 "nemo_gym.config": config,
+                "nemo_gym.config.global_config": global_config,
                 "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,
                 "nemo_gym.server_utils": server_utils,
