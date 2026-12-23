@@ -13,8 +13,11 @@ set -euo pipefail
 PROJECT_ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 NEMO_RL_ROOT=$(realpath "$PROJECT_ROOT/../..")
 cd "$PROJECT_ROOT"
-uv sync --locked --inexact --group test
-PY=${NRL_PYTHON:-uv run --locked --no-sync python}
+# `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+source "$NEMO_RL_ROOT/tests/scripts/uv_lock_flag.sh"
+LOCK_FLAG=$(uv_lock_flag)
+uv sync $LOCK_FLAG --inexact --group test
+PY=${NRL_PYTHON:-uv run $LOCK_FLAG --no-sync python}
 
 LOG_DIR="${LOG_DIR:-results/flow_grpo/$(date +%Y%m%d_%H%M%S)}"
 # Timestamped per run: a reused checkpoint dir would auto-resume at step 5

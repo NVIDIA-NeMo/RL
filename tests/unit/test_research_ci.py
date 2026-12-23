@@ -24,8 +24,9 @@ import pytest
 
 @pytest.mark.parametrize("kind", ["unit", "functional"])
 @pytest.mark.parametrize("fail_sync", [False, True])
+@pytest.mark.parametrize("uv_frozen", [None, "1"])
 def test_research_runners_sync_before_tests(
-    tmp_path: Path, kind: str, fail_sync: bool
+    tmp_path: Path, kind: str, fail_sync: bool, uv_frozen: str | None
 ) -> None:
     root = Path(__file__).resolve().parents[2]
     runner = (
@@ -33,7 +34,11 @@ def test_research_runners_sync_before_tests(
         if kind == "unit"
         else "tests/functional/L1_Functional_Tests_Other_1.sh"
     )
-    for name in (runner, "tests/unit/run_unit_shard_common.sh"):
+    for name in (
+        runner,
+        "tests/unit/run_unit_shard_common.sh",
+        "tests/scripts/uv_lock_flag.sh",
+    ):
         destination = tmp_path / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(root / name, destination)
@@ -57,15 +62,20 @@ def test_research_runners_sync_before_tests(
     )
     uv.chmod(0o755)
     log = tmp_path / "calls.log"
+    env = {
+        **os.environ,
+        "PATH": f"{mock_bin}:{os.environ['PATH']}",
+        "CALL_LOG": str(log),
+        "FAIL_SYNC": str(int(fail_sync)),
+        "FAST": "0",
+    }
+    env.pop("UV_FROZEN", None)
+    if uv_frozen is not None:
+        env["UV_FROZEN"] = uv_frozen
+    lock_flag = "--frozen" if uv_frozen else "--locked"
     result = subprocess.run(
         ["bash", str(tmp_path / runner)],
-        env={
-            **os.environ,
-            "PATH": f"{mock_bin}:{os.environ['PATH']}",
-            "CALL_LOG": str(log),
-            "FAIL_SYNC": str(int(fail_sync)),
-            "FAST": "0",
-        },
+        env=env,
         capture_output=True,
         text=True,
     )
@@ -74,7 +84,7 @@ def test_research_runners_sync_before_tests(
     ]
     expected = []
     for project in projects:
-        expected.append(f"{project}|sync --locked --group test")
+        expected.append(f"{project}|sync {lock_flag} --group test")
         if fail_sync:
             break
         test_command = (

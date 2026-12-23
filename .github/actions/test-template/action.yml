@@ -226,7 +226,8 @@ runs:
         # the config validation test's skip into a failure: losing that COPY should
         # be a red job rather than a silently dropped check.
         # Keep uv from re-resolving uv.lock (and git-fetching pinned repos) on every
-        # shard's `uv run`; `--locked` / `uv pip install` calls still override as needed.
+        # shard's `uv run`. `--locked` overrides UV_FROZEN, so the test scripts pass
+        # `--frozen` instead when UV_FROZEN is set; `uv pip install` calls are unaffected.
         docker run --rm -u root --runtime=nvidia --gpus all \
           --shm-size=64g \
           "${RDMA_FLAGS[@]}" \

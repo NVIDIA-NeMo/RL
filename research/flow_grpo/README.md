@@ -187,7 +187,7 @@ It lives in `research/` while customer feedback and integration requirements are
 
 The root `uv.lock` is shared by the workspace. After changing this project's `pyproject.toml`, run `uv lock` from the repository root and review the lockfile changes. No root `diffusion` extra is needed.
 
-The driver registers both policy and reward actor environments with `uv run --locked --directory <research-project>`. The existing worker environment builder first installs root build dependencies, then installs this project's dependencies into that worker environment. Reward actors receive the resolved runtime environment explicitly. `NEMO_RL_PY_EXECUTABLES_SYSTEM=1` instead uses the driver interpreter, which must already have these dependencies installed.
+The driver registers both policy and reward actor environments with `uv run --locked --directory <research-project>` (`--frozen` when `UV_FROZEN` is set). The existing worker environment builder first installs root build dependencies, then installs this project's dependencies into that worker environment. Reward actors receive the resolved runtime environment explicitly. `NEMO_RL_PY_EXECUTABLES_SYSTEM=1` instead uses the driver interpreter, which must already have these dependencies installed.
 
 From this directory, run unit tests with:
 

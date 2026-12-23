@@ -35,11 +35,14 @@ uv run --no-sync bash -x ./tests/run_unit.sh "unit/" "${IGNORE[@]}" "${EXCLUDED_
 
 # Skip research tests in fast mode
 if [[ "${FAST:-0}" != "1" ]]; then
+    # `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+    source "$(dirname "${BASH_SOURCE[0]}")/../scripts/uv_lock_flag.sh"
+    LOCK_FLAG=$(uv_lock_flag)
     for i in research/*/tests/unit; do
         [[ -d "$i" ]] || continue
         project_dir=$(dirname "$(dirname "$i")")
         pushd "$project_dir"
-        uv sync --locked --group test
+        uv sync $LOCK_FLAG --group test
         uv run --no-sync pytest tests/unit
         popd
     done

@@ -44,11 +44,14 @@ run_test      uv run --no-sync bash ./tests/functional/test_mcore_extra_installe
 
 # Research functional tests (self-discovery)
 if [[ "${FAST:-0}" != "1" ]]; then
+    # `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+    source "${SCRIPT_DIR}/../scripts/uv_lock_flag.sh"
+    LOCK_FLAG=$(uv_lock_flag)
     for test_script in research/*/tests/functional/*.sh; do
         [[ -f "$test_script" ]] || continue
         project_dir=${test_script%%/tests/*}
         pushd "$project_dir"
-        uv sync --locked --group test
+        uv sync $LOCK_FLAG --group test
         time uv run --no-sync bash "${test_script#"$project_dir/"}"
         popd
     done

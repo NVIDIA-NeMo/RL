@@ -15,6 +15,7 @@
 import shlex
 from pathlib import Path
 
+import pytest
 from flow_grpo.actor_environments import (
     POLICY_WORKER,
     REWARD_WORKER,
@@ -36,8 +37,13 @@ def test_policy_worker_accepts_builder_topology():
     assert resources["num_gpus"] == 1
 
 
-def test_actors_select_research_project(monkeypatch):
+@pytest.mark.parametrize("uv_frozen,lock_flag", [(None, "--locked"), ("1", "--frozen")])
+def test_actors_select_research_project(monkeypatch, uv_frozen, lock_flag):
     monkeypatch.delenv("NEMO_RL_PY_EXECUTABLES_SYSTEM", raising=False)
+    if uv_frozen is None:
+        monkeypatch.delenv("UV_FROZEN", raising=False)
+    else:
+        monkeypatch.setenv("UV_FROZEN", uv_frozen)
     for worker in (POLICY_WORKER, REWARD_WORKER):
         monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, worker, "previous")
     register_actor_environments()
@@ -46,7 +52,7 @@ def test_actors_select_research_project(monkeypatch):
         assert shlex.split(ACTOR_ENVIRONMENT_REGISTRY[worker]) == [
             "uv",
             "run",
-            "--locked",
+            lock_flag,
             "--directory",
             str(project),
         ]
