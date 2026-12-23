@@ -568,7 +568,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             # opd advantage estimator
             if estimator.name == "opd":
                 # student logprobs
-                if skip_policy_logprob(loss_fn, grpo):
+                if skip_policy_logprob(loss_fn, config.grpo):
                     raise ValueError(
                         "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
                         "(loss_fn.force_on_policy_ratio=True with either "
