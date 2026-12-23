@@ -447,13 +447,15 @@ def _check_nvfp4_rollout(
     ):
         return
 
+    if parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation)) is None:
+        return
+
     # resolve config
-    rollout = parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation))
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
 
     # transformer engine precision settings
-    if rollout is not None and megatron_enabled:
+    if megatron_enabled:
         fp4 = megatron.get("fp4_cfg")
         if isinstance(fp4, dict):
             fp4 = policy_schema.Fp4Config.model_validate(fp4)
