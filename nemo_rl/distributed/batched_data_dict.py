@@ -824,6 +824,8 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     ]
                 all_chunk_bin_assignments.append(chunk_bin_assignments)
                 all_chunk_padded_seqlens.append(chunk_padded_seqlens_list)
+            saved_shared_prefix = self.data.get(SHARED_PREFIX)
+            saved_shared_prefix_parent = self.data.get(SHARED_PREFIX_PARENT)
             if shared_prefix:
                 self.data[SHARED_PREFIX] = torch.tensor(shared_prefix)
             if shared_prefix_parent:
@@ -902,6 +904,16 @@ class BatchedDataDict(UserDict, Generic[DictT]):
             finally:
                 if saved_prefix_blocks is not None:
                     self.data[PREFIX_BLOCKS_TAG] = saved_prefix_blocks
+                if shared_prefix:
+                    if saved_shared_prefix is None:
+                        self.data.pop(SHARED_PREFIX, None)
+                    else:
+                        self.data[SHARED_PREFIX] = saved_shared_prefix
+                if shared_prefix_parent:
+                    if saved_shared_prefix_parent is None:
+                        self.data.pop(SHARED_PREFIX_PARENT, None)
+                    else:
+                        self.data[SHARED_PREFIX_PARENT] = saved_shared_prefix_parent
 
             # flatten global_indices_per_shard
             batch_sorted_indices = []

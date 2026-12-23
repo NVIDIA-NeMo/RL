@@ -398,3 +398,52 @@ def test_parent_positions_rebuild_every_row_of_a_microbatch(
                     ids[row, :length].tolist() for row, length in enumerate(lengths)
                 ]
     assert deep > 0, "some parent reads from a row itself"
+
+
+def test_zero_padded_savings_unshares_under_min_saving() -> None:
+    rows = [_BASE[:200], _BASE[:200]]
+    bins, held, parent = get_packer(
+        "modified_first_fit_decreasing", bin_capacity=512
+    ).pack_prefix_trie(
+        sequence_lengths=[200, 200],
+        prompt_lengths=[128, 128],
+        prefix_blocks=[prefix_block_digests(torch.tensor(r)) for r in rows],
+        block=PREFIX_BLOCK,
+        halo=1,
+        pad_multiple=128,
+        min_saving=0.25,
+        max_reads=512,
+        max_depth=4,
+    )
+    assert bins == [[0, 1]]
+    assert held == [0, 0]
+    assert parent == [-1, -1]
+
+
+def test_shard_by_batch_size_does_not_mutate_shared_prefix_keys() -> None:
+    rows = [_BASE[:200], _BASE[:300]]
+    batch = BatchedDataDict(
+        {
+            "input_ids": torch.zeros((2, 300), dtype=torch.int64),
+            "input_lengths": torch.tensor([200, 300]),
+            PROMPT_LENGTH_TAG: torch.tensor([160, 260]),
+            PROMPT_DIGEST_TAG: torch.tensor([1, 2]),
+            PREFIX_BLOCKS_TAG: [prefix_block_digests(torch.tensor(r)) for r in rows],
+        }
+    )
+    shards, _ = batch.shard_by_batch_size(
+        1,
+        sequence_packing_args={
+            "max_tokens_per_microbatch": 512,
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "algorithm": "modified_first_fit_decreasing",
+            "sequence_length_pad_multiple": 1,
+            "shared_prefix_halo": 1,
+            "shared_prefix_max_depth": 4,
+            "shared_prefix_max_reads": 1024,
+        },
+    )
+    assert SHARED_PREFIX in shards[0] and SHARED_PREFIX_PARENT in shards[0]
+    assert SHARED_PREFIX not in batch and SHARED_PREFIX_PARENT not in batch
+    assert PREFIX_BLOCKS_TAG in batch

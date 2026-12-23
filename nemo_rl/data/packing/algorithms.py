@@ -789,7 +789,10 @@ class SequencePacker(ABC):
             filtered_parts: List[List[int]] = []
             for part in parts:
                 part_reads, part_size = reads(part), size(part)
-                if 0 < part_reads - part_size < min_saving * part_reads:
+                if (
+                    any(held[r] > 0 for r in part)
+                    and part_reads - part_size < min_saving * part_reads
+                ):
                     for row in part:
                         held[row], parent[row] = 0, -1
                         filtered_parts.append([row])
@@ -995,7 +998,11 @@ class SequencePacker(ABC):
                 earlier.add(row)
             whole = reads(bin_indices)
             stored = size(bin_indices)
-            if 0 < whole - stored < min_saving * whole and whole <= cap:
+            if (
+                any(held[r] > 0 for r in bin_indices)
+                and whole - stored < min_saving * whole
+                and whole <= cap
+            ):
                 for row in bin_indices:
                     held[row], parent[row] = 0, -1
         return bins, held, parent
