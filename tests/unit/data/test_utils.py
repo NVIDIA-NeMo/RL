@@ -201,6 +201,7 @@ def test_setup_response_data_skips_all_validation_sources(
         (True, "custom_reward", "custom_reward"),
         (True, "clevr-cogent", "vlm"),
         (False, "custom_reward", "custom_reward"),
+        (False, "clevr-cogent", "clevr-cogent"),
     ],
 )
 def test_setup_response_data_keeps_registered_env_for_vlm(
@@ -209,7 +210,7 @@ def test_setup_response_data_keeps_registered_env_for_vlm(
     env_name: str,
     expected_env: str,
 ) -> None:
-    """A VLM split uses the env its env_name registers; an unregistered name gets "vlm"."""
+    """A VLM split uses the env its env_name registers, else "vlm"; other splits use env_name."""
     created: list[str] = []
     train_data = SimpleNamespace(
         task_name="train",
