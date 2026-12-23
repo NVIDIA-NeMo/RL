@@ -145,3 +145,59 @@ def test_post_rollout_retries_only_transient_failures(
         with pytest.raises(RuntimeError, match=error):
             asyncio.run(rollout)
     assert len(calls) == len(responses)
+
+
+@pytest.mark.parametrize("finish_reason", ["stop", "length"])
+def test_external_rollout_reads_openai_logprobs_and_authoritative_tokens(
+    finish_reason,
+) -> None:
+    response = {
+        "model": "Qwen/Qwen3-0.6B",
+        "choices": [
+            {
+                "index": 0,
+                "text": "irrelevant decoded text",
+                "finish_reason": finish_reason,
+                "logprobs": {"token_logprobs": [-0.2, -0.8]},
+            }
+        ],
+        "nvext": {"prompt_token_ids": [11, 12], "completion_token_ids": [21, 22]},
+    }
+
+    result = rollout_client.parse_external_rollout_response(
+        response, model="Qwen/Qwen3-0.6B", prompt_token_ids=[11, 12]
+    )
+
+    assert result.token_ids == [21, 22]
+    assert result.logprobs == [-0.2, -0.8]
+    assert result.truncated is (finish_reason == "length")
+
+
+@pytest.mark.parametrize(
+    ("prompt_ids", "completion_ids", "logprobs", "finish_reason", "error"),
+    [
+        ([11], [21], [-0.2], "stop", "prompt token"),
+        ([11, 12], None, [-0.2], "stop", "completion token"),
+        ([11, 12], [21, 22], [-0.2], "stop", "logprob"),
+        ([11, 12], [21], [float("nan")], "stop", "logprob"),
+        ([11, 12], [21], [-0.2], None, "finish reason"),
+    ],
+)
+def test_external_rollout_rejects_unusable_samples(
+    prompt_ids, completion_ids, logprobs, finish_reason, error
+) -> None:
+    response = {
+        "model": "Qwen/Qwen3-0.6B",
+        "choices": [
+            {"finish_reason": finish_reason, "logprobs": {"token_logprobs": logprobs}}
+        ],
+        "nvext": {
+            "prompt_token_ids": prompt_ids,
+            "completion_token_ids": completion_ids,
+        },
+    }
+
+    with pytest.raises(RuntimeError, match=error):
+        rollout_client.parse_external_rollout_response(
+            response, model="Qwen/Qwen3-0.6B", prompt_token_ids=[11, 12]
+        )

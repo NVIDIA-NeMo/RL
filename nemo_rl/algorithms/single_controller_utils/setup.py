@@ -159,7 +159,7 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 from nemo_rl.models.generation import resolve_generation_class
-from nemo_rl.models.generation.dynamo.config import dynamo_enabled
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled, external_dynamo_cfg
 from nemo_rl.models.generation.fleet_health import (
     FleetHealthPolicy,
     GenerationFleetHealth,
@@ -215,7 +215,8 @@ class SingleControllerActorArgs:
     env_handles: dict[str, EnvironmentInterface]
     # None on a simulator run with the no-op trainer: every node is inference.
     train_cluster: Optional[RayVirtualCluster]
-    inference_cluster: RayVirtualCluster
+    # External Dynamo serves outside the training Ray cluster.
+    inference_cluster: RayVirtualCluster | None
     dp_client: DataPlaneClient
     dataloader: StatefulDataLoader | MultipleDataloaderWrapper
     weight_synchronizer: WeightSynchronizer
@@ -746,7 +747,7 @@ def _build_clusters(
     master_config: MasterConfig,
 ) -> tuple[
     RayVirtualCluster,
-    RayVirtualCluster,
+    RayVirtualCluster | None,
     Optional[RayVirtualCluster],
     Optional[dict[str, tuple[str, int]]],
 ]:
@@ -802,27 +803,33 @@ def _build_clusters(
         )
         return cluster, cluster, None, teacher_topology
 
-    # Non-colocated: split node into train + inference clusters.
-    inference_resources = generation_config["colocated"]["resources"]
-    inference_gpus_per_node = inference_resources["gpus_per_node"]
-    if inference_gpus_per_node is None:
-        raise ValueError(
-            "Non-colocated generation requires "
-            "policy.generation.colocated.resources.gpus_per_node."
-        )
-    inference_nodes = inference_resources["num_nodes"] or 1
-    if policy_nodes == 1:
-        train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
-        train_nodes = 1
-        assert train_gpus_per_node > 0, (
-            f"Not enough GPUs for training: {student_gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
-        )
+    external = external_dynamo_cfg(generation_config)
+    if external is not None:
+        inference_nodes = inference_gpus_per_node = 0
+        train_gpus_per_node = student_gpus_per_node
+        train_nodes = policy_nodes
     else:
-        train_gpus_per_node = gpus_per_node
-        train_nodes = policy_nodes - inference_nodes
-        assert train_nodes > 0, (
-            f"train_nodes must be > 0: {policy_nodes} - {inference_nodes} = {train_nodes}"
-        )
+        # Non-colocated: split node into train + inference clusters.
+        inference_resources = generation_config["colocated"]["resources"]
+        inference_gpus_per_node = inference_resources["gpus_per_node"]
+        if inference_gpus_per_node is None:
+            raise ValueError(
+                "Non-colocated generation requires "
+                "policy.generation.colocated.resources.gpus_per_node."
+            )
+        inference_nodes = inference_resources["num_nodes"] or 1
+        if policy_nodes == 1:
+            train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
+            train_nodes = 1
+            assert train_gpus_per_node > 0, (
+                f"Not enough GPUs for training: {student_gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
+            )
+        else:
+            train_gpus_per_node = gpus_per_node
+            train_nodes = policy_nodes - inference_nodes
+            assert train_nodes > 0, (
+                f"train_nodes must be > 0: {policy_nodes} - {inference_nodes} = {train_nodes}"
+            )
 
     train_constraints = None
     value_constraints = None
@@ -830,7 +837,12 @@ def _build_clusters(
     train_segment_size = None
     inference_segment_size = None
     teacher_topology = None
-    if segment_size is not None:
+    if segment_size is not None and external is not None:
+        train_constraints, _, _ = prepare_segment_topology(
+            segment_size, train_nodes, role="training"
+        )
+        train_segment_size = segment_size
+    elif segment_size is not None:
         if policy_nodes == 1:
             # Train and inference intentionally split one physical node by GPU.
             shared_constraints, remaining_ids, topology = prepare_segment_topology(
@@ -899,17 +911,19 @@ def _build_clusters(
         segment_size=train_segment_size,
         node_resource_constraints=train_constraints,
     )
-    inference_cluster = RayVirtualCluster(
-        name="sc_inference_cluster",
-        bundle_ct_per_node_list=[inference_gpus_per_node] * inference_nodes,
-        use_gpus=True,
-        num_gpus_per_node=inference_gpus_per_node,
-        max_colocated_worker_groups=1,
-        port_range_low=port_range_low,
-        port_range_high=port_range_high,
-        segment_size=inference_segment_size,
-        node_resource_constraints=inference_constraints,
-    )
+    inference_cluster = None
+    if external is None:
+        inference_cluster = RayVirtualCluster(
+            name="sc_inference_cluster",
+            bundle_ct_per_node_list=[inference_gpus_per_node] * inference_nodes,
+            use_gpus=True,
+            num_gpus_per_node=inference_gpus_per_node,
+            max_colocated_worker_groups=1,
+            port_range_low=port_range_low,
+            port_range_high=port_range_high,
+            segment_size=inference_segment_size,
+            node_resource_constraints=inference_constraints,
+        )
     value_cluster = None
     if dedicated_value:
         value_cluster = RayVirtualCluster(
@@ -938,7 +952,7 @@ def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
 
 
 def _build_generation(
-    inference_cluster: RayVirtualCluster,
+    inference_cluster: RayVirtualCluster | None,
     master_config: MasterConfig,
     *,
     defer_model_load: bool = False,
@@ -950,7 +964,7 @@ def _build_generation(
     """Spin up the generation backend (vLLM, SGLang, TRT-LLM, or Megatron).
 
     Args:
-        inference_cluster: Ray virtual cluster the generation workers run on.
+        inference_cluster: Ray cluster for managed workers, or None for external Dynamo.
         master_config: SC MasterConfig.
         defer_model_load: If True (for the NeMo-Gym flow), reserve OpenAI server URLs without loading weights; caller runs gen.load_and_start() later (vLLM only).
         reserved_http_server_ports: OpenAI server ports pre-published to NeMo-Gym,
@@ -969,6 +983,19 @@ def _build_generation(
     generation_config = master_config.policy["generation"]
     generation_config["model_name"] = master_config.policy["model_name"]
     backend = generation_config["backend"]
+
+    external = external_dynamo_cfg(generation_config)
+    if external is not None:
+        from nemo_rl.models.generation.dynamo.vllm.external_generation import (
+            ExternalDynamoGeneration,
+        )
+
+        gen = ExternalDynamoGeneration(
+            cast(VllmConfig, generation_config), external=external
+        )
+        return gen, time.perf_counter() - t0
+
+    assert inference_cluster is not None
 
     if backend == "vllm":
         _apply_vllm_generation_config(master_config)
@@ -2452,7 +2479,8 @@ def setup_single_controller(
     from nemo_rl.data_plane.interfaces import backend_config
 
     if (
-        not colocated
+        inference_cluster is not None
+        and not colocated
         and dp_config["backend"] == "nixl"
         and backend_config(dp_config).storage_unit_placement == "inference"
     ):
@@ -2470,7 +2498,8 @@ def setup_single_controller(
     clusters_by_name: dict[str, RayVirtualCluster] = {}
     if train_cluster is not None:
         clusters_by_name["train"] = train_cluster
-    clusters_by_name["inference"] = inference_cluster
+    if inference_cluster is not None:
+        clusters_by_name["inference"] = inference_cluster
     if value_cluster is not None:
         clusters_by_name["value"] = value_cluster
     clusters_by_name.update(
@@ -2706,6 +2735,7 @@ def setup_single_controller(
         early_trainer_future.set_result(trainer_result)
 
     if use_nemo_gym:
+        assert inference_cluster is not None
         # Before the Gym build task below reads master_config.env.
         set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
         if megatron_backend:

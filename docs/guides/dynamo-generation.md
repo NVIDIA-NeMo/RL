@@ -144,3 +144,28 @@ uv run examples/run_grpo_single_controller.py \
 ## Migrating from `backend: dynamo`
 
 `backend: dynamo` launched Dynamo's own vLLM engine and was removed. Set `backend: vllm` and `dynamo: true`; `vllm_cfg` and `vllm_kwargs` keep their meaning. Startup rejects the old backend and each removed `dynamo_cfg` key (`engine`, `control_timeout_s`, `metrics_*_prefixes`, `worker_args`, `frontend_args.tokenizer*`) with what replaces it.
+
+## Connect an existing Dynamo deployment
+
+SingleController GRPO can send text rollouts to a dedicated external Dynamo frontend and refit a fixed pool of BF16 Python vLLM workers. Give the trainer and the workers the same absolute path to shared checkpoint storage. Use the same model and tokenizer revision throughout the deployment and training job. Serve the model with `--generation-config vllm` and match `--logprobs-mode` to `policy.generation.vllm_cfg.logprobs_mode`. The example uses `processed_logprobs`.
+
+Start the frontend with its RL discovery listener and start each Python vLLM worker with `--enable-rl`. Scope the frontend and listener to the dedicated namespace. The trainer needs access to the frontend, discovery listener, and each worker's advertised system URL on a trusted network. The workers must advertise `pause_generation`, `update_weights_from_disk`, `get_weight_version`, and `resume_generation`. The frontend must return the serving worker ID with each completion so the trainer can admit only samples from the verified pool.
+
+| Setting under `policy.generation.dynamo_cfg.external` | Value |
+|---|---|
+| `frontend_url` | Base URL of the existing Dynamo frontend |
+| `discovery_url` | Base URL of the separate RL discovery listener |
+| `namespace` | Dedicated Dynamo namespace that serves the policy model |
+| `worker_count` | Fixed number of vLLM workers |
+| `checkpoint_dir` | Absolute path visible to the trainer and all workers |
+| `control_timeout_s` | Timeout per discovery or worker control request, default 120 seconds |
+
+For a same-host smoke run, allocate one GPU to the trainer and a separate GPU to the external vLLM worker. Launch the deployment first, then run the example with its checkpoint path set to your shared mount.
+
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_math_1B_dynamo_external_single_controller.yaml \
+  policy.generation.dynamo_cfg.external.checkpoint_dir=/shared/nemo-rl-dynamo-refits
+```
+
+For remote deployments, override the two URLs and the namespace with the provider's values. Use one trainer per pool. Each sync exports an immutable HF checkpoint, so size the shared volume for the run. If a worker drops or fails to refit, keep the pool dedicated to recovery until all workers can load the same checkpoint.

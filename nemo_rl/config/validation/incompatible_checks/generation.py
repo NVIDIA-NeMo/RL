@@ -24,6 +24,7 @@ from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_config,
+    has_external_dynamo_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     uses_async_rollouts,
@@ -182,6 +183,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # dispatch checks
+    if has_external_dynamo_config(generation) and (
+        not generation.get("dynamo") or generation["colocated"]["enabled"]
+    ):
+        raise ValueError(
+            "policy.generation.dynamo_cfg.external requires dynamo=true "
+            "and colocated.enabled=false."
+        )
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":

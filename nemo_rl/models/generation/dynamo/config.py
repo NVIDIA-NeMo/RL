@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration for serving NeMo RL's generation workers behind Dynamo.
-
-``policy.generation.dynamo: true`` on a vLLM or Megatron config is the switch;
-``policy.generation.dynamo_cfg`` only tunes the frontend, and every field below
-carries its default. NeMo-Gym's chat calls are rendered and parsed with the
-native server's own settings (``vllm_cfg.http_server_serving_chat_kwargs``).
-"""
+"""Configuration for managed and external Dynamo rollout deployments."""
 
 import os
+from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping
 
-from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    HttpUrl,
+    PositiveFloat,
+    PositiveInt,
+    field_validator,
+    model_validator,
+)
 
 from nemo_rl.telemetry.setup import (
     telemetry_enabled_in_env,
@@ -87,8 +90,28 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
         return self
 
 
+class ExternalDynamoConfig(BaseModel, extra="forbid"):
+    """Connection and checkpoint settings for an existing Dynamo deployment."""
+
+    frontend_url: HttpUrl
+    discovery_url: HttpUrl
+    namespace: Annotated[str, Field(min_length=1)]
+    worker_count: PositiveInt
+    checkpoint_dir: Path
+    control_timeout_s: PositiveFloat = 120.0
+
+    @field_validator("checkpoint_dir")
+    @classmethod
+    def _absolute_checkpoint_dir(cls, path: Path) -> Path:
+        if not path.is_absolute():
+            raise ValueError(
+                "checkpoint_dir must be an absolute shared-filesystem path"
+            )
+        return path
+
+
 class DynamoCfg(BaseModel, extra="forbid"):
-    """``policy.generation.dynamo_cfg``: the managed frontend."""
+    """``policy.generation.dynamo_cfg`` options for managed or external Dynamo."""
 
     # Bounds etcd/NATS/frontend start-up and every engine's registration.
     startup_timeout_s: PositiveFloat = 600.0
@@ -98,6 +121,7 @@ class DynamoCfg(BaseModel, extra="forbid"):
     # NeMo-Gym's own calls keep Gym's timeouts.
     request_timeout_s: PositiveFloat | None = None
     frontend_args: DynamoFrontendArgs = Field(default_factory=DynamoFrontendArgs)
+    external: ExternalDynamoConfig | None = None
 
 
 def dynamo_enabled(generation_config: Mapping[str, Any]) -> bool:
@@ -108,6 +132,14 @@ def dynamo_enabled(generation_config: Mapping[str, Any]) -> bool:
 def dynamo_cfg(generation_config: Mapping[str, Any]) -> DynamoCfg:
     """The validated ``dynamo_cfg`` block; an absent block means all defaults."""
     return DynamoCfg.model_validate(generation_config.get("dynamo_cfg") or {})
+
+
+def external_dynamo_cfg(
+    generation_config: Mapping[str, Any],
+) -> ExternalDynamoConfig | None:
+    """Return the external deployment settings, when configured."""
+    cfg = generation_config.get("dynamo_cfg")
+    return DynamoCfg.model_validate(cfg).external if cfg is not None else None
 
 
 def trace_export_env() -> dict[str, str]:

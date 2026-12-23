@@ -25,9 +25,11 @@ from nemo_rl.config.constants import (
 )
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_draft_config,
     get_env_config,
     get_generation_config,
     get_policy_config,
+    has_external_dynamo_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
@@ -318,6 +320,74 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
         )
 
 
+def _check_external_dynamo(
+    config: BaseModel, generation: GenerationConfig, *, entrypoint: EntryPoint
+) -> None:
+    """Keep disk refit scoped to SingleController GRPO and fixed BF16 workers."""
+    if (
+        entrypoint != EntryPoint.SINGLE_CONTROLLER
+        or generation["backend"] != "vllm"
+        or getattr(config, "grpo", None) is None
+        or getattr(config, "ppo", None) is not None
+    ):
+        raise NotImplementedError(
+            "external Dynamo requires SingleController GRPO with backend=vllm"
+        )
+
+    policy = get_policy_config(config)
+    assert policy is not None
+    vllm = cast("VllmConfig", generation)["vllm_cfg"]
+    megatron = policy.get("megatron_cfg")
+    if (
+        not is_megatron_enabled(megatron)
+        or policy.get("precision") != "bfloat16"
+        or vllm.get("precision") != "bfloat16"
+        or vllm.get("kv_cache_dtype") not in (None, "auto", "bfloat16")
+    ):
+        raise NotImplementedError(
+            "external Dynamo disk refit requires Megatron and BF16 vLLM"
+        )
+
+    env = get_env_config(config)
+    async_rl = config.async_rl
+    sampler = async_rl.sampler
+    opd = getattr(config, "on_policy_distillation", None)
+    unsupported = {
+        "env.should_use_nemo_gym": env and env.get("should_use_nemo_gym"),
+        "token_capture.enabled": config.token_capture.enabled,
+        "on_policy_distillation.enabled": opd and opd.enabled,
+        "async_rl.generation_fleet_health.enabled": async_rl.generation_fleet_health.enabled,
+        "async_rl.refit_actor.enabled": async_rl.refit_actor.enabled,
+        "policy.generation.refit_transport": generation.get("refit_transport")
+        is not None,
+        "policy.generation.quant_cfg": generation.get("quant_cfg"),
+        "policy.generation.real_quant": generation.get("real_quant"),
+        "policy.generation.disaggregation.enabled": getattr(
+            generation.get("disaggregation"), "enabled", False
+        ),
+        "policy.offload_policy_before_refit": policy.get("offload_policy_before_refit"),
+        "policy.router_replay.enabled": (policy.get("router_replay") or {}).get(
+            "enabled"
+        ),
+        "policy.megatron_cfg.mtp_num_layers": megatron
+        and megatron.get("mtp_num_layers"),
+        "policy.draft.enabled": getattr(get_draft_config(policy), "enabled", False),
+        "policy.generation.top_logprobs": generation.get("top_logprobs"),
+        "policy.generation.bad_words": generation.get("bad_words"),
+    }
+    if settings := [name for name, enabled in unsupported.items() if enabled]:
+        raise NotImplementedError(
+            f"external Dynamo does not support {', '.join(settings)}"
+        )
+    if (
+        sampler.name != "in_order"
+        or getattr(sampler, "max_lookahead_versions", None) != 0
+    ):
+        raise NotImplementedError(
+            "external Dynamo requires the in_order sampler with max_lookahead_versions=0"
+        )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
@@ -345,6 +415,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # dispatch checks
+    if has_external_dynamo_config(generation):
+        _check_external_dynamo(config, generation, entrypoint=entrypoint)
     if dynamo:
         _check_dynamo(generation, entrypoint=entrypoint)
     if backend == "megatron":

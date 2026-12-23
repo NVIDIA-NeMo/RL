@@ -79,6 +79,14 @@ def get_generation_config(config: BaseModel) -> GenerationConfig | None:
     return getattr(config, "generation", None)
 
 
+def has_external_dynamo_config(generation: GenerationConfig) -> bool:
+    """Whether generation has external Dynamo deployment settings."""
+    dynamo = generation.get("dynamo_cfg")
+    if isinstance(dynamo, dict):
+        return dynamo.get("external") is not None
+    return getattr(dynamo, "external", None) is not None
+
+
 def get_policy_configs(
     config: BaseModel | dict[str, Any],
 ) -> Iterator[tuple[str, PolicyConfig]]:
