@@ -35,11 +35,11 @@ policy:
       resources:
         gpus_per_node: ${cluster.gpus_per_node}
 checkpointing:
-  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-full-batch-lora
 logger:
-  log_dir: logs/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-full-batch-lora
   wandb:
-    name: grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
+    name: grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-full-batch-lora
 cluster:
   num_nodes: 2
   gpus_per_node: 4

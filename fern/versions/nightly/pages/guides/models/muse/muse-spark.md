@@ -17,11 +17,11 @@ This guide covers text-only GRPO for [Muse Spark Open 816B-A42B](https://hugging
 
 ## Reference Recipe and Launch
 
-Launch the [Muse Spark 816B GRPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-single-controller-full-batch.yaml) on a [44-node Ray cluster](/environment-start/cluster) with the checkpoint accessible to all nodes. Run the command below from the repository root on the head node.
+Launch the [Muse Spark 816B GRPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-full-batch.yaml) on a [44-node Ray cluster](/environment-start/cluster) with the checkpoint accessible to all nodes. Run the command below from the repository root on the head node.
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-single-controller-full-batch.yaml
+  --config examples/configs/recipes/llm/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-full-batch.yaml
 ```
 
 To use a local checkpoint, append `policy.model_name=/path/to/checkpoint`.
