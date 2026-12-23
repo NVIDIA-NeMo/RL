@@ -596,11 +596,14 @@ def get_formatted_message_log(
         """
         if isinstance(content, str):
             return task_data_spec.prompt.format(content)
-        # this is a list of dicts, format only the text ones
-        for item in content:
-            if item["type"] == "text":
-                item["text"] = task_data_spec.prompt.format(item["text"])
-        return content
+        # this is a list of dicts, format only the text ones. Copy them: the caller
+        # may format the same message again, e.g. for chosen and rejected.
+        return [
+            {**item, "text": task_data_spec.prompt.format(item["text"])}
+            if item["type"] == "text"
+            else item
+            for item in content
+        ]
 
     # ignore any system prompts
     first_user_msg_id = 0
