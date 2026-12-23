@@ -16,29 +16,17 @@
 
 import logging
 import os
-from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-from nemo_rl.data_plane.adapters.transfer_queue_env import (
+from nemo_rl.utils.nixl import (
     NIXL_UCX_TLS,
     rail_link_layers,
     rdma_rails,
+    routable_roce_v2_gid_index,
+    ucx_tls_enables_cuda,
 )
 
 log = logging.getLogger(__name__)
-
-_SYSFS_IB = Path("/sys/class/infiniband")
-
-
-def ucx_tls_enables_cuda(tls: str) -> bool:
-    """Mirror of NIXL's ``tlsEnablesCudaSupport``; re-check it on a NIXL bump.
-
-    https://github.com/ai-dynamo/nixl/blob/e72c52c78478d2e1ca9e9c57b872114e113ad767/src/plugins/ucx/config.cpp#L30-L42
-    """
-    deny_list = tls.startswith("^")
-    tokens = set((tls[1:] if deny_list else tls).split(","))
-    has_cuda = bool(tokens & {"all", "cuda", "cuda_copy", "\\cuda_copy"})
-    return not has_cuda if deny_list else has_cuda
 
 
 def _keep_tcp_devices(tls: str) -> bool:
@@ -46,26 +34,6 @@ def _keep_tcp_devices(tls: str) -> bool:
     tokens = tls.removeprefix("^").split(",")
     names_tcp = any(token.strip().removeprefix("\\") == "tcp" for token in tokens)
     return not names_tcp if tls.startswith("^") else names_tcp
-
-
-def routable_roce_v2_gid_index(device: str) -> Optional[int]:
-    """Lowest port-1 GID index that is RoCE v2 and neither empty nor link-local."""
-    port = _SYSFS_IB / device / "ports" / "1"
-    indices = sorted(
-        int(p.name)
-        for p in (port / "gid_attrs" / "types").glob("*")
-        if p.name.isdigit()
-    )
-    for i in indices:
-        try:
-            gid_type = (port / "gid_attrs" / "types" / str(i)).read_text().strip()
-            gid = (port / "gids" / str(i)).read_text().strip()
-        except OSError:
-            continue
-        if gid_type != "RoCE v2" or gid.startswith("fe80:") or not gid.strip("0:"):
-            continue
-        return i
-    return None
 
 
 def _configure_roce_rails(keep_net_devices: bool) -> None:
