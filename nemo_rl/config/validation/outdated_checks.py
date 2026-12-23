@@ -504,9 +504,12 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     """Reject outdated settings in training YAML files and explain how to migrate.
 
     validate_config runs this check only for training YAML files, before schema
-    validation can report a missing key without explaining the migration. Add a
-    check when a previously supported key is removed or its accepted shape changes.
-    Spellings or shapes introduced and replaced within the same unmerged PR need no check.
+    validation can report a missing key without explaining the migration.
+
+    When removing a previously supported key or changing its accepted shape,
+    define a separate reject_outdated_<feature> function for each independent
+    check and call it once here. Spellings or shapes introduced and replaced
+    within the same unmerged PR need no check.
 
     Args:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.

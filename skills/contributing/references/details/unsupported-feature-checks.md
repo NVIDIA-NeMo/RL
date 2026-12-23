@@ -83,6 +83,8 @@ Define helpers before callers. Within each function, use the following order and
 
 For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
 
+**When a function checks only one optional feature, return at the start if the feature is absent or disabled.** Put the guard before `# resolve config` when possible. Keep checks that require the feature to be enabled. If only one mode or subfeature is disabled, guard its checks with an `if` block so the other checks still run.
+
 **Return early only before the first validation check.** A guard may follow `# resolve config` when it needs the resolved settings to decide whether the checks apply. For example, `_check_validation_sampling` can skip native SingleController validation after reading the backend and environment. Once validation begins, wrap conditional checks in `if` blocks so readers can see which checks run without tracking scattered returns.
 
 Throughout `incompatible_checks/` and `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
