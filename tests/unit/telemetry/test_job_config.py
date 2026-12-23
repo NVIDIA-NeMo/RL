@@ -209,7 +209,7 @@ class TestInitTelemetryDriverWiring:
             setup_mod, "emit_job_config", lambda cfg: called.append(cfg) or True
         )
         monkeypatch.setattr(
-            "nemo_rl.telemetry.host_memory.start_host_memory_monitoring",
+            "nemo_rl.telemetry.host_metrics.start_host_memory_monitoring",
             lambda *a, **kw: None,
         )
 

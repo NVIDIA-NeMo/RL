@@ -519,9 +519,9 @@ def init_telemetry_driver(
         setup_logging_bridge()
 
     if handle.is_exporting:
-        # Deferred to break the cycle: host_memory reads get_telemetry_handle
+        # Deferred to break the cycle: host_metrics reads get_telemetry_handle
         # from this module.
-        from nemo_rl.telemetry.host_memory import (
+        from nemo_rl.telemetry.host_metrics import (
             FALLBACK_COLLECTION_INTERVAL,
             start_host_memory_monitoring,
         )
@@ -839,9 +839,9 @@ def shutdown_telemetry(timeout_ms: int = 5000) -> None:
     spans an unreachable collector was going to lose anyway, and being a daemon
     it never holds up process exit.
     """
-    # Deferred to break the cycle: host_memory reads get_telemetry_handle from
+    # Deferred to break the cycle: host_metrics reads get_telemetry_handle from
     # this module.
-    from nemo_rl.telemetry.host_memory import stop_host_memory_monitoring
+    from nemo_rl.telemetry.host_metrics import stop_host_memory_monitoring
 
     # Called before the early return below, and before the flush: the monitor
     # records through the providers this is about to shut down, so leaving it
