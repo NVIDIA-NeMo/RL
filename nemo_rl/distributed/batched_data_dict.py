@@ -39,7 +39,15 @@ from nemo_rl.data.multimodal_utils import (
     PackedTensor,
 )
 from nemo_rl.data.packing import get_packer
-from nemo_rl.data_plane.schema import OPD_FULL_FIELDS
+from nemo_rl.data_plane.schema import (
+    OPD_FULL_FIELDS,
+    PREFIX_BLOCK,
+    PREFIX_BLOCKS_TAG,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
+    SHARED_PREFIX,
+    SHARED_PREFIX_PARENT,
+)
 from nemo_rl.distributed.collectives import (
     gather_jagged_object_lists,
     rebalance_nd_tensor,
@@ -115,6 +123,21 @@ class SequencePackingArgs(TypedDict):
     )
     pair_grouping_key: NotRequired[str]
     max_sequences_per_bin: NotRequired[int]
+    # Store each prompt once per microbatch; rows that leave theirs to another
+    # row keep its last shared_prefix_halo tokens. Needs the two prompt columns.
+    # With the prefix_blocks column, a row leaves its longest common prefix with
+    # an earlier row of the microbatch, not only an equal prompt.
+    shared_prefix_halo: NotRequired[int]
+    # With prefix_blocks: a microbatch that saves less than this fraction of its
+    # tokens stores them all (pack_common_prefixes min_saving).
+    shared_prefix_min_saving: NotRequired[float]
+    # With prefix_blocks: at most this many tokens per microbatch counted before
+    # sharing, the keys its attention reads (pack_common_prefixes max_reads).
+    shared_prefix_max_reads: NotRequired[int]
+    # With prefix_blocks: above 1, a row may read from a row that reads from another,
+    # up to this many levels (pack_prefix_trie max_depth), and each row gets the
+    # position of that row in its microbatch. 1 (the default) is pack_common_prefixes.
+    shared_prefix_max_depth: NotRequired[int]
 
 
 class DynamicBatchingArgs(TypedDict):
@@ -691,6 +714,13 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 if not isinstance(grouping_values, torch.Tensor):
                     grouping_values = torch.as_tensor(grouping_values)
 
+            shared_prefix_halo = sequence_packing_args.get("shared_prefix_halo")
+            shared_prefix_max_depth = sequence_packing_args.get(
+                "shared_prefix_max_depth", 1
+            )
+            shared_prefix: list[int] = []
+            shared_prefix_parent: list[int] = []
+
             # Store bin assignments for each chunk to reuse later
             all_chunk_bin_assignments = []
             all_chunk_padded_seqlens = []
@@ -706,7 +736,64 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     _get_padded_seqlen(seq_len.item()) for seq_len in chunk_seqlens
                 ]
 
-                if grouping_values is None:
+                if shared_prefix_halo and PREFIX_BLOCKS_TAG in self.data:
+                    chunk = slice(chunk_start, chunk_end)
+                    common_prefix_args: dict[str, Any] = dict(
+                        sequence_lengths=chunk_seqlens.tolist(),
+                        prompt_lengths=self.data[PROMPT_LENGTH_TAG][chunk].tolist(),
+                        prefix_blocks=list(self.data[PREFIX_BLOCKS_TAG][chunk]),
+                        block=PREFIX_BLOCK,
+                        halo=shared_prefix_halo,
+                        pad_multiple=pad_multiple,
+                        min_saving=sequence_packing_args.get(
+                            "shared_prefix_min_saving", 0.0
+                        ),
+                        max_reads=sequence_packing_args.get("shared_prefix_max_reads"),
+                    )
+                    if shared_prefix_max_depth > 1:
+                        chunk_bin_assignments, held, parent = (
+                            bin_packer.pack_prefix_trie(
+                                **common_prefix_args, max_depth=shared_prefix_max_depth
+                            )
+                        )
+                        # The worker finds a parent by its position in the microbatch,
+                        # the bin's rows in order.
+                        position = {
+                            row: index
+                            for bin_indices in chunk_bin_assignments
+                            for index, row in enumerate(bin_indices)
+                        }
+                        shared_prefix_parent.extend(
+                            position[row] if row >= 0 else -1 for row in parent
+                        )
+                    else:
+                        chunk_bin_assignments, held = bin_packer.pack_common_prefixes(
+                            **common_prefix_args
+                        )
+                    chunk_padded_seqlens_list = [
+                        _get_padded_seqlen(length - left)
+                        for length, left in zip(chunk_seqlens.tolist(), held)
+                    ]
+                    shared_prefix.extend(held)
+                elif shared_prefix_halo and PROMPT_DIGEST_TAG in self.data:
+                    chunk = slice(chunk_start, chunk_end)
+                    chunk_bin_assignments, held = bin_packer.pack_shared_prefixes(
+                        sequence_lengths=chunk_seqlens.tolist(),
+                        prompts=list(
+                            zip(
+                                self.data[PROMPT_LENGTH_TAG][chunk].tolist(),
+                                self.data[PROMPT_DIGEST_TAG][chunk].tolist(),
+                            )
+                        ),
+                        halo=shared_prefix_halo,
+                        pad_multiple=pad_multiple,
+                    )
+                    chunk_padded_seqlens_list = [
+                        _get_padded_seqlen(length - left)
+                        for length, left in zip(chunk_seqlens.tolist(), held)
+                    ]
+                    shared_prefix.extend(held)
+                elif grouping_values is None:
                     chunk_bin_assignments = bin_packer.pack(
                         sequence_lengths=chunk_padded_seqlens_list,
                     )
@@ -747,6 +834,12 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     ]
                 all_chunk_bin_assignments.append(chunk_bin_assignments)
                 all_chunk_padded_seqlens.append(chunk_padded_seqlens_list)
+            if shared_prefix:
+                self.data[SHARED_PREFIX] = torch.tensor(shared_prefix)
+            if shared_prefix_parent:
+                self.data[SHARED_PREFIX_PARENT] = torch.tensor(shared_prefix_parent)
+            # The ragged digests were only for the packer; shards do not carry them.
+            self.data.pop(PREFIX_BLOCKS_TAG, None)
 
             # create shards with the packed bins
             sharded_data: list[list[dict]] = [[] for _ in range(shards)]

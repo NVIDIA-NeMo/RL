@@ -373,6 +373,23 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 self.sequence_packing_args["max_sequences_per_bin"] = (
                     max_sequences_per_bin
                 )
+            if config["sequence_packing"].get("share_prefixes"):
+                # pyrefly: ignore  # unsupported-operation
+                self.sequence_packing_args["shared_prefix_halo"] = (
+                    config["megatron_cfg"].get("mtp_num_layers") or 0
+                ) + 1
+                # pyrefly: ignore  # unsupported-operation
+                self.sequence_packing_args["shared_prefix_min_saving"] = config[
+                    "sequence_packing"
+                ].get("share_prefixes_min_saving", 0.25)
+                # pyrefly: ignore  # unsupported-operation
+                self.sequence_packing_args["shared_prefix_max_reads"] = config[
+                    "sequence_packing"
+                ].get("share_prefixes_max_reads")
+                # pyrefly: ignore  # unsupported-operation
+                self.sequence_packing_args["shared_prefix_max_depth"] = config[
+                    "sequence_packing"
+                ].get("share_prefixes_max_depth", 1)
         else:
             self.use_sequence_packing = False
 

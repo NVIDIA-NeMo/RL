@@ -47,6 +47,29 @@ PROMPT_IDX_TAG = "prompt_idx"
 PRIVILEGE_KEY_TAG = "privilege_key"
 PRIVILEGE_PREFIX_LEN_TAG = "privilege_prefix_len"
 
+# Per-row keys in `KVBatchMeta.tags`: how many leading tokens of the row are a
+# prompt that carries no loss, and a digest of those tokens. Rows with the same
+# pair may store the prompt once per microbatch (sequence_packing.share_prefixes).
+# An execution-padding copy has length 0 and keeps the digest of the row it copies.
+PROMPT_LENGTH_TAG = "prompt_length"
+PROMPT_DIGEST_TAG = "prompt_digest"
+# Per-row count of leading tokens that the row leaves to an earlier row of its
+# microbatch: the row SHARED_PREFIX_PARENT names, else the nearest earlier row that
+# leaves none.
+SHARED_PREFIX = "shared_prefix"
+# Per-row position, within its microbatch, of the row that holds the row's
+# SHARED_PREFIX tokens, -1 for none. Only a multi-level pack carries it
+# (share_prefixes_max_depth above 1), where that row may leave tokens itself.
+SHARED_PREFIX_PARENT = "shared_prefix_parent"
+# Per-row key in `KVBatchMeta.tags`: digests of the row's first k * PREFIX_BLOCK
+# tokens, k = 1, 2, ..., for the whole row. Two rows whose first j digests are
+# equal start with the same j * PREFIX_BLOCK tokens, so the driver finds the
+# longest common prefix of any two rows without their tokens. Forest rows of one
+# rollout that re-root at a rewritten history share most of their tokens this way.
+# A row that may not share (not valid, execution padding) has an empty list.
+PREFIX_BLOCKS_TAG = "prefix_blocks"
+PREFIX_BLOCK = 64
+
 # Per-response inverse valid-token mass for equal prompt-group loss reduction.
 GROUP_TOKEN_MEAN_WEIGHT = "group_token_mean_inverse_tokens"
 

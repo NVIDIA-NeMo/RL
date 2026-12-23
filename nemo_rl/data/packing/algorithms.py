@@ -15,11 +15,12 @@
 """Sequence packing algorithms for efficient batching of variable-length sequences."""
 
 import enum
+import heapq
 import math
 import random
 from abc import ABC, abstractmethod
 from bisect import bisect, bisect_right
-from typing import Any, Dict, List, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union
 
 
 class PackingAlgorithm(enum.Enum):
@@ -197,6 +198,842 @@ class SequencePacker(ABC):
         if self.collect_metrics and self.metrics:
             self.metrics.update(sequence_lengths, bins, self.bin_capacity)
 
+        return bins
+
+    def pack_shared_prefixes(
+        self,
+        sequence_lengths: List[int],
+        prompts: List[Tuple[int, int]],
+        halo: int,
+        pad_multiple: int,
+    ) -> Tuple[List[List[int]], List[int]]:
+        """Pack next-fit, storing each prompt once per bin.
+
+        The first sequence with a prompt in a bin stores it whole,
+        while the rest only store its last `halo` tokens.
+
+        Args:
+            sequence_lengths: Unpadded length of each sequence.
+            prompts: Per sequence, its prompt length and a key that equal prompts share.
+            halo: Prompt tokens a sequence stores even when another one holds its prompt.
+            pad_multiple: Each stored sequence is padded to a multiple of this value.
+
+        Returns:
+            The bins, as from ``pack``, and per sequence the prompt tokens it leaves
+            to the first sequence of its bin with the same prompt.
+        """
+        leaves = [max(length - halo, 0) for length, _ in prompts]
+
+        def stored(index: int, held: bool) -> int:
+            length = sequence_lengths[index] - (leaves[index] if held else 0)
+            return -(-length // pad_multiple) * pad_multiple
+
+        self._validate_sequence_lengths([stored(i, False) for i in range(len(prompts))])
+        bins: List[List[int]] = []
+        here: set[Tuple[int, int]] = set()
+        room = -1
+        for index in sorted(range(len(prompts)), key=prompts.__getitem__):
+            cost = stored(index, prompts[index] in here)
+            if cost > room or len(bins[-1]) == self.max_sequences_per_bin:
+                bins.append([])
+                here, room, cost = set(), self.bin_capacity, stored(index, False)
+            bins[-1].append(index)
+            here.add(prompts[index])
+            room -= cost
+        # A sequence moved to a bin of its own stores its prompt whole there.
+        bins = self._adjust_bin_count(bins)
+        held = [0] * len(prompts)
+        for bin_indices in bins:
+            first: Dict[Tuple[int, int], int] = {}
+            for index in bin_indices:
+                if first.setdefault(prompts[index], index) != index:
+                    held[index] = leaves[index]
+        return bins, held
+
+    def pack_common_prefixes(
+        self,
+        sequence_lengths: List[int],
+        prompt_lengths: List[int],
+        prefix_blocks: List[List[int]],
+        block: int,
+        halo: int,
+        pad_multiple: int,
+        window: int = 64,
+        min_saving: float = 0.0,
+        max_reads: Optional[int] = None,
+    ) -> Tuple[List[List[int]], List[int]]:
+        """Pack rows so that a row reads its longest common prefix with another row.
+
+        A forest rollout writes one row per captured call chain, and a harness that
+        rewrites its history starts a new chain at a call whose prompt shares a long
+        prefix with earlier rows. Megatron-LM shares one level: a dependent row reads
+        its leading tokens from one holder row of its microbatch, and a holder reads
+        from no row. A dependent leaves at most its prompt minus ``halo`` tokens,
+        because it scores every token after its prompt itself, and the holder keeps
+        ``halo`` tokens after the ones it holds, the same tokens as the dependent's
+        (an MTP depth of a head row reads them). Sharing is in whole blocks.
+
+        The rows are put into stars, one holder and its dependents. Candidate pairs
+        come from the lexicographic order of the block digests, where rows with a
+        long common prefix are close: each row is paired with the ``window`` rows on
+        each side. Holders are chosen greedily, each time the row that adds the most
+        left tokens, and every other row leaves its tokens to the holder it shares
+        the most with. Stars are then packed first-fit decreasing, and a star over
+        the budget is split and its rest packed again in the same way.
+
+        Args:
+            sequence_lengths: Unpadded length of each sequence.
+            prompt_lengths: Per sequence, its leading tokens that carry no loss.
+            prefix_blocks: Per sequence, the digests of its first ``k * block``
+                tokens for k = 1, 2, ... (empty: the row never shares).
+            block: Tokens per digest.
+            halo: Prompt tokens a sequence stores even when another one holds them.
+            pad_multiple: Each stored sequence is padded to a multiple of this value.
+            window: Rows on each side, in digest order, that a row is paired with.
+            min_saving: A star, and then a bin, that leaves less than this fraction
+                of its tokens stores them all (a bin only if they fit): a microbatch
+                with a dependent row costs a fixed share more to run.
+            max_reads: At most this many tokens per bin, counted before sharing (the
+                keys its attention reads, as a flat bin of the same rows would
+                store them), None for no bound. A bin stores far fewer tokens than
+                it reads when it shares, and its attention time follows the reads.
+
+        Returns:
+            The bins, as from ``pack``, with each holder followed by its dependents,
+            and per sequence the tokens it leaves to the nearest earlier holder.
+        """
+
+        def padded(length: int) -> int:
+            return -(-length // pad_multiple) * pad_multiple
+
+        self._validate_sequence_lengths([padded(length) for length in sequence_lengths])
+        if max_reads is None:
+            max_reads = 1 << 62
+        assert max_reads >= self.bin_capacity, (max_reads, self.bin_capacity)
+        held = [0] * len(sequence_lengths)
+
+        def stars(rows: List[int]) -> List[List[int]]:
+            """Group rows into stars: [holder, dependent, ...], setting ``held``."""
+            order = sorted(rows, key=prefix_blocks.__getitem__)
+            adjacent = [
+                _common_blocks(prefix_blocks[a], prefix_blocks[b]) * block
+                for a, b in zip(order, order[1:])
+            ]
+            # leaves[h][d]: tokens that row d leaves when row h holds them.
+            leaves: Dict[int, Dict[int, int]] = {}
+            for x in range(len(order)):
+                for step in (1, -1):
+                    shared, y = 1 << 62, x
+                    for _ in range(window):
+                        y += step
+                        if not 0 <= y < len(order):
+                            break
+                        shared = min(shared, adjacent[min(y, y - step)])
+                        # The dependent stores halo tokens before its first loss, and
+                        # the holder keeps halo tokens after the head (Megatron-LM). An
+                        # MTP depth of a head row reads tokens after it, so the halo
+                        # after the head is common to both rows too.
+                        left = min(shared, prompt_lengths[order[x]]) - halo
+                        if left < block:
+                            break
+                        left = min(left, sequence_lengths[order[y]] - halo)
+                        left -= left % block
+                        if left >= block:
+                            leaves.setdefault(order[y], {})[order[x]] = left
+            # Greedy holder choice: take the row that adds the most left tokens as a
+            # holder, until none adds any. A new holder stops leaving its own tokens,
+            # and a row moves to a new holder that it leaves more to. Gains only fall
+            # as holders are added, so a stale gain is an upper bound (lazy greedy).
+            best = {row: 0 for row in rows}
+            holder_of = {row: row for row in rows}
+            holders: set = set()
+
+            def gain(h: int) -> int:
+                total = -best[h]
+                for d, left in leaves[h].items():
+                    if d not in holders and left > best[d]:
+                        total += left - best[d]
+                return total
+
+            heap = [(-gain(h), h) for h in leaves]
+            heapq.heapify(heap)
+            while heap:
+                _, h = heapq.heappop(heap)
+                current = gain(h)
+                if current <= 0:
+                    continue
+                if heap and current < -heap[0][0]:
+                    heapq.heappush(heap, (-current, h))
+                    continue
+                holders.add(h)
+                best[h], holder_of[h] = 0, h
+                for d, left in leaves[h].items():
+                    if d not in holders and left > best[d]:
+                        best[d], holder_of[d] = left, h
+            # A holder whose dependents all moved to other holders may leave its own.
+            kept = {holder_of[row] for row in rows if holder_of[row] != row}
+            for h in sorted(holders - kept):
+                offers = [(leaves[g][h], g) for g in kept if h in leaves.get(g, {})]
+                if offers:
+                    best[h], holder_of[h] = max(offers)
+                    holders.discard(h)
+            grouped: Dict[int, List[int]] = {}
+            for row in order:
+                held[row] = best[row]
+                grouped.setdefault(holder_of[row], []).append(row)
+            return [
+                [holder] + [row for row in members if row != holder]
+                for holder, members in grouped.items()
+            ]
+
+        def size(star: List[int]) -> int:
+            return sum(padded(sequence_lengths[row] - held[row]) for row in star)
+
+        def reads(star: List[int]) -> int:
+            return sum(padded(sequence_lengths[row]) for row in star)
+
+        def worth(rows: List[int]) -> List[List[int]]:
+            """Return stars of ``rows``, splitting any star below ``min_saving`` into unshared rows."""
+            kept = []
+            for star in stars(rows):
+                whole = reads(star)
+                if whole - size(star) >= min_saving * whole:
+                    kept.append(star)
+                    continue
+                for row in star:
+                    held[row] = 0
+                    kept.append([row])
+            return kept
+
+        pending = worth(list(range(len(sequence_lengths))))
+        fitting: List[List[int]] = []
+        while pending:
+            star = pending.pop()
+            if (
+                size(star) <= self.bin_capacity
+                and reads(star) <= max_reads
+                and (
+                    self.max_sequences_per_bin is None
+                    or len(star) <= self.max_sequences_per_bin
+                )
+            ):
+                fitting.append(star)
+                continue
+            # Keep the holder and the dependents that leave the most, regroup the rest.
+            kept, room = (
+                [star[0]],
+                self.bin_capacity - padded(sequence_lengths[star[0]]),
+            )
+            read_room = max_reads - padded(sequence_lengths[star[0]])
+            rest = []
+            for row in sorted(star[1:], key=lambda r: -held[r]):
+                cost = padded(sequence_lengths[row] - held[row])
+                if (
+                    cost <= room
+                    and reads([row]) <= read_room
+                    and (
+                        self.max_sequences_per_bin is None
+                        or len(kept) < self.max_sequences_per_bin
+                    )
+                ):
+                    kept.append(row)
+                    room -= cost
+                    read_room -= reads([row])
+                else:
+                    rest.append(row)
+            for row in rest:
+                held[row] = 0
+            fitting.append(kept)
+            pending.extend(worth(rest))
+        bins = self._first_fit_decreasing(fitting, size, reads, max_reads)
+        # Moving rows keeps the rest valid: each bin loses its last rows, and a row
+        # moved to a bin of its own stores all of its tokens.
+        bins = self._adjust_bin_count(bins)
+        for bin_indices in bins:
+            if bin_indices and held[bin_indices[0]]:
+                held[bin_indices[0]] = 0
+            whole = reads(bin_indices)
+            stored = size(bin_indices)
+            if 0 < whole - stored < min_saving * whole and whole <= self.bin_capacity:
+                for row in bin_indices:
+                    held[row] = 0
+        return bins, held
+
+    def pack_prefix_trie(
+        self,
+        sequence_lengths: List[int],
+        prompt_lengths: List[int],
+        prefix_blocks: List[List[int]],
+        block: int,
+        halo: int,
+        pad_multiple: int,
+        min_saving: float = 0.0,
+        max_reads: Optional[int] = None,
+        max_depth: int = 32,
+    ) -> Tuple[List[List[int]], List[int], List[int]]:
+        """Pack rows so that a row reads its longest common prefix from any earlier row.
+
+        The multi-level form of ``pack_common_prefixes``: the row that a dependent
+        row reads from, its parent, may read from a row itself. In forest training
+        the calls of one trajectory extend each other, and each row of such a chain
+        stores little more than the tokens it adds to its parent. The full sequence
+        of a row is the first ``held`` tokens of its parent's full sequence, then
+        its own tokens.
+
+        The packer builds a compressed trie over the block digests and visits the
+        smallest prompt subtrees first so shorter prefixes can serve as parents for
+        longer siblings. It links each row to the valid ancestor it holds the most
+        from, carves oversize trees bottom-up (relinking small detached siblings so
+        only one root pays re-materialization), compresses depth per part to
+        ``max_depth``, and packs parts with 2D best-fit decreasing plus bin
+        compaction via cheapest internal subtree cuts. Trees and bins saving less
+        than ``min_saving`` of their tokens store them all.
+
+        Args:
+            sequence_lengths: Unpadded length of each sequence.
+            prompt_lengths: Per sequence, its leading tokens that carry no loss.
+            prefix_blocks: Per sequence, the digests of its first ``k * block``
+                tokens for k = 1, 2, ... (empty: the row never shares).
+            block: Tokens per digest.
+            halo: Tokens that a row and its parent have in common after the ones the
+                row holds (an MTP depth of the parent's last held row reads them).
+            pad_multiple: Each stored sequence is padded to a multiple of this value.
+            min_saving: As in ``pack_common_prefixes``, per tree and then per bin.
+            max_reads: As in ``pack_common_prefixes``: the tokens of a bin's rows
+                before sharing, None for no bound.
+            max_depth: At most this many parents on the chain above a row. With 1
+                every parent stores all its tokens, the one-level contract.
+
+        Returns:
+            The bins, as from ``pack``, a parent earlier in its bin than each row that
+            reads it. Per sequence, the tokens it leaves to its parent. Per sequence,
+            its parent as an index into ``sequence_lengths``, -1 for none.
+        """
+
+        def padded(length: int) -> int:
+            return -(-length // pad_multiple) * pad_multiple
+
+        self._validate_sequence_lengths([padded(length) for length in sequence_lengths])
+        if max_reads is None:
+            max_reads = 1 << 62
+        assert max_reads >= self.bin_capacity, (max_reads, self.bin_capacity)
+        assert max_depth >= 1, max_depth
+
+        count = len(sequence_lengths)
+        cap = self.bin_capacity
+        max_seq = self.max_sequences_per_bin or (1 << 62)
+        held, parent, common = [0] * count, [-1] * count, [0] * count
+
+        def preorder(start: int, children: Any) -> List[int]:
+            order_out: List[int] = []
+            stack = [start]
+            while stack:
+                node = stack.pop()
+                order_out.append(node)
+                stack.extend(child for child in reversed(children[node]) if child >= 0)
+            return order_out
+
+        # 1. Compressed prefix trie DFS visiting smallest prompt_len subtrees first.
+        # Row leaves are stored as bitwise-not (~row) to distinguish from trie nodes.
+        lex = sorted(range(count), key=prefix_blocks.__getitem__)
+        lcp = [0] + [
+            _common_blocks(prefix_blocks[a], prefix_blocks[b])
+            for a, b in zip(lex, lex[1:])
+        ]
+        node_depth: List[int] = [0]
+        trie_children: List[List[int]] = [[]]
+        stack = [0]
+        for i, row in enumerate(lex):
+            last = -1
+            while len(stack) > 1 and node_depth[stack[-1]] > lcp[i]:
+                last = stack.pop()
+            if node_depth[stack[-1]] < lcp[i]:
+                mid = len(node_depth)
+                node_depth.append(lcp[i])
+                trie_children.append([last])
+                trie_children[stack[-1]][-1] = mid
+                stack.append(mid)
+            if node_depth[stack[-1]] < len(prefix_blocks[row]):
+                leaf_parent = len(node_depth)
+                trie_children[stack[-1]].append(leaf_parent)
+                stack.append(leaf_parent)
+                node_depth.append(len(prefix_blocks[row]))
+                trie_children.append([])
+            trie_children[stack[-1]].append(~row)
+        subtree_key = [(1 << 62, 0)] * len(node_depth)
+        for node in reversed(preorder(0, trie_children)):
+            subtree_key[node] = min(
+                (
+                    (prompt_lengths[~child], -sequence_lengths[~child])
+                    if child < 0
+                    else subtree_key[child]
+                    for child in trie_children[node]
+                ),
+                default=(1 << 62, 0),
+            )
+        rank, pos, walk = [0] * count, 0, [0]
+        while walk:
+            node = walk.pop()
+            if node < 0:
+                rank[~node] = pos
+                pos += 1
+            else:
+                walk.extend(
+                    sorted(
+                        trie_children[node],
+                        key=lambda child: (
+                            (prompt_lengths[~child], -sequence_lengths[~child])
+                            if child < 0
+                            else subtree_key[child]
+                        ),
+                        reverse=True,
+                    )
+                )
+
+        # 2. Link uncapped forest in trie order and carve oversize trees bottom-up.
+        read_bounded = max_reads < (1 << 60)
+
+        def carve(
+            root: int,
+            children: Dict[int, List[int]],
+            out: List[List[int]],
+            requeue: Optional[List[List[int]]],
+        ) -> None:
+            sub_size: Dict[int, int] = {}
+            sub_reads: Dict[int, int] = {}
+            sub_count: Dict[int, int] = {}
+            for node in reversed(preorder(root, children)):
+                size_attached = padded(sequence_lengths[node] - held[node])
+                size_detached = padded(sequence_lengths[node])
+                tot_detached = size_detached + sum(sub_size[c] for c in children[node])
+                tot_reads = size_detached + sum(sub_reads[c] for c in children[node])
+                tot_count = 1 + sum(sub_count[c] for c in children[node])
+                # Carve read-bound trees to 75% of max_reads so low-compression parts can pair.
+                if (
+                    read_bounded
+                    and tot_reads > max_reads
+                    and tot_reads * cap > tot_detached * max_reads
+                ):
+                    read_cap = max(size_detached, int(0.75 * max_reads))
+                else:
+                    read_cap = max_reads
+                if (
+                    tot_detached <= cap
+                    and tot_reads <= read_cap
+                    and tot_count <= max_seq
+                ):
+                    sub_size[node] = size_attached + sum(
+                        sub_size[c] for c in children[node]
+                    )
+                    sub_reads[node] = tot_reads
+                    sub_count[node] = tot_count
+                    continue
+                room = cap - size_detached
+                read_room = read_cap - size_detached
+                seq_room = max_seq - 1
+                kept: List[int] = []
+                detached: List[int] = []
+                for child in sorted(
+                    children[node],
+                    key=lambda c: (
+                        -(
+                            padded(sequence_lengths[c])
+                            - padded(sequence_lengths[c] - held[c])
+                        ),
+                        -sub_size[c],
+                    ),
+                ):
+                    if (
+                        sub_size[child] <= room
+                        and sub_reads[child] <= read_room
+                        and sub_count[child] <= seq_room
+                    ):
+                        kept.append(child)
+                        room -= sub_size[child]
+                        read_room -= sub_reads[child]
+                        seq_room -= sub_count[child]
+                    else:
+                        detached.append(child)
+                children[node] = kept
+                sub_size[node] = size_attached + sum(sub_size[c] for c in kept)
+                sub_reads[node] = size_detached + sum(sub_reads[c] for c in kept)
+                sub_count[node] = 1 + sum(sub_count[c] for c in kept)
+                if requeue is not None and max_seq > 1:
+                    small = [
+                        c
+                        for c in detached
+                        if sub_size[c]
+                        + padded(sequence_lengths[c])
+                        - padded(sequence_lengths[c] - held[c])
+                        < int(0.65 * cap)
+                        and sub_reads[c] < int(0.65 * read_cap)
+                    ]
+                    if len(small) > 1:
+                        requeue.append(
+                            [x for c in small for x in preorder(c, children)]
+                        )
+                        small_set = set(small)
+                        detached = [c for c in detached if c not in small_set]
+                for child in detached:
+                    held[child], parent[child], common[child] = 0, -1, 0
+                    out.append(preorder(child, children))
+            out.append(preorder(root, children))
+
+        raw_parts: List[List[int]] = []
+        requeue: List[List[int]] = [list(range(count))]
+        while requeue:
+            order = sorted(requeue.pop(), key=rank.__getitem__)
+            adjacent = [0] + [
+                _common_blocks(prefix_blocks[a], prefix_blocks[b])
+                for a, b in zip(order, order[1:])
+            ]
+            children: Dict[int, List[int]] = {row: [] for row in order}
+            roots: List[int] = []
+            for i, row in enumerate(order):
+                held[row], parent[row], common[row] = 0, -1, 0
+                cand, shared = (order[i - 1], adjacent[i]) if i else (-1, 0)
+                while cand != -1:
+                    # The parent keeps halo tokens after the held ones (Megatron-LM).
+                    left = (
+                        (
+                            min(
+                                shared * block,
+                                prompt_lengths[row],
+                                sequence_lengths[cand],
+                            )
+                            - halo
+                        )
+                        // block
+                    ) * block
+                    if left >= block and left > held[cand] and left >= held[row]:
+                        held[row], parent[row], common[row] = left, cand, shared
+                    shared = min(shared, common[cand])
+                    cand = parent[cand]
+                if parent[row] == -1:
+                    roots.append(row)
+                else:
+                    children[parent[row]].append(row)
+            for root in roots:
+                carve(root, children, raw_parts, requeue)
+
+        # 3. Compress depth per bin-sized part so each bin keeps the full max_depth budget.
+        parts: List[List[int]] = []
+        for part in raw_parts:
+            part_children: Dict[int, List[int]] = {row: [] for row in part}
+            for row in part[1:]:
+                part_children[parent[row]].append(row)
+            orig_held = {row: held[row] for row in part}
+            height: Dict[int, int] = {}
+            max_desc_held: Dict[int, int] = {}
+            for node in reversed(part):
+                height[node] = max(
+                    (height[c] + 1 for c in part_children[node]), default=0
+                )
+                max_desc_held[node] = max(
+                    (max_desc_held[c] for c in part_children[node]),
+                    default=orig_held[node],
+                )
+            if height[part[0]] > max_depth:
+                new_children: Dict[int, List[int]] = {row: [] for row in part}
+                work_stack = [
+                    (c, part[0], 0, common[c]) for c in reversed(part_children[part[0]])
+                ]
+                while work_stack:
+                    node, anc, anc_depth, shared = work_stack.pop()
+                    parent[node] = anc
+                    held[node] = (
+                        (
+                            min(
+                                shared * block,
+                                prompt_lengths[node],
+                                sequence_lengths[anc],
+                            )
+                            - halo
+                        )
+                        // block
+                    ) * block
+                    common[node] = shared
+                    new_children[anc].append(node)
+                    remaining = max_depth - anc_depth
+                    promote = (
+                        remaining >= 2
+                        and height[node] > 0
+                        and (
+                            height[node] + 1 <= remaining
+                            or (orig_held[node] - orig_held[anc]) * remaining
+                            >= max_desc_held[node] - orig_held[anc]
+                        )
+                    )
+                    if promote:
+                        next_anc, next_depth, next_shared = node, anc_depth + 1, 1 << 62
+                    else:
+                        next_anc, next_depth, next_shared = anc, anc_depth, shared
+                    work_stack.extend(
+                        (c, next_anc, next_depth, min(next_shared, common[c]))
+                        for c in reversed(part_children[node])
+                    )
+                part_children = new_children
+                part = preorder(part[0], new_children)
+            if sum(padded(sequence_lengths[r] - held[r]) for r in part) > cap:
+                carve(part[0], part_children, parts, None)
+            else:
+                parts.append(part)
+
+        def size(rows: List[int]) -> int:
+            return sum(padded(sequence_lengths[r] - held[r]) for r in rows)
+
+        def reads(rows: List[int]) -> int:
+            return sum(padded(sequence_lengths[r]) for r in rows)
+
+        if min_saving > 0.0:
+            filtered_parts: List[List[int]] = []
+            for part in parts:
+                part_reads, part_size = reads(part), size(part)
+                if 0 < part_reads - part_size < min_saving * part_reads:
+                    for row in part:
+                        held[row], parent[row] = 0, -1
+                        filtered_parts.append([row])
+                else:
+                    filtered_parts.append(part)
+            parts = filtered_parts
+
+        if not any(held):
+            bins = self._first_fit_decreasing(
+                [[r] for r in lex], size, reads, max_reads
+            )
+            return self._adjust_bin_count(bins), held, parent
+
+        # 4. 2D Best-Fit Decreasing + compaction dissolving least-full bins via subtree cuts.
+        bin_parts: List[List[List[int]]] = []
+        bin_stats: List[List[int]] = []
+
+        def best_bin(
+            part_size: int,
+            part_reads: int,
+            part_count: int,
+            stats: List[List[int]],
+            skip: int = -1,
+        ) -> int:
+            best_idx = -1
+            best_score = float("inf")
+            for idx, (bs, br, bc) in enumerate(stats):
+                if (
+                    idx == skip
+                    or bs + part_size > cap
+                    or br + part_reads > max_reads
+                    or bc + part_count > max_seq
+                ):
+                    continue
+                if read_bounded:
+                    size_fill = (bs + part_size) / cap
+                    read_fill = (br + part_reads) / max_reads
+                    score = abs(size_fill - read_fill) + 0.5 * (
+                        1.0 - max(size_fill, read_fill)
+                    )
+                else:
+                    score = float(cap - bs - part_size)
+                if score < best_score:
+                    best_score = score
+                    best_idx = idx
+            return best_idx
+
+        for part in sorted(
+            parts,
+            key=lambda p: -max(size(p) / cap, reads(p) / max_reads),
+        ):
+            part_size, part_reads = size(part), reads(part)
+            idx = best_bin(part_size, part_reads, len(part), bin_stats)
+            if idx != -1:
+                bin_parts[idx].append(part)
+                bin_stats[idx][0] += part_size
+                bin_stats[idx][1] += part_reads
+                bin_stats[idx][2] += len(part)
+            else:
+                bin_parts.append([part])
+                bin_stats.append([part_size, part_reads, len(part)])
+
+        changed = True
+        while changed and len(bin_parts) > 1:
+            changed = False
+            candidates = sorted(
+                range(len(bin_parts)),
+                key=lambda j: max(bin_stats[j][0] / cap, bin_stats[j][1] / max_reads),
+            )[:16]
+            for bi in candidates:
+                if (
+                    sum(cap - s[0] for j, s in enumerate(bin_stats) if j != bi)
+                    < bin_stats[bi][0]
+                ):
+                    continue
+                if (
+                    read_bounded
+                    and sum(
+                        max_reads - s[1] for j, s in enumerate(bin_stats) if j != bi
+                    )
+                    < bin_stats[bi][1]
+                ):
+                    continue
+                trial = [list(s) for s in bin_stats]
+                work = list(bin_parts[bi])
+                detached_roots: set = set()
+                placements: List[Tuple[int, List[int], int, int]] = []
+                extra_tokens = 0
+                ok = True
+                while work:
+                    part = work.pop()
+                    part_size = sum(
+                        padded(sequence_lengths[r])
+                        if r in detached_roots
+                        else padded(sequence_lengths[r] - held[r])
+                        for r in part
+                    )
+                    part_reads = reads(part)
+                    idx = best_bin(part_size, part_reads, len(part), trial, skip=bi)
+                    if idx != -1:
+                        placements.append((idx, part, part_size, part_reads))
+                        trial[idx][0] += part_size
+                        trial[idx][1] += part_reads
+                        trial[idx][2] += len(part)
+                        continue
+                    if len(part) < 2:
+                        ok = False
+                        break
+                    max_size_hole = max(
+                        cap - trial[k][0] for k in range(len(trial)) if k != bi
+                    )
+                    max_read_hole = max(
+                        max_reads - trial[k][1] for k in range(len(trial)) if k != bi
+                    )
+                    local_kids: Dict[int, List[int]] = {row: [] for row in part}
+                    for row in part[1:]:
+                        local_kids[parent[row]].append(row)
+                    sub_s: Dict[int, int] = {}
+                    sub_r: Dict[int, int] = {}
+                    sub_c: Dict[int, int] = {}
+                    for row in reversed(part):
+                        own_cost = (
+                            padded(sequence_lengths[row])
+                            if row in detached_roots
+                            else padded(sequence_lengths[row] - held[row])
+                        )
+                        sub_s[row] = own_cost + sum(sub_s[c] for c in local_kids[row])
+                        sub_r[row] = padded(sequence_lengths[row]) + sum(
+                            sub_r[c] for c in local_kids[row]
+                        )
+                        sub_c[row] = 1 + sum(sub_c[c] for c in local_kids[row])
+                    best_cut = -1
+                    best_cut_score = (9, float("inf"))
+                    best_cut_extra = 0
+                    for node in part[1:]:
+                        cut_extra = padded(sequence_lengths[node]) - padded(
+                            sequence_lengths[node] - held[node]
+                        )
+                        if extra_tokens + cut_extra > int(0.40 * cap):
+                            continue
+                        cut_size = sub_s[node] + cut_extra
+                        rem_size = part_size - sub_s[node]
+                        fits_cut = (
+                            cut_size <= max_size_hole
+                            and sub_r[node] <= max_read_hole
+                            and sub_c[node] <= max_seq
+                        )
+                        fits_rem = (
+                            rem_size <= max_size_hole
+                            and part_reads - sub_r[node] <= max_read_hole
+                            and len(part) - sub_c[node] <= max_seq
+                        )
+                        if fits_cut and fits_rem:
+                            cut_score = (0, float(cut_extra))
+                        elif fits_cut or fits_rem:
+                            cut_score = (
+                                1,
+                                cut_extra / max(cut_size if fits_cut else rem_size, 1),
+                            )
+                        else:
+                            cut_score = (
+                                2,
+                                float(abs(cut_size - rem_size) + 4 * cut_extra),
+                            )
+                        if cut_score < best_cut_score:
+                            best_cut_score = cut_score
+                            best_cut = node
+                            best_cut_extra = cut_extra
+                    if best_cut == -1:
+                        ok = False
+                        break
+                    sub_part = preorder(best_cut, local_kids)
+                    sub_set = set(sub_part)
+                    detached_roots.add(best_cut)
+                    extra_tokens += best_cut_extra
+                    work.append([row for row in part if row not in sub_set])
+                    work.append(sub_part)
+                if ok:
+                    for row in detached_roots:
+                        held[row], parent[row] = 0, -1
+                    for idx, part, part_size, part_reads in placements:
+                        bin_parts[idx].append(part)
+                        bin_stats[idx][0] += part_size
+                        bin_stats[idx][1] += part_reads
+                        bin_stats[idx][2] += len(part)
+                    del bin_parts[bi]
+                    del bin_stats[bi]
+                    changed = True
+                    break
+
+        bins = self._adjust_bin_count(
+            [
+                [row for part in parts_in_bin for row in part]
+                for parts_in_bin in bin_parts
+            ]
+        )
+        for bin_indices in bins:
+            # _adjust_bin_count moves the last rows of a bin, each to a bin of its own.
+            earlier = set()
+            for row in bin_indices:
+                if parent[row] not in earlier:
+                    held[row], parent[row] = 0, -1
+                earlier.add(row)
+            whole = reads(bin_indices)
+            stored = size(bin_indices)
+            if 0 < whole - stored < min_saving * whole and whole <= cap:
+                for row in bin_indices:
+                    held[row], parent[row] = 0, -1
+        return bins, held, parent
+
+    def _first_fit_decreasing(
+        self,
+        groups: List[List[int]],
+        size: Callable[[List[int]], int],
+        reads: Callable[[List[int]], int],
+        max_reads: int,
+    ) -> List[List[int]]:
+        """Pack whole groups of rows into bins, first-fit decreasing by ``size``.
+
+        A group keeps the order of its rows. A bin holds at most the capacity of
+        stored tokens, ``max_reads`` tokens read and ``max_sequences_per_bin`` rows.
+        """
+        bins: List[List[int]] = []
+        rooms: List[int] = []
+        read_rooms: List[int] = []
+        for group in sorted(groups, key=size, reverse=True):
+            cost = size(group)
+            for index, room in enumerate(rooms):
+                if (
+                    cost <= room
+                    and reads(group) <= read_rooms[index]
+                    and (
+                        self.max_sequences_per_bin is None
+                        or len(bins[index]) + len(group) <= self.max_sequences_per_bin
+                    )
+                ):
+                    bins[index].extend(group)
+                    rooms[index] -= cost
+                    read_rooms[index] -= reads(group)
+                    break
+            else:
+                bins.append(list(group))
+                rooms.append(self.bin_capacity - cost)
+                read_rooms.append(max_reads - reads(group))
         return bins
 
     def reset_metrics(self) -> None:
@@ -826,3 +1663,13 @@ def get_packer(
         bin_capacity,
         **kwargs,
     )
+
+
+def _common_blocks(a: List[int], b: List[int]) -> int:
+    """Leading digests that two rows have in common."""
+    count = 0
+    for x, y in zip(a, b):
+        if x != y:
+            break
+        count += 1
+    return count

@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import time
@@ -57,6 +58,10 @@ from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
+    PREFIX_BLOCK,
+    PREFIX_BLOCKS_TAG,
     ROUTE_PLAN_TAG,
     ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_LOGPROBS_FIELD,
@@ -110,6 +115,21 @@ from nemo_rl.utils.length_penalty import (
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
+
+
+def prefix_block_digests(token_ids: torch.Tensor) -> list[int]:
+    """Digest of the first ``k * PREFIX_BLOCK`` tokens for every whole block ``k``.
+
+    One running BLAKE2b over the int64 tokens, 56 bits per digest, as the prompt digest.
+    """
+    data = token_ids.to(torch.int64).numpy().tobytes()
+    step = PREFIX_BLOCK * 8
+    running = hashlib.blake2b(digest_size=7)
+    digests = []
+    for start in range(0, len(data) - step + 1, step):
+        running.update(data[start : start + step])
+        digests.append(int.from_bytes(running.copy().digest(), "big"))
+    return digests
 
 
 @dataclass(frozen=True)
@@ -1611,6 +1631,19 @@ class RolloutReassembler:
             prompt_idx=prompt_idx,
             rollout_category=rollout_category,
         )
+        for index, (tag, row) in enumerate(zip(tags, rows, strict=True)):
+            prompt_len = min(row.prompt_len, len(row.token_ids))
+            shareable = row.valid and not token_mask[index, :prompt_len].any()
+            prompt = input_ids[index, : prompt_len if shareable else 0]
+            tag[PROMPT_LENGTH_TAG] = len(prompt)
+            tag[PROMPT_DIGEST_TAG] = int.from_bytes(
+                hashlib.blake2b(prompt.numpy().tobytes(), digest_size=7).digest(), "big"
+            )
+            tag[PREFIX_BLOCKS_TAG] = (
+                prefix_block_digests(input_ids[index, : len(row.token_ids)])
+                if row.valid
+                else []
+            )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
             span_count = 0
