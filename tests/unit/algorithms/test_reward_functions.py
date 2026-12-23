@@ -24,6 +24,7 @@ from nemo_rl.algorithms.grpo import (
     add_grpo_token_loss_masks_and_generation_logprobs,
     scale_rewards,
 )
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
@@ -42,6 +43,7 @@ def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
     config = MasterConfig.model_construct(
         grpo=algo if algorithm_type is GRPOConfig else None,
         ppo=algo if algorithm_type is PPOConfig else None,
+        loss_fn=ClippedPGLossConfig(),
         policy={
             "megatron_cfg": {"enabled": True},
             "generation": {"backend": "vllm", "vllm_cfg": {}},

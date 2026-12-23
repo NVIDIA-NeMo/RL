@@ -128,7 +128,7 @@ def test_reject_unknown_refit_transport():
     config = _valid_config()
     config["refit_transport"] = "unknown"
     with pytest.raises(ValueError, match="Unknown vLLM refit transport"):
-        normalize_vllm_refit_config(config)
+        _check_sparse_refit(config)
 
 
 @pytest.mark.parametrize(

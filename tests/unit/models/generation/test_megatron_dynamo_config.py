@@ -39,6 +39,9 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoGeneration,
 )
+from tests.unit.models.generation.config_validation import (
+    check_generation as check_generation_settings,
+)
 
 pytestmark = pytest.mark.mcore
 
@@ -142,9 +145,17 @@ def test_role_layouts_never_reach_megatron_cfg() -> None:
 
 @pytest.mark.parametrize("backend", ["sglang", "trtllm", "dynamo"])
 def test_dynamo_switch_is_refused_for_backends_without_a_dynamo_path(backend) -> None:
-    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
-    with pytest.raises(ValueError, match=f"does not apply to backend='{backend}'"):
-        configure_generation_config({"backend": backend, "dynamo": True}, tokenizer)
+    with pytest.raises(
+        ValueError, match=f"Dynamo is not supported when using backend={backend}"
+    ):
+        check_generation_settings(
+            {
+                "backend": backend,
+                "dynamo": True,
+                "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                "trtllm_cfg": {"async_engine": True},
+            }
+        )
 
 
 def test_dynamo_switch_resolves_to_the_sibling_class() -> None:
@@ -159,9 +170,9 @@ def test_dynamo_switch_passes_generation_config_validation_for_megatron() -> Non
     """The shared ``dynamo`` switch also serves vLLM; its validation must not
     refuse the Megatron backend."""
     tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
-    config = configure_generation_config(
-        _megatron_config(stop_token_ids=None), tokenizer
-    )
+    generation = _megatron_config(stop_token_ids=None)
+    check_generation_settings(generation)
+    config = configure_generation_config(generation, tokenizer)
     assert config["stop_token_ids"] == [1]
 
 
@@ -304,7 +315,7 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
 
     assert engine_width(policy, "prefill") == 2
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        engine_width(policy, "decode")
+        check_generation_settings(generation, megatron_cfg=policy["megatron_cfg"])
 
 
 @pytest.mark.parametrize(
