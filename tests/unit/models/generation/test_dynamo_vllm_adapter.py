@@ -19,10 +19,9 @@ constructor, so rollouts and NeMo-Gym calls run the native worker's own helpers.
 
 import ast
 import asyncio
-import base64
 import importlib.util
 import json
-import pickle
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,7 +34,9 @@ pytest.importorskip("dynamo._core")
 vllm = pytest.importorskip("vllm")
 
 from dynamo.llm.exceptions import InvalidArgument  # noqa: E402
+from vllm.logprobs import Logprob  # noqa: E402
 from vllm.multimodal.inputs import PlaceholderRange  # noqa: E402
+from vllm.outputs import CompletionOutput, RequestOutput  # noqa: E402
 
 from nemo_rl.models.generation.dynamo import engine_adapter  # noqa: E402
 from nemo_rl.models.generation.dynamo.config import (  # noqa: E402
@@ -132,7 +133,9 @@ class _FakeLLM:
             override_generation_config={},
         )
         self.vllm_config = SimpleNamespace(
-            model_config=SimpleNamespace(max_model_len=MAX_MODEL_LEN),
+            model_config=SimpleNamespace(
+                max_model_len=MAX_MODEL_LEN, multimodal_config=None
+            ),
             kv_events_config=None,
             parallel_config=SimpleNamespace(data_parallel_rank=0),
         )
@@ -148,6 +151,8 @@ class _FakeLLM:
     async def generate(self, prompt, sampling_params, request_id, **kwargs):
         self.calls.append((prompt, sampling_params, request_id, kwargs))
         for output in self.outputs:
+            if isinstance(output, Exception):
+                raise output
             yield output
 
 
@@ -377,6 +382,22 @@ def test_an_endpoint_that_stops_serving_reports_why() -> None:
     ]
 
 
+@pytest.mark.parametrize(("cache_gb", "warns"), [(4, True), (0, False)])
+def test_an_engine_warns_when_vllms_processor_cache_is_on(
+    cache_gb, warns, caplog
+) -> None:
+    llm = _FakeLLM()
+    llm.vllm_config.model_config.multimodal_config = SimpleNamespace(
+        mm_processor_cache_gb=cache_gb
+    )
+
+    with caplog.at_level(logging.WARNING, logger=vllm_adapter.LOGGER.name):
+        vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    # With the cache on, a media call's two renders can differ (HTTP 500).
+    assert ("mm_processor_cache_gb to 0" in caplog.text) is warns
+
+
 @pytest.mark.parametrize(
     ("rank", "bound", "subscribed"),
     [
@@ -506,6 +527,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
     ``fields`` set the prepared prompt's fields and the call's others by name.
     """
     plan = {
+        "prompt_len": len(token_ids),
         "splice": None,
         "prefix_len": None,
         "request_max_tokens": None,
@@ -513,6 +535,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
         "admission": None,
         "serving_admission": None,
         "verify_retained_media": False,
+        "rewritten_history": False,
     }
     wire: ForwardedCall = {
         "prepared_prompt": plan,
@@ -523,10 +546,12 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
     }
     # A media call's template ids are its own prompt's unless it was spliced.
     template_token_ids = fields.pop("template_token_ids", token_ids)
-    if (inputs := fields.pop("multimodal", None)) is not None:
+    if (body := fields.pop("multimodal", None)) is not None:
         wire["multimodal"] = {
-            "inputs": inputs,
+            "body": body,
             "template_token_ids": template_token_ids,
+            # The frontend's key for each media item.
+            "mm_hashes": fields.pop("mm_hashes", {}),
         }
     for name, value in fields.items():
         if name in plan:
@@ -539,6 +564,47 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
         "annotations": [GYM_CALL_ANNOTATION],
         "extra_args": {CALL_KEY: wire},
     }
+
+
+# A media call's request as the frontend rendered it, with Gym's echoed prefix.
+MEDIA_BODY = {
+    **_chat(),
+    "messages": [{"role": "user", "content": "describe the image"}],
+    "required_prefix_token_ids": [1, 5],
+}
+
+
+class _FakeMediaRenderer:
+    """The engine's render of a media call: a scripted engine input."""
+
+    def __init__(self, engine_prompt: dict) -> None:
+        self._engine_prompt = engine_prompt
+        self.requests = []
+
+    async def render_for_frontend(self, request, *, admission):
+        self.requests.append(request)
+        # Capture rewrites the engine input, so each call gets its own.
+        return SimpleNamespace(engine_prompt=dict(self._engine_prompt))
+
+
+def _media_adapter(
+    host: VllmAsyncGenerationWorkerImpl,
+    placeholders: list[PlaceholderRange],
+    template_token_ids: list[int],
+) -> vllm_adapter.DynamoVllmAdapter:
+    """An adapter whose render of a media call lays its images out like this."""
+    engine = vllm_adapter.DynamoVllmAdapter(host, leader_worker_idx=0)
+    images = range(len(placeholders))
+    engine._media_renderer = _FakeMediaRenderer(
+        {
+            "type": "multimodal",
+            "prompt_token_ids": template_token_ids,
+            "mm_kwargs": {"image": [f"pixels-{i}" for i in images]},
+            "mm_hashes": {"image": [f"hash-{i}" for i in images]},
+            "mm_placeholders": {"image": placeholders},
+        }
+    )
+    return engine
 
 
 @pytest.mark.parametrize(
@@ -574,11 +640,14 @@ def test_gym_calls_generate_with_the_native_servers_sampling_params(
         ["</s>"],
         0,
     )
-    assert params.output_kind == vllm.sampling_params.RequestOutputKind.FINAL_ONLY
+    # ...but for the output mode: vLLM emits the call's tokens in pieces.
+    assert params.output_kind == vllm.sampling_params.RequestOutputKind.DELTA
+    assert params.stream_interval == vllm_adapter.PROGRESS_INTERVAL_TOKENS
     # What vLLM's chat serving hands the engine besides the prompt.
     assert kwargs == {
         "reasoning_ended": False,
         "reasoning_parser_kwargs": reasoning,
+        "priority": 0,
         "trace_headers": None,
     }
     # The output the frontend builds the reply from, and the call's result.
@@ -599,6 +668,100 @@ def test_gym_calls_generate_with_the_native_servers_sampling_params(
     assert chunk["completion_usage"]["prompt_tokens"] == 3
 
 
+def _piece(token_ids: list[int], finish_reason=None) -> RequestOutput:
+    """One of the outputs vLLM emits for a call asked for in pieces."""
+    return RequestOutput(
+        request_id="request-0",
+        prompt=None,
+        prompt_token_ids=[1, 3, 4],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="".join(f"<{token_id}>" for token_id in token_ids),
+                token_ids=list(token_ids),
+                cumulative_logprob=None,
+                logprobs=[{t: Logprob(-0.5, 1, None)} for t in token_ids],
+                finish_reason=finish_reason,
+            )
+        ],
+        finished=finish_reason is not None,
+        num_cached_tokens=0,
+    )
+
+
+def test_a_gym_call_sends_its_tokens_ahead_in_pieces(monkeypatch) -> None:
+    monkeypatch.setattr(vllm_adapter, "PROGRESS_INTERVAL_TOKENS", 2)
+    llm = _FakeLLM([_piece([10]), _piece([11, 12]), _piece([13], "stop")])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    first, second, last = _collect(
+        engine, _gym_call([1, 3, 4], request=_chat(logprobs=True, top_logprobs=0))
+    )
+
+    # What the frontend's router reads: the first token, then every interval.
+    assert first == {"token_ids": [10], "index": 0}
+    assert second == {"token_ids": [11, 12], "index": 0}
+    # Each token crosses once, and the last chunk still carries the whole call.
+    assert last["token_ids"] == [13]
+    assert last["completion_usage"]["completion_tokens"] == 4
+    assert last["engine_data"]["output"]["token_ids"] == [10, 11, 12, 13]
+    assert last["engine_data"]["output"]["text"] == "<10><11><12><13>"
+    assert last["engine_data"]["result"]["generation_log_probs"] == [-0.5] * 4
+
+
+def test_a_gym_call_that_fails_after_a_piece_is_answered_last() -> None:
+    llm = _FakeLLM([_piece([10]), vllm.exceptions.QueueOverflowError()])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    first, last = _collect(engine, _gym_call([1, 3, 4]))
+
+    assert first == {"token_ids": [10], "index": 0}
+    assert last["token_ids"] == []
+    assert last["engine_data"]["refusal"]["status"] == 503
+
+
+def test_a_vllm_that_ignores_the_interval_fails_the_call(monkeypatch) -> None:
+    monkeypatch.setattr(vllm_adapter, "PROGRESS_INTERVAL_TOKENS", 2)
+    llm = _FakeLLM([_piece([10]), _piece([11]), _piece([12], "stop")])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    # A piece per token is the cost the interval is there to avoid.
+    with pytest.raises(InvalidArgument, match="ignores SamplingParams.stream_interval"):
+        _collect(engine, _gym_call([1, 3, 4]))
+
+
+def test_a_gym_call_whose_reader_left_is_cancelled() -> None:
+    class _Stalled(_FakeLLM):
+        cancelled = False
+
+        async def generate(self, prompt, sampling_params, request_id, **kwargs):
+            yield _piece([10])
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+    llm = _Stalled()
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    async def run() -> None:
+        chunks = engine.generate(_gym_call([1, 3, 4]), _Context())
+        assert await anext(chunks) == {"token_ids": [10], "index": 0}
+        await chunks.aclose()
+        # Inside the loop: asyncio.run() cancels whatever still runs when it
+        # returns. The loop closes the adapter's inner generator a few ticks on.
+        for _ in range(100):
+            if llm.cancelled:
+                break
+            await asyncio.sleep(0.01)
+        # The generation does not run on with nobody to answer.
+        assert llm.cancelled
+
+    asyncio.run(run())
+
+
 def test_a_gym_call_that_carries_a_trace_hands_it_to_vllm() -> None:
     llm = _FakeLLM([_output([1, 3, 4], _completion([10, 11], "stop"))])
     engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
@@ -609,6 +772,41 @@ def test_a_gym_call_that_carries_a_trace_hands_it_to_vllm() -> None:
     ((_, _, _, kwargs),) = llm.calls
     # vLLM starts its span under the caller's trace, as on the native path.
     assert kwargs["trace_headers"] == trace
+
+
+def test_a_gym_call_hands_its_priority_to_vllm() -> None:
+    llm = _FakeLLM([_output([1, 3, 4], _completion([10, 11], "stop"))])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    _collect(engine, _gym_call([1, 3, 4], request=_chat(priority=-2)))
+
+    ((_, _, _, kwargs),) = llm.calls
+    # As vLLM's chat serving does with the request's priority.
+    assert kwargs["priority"] == -2
+
+
+def test_a_gym_call_through_dynamo_is_aged_as_on_the_native_path(monkeypatch) -> None:
+    from nemo_rl.models.generation.vllm import chat_server
+    from nemo_rl.models.generation.vllm.config import aged_turn_priority
+
+    monkeypatch.setattr(chat_server.time, "time_ns", lambda: 7_000_000_000_000)
+    llm = _FakeLLM([_output([1, 3, 4], _completion([10, 11], "stop"))])
+    host = _host(
+        llm,
+        vllm_cfg={
+            "max_model_len": MAX_MODEL_LEN,
+            "prioritize_later_turns": True,
+            "turn_priority_aging_s": 15,
+        },
+    )
+    engine = vllm_adapter.DynamoVllmAdapter(host, leader_worker_idx=0)
+
+    _collect(engine, _gym_call([1, 3, 4], request=_chat(priority=-2)))
+
+    ((_, _, _, kwargs),) = llm.calls
+    assert kwargs["priority"] == aged_turn_priority(
+        -2, aging_s=15, arrival_ms=7_000_000
+    )
 
 
 def test_an_uncaptured_gym_call_carries_its_routes() -> None:
@@ -701,19 +899,15 @@ def test_a_spliced_media_call_keeps_placeholders_on_their_tokens() -> None:
     template = [1, *image, 3, 7, EOS, *image, 4]
     prefix = [1, *image, 3, 5, 6, EOS]
     spliced = [*prefix, *image, 4]
-    multimodal = {
-        "type": "multimodal",
-        "mm_kwargs": {"image": ["pixels-0", "pixels-1"]},
-        "mm_hashes": {"image": ["h0", "h1"]},
-        "mm_placeholders": {
-            "image": [
-                PlaceholderRange(1, IMAGE_TOKENS),
-                PlaceholderRange(7, IMAGE_TOKENS),
-            ]
-        },
-    }
+    # The frontend's key for each image, which vLLM gets in place of this
+    # engine's own hash and puts on the KV events of the image's blocks.
+    keys = {"image": ["0a" * 8 + "0" * 48, "the caller's id"]}
     llm = _FakeLLM([_output(spliced, _completion([10], "stop"))])
-    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+    engine = _media_adapter(
+        _host(llm),
+        [PlaceholderRange(1, IMAGE_TOKENS), PlaceholderRange(7, IMAGE_TOKENS)],
+        template,
+    )
 
     _collect(
         engine,
@@ -722,19 +916,54 @@ def test_a_spliced_media_call_keeps_placeholders_on_their_tokens() -> None:
             template_token_ids=template,
             # Each side cut at its turn end: prefix[:7] + template[6:].
             splice=[7, 6],
-            multimodal=base64.b64encode(pickle.dumps(multimodal)).decode(),
+            multimodal=MEDIA_BODY,
+            mm_hashes=keys,
         ),
     )
 
+    # Rendered without the prefix, which the frontend spliced already.
+    (request,) = engine._media_renderer.requests
+    assert request.required_prefix_token_ids is None
     ((engine_input, params, _, _),) = llm.calls
     assert engine_input["prompt_token_ids"] == spliced
-    assert engine_input["mm_kwargs"] == multimodal["mm_kwargs"]
+    assert engine_input["mm_kwargs"] == {"image": ["pixels-0", "pixels-1"]}
+    assert engine_input["mm_hashes"] == keys
     # The first image sits in the model's own prefix; the second moved with the
     # longer generated turn, as the native endpoint remaps them.
     assert [
         (span.offset, span.length) for span in engine_input["mm_placeholders"]["image"]
     ] == [(1, IMAGE_TOKENS), (len(prefix), IMAGE_TOKENS)]
     assert params.max_tokens == MAX_MODEL_LEN - len(spliced)
+
+
+def test_a_media_call_the_engine_lays_out_differently_is_failed() -> None:
+    # The frontend routed and spliced on its render: three placeholder tokens.
+    template = [1, *[IMAGE_TOKEN] * IMAGE_TOKENS, 4]
+    llm = _FakeLLM([_output(template, _completion([10], "stop"))])
+    engine = _media_adapter(_host(llm), [], [1, IMAGE_TOKEN, 4])
+
+    # As any engine failure: the cause reaches the chat engine, which answers 500.
+    with pytest.raises(InvalidArgument, match="both must render alike"):
+        _collect(engine, _gym_call(template, multimodal=MEDIA_BODY))
+
+    assert llm.calls == []
+
+
+def test_a_media_call_the_engine_cannot_render_says_why() -> None:
+    template = [1, *[IMAGE_TOKEN] * IMAGE_TOKENS, 4]
+    llm = _FakeLLM([_output(template, _completion([10], "stop"))])
+    engine = _media_adapter(_host(llm), [], template)
+
+    async def render_for_frontend(request, *, admission):
+        raise ValueError("cannot identify image file")
+
+    engine._media_renderer.render_for_frontend = render_for_frontend
+
+    # Dynamo passes on an InvalidArgument's text; a ValueError's it would drop.
+    with pytest.raises(InvalidArgument, match="cannot identify image file"):
+        _collect(engine, _gym_call(template, multimodal=MEDIA_BODY))
+
+    assert llm.calls == []
 
 
 @pytest.mark.parametrize(

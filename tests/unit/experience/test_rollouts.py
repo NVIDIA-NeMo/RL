@@ -1630,7 +1630,6 @@ def sliding_puzzle_environment(rollout_cluster):
     env_actor = None
     print("Creating SlidingPuzzleEnv actor...")
     try:
-        # Pass game config if needed, e.g., {"game_config": {"size": 3}}
         env_actor = SlidingPuzzleEnv.remote()
         task_to_env = {"sliding_puzzle_game": env_actor}
         yield task_to_env, env_actor
@@ -1647,10 +1646,7 @@ def sliding_puzzle_environment(rollout_cluster):
 def initial_sliding_puzzle_batch(rollout_tokenizer):
     print("Creating initial sliding puzzle test batch...")
     batch_size = 1
-    game_config: SlidingPuzzleConfig = {
-        "size": 2,
-        "shuffle_moves": 1,
-    }
+    game_config = SlidingPuzzleConfig(size=2, shuffle_moves=1)
     max_moves = 10  # Set a limit for the test
 
     # Generate initial game state
@@ -1661,7 +1657,7 @@ def initial_sliding_puzzle_batch(rollout_tokenizer):
     prompt_instructions = (
         f"{welcome_message}\n\n"
         f"Current Board State:\n{initial_render}\n\n"
-        f"Reach the goal state where numbers are ordered 1 through {game_config['size'] ** 2 - 1} "
+        f"Reach the goal state where numbers are ordered 1 through {game_config.size**2 - 1} "
         f"with the empty space (0) at the bottom right.\n"
         f"Valid actions: 'up', 'down', 'left', 'right'\n"
         f"After thinking, output your chosen action on a new line starting with '<action></action>' like this:\n<action>your_action</action>"
@@ -1711,7 +1707,8 @@ def initial_sliding_puzzle_batch(rollout_tokenizer):
         "loss_multiplier": batch_loss_multipliers,
         "idx": batch_indices,
         "task_name": batch_task_names,
-        "stop_strings": ["</action>"],
+        # One list of stop strings per sample, as the dataset's datums carry.
+        "stop_strings": [["</action>"] for _ in batch_message_logs],
     }
     return BatchedDataDict(initial_batch_dict)
 
@@ -3029,9 +3026,11 @@ def test_rollout_manager_consumes_stream_and_restores_input_order():
     manager._tokenizer = None
     manager._effort_config = None
     manager._length_penalty_config = None
-    manager._results_to_completions = lambda results: (
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda results, **_: (
         [result["value"] for result in results],
         {},
+        ({}, 0),
     )
     manager._compute_reward_penalty_metrics = lambda counts, num_results: {}
     manager._compute_rollout_metrics = lambda completions, agent, **_kwargs: {
@@ -3503,7 +3502,12 @@ def test_rollout_manager_rotates_replicas_and_reports_group_share():
             )
 
     manager._stream_rows = fake_stream_rows
-    manager._results_to_completions = lambda _results: ([object()], {})
+    manager._mask_sample_rules = ()
+    manager._results_to_completions = lambda _results, **_: (
+        [object()],
+        {},
+        ({}, 0),
+    )
     manager._compute_rollout_metrics = lambda *_args, **_kwargs: {}
     manager._compute_reward_penalty_metrics = lambda *_args: {}
 
@@ -3869,6 +3873,7 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
     impl._tokenizer = None
     impl._effort_config = None
     impl._length_penalty_config = None
+    impl._mask_sample_rules = ()
 
     async def fake_stream_rows(environment, pending, results, shaping, *_a, **_k):
         selected.append(environment)
@@ -3882,7 +3887,7 @@ def test_restored_turn_is_dispatched_to_its_checkpoint_owner():
             )
 
     impl._stream_rows = fake_stream_rows
-    impl._results_to_completions = lambda _results: ([object()], {})
+    impl._results_to_completions = lambda _results, **_: ([object()], {}, ({}, 0))
     impl._compute_rollout_metrics = lambda *_args, **_kwargs: {}
     impl._compute_reward_penalty_metrics = lambda *_args: {}
     owner = GymCheckpointInstance("tools", 1).instance_id

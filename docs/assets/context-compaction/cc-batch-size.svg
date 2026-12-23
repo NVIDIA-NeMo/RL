@@ -64,7 +64,7 @@ svg .ok{fill:var(--green);fill-opacity:.1;stroke:var(--green);stroke-width:1.5}<
 <text class="mono" x="176" y="124">r1·s1</text>
 <rect class="ga" x="230" y="108" width="56" height="24" rx="4"/>
 <text class="mono" x="236" y="124">r1·s2</text>
-<text class="lbl" x="546" y="124">1 + 3 = 4 rows, +0 pad → 4</text>
+<text class="lbl" x="546" y="124">1 + 3 = 4 rows</text>
 <text class="cid" x="16" y="158">g1</text>
 <rect class="gb" x="50" y="142" width="56" height="24" rx="4"/>
 <text class="mono" x="56" y="158">r0·s0</text>
@@ -80,9 +80,7 @@ svg .ok{fill:var(--green);fill-opacity:.1;stroke:var(--green);stroke-width:1.5}<
 <text class="mono" x="356" y="158">r1·s3</text>
 <rect class="gb" x="410" y="142" width="56" height="24" rx="4"/>
 <text class="mono" x="416" y="158">r1·s4</text>
-<rect class="pad" x="470" y="142" width="56" height="24" rx="4"/>
-<text class="mono" x="476" y="158">pad</text>
-<text class="lbl" x="546" y="158">2 + 5 = 7 rows, +1 pad → 8</text>
+<text class="lbl" x="546" y="158">2 + 5 = 7 rows</text>
 <text class="cid" x="16" y="192">g2</text>
 <rect class="gc" x="50" y="176" width="56" height="24" rx="4"/>
 <text class="mono" x="56" y="192">r0·s0</text>
@@ -92,8 +90,10 @@ svg .ok{fill:var(--green);fill-opacity:.1;stroke:var(--green);stroke-width:1.5}<
 <text class="mono" x="176" y="192">pad</text>
 <rect class="pad" x="230" y="176" width="56" height="24" rx="4"/>
 <text class="mono" x="236" y="192">pad</text>
-<text class="lbl" x="546" y="192">1 + 1 = 2 rows, +2 pad → 4</text>
-<text class="note" x="16" y="218">Q = DP size × lcm(train microbatch size, required logprob microbatch size). Here Q = 4 × lcm(1,1) = 4.</text>
+<rect class="pad" x="290" y="176" width="56" height="24" rx="4"/>
+<text class="mono" x="296" y="192">pad</text>
+<text class="lbl" x="546" y="192">1 + 1 = 2 rows; batch 13 rows, +3 pad → 16</text>
+<text class="note" x="16" y="218">Q = DP size × lcm(train microbatch size, required logprob microbatch size). Here Q = 4 × lcm(1,1) = 4; the batch is padded once, after its last row.</text>
 <text class="note" x="16" y="234">Execution padding copies a valid input layout. It has zero loss, zero advantage and no logical owner.</text>
 
 
@@ -152,7 +152,7 @@ svg .ok{fill:var(--green);fill-opacity:.1;stroke:var(--green);stroke-width:1.5}<
 <text class="note" x="798" y="388">g1 · micro batch 2</text>
 <rect class="pad" x="734" y="402" width="56" height="24" rx="4"/>
 <text class="mono" x="740" y="418">pad</text>
-<text class="note" x="798" y="418">g1 · micro batch 3</text>
+<text class="note" x="798" y="418">g2 · micro batch 3</text>
 <rect class="pad" x="734" y="432" width="56" height="24" rx="4"/>
 <text class="mono" x="740" y="448">pad</text>
 <text class="note" x="798" y="448">g2 · micro batch 4</text>

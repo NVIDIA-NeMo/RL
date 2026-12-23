@@ -115,6 +115,49 @@ async def _drain(async_generator: AsyncIterator[Any]) -> None:
         pass
 
 
+def _fake_gym_startup(
+    monkeypatch: pytest.MonkeyPatch, *, start: MagicMock, ports: list[int]
+) -> MagicMock:
+    """Run NemoGym._spinup without Ray or servers; return the rollout-client loader.
+
+    `start` stands in for Gym's RunHelper.start. Gym's global config is the
+    config passed to the latest `start` call, as after a real start.
+    """
+    import nemo_gym.cli
+    import nemo_gym.config.global_config as gym_global_config
+    import nemo_gym.server_utils as gym_utils
+    from omegaconf import OmegaConf
+
+    import nemo_rl.environments.nemo_gym as env_module
+
+    monkeypatch.setattr(env_module, "_get_node_ip_local", lambda: "127.0.0.1")
+    free_ports = iter(ports)
+    monkeypatch.setattr(env_module, "_get_free_port_local", lambda *_: next(free_ports))
+    monkeypatch.setattr(env_module.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        env_module.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(gcs_address="127.0.0.1:1200"),
+    )
+    monkeypatch.setattr(nemo_gym.cli, "RunHelper", lambda: SimpleNamespace(start=start))
+    monkeypatch.setattr(
+        gym_global_config,
+        "get_global_config_dict",
+        lambda: start.call_args.kwargs[
+            "global_config_dict_parser_config"
+        ].initial_global_config_dict,
+    )
+    load = MagicMock(
+        side_effect=lambda head: gym_utils.ServerClient(
+            head_server_config=head, global_config_dict=OmegaConf.create({})
+        )
+    )
+    monkeypatch.setattr(gym_utils.ServerClient, "load_from_global_config", load)
+    # Keep the real ServerClient/config-load path without opening sockets.
+    monkeypatch.setattr(gym_utils, "is_global_aiohttp_client_setup", lambda: True)
+    return load
+
+
 class TestHealthCheck:
     @pytest.mark.nemo_gym
     @pytest.mark.asyncio
@@ -122,33 +165,8 @@ class TestHealthCheck:
     async def test_spinup_reuses_rollout_client_and_refreshes_it_on_restart(
         self, monkeypatch: pytest.MonkeyPatch, serialize_spinup: bool
     ) -> None:
-        import nemo_gym.cli
-        import nemo_gym.server_utils as gym_utils
-        from omegaconf import OmegaConf
-
-        import nemo_rl.environments.nemo_gym as env_module
-
-        monkeypatch.setattr(env_module, "_get_node_ip_local", lambda: "127.0.0.1")
-        ports = iter([11000, 11001])
-        monkeypatch.setattr(env_module, "_get_free_port_local", lambda *_: next(ports))
-        monkeypatch.setattr(env_module.ray, "is_initialized", lambda: True)
-        monkeypatch.setattr(
-            env_module.ray,
-            "get_runtime_context",
-            lambda: SimpleNamespace(gcs_address="127.0.0.1:1200"),
-        )
         start = MagicMock()
-        monkeypatch.setattr(
-            nemo_gym.cli, "RunHelper", lambda: SimpleNamespace(start=start)
-        )
-        load = MagicMock(
-            side_effect=lambda head: gym_utils.ServerClient(
-                head_server_config=head, global_config_dict=OmegaConf.create({})
-            )
-        )
-        monkeypatch.setattr(gym_utils.ServerClient, "load_from_global_config", load)
-        # Keep the real ServerClient/config-load path without opening sockets.
-        monkeypatch.setattr(gym_utils, "is_global_aiohttp_client_setup", lambda: True)
+        load = _fake_gym_startup(monkeypatch, start=start, ports=[11000, 11001])
 
         env = _unspun()
         spinup = NemoGymClass._spinup
@@ -176,6 +194,26 @@ class TestHealthCheck:
         with pytest.raises(ValueError, match="different Gym deployment"):
             env.rch.setup_server_client(clients[0].head_server_config)
         assert env.rch.setup_server_client() is clients[1]
+
+    @pytest.mark.nemo_gym
+    def test_spinup_follows_the_head_server_to_the_port_gym_moved_it_to(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from nemo_gym.server_utils import HEAD_SERVER_KEY_NAME
+
+        def start_on_a_fresh_port(*, global_config_dict_parser_config) -> None:
+            # What Gym's start() does when the head server's bind fails.
+            config = global_config_dict_parser_config.initial_global_config_dict
+            config[HEAD_SERVER_KEY_NAME]["port"] = 11500
+
+        start = MagicMock(side_effect=start_on_a_fresh_port)
+        load = _fake_gym_startup(monkeypatch, start=start, ports=[11000])
+
+        env = _unspun()
+        NemoGymClass._spinup(env)
+
+        assert env.head_server_config.port == 11500
+        assert load.call_args.args[0].port == 11500
 
     def test_a_healthy_gym_polls_the_run_helper(self):
         env = _unspun()

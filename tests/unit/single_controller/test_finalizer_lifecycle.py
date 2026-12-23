@@ -154,7 +154,7 @@ def _controller(actor: object) -> Any:
         token_capture=SimpleNamespace(
             staging_partition="staging",
             min_valid_fraction_per_group=None,
-            forest_training=False,
+            forest=SimpleNamespace(enabled=False),
         ),
         grpo=SimpleNamespace(
             num_prompts_per_step=1,

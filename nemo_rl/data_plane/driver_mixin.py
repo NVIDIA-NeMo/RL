@@ -20,14 +20,14 @@ from math import lcm
 from typing import Any, Optional
 
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
-from nemo_rl.data_plane.column_io import read_columns, round_up, write_columns
+from nemo_rl.data_plane.column_io import read_columns, round_up
 from nemo_rl.data_plane.interfaces import KVBatchMeta
 from nemo_rl.data_plane.schema import GLOBAL_FORWARD_PAD_SEQLEN
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
 class TQDriverMixin:
-    """Pad-target minting and column read/write against the data plane.
+    """Pad-target minting and column reads against the data plane.
 
     Hosts must provide cfg, dp_client, and the use_dynamic_batches /
     use_sequence_packing attribute pairs that Policy and Value both set.
@@ -127,7 +127,6 @@ class TQDriverMixin:
         meta: KVBatchMeta,
         *,
         select_fields: list[str],
-        pad_value_dict: Optional[dict[str, Any]] = None,
     ) -> BatchedDataDict[Any]:
         """Fetch + materialize columns from the data plane (TQ).
 
@@ -141,9 +140,4 @@ class TQDriverMixin:
             self.dp_client,
             meta,
             select_fields=select_fields,
-            pad_value_dict=pad_value_dict,
         )
-
-    def write_to_dataplane(self, meta: KVBatchMeta, fields: dict[str, Any]) -> None:
-        """Write driver-computed columns to the data plane (TQ)."""
-        write_columns(self.dp_client, meta, fields=fields)

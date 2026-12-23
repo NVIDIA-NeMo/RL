@@ -23,14 +23,14 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
 )
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
+    prepare_xtoken_cross_tokenizer_loss_input,
+)
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.utils import (
     _pack_input_ids,
     map_teacher_logits_to_draft_vocab,
     reconstruct_opd_full_teacher_logits,
-)
-from nemo_rl.algorithms.x_token.loss_utils import (
-    prepare_xtoken_cross_tokenizer_loss_input,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
@@ -745,7 +745,7 @@ def prepare_packed_loss_input(
             target_is_pre_rolled=not input_is_prepacked,
             return_packed_layout=input_is_prepacked,
             # The grad may overwrite these logits only when chunked without a sampling
-            # filter. The unfiltered KL call below reads them again, but only with one.
+            # filter. With a filter, the unfiltered KL call below reads them again.
             reuse_logits_storage=reuse_logits_storage and keeps_logits_dtype,
         )
 

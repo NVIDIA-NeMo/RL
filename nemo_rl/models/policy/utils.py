@@ -13,11 +13,15 @@
 # limitations under the License.
 
 import gc
+import importlib.util
 import os
+import re
+import subprocess
 import traceback
 import warnings
 from datetime import timedelta
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, cast
 
 import torch
@@ -31,6 +35,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmSpecificArgs,
     vllm_fp32_lm_head_enabled,
 )
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
 
 if TYPE_CHECKING:
@@ -86,6 +91,13 @@ def is_lora_enabled(policy_config: "PolicyConfig") -> bool:
     return bool(
         (automodel_config.get("enabled") and automodel_lora.get("enabled"))
         or (megatron_config.get("enabled") and megatron_lora.get("enabled"))
+    )
+
+
+def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
+    """Return whether LoRA shares a frozen base parameter between policy and reference."""
+    return (
+        lora_enabled and isinstance(item, torch.nn.Parameter) and not item.requires_grad
     )
 
 
@@ -164,15 +176,21 @@ def configure_lora_refit(policy_config: "PolicyConfig") -> None:
     configure_vllm_lora_refit(policy_config)
 
 
-def validate_automodel_pipeline_config(
+def validate_automodel_pipeline_policy_config(
     config: "PolicyConfig",
     *,
     is_vlm: bool,
-    model_config: "PretrainedConfig",
 ) -> None:
-    """Reject unsupported PP settings on the driver before creating workers."""
+    """Reject unsupported PP policy settings before allocating workers.
+
+    Args:
+        config: Policy configuration dictionary.
+        is_vlm: Whether multimodal/VLM processing is enabled.
+
+    Raises:
+        ValueError: If ``pipeline_parallel_size`` or an associated PP setting is invalid.
+    """
     from nemo_rl.models.policy import AutomodelPipelineConfig
-    from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
     automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
     pp_size = automodel_cfg["pipeline_parallel_size"]
@@ -211,33 +229,20 @@ def validate_automodel_pipeline_config(
             f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
         )
 
-    generation_cfg = config.get("generation")
-    unsupported = {
-        "sequence_packing.enabled": "sequence_packing" in config
-        and config["sequence_packing"]["enabled"],
-        "dynamic_batching.enabled": config["dynamic_batching"]["enabled"],
-        "automodel_cfg.sequence_parallel": automodel_cfg["sequence_parallel"],
-        "automodel_cfg.cpu_offload": automodel_cfg["cpu_offload"],
-        "automodel_cfg.clear_cache_every_n_steps": automodel_cfg.get(
-            "clear_cache_every_n_steps"
-        ),
-        "automodel_cfg.lora_cfg.enabled": "lora_cfg" in automodel_cfg
-        and automodel_cfg["lora_cfg"]["enabled"],
-        "draft.enabled": draft_refit_enabled(config.get("draft")),
-        "router_replay.enabled": "router_replay" in config
-        and config["router_replay"]["enabled"],
-        "reward_model_cfg.enabled": "reward_model_cfg" in config
-        and config["reward_model_cfg"]["enabled"],
-        "quant_cfg": config.get("quant_cfg") is not None,
-        "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
-        "generation.refit_transport": generation_cfg is not None
-        and generation_cfg.get("refit_transport") is not None,
-    }
-    enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
-    if enabled_unsupported:
-        raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+    if is_vlm:
+        raise ValueError("PP > 1 does not support multimodal (VLM) models.")
+
+
+def validate_automodel_pipeline_config(
+    config: "PolicyConfig",
+    *,
+    is_vlm: bool,
+    model_config: "PretrainedConfig",
+) -> None:
+    """Reject unsupported PP settings on the driver before creating workers."""
+    validate_automodel_pipeline_policy_config(config, is_vlm=is_vlm)
+    if cast("AutomodelConfig", config["automodel_cfg"])["pipeline_parallel_size"] == 1:
+        return
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):
@@ -260,16 +265,17 @@ def validate_automodel_pipeline_config(
         )
 
 
-def resolve_policy_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized policy worker FQN if ``quant_cfg`` is set, else ``default_cls``.
-
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core policy path stays
-    import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None:
-        return default_cls
-    return POLICY_WORKER_OVERRIDES.get(default_cls, default_cls)
+def resolve_policy_worker_cls(default_cls: str, config: "PolicyConfig") -> str:
+    """Resolve the configured policy worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            POLICY_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None
+            else None
+        ),
+    )
 
 
 def validate_fp32_lm_head_config(
@@ -511,6 +517,61 @@ def get_megatron_checkpoint_dir() -> str:
             )
     print(f"Using default megatron checkpoint dir: {checkpoint_dir}")
     return checkpoint_dir
+
+
+def get_megatron_conversion_cache_tag() -> str:
+    """Return the tag that keys HF -> Megatron conversions by the Megatron-Bridge build.
+
+    Megatron-Bridge can rename checkpoint keys between commits, so a conversion written
+    by one Bridge build may not load under another. The tag is ``<release>_<short
+    commit>`` when Bridge is a git checkout with its own ``.git``, and ``<release>``
+    alone otherwise (for example in a code snapshot or a site-packages install).
+    """
+    # Read package_info.py on its own: importing megatron.bridge pulls in
+    # Megatron-core and every model bridge, which the driver environment lacks.
+    spec = importlib.util.find_spec("megatron.bridge")
+    if spec is None or not spec.submodule_search_locations:
+        raise ModuleNotFoundError("No module named 'megatron.bridge'")
+    bridge_dir = next(iter(spec.submodule_search_locations))
+    info_spec = importlib.util.spec_from_file_location(
+        "_megatron_bridge_package_info", os.path.join(bridge_dir, "package_info.py")
+    )
+    assert info_spec is not None and info_spec.loader is not None
+    package_info = importlib.util.module_from_spec(info_spec)
+    info_spec.loader.exec_module(package_info)
+    # Bridge's __version__ appends the commit of whatever git repo holds its files,
+    # which is NeMo-RL's in a code snapshot, so keep only the release here.
+    tag = package_info.__version__.split("+", 1)[0]
+
+    commit = _megatron_bridge_git_commit(bridge_dir)
+    if commit:
+        tag = f"{tag}_{commit}"
+    return "mbridge_" + re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+
+
+def _megatron_bridge_git_commit(bridge_dir: str) -> Optional[str]:
+    """Return Bridge's short commit, or None when Bridge has no ``.git`` of its own."""
+    if int(os.getenv("NO_VCS_VERSION", "0")):
+        return None
+    # <repo>/src/megatron/bridge -> <repo>. Only Bridge's own .git counts: without it,
+    # git walks up and returns the commit of an enclosing repo such as NeMo-RL.
+    repo = Path(bridge_dir).resolve().parents[2]
+    if not (repo / ".git").exists():
+        return None
+    try:
+        # A checkout owned by another user (e.g. root over a user's tree) is
+        # otherwise refused as "dubious ownership".
+        result = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(repo)] + ["rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    # A fixed length: git's --short grows with the repo's object count, so the
+    # same commit would get different tags in shallow and full clones.
+    return result.stdout.strip()[:7] or None
 
 
 def get_handle_from_tensor(tensor: torch.Tensor) -> tuple[Any]:
@@ -1013,6 +1074,14 @@ def _check_weight_sync_results(results: list) -> None:
             )
 
 
+def materialize_refit_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Finish any pending DTensor redistribution before using or releasing a weight."""
+    # PyTorch exposes wait() only on async results; the wrapper type is private.
+    if hasattr(tensor, "wait"):
+        return tensor.wait()
+    return tensor
+
+
 def iter_named_tensor_buckets(
     params_generator: Iterable[tuple[str, torch.Tensor]],
     buffer_size_bytes: int,
@@ -1028,8 +1097,7 @@ def iter_named_tensor_buckets(
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
     for name, tensor in params_generator:
-        if hasattr(tensor, "wait"):
-            tensor = tensor.wait()
+        tensor = materialize_refit_tensor(tensor)
         tensor_size = tensor.numel() * tensor.element_size()
         if bucket and bucket_size + tensor_size > buffer_size_bytes:
             yield bucket
@@ -1290,13 +1358,9 @@ def connect_rollout_engines_from_distributed(
     rollout_engines: list,
     engine_gpu_counts: list[int],
 ) -> "torch.distributed.ProcessGroup":
-    """Set up the SGLang NCCL weight-update group with trainer rank 0 as rank 0.
+    """Connect only trainer rank 0 to the SGLang NCCL weight-update group.
 
-    Only trainer rank 0 broadcasts because the AutoBridge path restores
-    full HF weights, not per-PP slices.
-
-    The caller (a trainer) must invoke this only on rank 0; other ranks must
-    not call it.
+    Both Automodel and Megatron export full HF weights on that rank.
     """
     import ray
 
@@ -1392,9 +1456,7 @@ def broadcast_hf_buckets_via_distributed_impl(
         if not bucket:
             continue
 
-        # No async-collective ``.wait()`` here — AutoBridge yields plain
-        # ``torch.Tensor`` for the Megatron path (no DTensor wrapping).
-
+        # Both Automodel and Megatron supply fully materialized HF tensors.
         names = [name for name, _ in bucket]
         dtypes = [tensor.dtype for _, tensor in bucket]
         shapes = [tensor.shape for _, tensor in bucket]
@@ -1419,8 +1481,8 @@ def broadcast_hf_buckets_via_distributed_impl(
                 )
                 for engine in rollout_engines
             ]
-            # broadcast needs contiguous buffers; AutoBridge yields views. Held
-            # in a list because with async_op=True they must outlive wait().
+            # Exported views may be noncontiguous. Keep contiguous buffers alive
+            # until every asynchronous NCCL broadcast completes.
             send_buffers = [
                 tensor.data if tensor.data.is_contiguous() else tensor.data.contiguous()
                 for _, tensor in bucket

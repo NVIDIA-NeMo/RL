@@ -23,7 +23,7 @@ from __future__ import annotations
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import numpy as np
 import ray
@@ -44,6 +44,10 @@ from nemo_rl.distributed.batched_data_dict import (
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    parse_nvfp4_pertoken_rollout,
+)
 from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 
@@ -196,6 +200,7 @@ class TeacherWorkerGroup:
         if "peft" in cfg["megatron_cfg"]:
             cfg["megatron_cfg"]["peft"]["enabled"] = False
         cfg.pop("draft", None)
+        cfg["megatron_cfg"]["freeze_params_regex"] = None
         # Router replay keeps the student's rollout and training logprobs
         # consistent. A frozen teacher has no training pass, and its
         # TQ fetch does not carry routed_experts, so replay must stay off.
@@ -206,6 +211,19 @@ class TeacherWorkerGroup:
         # weights out of the config for the same reason (`weights_path=None`
         # below); this key has to be dropped explicitly.
         cfg.pop("pretrained_checkpoint", None)
+        # Per-token NVFP4 rollout is a student requirement; a frozen scoring
+        # teacher keeps its own precision unless it explicitly overrides FP4.
+        generation_cfg = cfg.get("generation")
+        if generation_cfg is not None:
+            if (
+                generation_cfg.get("backend", "vllm") == "vllm"
+                and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
+                is not None
+            ):
+                for fp4_key in ("fp4_cfg", "te_precision_config_file"):
+                    if fp4_key not in teacher_cfg.megatron_cfg_overrides:
+                        cfg["megatron_cfg"].pop(fp4_key, None)
+            generation_cfg.pop("nvfp4_pertoken_rollout", None)
         # The teacher uses the plain Megatron worker, so a student-side quant_cfg
         # would be silently ignored. Drop it explicitly and warn instead.
         if cfg.get("quant_cfg") is not None:
@@ -214,6 +232,9 @@ class TeacherWorkerGroup:
                 "running the teacher unquantized (ignoring the policy's quant_cfg)."
             )
             cfg["quant_cfg"] = None
+        # Teachers always use the plain Megatron worker, not the student's
+        # explicitly configured (or automatically filled) extension class.
+        cfg.pop("worker_extension_cls_fqn", None)
 
         tp = teacher_cfg.tensor_model_parallel_size
         pp = teacher_cfg.pipeline_model_parallel_size
