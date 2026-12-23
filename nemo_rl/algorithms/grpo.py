@@ -225,6 +225,7 @@ def _maybe_restore_async_replay_buffer_checkpoint(
     num_prompts_per_step: int,
     current_training_step: int,
     max_age_steps: int,
+    consumed_task_indices: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Restore async replay state unless the config explicitly opts out.
 
@@ -261,6 +262,7 @@ def _maybe_restore_async_replay_buffer_checkpoint(
             num_prompts_per_step=num_prompts_per_step,
             current_training_step=current_training_step,
             max_age_steps=max_age_steps,
+            consumed_task_indices=consumed_task_indices,
         )
     )
     print("✅ Replay buffer restored from checkpoint")
@@ -5037,6 +5039,15 @@ def async_grpo_train(
     replay_buffer_restore_metadata: dict[str, Any] | None = None
     rollouts_state = None
     if last_checkpoint_path is not None:
+        rollouts_path = os.path.join(last_checkpoint_path, "rollouts.pt")
+        if path_exists(rollouts_path):
+            # weights_only=False: this is a trusted same-job checkpoint artifact.
+            rollouts_state = load_checkpoint_object(rollouts_path, weights_only=False)
+
+        saved_trained_task_indices = [
+            int(ordinal)
+            for ordinal in (rollouts_state or {}).get(TRAINED_TASK_INDICES_KEY, [])
+        ]
         replay_buffer_restore_metadata = _maybe_restore_async_replay_buffer_checkpoint(
             replay_buffer,
             last_checkpoint_path,
@@ -5044,12 +5055,8 @@ def async_grpo_train(
             num_prompts_per_step=num_prompts_per_step,
             current_training_step=step,
             max_age_steps=max_trajectory_age_steps,
+            consumed_task_indices=saved_trained_task_indices or None,
         )
-
-        rollouts_path = os.path.join(last_checkpoint_path, "rollouts.pt")
-        if path_exists(rollouts_path):
-            # weights_only=False: this is a trusted same-job checkpoint artifact.
-            rollouts_state = load_checkpoint_object(rollouts_path, weights_only=False)
 
     next_nemo_gym_task_index = max(
         int((rollouts_state or {}).get(NEXT_NEMO_GYM_TASK_INDEX_KEY, 0)),

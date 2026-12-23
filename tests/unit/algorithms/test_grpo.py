@@ -197,6 +197,7 @@ def test_restore_async_replay_buffer_checkpoint_by_default(tmp_path):
         num_prompts_per_step=32,
         current_training_step=4,
         max_age_steps=1,
+        consumed_task_indices=None,
     )
 
 
@@ -2531,6 +2532,10 @@ def test_async_resume_plumbs_frontier_metadata_into_collector(
             retained_task_indices=[9, 10],
         ),
         patch("nemo_rl.algorithms.async_utils.AsyncTrajectoryCollector", collector_cls),
+        patch(
+            "nemo_rl.algorithms.grpo._maybe_restore_async_replay_buffer_checkpoint",
+            wraps=_maybe_restore_async_replay_buffer_checkpoint,
+        ) as restore_spy,
     ):
         async_grpo_train(
             mock_grpo_components["policy"],
@@ -2547,6 +2552,8 @@ def test_async_resume_plumbs_frontier_metadata_into_collector(
             master_config,
         )
 
+    restore_spy.assert_called_once()
+    assert restore_spy.call_args.kwargs["consumed_task_indices"] == [15]
     collector_kwargs = collector_cls.options.return_value.remote.call_args.kwargs
     assert collector_kwargs["next_nemo_gym_task_index"] == 4
     assert collector_kwargs["resume_frontier_ordinal"] == 8
