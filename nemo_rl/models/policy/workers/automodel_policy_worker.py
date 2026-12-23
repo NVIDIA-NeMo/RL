@@ -190,7 +190,7 @@ def _gather_model_owned_views(
             source_rank=source_rank,
             name=fqn,
             shape=view.shape,
-            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
+            dtype=_refit_tensor_dtype(fqn, view, target_dtype, source_fqn=name),
         )
         for fqn, view in adapted_views
     ]
@@ -251,7 +251,11 @@ class _TrainStepState:
 
 
 def _refit_tensor_dtype(
-    fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
+    fqn: str,
+    tensor: torch.Tensor,
+    default_dtype: torch.dtype,
+    *,
+    source_fqn: Optional[str] = None,
 ) -> torch.dtype:
     """Preserve non-floating buffers and inference-critical FP32 state.
 
@@ -270,17 +274,26 @@ def _refit_tensor_dtype(
     source FP32 tensors need to retain their precision. Add a leaf to the
     allowlist only if the pinned inference engines store it in FP32 and
     Automodel exports it in FP32 for every architecture in scope.
+
+    The allowlist checks both the exported ``fqn`` leaf and the pre-adapter
+    ``source_fqn`` leaf when provided, so adapter renames (e.g.
+    ``e_score_correction_bias`` -> ``bias``) preserve FP32.
     """
     if not tensor.is_floating_point():
         return tensor.dtype
-    preserve_fp32 = fqn.rsplit(".", maxsplit=1)[-1] in {
-        "e_score_correction_bias",
-        "A_log",
-        "hc_attn_base",
-        "hc_attn_scale",
-        "hc_ffn_base",
-        "hc_ffn_scale",
-    }
+    leaves = {fqn.rsplit(".", maxsplit=1)[-1]}
+    if source_fqn is not None:
+        leaves.add(source_fqn.rsplit(".", maxsplit=1)[-1])
+    preserve_fp32 = not leaves.isdisjoint(
+        {
+            "e_score_correction_bias",
+            "A_log",
+            "hc_attn_base",
+            "hc_attn_scale",
+            "hc_ffn_base",
+            "hc_ffn_scale",
+        }
+    )
     if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype
     return default_dtype
@@ -441,7 +454,9 @@ def _module_params_generator(
         merged_tensor = _maybe_merge_lora_weight(module_map, name, tensor)
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
-            refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
+            refit_dtype = _refit_tensor_dtype(
+                adapted_fqn, adapted_tensor, target_dtype, source_fqn=name
+            )
             yield (
                 adapted_fqn,
                 adapted_tensor.to(refit_dtype, non_blocking=True).contiguous(),
@@ -2118,7 +2133,7 @@ class AutomodelPolicyWorkerImpl(
             )
             for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
                 refit_dtype = _refit_tensor_dtype(
-                    adapted_fqn, adapted_tensor, self.dtype
+                    adapted_fqn, adapted_tensor, self.dtype, source_fqn=name
                 )
                 state_dict_info[adapted_fqn] = (adapted_tensor.shape, refit_dtype)
 
