@@ -12,7 +12,7 @@
 # Prefix caching stays off (hybrid-Mamba align cache mode asserts chunked
 # prefill) and the parent's mm_processor_cache_gb=0 keeps concrete pixels
 # available to the capture host.
-defaults: ../configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml
+defaults: ../configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-megatron-async.v1.yaml
 cluster:
   num_nodes: 1
   gpus_per_node: 2

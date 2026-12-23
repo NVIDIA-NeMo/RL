@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-DATA_DIR="${1:-tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged/data}"
+DATA_DIR="${1:-tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-forest-privileged/data}"
 mkdir -p "$DATA_DIR"
 SOURCE=3rdparty/Gym-workspace/Gym/resources_servers/example_multi_step/data/example.jsonl
 for split in train validation; do

@@ -1125,7 +1125,7 @@ def test_single_controller_mopd_recipe_builds_tropd_estimator(monkeypatch):
     repo_root = Path(__file__).resolve().parents[3]
     recipe = repo_root / (
         "examples/configs/recipes/llm/"
-        "mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller.yaml"
+        "mopd-qwen3-1.7b-3n8g-megatron-pack.yaml"
     )
     overrides = OmegaConf.from_dotlist(
         [
@@ -6434,7 +6434,7 @@ class TestNativeTQRecoverySetup:
 # ── Full-vocabulary MOPD (on_policy_distillation.full) ──────────────────────
 
 _FULLVOCAB_RECIPE = (
-    "mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller-fullvocab.yaml"
+    "mopd-qwen3-1.7b-3n8g-megatron-pack-fullvocab.yaml"
 )
 
 

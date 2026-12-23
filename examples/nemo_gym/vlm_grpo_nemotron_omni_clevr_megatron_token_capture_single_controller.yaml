@@ -15,7 +15,7 @@
 # payload carries media_tensors and whose engine stitches an already-expanded
 # prefix; on an older pin the worker's prompt preparer fails its first capture
 # call with an ImportError naming the missing stitching field.
-defaults: ../configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml
+defaults: ../configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-megatron-async.v1.yaml
 data:
   _override_: true
   max_input_seq_length: null
