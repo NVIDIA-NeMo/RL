@@ -634,15 +634,17 @@ class GeneralizedAdvantageEstimator(AdvantageEstimator):
         Returns:
             Tuple of (advantages, returns), each of shape [batch_size, seq_len].
         """
+        # Each response token counts as one GAE step. Whitening keeps the loss weights.
+        response_mask = (mask != 0).to(mask.dtype)
         token_level_rewards = self._build_token_level_rewards(
             rewards,
-            mask,
+            response_mask,
             logprobs_policy,
             logprobs_reference,
         )
 
         lam_value = self._resolve_lambda_value()
-        lam_policy = self._resolve_lambda_policy(mask)
+        lam_policy = self._resolve_lambda_policy(response_mask)
 
         # A tensor policy lambda is length-adaptive and may differ per sample.
         # Scalar overrides only need separate passes when their resolved values differ.
@@ -653,20 +655,20 @@ class GeneralizedAdvantageEstimator(AdvantageEstimator):
             _, returns = self._compute_gae(
                 token_level_rewards,
                 values,
-                mask,
+                response_mask,
                 gae_lambda=lam_value,
             )
             advantages, _ = self._compute_gae(
                 token_level_rewards,
                 values,
-                mask,
+                response_mask,
                 gae_lambda=lam_policy,
             )
         else:
             advantages, returns = self._compute_gae(
                 token_level_rewards,
                 values,
-                mask,
+                response_mask,
                 gae_lambda=lam_value,
             )
 
