@@ -5552,7 +5552,7 @@ class TestDraftSetup:
             "attention_dropout": 0.0,
             "hidden_size": 8,
             "vocab_size": 8,
-            "eagle_aux_hidden_state_layer_ids": [0, 2],
+            "eagle_aux_hidden_state_layer_ids": [3, 1],
         }
         draft_model = MagicMock()
         draft_model.modules.return_value = []
@@ -5571,10 +5571,29 @@ class TestDraftSetup:
         )
 
         assert returned_model is draft_model
+        assert mock_eagle_model.call_args.kwargs[
+            "config"
+        ].eagle_aux_hidden_state_layer_ids == [0, 2]
         mock_copy_lm_head.assert_called_once_with(
             draft_model=draft_model,
             policy_model_chunk=policy_model_chunk,
         )
+
+    @patch("transformers.AutoConfig.from_pretrained")
+    def test_checkpoint_embedding_tap_is_rejected(self, auto_config):
+        from nemo_rl.models.megatron.draft.utils import build_draft_model
+        from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+
+        auto_config.return_value.to_dict.return_value = {
+            "eagle_aux_hidden_state_layer_ids": [0, 2]
+        }
+        with pytest.raises(ValueError, match="ID 0"):
+            build_draft_model(
+                self._build_model_provider(),
+                Eagle3DraftConfig(enabled=True, model_name="draft"),
+                MagicMock(),
+                MagicMock(),
+            )
 
     @patch("nemo_rl.models.megatron.draft.utils.unwrap_model")
     def test_copy_policy_lm_head_to_draft_raises_on_shape_mismatch(

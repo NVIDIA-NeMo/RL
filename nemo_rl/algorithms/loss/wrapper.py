@@ -18,13 +18,22 @@ from typing import Any, Callable, Optional, TypeVar
 import torch
 import torch.distributed
 
-from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
+from nemo_rl.algorithms.loss.draft import (
+    DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+    DRAFT_LOSS_METRIC_KEY,
+    DraftLossStats,
+)
 from nemo_rl.algorithms.loss.interfaces import (
     ROW_OUTPUT_KEYS,
     ROW_OUTPUTS_KEY,
     LossFunction,
 )
 from nemo_rl.algorithms.loss.loss_functions import DraftCrossEntropyLossFn
+from nemo_rl.algorithms.loss.utils import (
+    draft_pass_inputs,
+    map_teacher_logits_to_draft_vocab,
+    pack_draft_token_mask,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.sequence_lengths import CpuIntTuple
 
@@ -294,108 +303,93 @@ class SequencePackingFusionLossWrapper:
 
 
 class DraftLossWrapper:
-    """Combine policy loss with draft soft cross-entropy loss.
-
-    Two layouts are supported:
-
-    - Unpacked (default): ``prepare_fn`` (``prepare_loss_input`` with
-      ``LossInputType.DRAFT``) builds the shifted teacher logits and token mask
-      from the ``[B, S]`` batch, and the student logits come from
-      ``data["student_logits"]``.
-    - Packed (``cu_seqlens_q`` given): the draft cross-entropy is computed once
-      over the packed ``[1, T_packed]`` layout. The teacher logits are
-      left-shifted within each packed segment and restricted to the draft
-      vocabulary, and the token mask is packed with the same per-sequence
-      shift; ``student_logits`` must be passed explicitly (it is kept out of
-      the data dict so the packing loss wrappers never slice it).
-    """
+    """Combine policy loss with token-normalized EAGLE loss at every depth."""
 
     def __init__(
         self,
         loss_fn: Callable[..., tuple[torch.Tensor, dict[str, Any]]],
-        prepare_fn: Optional[Callable[Any, Any]],
-        data_dict: BatchedDataDict[Any],
+        student_logits_by_pass: list[torch.Tensor],
+        *,
         loss_weight: float = 1.0,
         vocab_parallel_rank: Optional[int] = None,
         vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
-        context_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
         defer_normalization: bool = False,
         cu_seqlens_q: Optional[torch.Tensor] = None,
         cu_seqlens_q_padded: Optional[torch.Tensor] = None,
         d2t: Optional[torch.Tensor] = None,
-        student_logits: Optional[torch.Tensor] = None,
         token_chunk_size: int = DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+        global_draft_pass_counts: Optional[torch.Tensor] = None,
+        ttt_step_loss_decay: float = 1.0,
     ):
+        depth = len(student_logits_by_pass)
+        if not depth or (
+            depth > 1 and (cu_seqlens_q is not None or defer_normalization)
+        ):
+            raise ValueError(
+                "Packed and split-step EAGLE training require exactly one draft pass."
+            )
+        if not defer_normalization and (
+            global_draft_pass_counts is None
+            or global_draft_pass_counts.shape != (depth,)
+        ):
+            raise ValueError(
+                "EAGLE requires one global valid-token count per draft pass."
+            )
         self.loss_fn = loss_fn
-        self.prepare_fn = prepare_fn
-        self.data_dict = data_dict
+        self.student_logits_by_pass = student_logits_by_pass
         self.loss_weight = loss_weight
+        self.global_draft_pass_counts = global_draft_pass_counts
         self.vocab_parallel_rank = vocab_parallel_rank
         self.vocab_parallel_group = vocab_parallel_group
-        self.context_parallel_group = context_parallel_group
         self.defer_normalization = defer_normalization
         self.cu_seqlens_q = cu_seqlens_q
-        self.cu_seqlens_q_padded = (
-            cu_seqlens_q_padded if cu_seqlens_q_padded is not None else cu_seqlens_q
-        )
+        self.cu_seqlens_q_padded = cu_seqlens_q_padded
         self.d2t = d2t
-        self.student_logits = student_logits
-        if cu_seqlens_q is not None and student_logits is None:
-            raise ValueError("student_logits must be passed explicitly in packed mode.")
-        if cu_seqlens_q is not None and defer_normalization:
-            # The packed path normalizes inside _packed_draft_loss and emits no
-            # step payload, so a deferred caller would silently keep the policy
-            # denominator on the draft gradients. Fail loudly instead.
-            raise ValueError(
-                "deferred draft normalization is not supported in packed mode."
-            )
-        if cu_seqlens_q is None and prepare_fn is None:
-            raise ValueError("prepare_fn is required in unpacked mode.")
+        self.ttt_step_loss_decay = ttt_step_loss_decay
         self.draft_loss_fn = DraftCrossEntropyLossFn(
             vocab_parallel_group=vocab_parallel_group,
             token_chunk_size=token_chunk_size,
         )
 
-    def _packed_draft_loss(
-        self,
-        next_token_logits: torch.Tensor,
-        data: BatchedDataDict[Any],
-        global_valid_seqs: torch.Tensor | None,
-        global_valid_toks: torch.Tensor,
-    ) -> torch.Tensor:
-        from nemo_rl.algorithms.loss.utils import (
-            map_teacher_logits_to_draft_vocab,
-            pack_rolled_draft_token_mask,
-            roll_packed_seq_dim,
-        )
-
-        teacher_logits = roll_packed_seq_dim(
-            next_token_logits.detach(), self.cu_seqlens_q_padded, seq_dim=1
-        )
-        teacher_logits = map_teacher_logits_to_draft_vocab(
-            teacher_logits,
+    def _loss_stats(
+        self, logits: torch.Tensor, data: BatchedDataDict[Any]
+    ) -> DraftLossStats:
+        teacher = map_teacher_logits_to_draft_vocab(
+            logits.detach(),
             self.d2t,
             vocab_parallel_rank=self.vocab_parallel_rank,
             vocab_parallel_group=self.vocab_parallel_group,
+            token_chunk_size=self.draft_loss_fn.token_chunk_size,
         )
-        token_mask = pack_rolled_draft_token_mask(
-            data["token_mask"],
-            data["sample_mask"],
-            self.cu_seqlens_q,
-            self.cu_seqlens_q_padded,
+        mask = data["token_mask"]
+        if self.cu_seqlens_q is not None:
+            padded = self.cu_seqlens_q_padded
+            mask = pack_draft_token_mask(
+                mask,
+                data["sample_mask"],
+                self.cu_seqlens_q,
+                padded if padded is not None else self.cu_seqlens_q,
+            )
+            # Each sample's weight has already been applied before packing.
+            data = BatchedDataDict({"sample_mask": mask.new_ones(1)})
+
+        numerators, local_counts = [], []
+        for depth, student in enumerate(self.student_logits_by_pass, 1):
+            inputs = draft_pass_inputs(teacher, student, mask, depth)
+            if inputs["token_mask"].numel() == 0:
+                # Keep the graph connected even on ranks with no valid targets.
+                numerators.append(student[:, :0].sum(dtype=torch.float32).reshape(1))
+                local_counts.append(teacher.new_zeros(1, dtype=torch.float32))
+                continue
+            stats = self.draft_loss_fn.loss_stats(data=data, **inputs)
+            numerators.append(stats.numerators)
+            local_counts.append(stats.counts)
+
+        weights = teacher.new_tensor(
+            [self.ttt_step_loss_decay**i for i in range(len(numerators))],
+            dtype=torch.float32,
         )
-        # sample_mask is already folded into the packed token mask.
-        ones_sample_mask = torch.ones(
-            1, dtype=token_mask.dtype, device=token_mask.device
-        )
-        return self.draft_loss_fn(
-            teacher_logits=teacher_logits,
-            student_logits=self.student_logits,
-            token_mask=token_mask,
-            data=BatchedDataDict({"sample_mask": ones_sample_mask}),
-            global_valid_seqs=global_valid_seqs,
-            global_valid_toks=global_valid_toks,
-        )
+        return DraftLossStats(torch.cat(numerators), torch.cat(local_counts), weights)
 
     def __call__(
         self,
@@ -405,51 +399,26 @@ class DraftLossWrapper:
         global_valid_toks: torch.Tensor | None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        if global_valid_toks is None:
-            raise ValueError("global_valid_toks is required for DraftLossWrapper.")
         policy_loss, metrics = self.loss_fn(
-            next_token_logits,
-            data,
-            global_valid_seqs,
-            global_valid_toks,
-            **kwargs,
+            next_token_logits, data, global_valid_seqs, global_valid_toks, **kwargs
         )
-
-        # Function-local import: step_state lives under models.megatron.draft,
-        # whose package import pulls the modelopt chain non-megatron users avoid.
-        from nemo_rl.models.megatron.draft.step_state import (
-            DRAFT_LOSS_METRIC_KEY,
-            DRAFT_STEP_PAYLOAD_KEY,
-            DraftStepState,
-        )
-
-        if self.cu_seqlens_q is not None:
-            draft_loss = self._packed_draft_loss(
-                next_token_logits, data, global_valid_seqs, global_valid_toks
+        stats = self._loss_stats(next_token_logits, data)
+        counts = self.global_draft_pass_counts
+        if self.defer_normalization:
+            from nemo_rl.models.megatron.draft.step_state import (
+                DRAFT_STEP_PAYLOAD_KEY,
+                DraftStepState,
             )
-        else:
-            loss_input, data = self.prepare_fn(
-                logits=next_token_logits,
-                data=data,
-                loss_fn=self.draft_loss_fn,
-                vocab_parallel_rank=self.vocab_parallel_rank,
-                vocab_parallel_group=self.vocab_parallel_group,
-                context_parallel_group=self.context_parallel_group,
-            )
-            if self.defer_normalization:
-                stats = self.draft_loss_fn.loss_stats(data=data, **loss_input)
-                draft_loss = stats.normalized(
-                    normalization_counts=torch.ones_like(stats.counts),
-                )
-                # Deferred payloads are only consumed by the Megatron split API.
-                metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
-            else:
-                draft_loss = self.draft_loss_fn(
-                    data=data,
-                    global_valid_seqs=global_valid_seqs,
-                    global_valid_toks=global_valid_toks,
-                    **loss_input,
-                )
+
+            metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
+            counts = torch.ones_like(stats.counts)
+        assert counts is not None
+        draft_loss = stats.normalized(normalization_counts=counts)
+        if len(self.student_logits_by_pass) > 1:
+            # The driver sums microbatch metrics, so use global denominators here too.
+            per_pass = stats.numerators.detach() / counts.clamp_min(1)
+            for i, value in enumerate(per_pass.tolist(), 1):
+                metrics[f"draft_loss_pass_{i}"] = value
         combined_loss = policy_loss + self.loss_weight * draft_loss
         draft_loss_value = float(draft_loss.detach().item())
         if not self.defer_normalization:

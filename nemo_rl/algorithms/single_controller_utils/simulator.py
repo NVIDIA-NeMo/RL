@@ -168,6 +168,11 @@ def apply_simulator_overrides(
                 stop_at_validation_metric=None, stop_at_validation_threshold=None
             )
     raw_config["data"]["validation"] = None
+    # The no-op trainer never updates a draft. Keep vLLM's speculative
+    # config intact so rollout still loads the requested checkpoint.
+    draft = raw_config["policy"].get("draft")
+    if settings.uses_no_op_trainer and draft is not None:
+        draft["enabled"] = False
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
         # Where configure_generation_config would default a training run to

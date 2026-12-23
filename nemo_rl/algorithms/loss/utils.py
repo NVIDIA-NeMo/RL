@@ -108,6 +108,7 @@ def map_teacher_logits_to_draft_vocab(
     d2t: Optional[torch.Tensor],
     vocab_parallel_rank: Optional[int] = None,
     vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    token_chunk_size: Optional[int] = None,
 ) -> torch.Tensor:
     """Restrict full-vocab teacher logits to the draft vocabulary via ``d2t``.
 
@@ -116,76 +117,71 @@ def map_teacher_logits_to_draft_vocab(
     are gathered to the full vocab and re-sliced to this rank's shard of the
     draft vocabulary (the draft output layer is sharded the same way). No-op
     when ``d2t`` is None (full-vocab drafts).
+
+    ``token_chunk_size`` gathers and subsets that many tokens at a time: the
+    full ``[B, S, V_full]`` gather peaks at several GiB at long sequence
+    lengths while only the ``[B, S, draft_vocab/tp]`` subset survives.
     """
     if d2t is None:
         return teacher_logits
     reverse_mapping = (
         torch.arange(len(d2t), device=teacher_logits.device, dtype=d2t.dtype) + d2t
     )
-    if vocab_parallel_group is not None:
+    if vocab_parallel_group is not None and vocab_parallel_group.size() > 1:
         from megatron.core.tensor_parallel import (
             gather_from_tensor_model_parallel_region,
         )
 
-        teacher_logits = gather_from_tensor_model_parallel_region(
-            teacher_logits, vocab_parallel_group
-        )
         tp_size = torch.distributed.get_world_size(vocab_parallel_group)
         local_draft_size = len(d2t) // tp_size
         assert vocab_parallel_rank is not None
         start_index = vocab_parallel_rank * local_draft_size
         end_index = (vocab_parallel_rank + 1) * local_draft_size
         reverse_mapping = reverse_mapping[start_index:end_index]
+
+        if token_chunk_size is None:
+            teacher_logits = gather_from_tensor_model_parallel_region(
+                teacher_logits, vocab_parallel_group
+            )
+        else:
+            flat_teacher = teacher_logits.reshape(-1, teacher_logits.shape[-1])
+            subset_teacher = flat_teacher.new_empty(
+                flat_teacher.shape[0], reverse_mapping.shape[0]
+            )
+            for start in range(0, flat_teacher.shape[0], token_chunk_size):
+                end = min(start + token_chunk_size, flat_teacher.shape[0])
+                subset_teacher[start:end] = gather_from_tensor_model_parallel_region(
+                    flat_teacher[start:end], vocab_parallel_group
+                )[:, reverse_mapping]
+            return subset_teacher.reshape(*teacher_logits.shape[:-1], -1)
     return teacher_logits[:, :, reverse_mapping]
 
 
-def roll_packed_seq_dim(
-    tensor: torch.Tensor,
-    cu_seqlens_padded: torch.Tensor,
-    seq_dim: int,
-) -> torch.Tensor:
-    """Left-shift a packed tensor by one along ``seq_dim`` within each segment.
-
-    Equivalent to a per-sequence ``torch.roll(shifts=-1)`` over the packed
-    layout: one global roll followed by zeroing each segment's final slot (the
-    only positions where the global roll would leak the next segment's first
-    row). Segment boundaries come from ``cu_seqlens_padded``, the physical
-    offsets of the packed layout.
-    """
-    rolled = torch.roll(tensor, shifts=-1, dims=seq_dim)
-    boundary_index = (cu_seqlens_padded[1:] - 1).to(
-        dtype=torch.long, device=rolled.device
-    )
-    index: list[Any] = [slice(None)] * rolled.dim()
-    index[seq_dim] = boundary_index
-    rolled[tuple(index)] = 0
-    return rolled
+def draft_pass_inputs(
+    teacher: torch.Tensor, student: torch.Tensor, token_mask: torch.Tensor, depth: int
+) -> dict[str, torch.Tensor]:
+    """At anchor i, pass d consumes x[i+d] and predicts x[i+d+1]."""
+    return {
+        "teacher_logits": teacher[:, depth:-1],
+        "student_logits": student[:, : -(depth + 1)],
+        "token_mask": token_mask[:, depth + 1 :],
+    }
 
 
-def pack_rolled_draft_token_mask(
+def pack_draft_token_mask(
     token_mask: torch.Tensor,
     sample_mask: torch.Tensor,
     cu_seqlens: torch.Tensor,
     cu_seqlens_padded: torch.Tensor,
 ) -> torch.Tensor:
-    """Build the packed draft-loss mask ``[1, T_packed]`` from unpacked masks.
-
-    Mirrors the non-packed DRAFT prepare (``token_mask`` left-shifted by one,
-    scaled by ``sample_mask``), laid out at each sequence's padded offset.
-    Each sequence's last real slot (whose shifted target would cross the
-    boundary) and all padding slots stay zero.
-
-    Reuses ``_pack_input_ids`` for the padded-offset layout (including its
-    clamp for bin-alignment padding absorbed into the last sequence's
-    effective length) and ``roll_packed_seq_dim`` for the boundary-safe
-    per-segment left shift.
-    """
-    packed = _pack_input_ids(
-        token_mask * sample_mask.unsqueeze(-1),
-        to_cpu_int_tuple(cu_seqlens),
-        to_cpu_int_tuple(cu_seqlens_padded),
+    """Pack the unshifted target mask for single-pass training."""
+    weighted = token_mask * sample_mask[:, None]
+    # The first two targets of each document have no in-document anchor.
+    # Mask them before packing so a global two-token slice never supervises a seam.
+    weighted[:, :2] = 0
+    return _pack_input_ids(
+        weighted, to_cpu_int_tuple(cu_seqlens), to_cpu_int_tuple(cu_seqlens_padded)
     )
-    return roll_packed_seq_dim(packed, cu_seqlens_padded, seq_dim=1)
 
 
 def _project_hidden_states_per_teacher(
@@ -408,6 +404,20 @@ def reconstruct_opd_full_teacher_logits(
             f"width; got {teacher_logits.shape[-1]} vs {vocab_shard_size}."
         )
     return teacher_logits
+
+
+def compute_draft_pass_valid_counts(
+    token_mask: torch.Tensor,
+    sample_mask: torch.Tensor,
+    *,
+    ttt_steps: int,
+) -> torch.Tensor:
+    """Sum shifted masks in FP32 before reducing counts across DP ranks."""
+    # Pass d (starting at 1) predicts x[i+d+1], so each pass drops one more token.
+    by_position = (token_mask[:, 2:] * sample_mask[:, None]).sum(
+        dim=0, dtype=torch.float32
+    )
+    return torch.stack([by_position[step:].sum() for step in range(ttt_steps)])
 
 
 def _pack_input_ids(

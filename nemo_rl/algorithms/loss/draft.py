@@ -27,6 +27,7 @@ import torch
 # ``policy.draft.token_chunk_size`` for models whose vocabulary makes that tile
 # too large (lower it) or too small to keep the GPU busy (raise it).
 DEFAULT_DRAFT_TOKEN_CHUNK_SIZE = 4096
+DRAFT_LOSS_METRIC_KEY = "draft_loss"
 
 # Every dtype the installed torch exposes gets its own header code, sorted by
 # name so all ranks agree. A shared fallback sentinel would let two ranks pass

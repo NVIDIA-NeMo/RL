@@ -32,6 +32,7 @@ from nemo_rl.models.generation.vllm.checkpoint_engine import (
     resolve_rollout_rank,
 )
 from nemo_rl.models.generation.vllm.draft_utils import (
+    DRAFT_DISABLE_LM_HEAD_SHARING_ENV,
     DRAFT_DISABLE_MODULE_SHARING_ENV,
     _assert_drafter_owns_modules,
     _draft_owns_speculator,
@@ -46,6 +47,7 @@ from nemo_rl.models.generation.vllm.lora_utils import (
     native_lora_refit_settings,
 )
 from nemo_rl.models.generation.vllm.patches import (
+    disable_draft_lm_head_sharing,
     finalize_radio_layerscale_loading,
     prefetch_radio_checkpoint_index,
     radio_layerscale_full_reload,
@@ -99,6 +101,8 @@ WeightUpdateFinalizer = Callable[[], None]
 
 if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
     disable_draft_module_sharing()
+if os.environ.get(DRAFT_DISABLE_LM_HEAD_SHARING_ENV) == "1":
+    disable_draft_lm_head_sharing()
 
 
 class IPCWeightManifestError(RuntimeError):

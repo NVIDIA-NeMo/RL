@@ -1363,13 +1363,12 @@ def build_draft_model(
     )
     config.rotary_percent = model_provider.rotary_percent
     config.rotary_base = hf_config.get("rope_theta", model_provider.rotary_base)
+    rope_scaling = hf_config.get("rope_scaling") or {}
     config.rope_scaling = (
-        "rope_scaling" in hf_config if hf_config else model_provider.rope_scaling
+        bool(rope_scaling) if hf_config else model_provider.rope_scaling
     )
-    config.rope_scaling_factor = (
-        hf_config.get("rope_scaling", {}).get("factor")
-        if hf_config
-        else model_provider.rope_scaling_factor
+    config.rope_scaling_factor = rope_scaling.get(
+        "factor", model_provider.rope_scaling_factor
     )
 
     config.use_input_layernorm_in_first_layer = hf_config.get(
@@ -1378,9 +1377,17 @@ def build_draft_model(
     config.use_last_layernorm = hf_config.get("use_last_layernorm", True)
     config.use_aux_hidden_state = hf_config.get("use_aux_hidden_state", True)
     if model_name is not None:
-        config.eagle_aux_hidden_state_layer_ids = hf_config.get(
-            "eagle_aux_hidden_state_layer_ids", []
-        )
+        # vLLM numbers hidden states from the embedding (0), then appends
+        # each selected layer output once in execution order.
+        ids = hf_config.get("eagle_aux_hidden_state_layer_ids") or []
+        if any(
+            type(i) is not int or not 1 <= i <= model_provider.num_layers for i in ids
+        ):
+            raise ValueError(
+                f"eagle_aux_hidden_state_layer_ids must select layer outputs in [1, {model_provider.num_layers}]. "
+                "ID 0 selects the embedding, which is unsupported as an auxiliary state."
+            )
+        config.eagle_aux_hidden_state_layer_ids = sorted({i - 1 for i in ids})
     else:
         config.eagle_aux_hidden_state_layer_ids = draft_config.aux_layer_indices or []
     if (
@@ -1395,7 +1402,7 @@ def build_draft_model(
     config.use_mtp_layernorm = config.parallel_draft_heads_num_layers = None
     config.has_lm_head = True
 
-    draft_model = EagleModel(config=config)
+    draft_model = EagleModel(config=config, ttt_steps=draft_config.ttt_steps)
     tp_group = getattr(pg_collection, "tp", None)
     if tp_group is not None:
         for module in draft_model.modules():

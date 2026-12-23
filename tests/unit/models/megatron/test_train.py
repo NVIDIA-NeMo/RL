@@ -1047,7 +1047,7 @@ class TestForwardWithPostProcessingFn:
                 draft_model=None,
             )
 
-        assert "student_logits" not in data_dict
+        assert "student_logits_by_pass" not in data_dict
         assert callable(wrapped_fn)
         assert torch.equal(output, mock_model_forward.return_value)
 
@@ -1055,14 +1055,16 @@ class TestForwardWithPostProcessingFn:
     @patch("nemo_rl.models.megatron.train.get_context_parallel_group")
     @patch("nemo_rl.models.megatron.train.get_capture_context")
     @patch("nemo_rl.models.megatron.train.model_forward")
-    def test_forward_with_draft_model_rolls_input_embeds_before_draft_forward(
+    @pytest.mark.parametrize("owns_draft", [False, True])
+    def test_only_draft_owner_rolls_captured_embeddings(
         self,
         mock_model_forward,
         mock_get_capture_context,
         mock_get_cp_group,
         mock_roll_tensor,
+        owns_draft,
     ):
-        """Draft forward should consume the one-token-shifted input embeddings."""
+        """All PP stages transfer taps, only the owner runs the draft."""
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LogprobsPostProcessor,
@@ -1101,21 +1103,30 @@ class TestForwardWithPostProcessingFn:
         post_processor = LogprobsPostProcessor(
             cfg={"sequence_packing": {"enabled": False}}
         )
-        draft_model = MagicMock(return_value=student_logits)
+        draft_model = MagicMock(ttt_steps=1, return_value=[student_logits])
 
         with patch.object(post_processor, "__call__", return_value=MagicMock()):
             forward_with_post_processing_fn(
                 data_iterator=iter([processed_mb]),
                 model=MagicMock(),
                 post_processing_fn=post_processor,
-                draft_model=draft_model,
+                draft_model=draft_model if owns_draft else None,
+                enable_hidden_capture=True,
+                draft_aux_layer_indices=(0, 2),
             )
 
+        assert mock_get_capture_context.call_args.kwargs["aux_layer_indices"] == (0, 2)
+        mock_capture.get_captured_states.assert_called_once_with()
+        if not owns_draft:
+            mock_roll_tensor.assert_not_called()
+            assert "student_logits_by_pass" not in data_dict
+            return
         mock_roll_tensor.assert_called_once_with(
             inputs_embeds,
             shifts=-1,
             dims=0,
             cp_group=cp_group,
+            return_sum=False,
         )
         draft_model.assert_called_once_with(
             hidden_states=hidden_states,
@@ -1123,7 +1134,7 @@ class TestForwardWithPostProcessingFn:
             attention_mask=attention_mask,
             packed_seq_params=None,
         )
-        assert data_dict["student_logits"] is student_logits
+        assert data_dict["student_logits_by_pass"][0] is student_logits
 
     @patch("nemo_rl.models.megatron.train._pack_input_ids")
     @patch("nemo_rl.models.megatron.train.get_capture_context")
@@ -1177,7 +1188,7 @@ class TestForwardWithPostProcessingFn:
         post_processor = LogprobsPostProcessor(
             cfg={"sequence_packing": {"enabled": True}}
         )
-        draft_model = MagicMock(return_value=student_logits)
+        draft_model = MagicMock(ttt_steps=1, return_value=[student_logits])
 
         with patch.object(post_processor, "__call__", return_value=MagicMock()):
             forward_with_post_processing_fn(
@@ -1202,7 +1213,7 @@ class TestForwardWithPostProcessingFn:
             attention_mask=attention_mask,
             packed_seq_params=packed_seq_params,
         )
-        assert data_dict["student_logits"] is student_logits
+        assert data_dict["student_logits_by_pass"][0] is student_logits
 
 
 class TestMegatronForwardBackward:

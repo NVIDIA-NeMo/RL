@@ -15,6 +15,7 @@
 import pytest
 
 from nemo_rl.models.generation.vllm.draft_utils import (
+    draft_lm_head_sharing_disable_required,
     draft_module_sharing_disable_required,
 )
 
@@ -56,8 +57,22 @@ def test_draft_module_sharing_disable_required(
         method, load_format=load_format, draft_full_refit=draft_full_refit
     )
     assert draft_module_sharing_disable_required(config) == expected
+    assert not draft_lm_head_sharing_disable_required(config)
+    config["_draft_weights_from_refit"] = True
+    assert draft_lm_head_sharing_disable_required(config) == (
+        method == "eagle3" and not draft_full_refit
+    )
 
 
 def test_draft_module_sharing_disable_required_no_speculative_config():
     config = {"vllm_cfg": {"load_format": "dummy"}, "vllm_kwargs": {}}
     assert draft_module_sharing_disable_required(config) is False
+
+
+def test_partial_eagle_refit_when_vllm_infers_method():
+    for spec in ({"model": "full_eagle3"}, {"model": "full_eagle3", "method": None}):
+        cfg = {
+            "vllm_kwargs": {"speculative_config": spec},
+            "_draft_weights_from_refit": True,
+        }
+        assert draft_lm_head_sharing_disable_required(cfg)

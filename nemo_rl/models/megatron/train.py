@@ -308,8 +308,9 @@ def forward_with_post_processing_fn(
     sampling_params: Optional[TrainingSamplingParams] = None,
     straggler_timer: Optional[StragglerDetector] = None,
     draft_model: Optional[MegatronModule] = None,
-    enable_hidden_capture: Optional[bool] = False,
+    enable_hidden_capture: bool = False,
     enable_opd_full_capture: bool = False,
+    draft_aux_layer_indices: Optional[Tuple[int, ...]] = None,
     use_fused_linear_logprobs: bool = False,
     use_router_replay: bool = False,
     router_replay_train: bool = False,
@@ -334,6 +335,7 @@ def forward_with_post_processing_fn(
         enable_hidden_capture: Whether to enable hidden state capture for draft model training
         enable_opd_full_capture: Whether to capture pre-LM-head hidden states for
             the full-vocabulary MOPD teacher payload
+        draft_aux_layer_indices: Policy layer IDs selected by the draft checkpoint.
         model_slices_context_parallel_inputs: Whether the model CP-slices its own inputs.
 
     Returns:
@@ -367,13 +369,10 @@ def forward_with_post_processing_fn(
             )
         set_router_replay_forward(model, routed_experts_cp_sharded)
 
-    # Insert hook to capture hidden states and embeddings for draft model training if draft_model is provided
-    #
-    # TODO: rename get_capture_context to get_draft_capture_context -- beside the
-    # opd_full capture below the unqualified name reads as the generic one. Not
-    # done here: it would pull draft/*.py and three @patch paths in
-    # test_train.py into an unrelated feature's review.
-    capture_context, capture = get_capture_context(model, enable_hidden_capture)
+    # Every PP stage must post the same transfers, including stages without a draft.
+    capture_context, capture = get_capture_context(
+        model, enable_hidden_capture, aux_layer_indices=draft_aux_layer_indices
+    )
     # Independent of the draft capture above: grabs the pre-LM-head hidden states
     # a frozen MOPD teacher ships for full-vocabulary distillation.
     opd_full_capture_context, opd_full_capture = get_opd_full_capture_context(
@@ -412,10 +411,10 @@ def forward_with_post_processing_fn(
         else:
             clear_router_replay(model)
 
-    if capture is not None:
+    captured_states = capture.get_captured_states() if capture is not None else None
+    if draft_model is not None and captured_states is not None:
         from megatron.core.transformer.multi_token_prediction import roll_tensor
 
-        captured_states = capture.get_captured_states()
         if packed_seq_params is not None:
             # Packed layout: rolling the captured embeddings would leak the
             # next segment's first token across every packing boundary, so
@@ -439,8 +438,9 @@ def forward_with_post_processing_fn(
                 shifts=-1,
                 dims=0,
                 cp_group=get_context_parallel_group(),
+                return_sum=False,
             )[0]
-        data_dict["student_logits"] = draft_model(
+        data_dict["student_logits_by_pass"] = draft_model(
             hidden_states=captured_states.hidden_states,
             input_embeds=shifted_input_embeds,
             attention_mask=attention_mask,
@@ -529,8 +529,9 @@ def megatron_forward_backward(
     sampling_params: Optional[TrainingSamplingParams] = None,
     straggler_timer: Optional[StragglerDetector] = None,
     draft_model: Optional[MegatronModule] = None,
-    enable_hidden_capture: Optional[bool] = False,
+    enable_hidden_capture: bool = False,
     enable_opd_full_capture: bool = False,
+    draft_aux_layer_indices: Optional[Tuple[int, ...]] = None,
     use_fused_linear_logprobs: bool = False,
     use_router_replay: bool = False,
     router_replay_train: bool = False,
@@ -559,6 +560,7 @@ def megatron_forward_backward(
         enable_hidden_capture: Whether to enable hidden state capture for draft model training
         enable_opd_full_capture: Whether to capture pre-LM-head hidden states for
             the full-vocabulary MOPD teacher payload
+        draft_aux_layer_indices: Aux-layer ids for the draft hidden-state capture
         model_slices_context_parallel_inputs: Whether the model CP-slices its own inputs.
 
     Returns:
@@ -575,6 +577,7 @@ def megatron_forward_backward(
         draft_model=draft_model,
         enable_hidden_capture=enable_hidden_capture,
         enable_opd_full_capture=enable_opd_full_capture,
+        draft_aux_layer_indices=draft_aux_layer_indices,
         use_fused_linear_logprobs=use_fused_linear_logprobs,
         use_router_replay=use_router_replay,
         router_replay_train=router_replay_train,
@@ -611,6 +614,7 @@ class LossPostProcessor:
         draft_model: Optional[MegatronModule] = None,
         prepare_fn: Optional[Callable[..., Any]] = None,
         defer_draft_normalization: bool = False,
+        global_draft_pass_counts: Optional[torch.Tensor] = None,
         teacher_output_layer_weight_by_index: Optional[dict[int, torch.Tensor]] = None,
     ):
         """Build a per-microbatch loss post-processor for the Megatron train loop.
@@ -628,6 +632,7 @@ class LossPostProcessor:
                 vocab_parallel_group, context_parallel_group)`` and return
                 ``(loss_input, data)``; value models pass one that right-shifts
                 and CP-all-gathers the scalar value-head output.
+            global_draft_pass_counts: DP-reduced valid-token counts for each TTT pass.
             defer_draft_normalization: Return raw draft loss statistics for split
                 optimizer-step finalization instead of normalizing per microbatch.
             teacher_output_layer_weight_by_index: This rank's teacher LM-head
@@ -646,6 +651,7 @@ class LossPostProcessor:
         self.sampling_params = sampling_params
         self.prepare_fn = prepare_fn
         self.defer_draft_normalization = defer_draft_normalization
+        self.global_draft_pass_counts = global_draft_pass_counts
         self.teacher_output_layer_weight_by_index = teacher_output_layer_weight_by_index
         if draft_model is not None and draft_model.eagle_module is not None:
             self.d2t = getattr(draft_model.eagle_module, "d2t", None)
@@ -737,7 +743,6 @@ class LossPostProcessor:
             prepare_loss_input_wrapped = partial(
                 prepare_loss_input,
                 sampling_params=self.sampling_params,
-                d2t=self.d2t,
                 chunk_size=logprob_chunk_size,
                 teacher_output_layer_weight_by_index=self.teacher_output_layer_weight_by_index,
             )
@@ -784,33 +789,6 @@ class LossPostProcessor:
                 vocab_parallel_group=get_tensor_model_parallel_group(),
                 context_parallel_group=get_context_parallel_group(),
             )
-            if "student_logits" in data_dict:
-                # Entrypoint validation rejects fused logprobs for drafts because
-                # the fused path never materializes the teacher's next-token logits.
-                # Keep the draft head's packed logits out of the policy-loss
-                # data so the per-sequence packing slicers never see them.
-                student_logits = data_dict.pop("student_logits")
-                loss_fn_wrapped = DraftLossWrapper(
-                    loss_fn=loss_fn_wrapped,
-                    prepare_fn=None,
-                    data_dict=data_dict,
-                    loss_weight=float(self.cfg["draft"].loss_weight),
-                    vocab_parallel_rank=get_tensor_model_parallel_rank(),
-                    vocab_parallel_group=get_tensor_model_parallel_group(),
-                    context_parallel_group=get_context_parallel_group(),
-                    cu_seqlens_q=packed_seq_params.cu_seqlens_q,
-                    cu_seqlens_q_padded=packed_seq_params.cu_seqlens_q_padded,
-                    d2t=self.d2t,
-                    student_logits=student_logits,
-                    token_chunk_size=int(
-                        getattr(
-                            self.cfg["draft"],
-                            "token_chunk_size",
-                            DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-                        )
-                    ),
-                    defer_normalization=self.defer_draft_normalization,
-                )
         else:
             loss_fn_wrapped = partial(
                 wrap_loss_fn_with_input_preparation,
@@ -820,24 +798,30 @@ class LossPostProcessor:
                 vocab_parallel_group=get_tensor_model_parallel_group(),
                 context_parallel_group=get_context_parallel_group(),
             )
-            if "student_logits" in data_dict:
-                loss_fn_wrapped = DraftLossWrapper(
-                    loss_fn=loss_fn_wrapped,
-                    prepare_fn=prepare_loss_input_wrapped,
-                    data_dict=data_dict,
-                    loss_weight=float(self.cfg["draft"].loss_weight),
-                    vocab_parallel_rank=get_tensor_model_parallel_rank(),
-                    vocab_parallel_group=get_tensor_model_parallel_group(),
-                    context_parallel_group=get_context_parallel_group(),
-                    token_chunk_size=int(
-                        getattr(
-                            self.cfg["draft"],
-                            "token_chunk_size",
-                            DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-                        )
-                    ),
-                    defer_normalization=self.defer_draft_normalization,
-                )
+        # Packed policy losses slice each data field by document. Draft logits
+        # stay in the model's layout and are consumed once for the whole batch.
+        if "student_logits_by_pass" in data_dict:
+            draft = self.cfg["draft"]
+            loss_fn_wrapped = DraftLossWrapper(
+                loss_fn=loss_fn_wrapped,
+                student_logits_by_pass=data_dict.pop("student_logits_by_pass"),
+                loss_weight=draft.loss_weight,
+                vocab_parallel_rank=get_tensor_model_parallel_rank(),
+                vocab_parallel_group=get_tensor_model_parallel_group(),
+                cu_seqlens_q=packed_seq_params.cu_seqlens_q
+                if packed_seq_params
+                else None,
+                cu_seqlens_q_padded=packed_seq_params.cu_seqlens_q_padded
+                if packed_seq_params
+                else None,
+                d2t=self.d2t,
+                token_chunk_size=int(
+                    getattr(draft, "token_chunk_size", DEFAULT_DRAFT_TOKEN_CHUNK_SIZE)
+                ),
+                defer_normalization=self.defer_draft_normalization,
+                global_draft_pass_counts=self.global_draft_pass_counts,
+                ttt_step_loss_decay=draft.ttt_step_loss_decay,
+            )
 
         loss_fn_wrapped = partial(
             loss_fn_wrapped,

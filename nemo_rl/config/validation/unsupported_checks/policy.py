@@ -285,6 +285,24 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
             )
 
+        if draft.speculator_type == "eagle3" and draft.ttt_steps > 1:
+            if path == "policy" and entrypoint in (
+                EntryPoint.SINGLE_CONTROLLER,
+                EntryPoint.SFT_V2,
+            ):
+                raise_unsupported_feature(
+                    feature="policy.draft.ttt_steps > 1",
+                    condition="using Megatron split-step training",
+                    suggestion="set policy.draft.ttt_steps=1.",
+                )
+            # TTT slices unshifted teacher logits and caches full sequences of KV.
+            if packing_enabled or megatron["sequence_parallel"]:
+                raise_unsupported_feature(
+                    feature="sequence packing or sequence parallelism",
+                    condition=f"training a Megatron draft with {path}.draft.ttt_steps > 1",
+                    suggestion=f"set {path}.draft.ttt_steps=1 or disable both options.",
+                )
+
         # packed drafts need the first stage's embedding on the last stage
         if packing_enabled and pp_enabled:
             raise_unsupported_feature(

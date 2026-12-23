@@ -29,6 +29,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.utils import (
     _pack_input_ids,
+    draft_pass_inputs,
     map_teacher_logits_to_draft_vocab,
     reconstruct_opd_full_teacher_logits,
 )
@@ -562,28 +563,12 @@ def prepare_loss_input(
             )
 
     elif loss_fn.input_type == LossInputType.DRAFT:
-        from megatron.core.transformer.multi_token_prediction import roll_tensor
-
-        teacher_logits = roll_tensor(
-            logits.detach(),
-            shifts=-1,
-            dims=1,
-            cp_group=context_parallel_group,
-        )[0]
-        token_mask = roll_tensor(
-            data["token_mask"], shifts=-1, dims=1, cp_group=context_parallel_group
-        )[0]
-        teacher_logits = map_teacher_logits_to_draft_vocab(
-            teacher_logits,
-            d2t,
-            vocab_parallel_rank=vocab_parallel_rank,
-            vocab_parallel_group=vocab_parallel_group,
+        teacher = map_teacher_logits_to_draft_vocab(
+            logits.detach(), d2t, vocab_parallel_rank, vocab_parallel_group
         )
-        loss_input = {
-            "teacher_logits": teacher_logits,
-            "student_logits": data["student_logits"],
-            "token_mask": token_mask,
-        }
+        loss_input = draft_pass_inputs(
+            teacher, data["student_logits"], data["token_mask"], depth=1
+        )
 
     else:
         raise ValueError(f"Unknown loss function input type: {loss_fn.input_type}")
