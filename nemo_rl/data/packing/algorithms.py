@@ -828,7 +828,7 @@ def get_packer(
                            If None, no multiple constraint is enforced.
         max_sequences_per_bin: Optional cap on atomic items per bin.
         balanced_knapsack_delta: Extra initial bins for balanced_greedy_knapsack.
-            None uses zero; other algorithms reject an explicit value.
+            None uses zero. Only applies to balanced_greedy_knapsack.
 
     Returns:
         A SequencePacker instance for the specified algorithm.
@@ -861,14 +861,6 @@ def get_packer(
         raise ValueError(
             f"Unknown packing algorithm: {algorithm}. "
             f"Available algorithms: {available_algorithms}"
-        )
-
-    if (
-        balanced_knapsack_delta is not None
-        and algorithm != PackingAlgorithm.BALANCED_GREEDY_KNAPSACK
-    ):
-        raise ValueError(
-            "balanced_knapsack_delta is only supported by balanced_greedy_knapsack"
         )
 
     kwargs: dict[str, Any] = {

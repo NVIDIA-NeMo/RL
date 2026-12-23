@@ -77,6 +77,7 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -208,7 +209,6 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     _extract_layer_name,
     _extract_layer_prefix,
     build_nccl_reshard_refit_info,
-    is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
 )
 
@@ -4228,7 +4228,7 @@ class MegatronPolicyWorkerImpl(
           - ``virtual_pipeline_model_parallel_size`` (interleaved PP)
           - ``account_for_embedding_in_pipeline_split``
           - ``account_for_loss_in_pipeline_split``
-        These cases are checked in check_nccl_reshard_refit_support function.
+        Configuration validation rejects these layouts before worker setup.
         """
         # Read from the runtime model's config rather than the bridge's
         # default — the user's per-stage layout overrides

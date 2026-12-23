@@ -24,6 +24,9 @@ import torch
 import nemo_rl.models.policy.lm_policy as lm_policy
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import generation as incompatible
+from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
@@ -40,13 +43,17 @@ from nemo_rl.models.generation.megatron.utils import (
     build_prompt_and_multimodal_data,
     sample_vision_tensors,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import Fp4Config, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.weight_sync.megatron_weight_synchronizer import (
     MegatronWeightSynchronizer,
 )
 from nemo_rl.weight_sync.membership import RefitMembership
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+)
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
@@ -217,12 +224,13 @@ def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    with pytest.raises(ValueError, match="only supported with non-colocated"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+    master = GenerationTestConfig(policy={"generation": config["generation"]})
+    incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
+
+    with pytest.raises(
+        ValueError, match="nccl_m2n is not supported.*colocated Megatron generation"
+    ):
+        unsupported.check_generation(master, entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
@@ -246,11 +254,7 @@ def test_native_refit_requires_explicit_backend() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
     with pytest.raises(ValueError, match="got None"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"])
 
 
 @pytest.mark.mcore
@@ -261,11 +265,7 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl"
 
     with pytest.raises(ValueError, match="only read by the native MCore refit"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"])
 
 
 @pytest.mark.mcore
@@ -296,6 +296,29 @@ def test_inference_optimized_pins_generation_etp_to_one() -> None:
 
 
 @pytest.mark.mcore
+def test_merged_inference_rejects_conflicting_model_overrides() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["generation"]["mcore_generation_config"]["model_overrides"] = {
+        "tensor_model_parallel_size": 2
+    }
+
+    with pytest.raises(
+        ValueError, match="model_overrides.tensor_model_parallel_size conflicts"
+    ):
+        merged_inference_megatron_cfg(config)
+
+
+@pytest.mark.mcore
+def test_merged_inference_rejects_fp8_with_inherited_fp4() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["megatron_cfg"]["fp4_cfg"] = Fp4Config(enabled=True, fp4="e2m1")
+    config["generation"]["mcore_generation_config"]["fp8_cfg"] = {"enabled": True}
+
+    with pytest.raises(ValueError, match="fp8_cfg and fp4_cfg cannot both be enabled"):
+        merged_inference_megatron_cfg(config)
+
+
+@pytest.mark.mcore
 def test_merged_inference_megatron_cfg_clears_freeze_params_regex() -> None:
     """Inference-only Megatron generation clears training freeze_params_regex."""
     config = deepcopy(basic_megatron_test_config)
@@ -317,7 +340,27 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
     config["generation"]["mcore_generation_config"]["expert_tensor_parallel_size"] = 2
 
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        merged_inference_megatron_cfg(config)
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
+
+
+def test_megatron_generation_inherits_tp_but_not_cp_or_etp():
+    training = {
+        "transformer_impl": "inference_optimized",
+        "tensor_model_parallel_size": 2,
+        "context_parallel_size": 2,
+        "expert_tensor_parallel_size": 2,
+        "sequence_parallel": False,
+    }
+    mcore = {}
+    generation = {"backend": "megatron", "mcore_generation_config": mcore}
+    with pytest.raises(ValueError, match="sequence_parallel=true"):
+        check_generation(generation, megatron_cfg=training)
+
+    mcore["sequence_parallel"] = True
+    check_generation(generation, megatron_cfg=training)
+    mcore["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="context_parallel_size=1"):
+        check_generation(generation, megatron_cfg=training)
 
 
 @pytest.mark.mcore
@@ -531,7 +574,12 @@ def test_native_refit_batch_bytes_use_collective_default(monkeypatch) -> None:
     assert resolve_refit_execution_batch_bytes(None) == 456
     assert resolve_refit_execution_batch_bytes(123) == 123
     with pytest.raises(ValueError, match="must be positive or null"):
-        resolve_refit_execution_batch_bytes(0)
+        check_generation(
+            {
+                "backend": "megatron",
+                "mcore_generation_config": {"refit_execution_batch_bytes": 0},
+            }
+        )
 
 
 @pytest.mark.mcore
