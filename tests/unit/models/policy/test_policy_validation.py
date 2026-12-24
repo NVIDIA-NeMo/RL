@@ -448,6 +448,48 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     mock_from_config.assert_called_once_with("test/model", model_config)
 
 
+def _set_draft(config, speculator_type, *, train_embed_and_head):
+    config["draft"] = {
+        "speculator_type": speculator_type,
+        "enabled": True,
+        "model_name": "draft",
+        "train_embed_and_head": train_embed_and_head,
+        "share_embed_and_head_with_policy": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("speculator_type", "train_embed_and_head", "error"),
+    [
+        ("dflash", True, "train_embed_and_head=false"),
+        ("dspark", True, "train_embed_and_head=false"),
+        ("eagle3", False, "speculator_type dspark or dflash"),
+    ],
+)
+def test_automodel_rejects_invalid_draft_embed_and_head_sharing(
+    speculator_type, train_embed_and_head, error
+):
+    config = create_automodel_config("test-model", tp=1)
+    _set_draft(config, speculator_type, train_embed_and_head=train_embed_and_head)
+
+    with pytest.raises(ValueError, match=error):
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+        )
+
+
+@pytest.mark.parametrize("speculator_type", ["dspark", "dflash"])
+def test_automodel_accepts_draft_embed_and_head_sharing_with_frozen_copies(
+    speculator_type,
+):
+    config = create_automodel_config("test-model", tp=1)
+    _set_draft(config, speculator_type, train_embed_and_head=False)
+
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
+
+
 def test_nvfp4_pertoken_rejects_automodel_training_backend():
     config = create_automodel_config("test-model", tp=1)
     config["generation"]["backend"] = "vllm"
