@@ -3369,8 +3369,8 @@ class TestAsyncTrajectoryCollector:
         collector = self.create_local_collector(replay_buffer=replay_buffer)
         collector.running = True
         collector.master_config.policy["generation"] = {
-            "stop_token_ids": [1],
-            "stop_strings": ["stop"],
+            "stop_token_ids": None,
+            "stop_strings": None,
         }
         collector.master_config.env["nemo_gym"] = {
             "effort_levels": {
@@ -3409,8 +3409,10 @@ class TestAsyncTrajectoryCollector:
 
         async def fake_rollouts(**kwargs):
             nonlocal rollout_calls
-            assert kwargs["generation_config"]["stop_token_ids"] is None
-            assert kwargs["generation_config"]["stop_strings"] is None
+            assert (
+                kwargs["generation_config"]
+                is collector.master_config.policy["generation"]
+            )
             assert kwargs["log_full_result_tables"] is False
             assert kwargs["effort_config"] == EffortLevelsConfig(
                 low_weight=0.1,

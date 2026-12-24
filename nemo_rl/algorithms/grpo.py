@@ -140,7 +140,6 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
     GenerationInterface,
     GenerationSamplingParams,
     should_use_async_rollouts,
@@ -3372,13 +3371,6 @@ def _grpo_train_impl(
                         policy_generation.clear_logger_metrics()
                     # Use NeMo-Gym rollouts if enabled. We cascade NeMo-Gym first since NeMo-Gym requires async rollouts.
                     if should_use_nemo_gym(master_config):
-                        # NeMo-Gym manages stopping. Clear any EOS fallback that
-                        # configure_generation_token_ids added for native rollouts.
-                        generation_config: GenerationConfig = {
-                            **master_config.policy["generation"],
-                            "stop_token_ids": None,
-                            "stop_strings": None,
-                        }
                         nemo_gym_rollout_result = run_nemo_gym_rollout_sync(
                             policy_generation=policy_generation,
                             input_batch=repeated_batch,
@@ -3387,7 +3379,7 @@ def _grpo_train_impl(
                             max_seq_len=master_config.policy[
                                 "max_total_sequence_length"
                             ],
-                            generation_config=generation_config,
+                            generation_config=master_config.policy["generation"],
                             num_generations_per_prompt=(
                                 master_config.grpo.num_generations_per_prompt
                             ),
