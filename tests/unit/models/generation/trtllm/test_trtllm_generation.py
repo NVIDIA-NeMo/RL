@@ -980,6 +980,8 @@ def test_deferred_load_publishes_urls_before_any_engine_starts(monkeypatch):
     )
     assert generation.client_base_urls == urls
     assert calls == ["get_reserved_url"]
+    # Setup hands this to Gym as policy_api_key; TRT-LLM servers check no key.
+    assert generation.http_server_api_key is None
 
     generation.load_and_start()
     assert "post_init_async" in calls
