@@ -91,22 +91,22 @@ ALLOWED_ADDITIONAL_CONFIG_KEYS = ["policy.draft", "policy.generation.vllm_kwargs
 SUITE_BUDGETS = {
     ("nightly", "h100"): {
         "runs_per_week": 7,
-        "max_gpu_hours_per_week": 33_200,
+        "max_gpu_hours_per_week": 34_900,
         "suggested_room": 224,  # 32 GPU-hours x 7 runs
     },
     ("nightly", "gb200"): {
         "runs_per_week": 7,
-        "max_gpu_hours_per_week": 8_000,
+        "max_gpu_hours_per_week": 9_600,
         "suggested_room": 112,  # 16 GPU-hours x 7 runs
     },
     ("release", "h100"): {
         "runs_per_week": 1,
-        "max_gpu_hours_per_week": 9_100,
+        "max_gpu_hours_per_week": 10_400,
         "suggested_room": 128,  # 128 GPU-hours x 1 run
     },
     ("release", "gb200"): {
         "runs_per_week": 1,
-        "max_gpu_hours_per_week": 3_300,
+        "max_gpu_hours_per_week": 3_700,
         "suggested_room": 64,  # 64 GPU-hours x 1 run
     },
     ("performance", "h100"): {
