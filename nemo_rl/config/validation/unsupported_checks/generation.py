@@ -344,6 +344,26 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4659",
             )
 
+        # speculative weights must be restored after wake-up
+        speculative = vllm_kwargs.get("speculative_config")
+        if speculative and speculative.get("num_speculative_tokens") != 0:
+            method = speculative.get("method")
+            if method in ("deepseek_mtp", "mtp"):
+                full_refit = generation.get("_mtp_weights_from_refit") is True
+            else:
+                # Partial streams can omit draft-private weights such as embeddings.
+                full_refit = (
+                    generation.get("_draft_weights_from_refit") is True
+                    and generation.get("_draft_full_refit") is True
+                )
+            if not full_refit:
+                raise_unsupported_feature(
+                    feature=f"{path}.vllm_cfg.discard_weights_on_sleep",
+                    condition="using speculative decoding without refitting all draft weights",
+                    suggestion=f"set {path}.vllm_cfg.discard_weights_on_sleep=false.",
+                    tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/2646",
+                )
+
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""

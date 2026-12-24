@@ -294,15 +294,6 @@ class VllmGeneration(GenerationInterface):
             f"Please update your configuration to include all required VLLM parameters."
         )
 
-        discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
-        if discard_weights_on_sleep is True:
-            if self._speculation_blocks_weight_discard():
-                raise ValueError(
-                    "generation.vllm_cfg.discard_weights_on_sleep is not supported "
-                    "with this speculative decoding method and policy refit "
-                    "configuration. Disable discard for this configuration. See #2646."
-                )
-
         if self.cfg["vllm_cfg"]["async_engine"]:
             worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
         else:
@@ -1762,29 +1753,6 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error during policy preparation: {e}")
             return False
-
-    def _speculation_blocks_weight_discard(self) -> bool:
-        """Return whether the speculative decoding and refit setup blocks discard."""
-        vllm_kwargs = self.cfg.get("vllm_kwargs")
-        if not vllm_kwargs:
-            return False
-
-        speculative_config = vllm_kwargs.get("speculative_config")
-        if (
-            not speculative_config
-            or speculative_config.get("num_speculative_tokens") == 0
-        ):
-            return False
-
-        method = speculative_config.get("method")
-        if method in ("deepseek_mtp", "mtp"):
-            return self.cfg.get("_mtp_weights_from_refit") is not True
-
-        # Partial streams can omit draft-private parameters such as embeddings.
-        return (
-            self.cfg.get("_draft_weights_from_refit") is not True
-            or self.cfg.get("_draft_full_refit") is not True
-        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""

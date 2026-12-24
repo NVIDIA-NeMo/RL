@@ -538,13 +538,10 @@ def test_vllm_generation_rejects_discard_for_unsupported_speculation(
         "method": method,
         "num_speculative_tokens": 5,
     }
-    cluster = MagicMock()
-    cluster.world_size.return_value = 1
-
     with pytest.raises(
-        ValueError, match="this speculative decoding method and policy refit"
+        ValueError, match="discard_weights_on_sleep.*speculative decoding"
     ):
-        VllmGeneration(cluster, config, defer_model_load=True)
+        check_generation(config)
 
 
 @pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
@@ -566,35 +563,24 @@ def test_vllm_generation_rejects_discard_for_partial_draft_refit(
     config["_draft_weights_from_refit"] = True
     if full_draft_refit is not None:
         config["_draft_full_refit"] = full_draft_refit
-    cluster = MagicMock()
-    cluster.world_size.return_value = pipeline_parallel_size
-
-    with (
-        patch(
-            "nemo_rl.models.generation.vllm.vllm_generation.get_actor_python_env",
-            side_effect=AssertionError("Partial draft refit reached worker setup"),
-        ) as actor_env,
-        pytest.raises(
-            ValueError, match="this speculative decoding method and policy refit"
-        ),
+    with pytest.raises(
+        ValueError, match="discard_weights_on_sleep.*speculative decoding"
     ):
-        VllmGeneration(cluster, config, defer_model_load=True)
-
-    actor_env.assert_not_called()
+        check_generation(config)
 
 
 @pytest.mark.parametrize("method", ["eagle3", "dspark", "dflash"])
 def test_full_draft_refit_allows_weight_discard(method: str) -> None:
-    generation = VllmGeneration.__new__(VllmGeneration)
-    generation.cfg = deepcopy(basic_vllm_test_config)
-    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config["vllm_kwargs"]["speculative_config"] = {
         "method": method,
         "num_speculative_tokens": 5,
     }
-    generation.cfg["_draft_weights_from_refit"] = True
-    generation.cfg["_draft_full_refit"] = True
+    config["_draft_weights_from_refit"] = True
+    config["_draft_full_refit"] = True
 
-    assert not generation._speculation_blocks_weight_discard()
+    check_generation(config)
 
 
 @pytest.mark.parametrize("method", ["deepseek_mtp", "mtp"])
@@ -603,25 +589,31 @@ def test_mtp_discard_uses_mtp_refit_coverage(
     method: str,
     weights_from_refit: bool,
 ) -> None:
-    generation = VllmGeneration.__new__(VllmGeneration)
-    generation.cfg = deepcopy(basic_vllm_test_config)
-    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config["vllm_kwargs"]["speculative_config"] = {
         "method": method,
         "num_speculative_tokens": 5,
     }
-    generation.cfg["_mtp_weights_from_refit"] = weights_from_refit
+    config["_mtp_weights_from_refit"] = weights_from_refit
 
-    assert generation._speculation_blocks_weight_discard() is not weights_from_refit
+    if weights_from_refit:
+        check_generation(config)
+    else:
+        with pytest.raises(
+            ValueError, match="discard_weights_on_sleep.*speculative decoding"
+        ):
+            check_generation(config)
 
 
 def test_disabled_speculation_has_no_static_drafter_weights() -> None:
-    generation = VllmGeneration.__new__(VllmGeneration)
-    generation.cfg = deepcopy(basic_vllm_test_config)
-    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config["vllm_kwargs"]["speculative_config"] = {
         "method": "eagle3",
         "num_speculative_tokens": 0,
     }
-    assert not generation._speculation_blocks_weight_discard()
+    check_generation(config)
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
