@@ -23,6 +23,7 @@ import pytest
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.opd import (
+    NonColocatedTeachersConfig,
     OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
 )
@@ -169,7 +170,11 @@ _UNSUPPORTED: dict[str, tuple[dict[str, Any], str]] = {
     "on_policy_distillation.full": (
         {
             "on_policy_distillation": OnPolicyDistillationConfig(
-                enabled=True, full=OnPolicyDistillationFullConfig(enabled=True)
+                enabled=True,
+                full=OnPolicyDistillationFullConfig(enabled=True),
+                # An earlier rule of check_single_controller refuses distillation
+                # without non-colocated teachers.
+                non_colocated_teachers=NonColocatedTeachersConfig(enabled=True),
             )
         },
         "on_policy_distillation.full.enabled",
