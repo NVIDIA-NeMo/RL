@@ -89,6 +89,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     ray_wait = MagicMock(side_effect=lambda refs, timeout=None: (list(refs), []))
     shutdown_environments = MagicMock()
     apply_simulator_overrides = MagicMock()
+    reject_online_quantization = MagicMock()
     reject_dummy_weights_only_checkpoint = MagicMock()
     # What the two YAML files hold. The recipe is empty because validate_config is
     # replaced below; the simulator YAML is read for real.
@@ -132,6 +133,9 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         entrypoint_utils, "apply_simulator_overrides", apply_simulator_overrides
     )
     monkeypatch.setattr(
+        entrypoint_utils, "reject_online_quantization", reject_online_quantization
+    )
+    monkeypatch.setattr(
         entrypoint_utils,
         "reject_dummy_weights_only_checkpoint",
         reject_dummy_weights_only_checkpoint,
@@ -165,6 +169,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ray_get=ray_get,
         ray_wait=ray_wait,
         reject_dummy_weights_only_checkpoint=reject_dummy_weights_only_checkpoint,
+        reject_online_quantization=reject_online_quantization,
         setup_single_controller=setup_single_controller,
         shutdown_environments=shutdown_environments,
         yaml_files=yaml_files,
@@ -396,10 +401,7 @@ def test_main_validates_single_controller_config(
     entrypoint.main()
 
     main_context.validate.assert_called_once_with(
-        {},
-        entrypoint=EntryPoint.SINGLE_CONTROLLER,
-        config_type=MasterConfig,
-        is_simulator=entrypoint is run_single_controller_simulator,
+        {}, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
     )
 
 
@@ -425,6 +427,7 @@ def test_training_main_builds_no_simulator_config(
 
     assert main_context.setup_single_controller.call_args.kwargs["simulator"] is None
     main_context.apply_simulator_overrides.assert_not_called()
+    main_context.reject_online_quantization.assert_not_called()
     main_context.reject_dummy_weights_only_checkpoint.assert_not_called()
 
 
@@ -473,8 +476,20 @@ def test_simulator_node_count_reaches_keys_derived_from_cluster_nodes(
 def test_simulator_main_checks_checkpoint_and_configures_generation(
     main_context: SimpleNamespace,
 ) -> None:
+    generation = main_context.generation_config
+    generation.update(
+        _draft_weights_from_refit=True,
+        _mtp_weights_from_refit=True,
+        _draft_full_refit=True,
+    )
     run_single_controller_simulator.main()
 
+    assert generation["_draft_weights_from_refit"] is False
+    assert generation["_mtp_weights_from_refit"] is False
+    assert generation["_draft_full_refit"] is False
+    main_context.reject_online_quantization.assert_called_once_with(
+        main_context.generation_config
+    )
     main_context.reject_dummy_weights_only_checkpoint.assert_called_once_with(
         "test-model"
     )

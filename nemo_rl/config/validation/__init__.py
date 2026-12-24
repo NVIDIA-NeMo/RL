@@ -27,20 +27,19 @@ ConfigT = TypeVar("ConfigT", bound=BaseModel)
 
 
 def validate_config(
-    config: dict[str, Any],
-    *,
-    entrypoint: EntryPoint,
-    config_type: type[ConfigT],
-    is_simulator: bool = False,
+    config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
 ) -> ConfigT:
-    """Apply overrides in place and return the validated model for the entrypoint."""
-    apply_config_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
+    """Apply overrides in place and return the validated model for the entrypoint.
+
+    Simulator runs use the same recipe checks as SingleController training.
+    This function skips simulator-specific overrides and checks. Keep them in
+    nemo_rl/algorithms/single_controller_utils/ alongside the simulator.
+    """
+    apply_config_overrides(config, entrypoint=entrypoint)
     # Outdated config checks apply only to training YAML files.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)
     validated = config_type.model_validate(config)
     check_incompatible_config(validated, entrypoint=entrypoint)
-    check_unsupported_feature(
-        validated, entrypoint=entrypoint, is_simulator=is_simulator
-    )
+    check_unsupported_feature(validated, entrypoint=entrypoint)
     return validated

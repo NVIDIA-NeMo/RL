@@ -40,7 +40,6 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -593,9 +592,7 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
-def check_generation(
-    config: BaseModel, *, entrypoint: EntryPoint, is_simulator: bool = False
-) -> None:
+def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
     if generation is None or not generation.get("backend"):
@@ -922,25 +919,3 @@ def check_generation(
             condition=f"using generation backend={backend!r}",
             suggestion="set policy.generation.refit_transport=null, or use vLLM, TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
         )
-
-    # simulator online quantization
-    # The simulator has no trainer refit to supply weights for quantization.
-    if is_simulator and backend in ("vllm", "trtllm"):
-        engine = generation.get(f"{backend}_cfg") or {}
-        feature = None
-        if str(engine.get("precision")).lower() == "fp8":
-            feature = f"policy.generation.{backend}_cfg.precision=fp8"
-        elif backend == "vllm":
-            vllm_generation = cast("VllmConfig", generation)
-            if parse_nvfp4_pertoken_rollout(vllm_generation) is not None:
-                feature = "policy.generation.nvfp4_pertoken_rollout"
-            elif vllm_generation.get("quant_cfg") is not None:
-                feature = "policy.generation.quant_cfg"
-            elif vllm_generation.get("real_quant"):
-                feature = "policy.generation.real_quant"
-        if feature:
-            raise_unsupported_feature(
-                feature=feature,
-                condition="running the simulator without a trainer refit",
-                suggestion="use an unquantized engine or a pre-quantized checkpoint.",
-            )

@@ -34,6 +34,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     apply_simulator_node_count,
     apply_simulator_overrides,
     reject_dummy_weights_only_checkpoint,
+    reject_online_quantization,
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
@@ -139,10 +140,7 @@ def _load_config(
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
     master_config = validate_config(
-        raw_config,
-        entrypoint=EntryPoint.SINGLE_CONTROLLER,
-        config_type=MasterConfig,
-        is_simulator=simulator is not None,
+        raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
     )
     print("Applied CLI overrides")
 
@@ -215,7 +213,14 @@ def run_single_controller(
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
                 if simulator is not None:
+                    generation = config.policy["generation"]
+                    reject_online_quantization(generation)
                     reject_dummy_weights_only_checkpoint(config.policy["model_name"])
+                    # No trainer sends draft or MTP weights during simulated refits.
+                    if generation["backend"] == "vllm":
+                        generation["_draft_weights_from_refit"] = False
+                        generation["_mtp_weights_from_refit"] = False
+                        generation["_draft_full_refit"] = False
                 config.policy["generation"] = configure_generation_token_ids(
                     config.policy["generation"],
                     tokenizer,

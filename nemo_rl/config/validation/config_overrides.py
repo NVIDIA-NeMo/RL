@@ -153,9 +153,7 @@ def apply_dynamo_overrides(config: dict[str, Any]) -> None:
         vllm["async_engine"] = True
 
 
-def apply_vllm_overrides(
-    config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool
-) -> None:
+def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Resolve vLLM sampling, tokenizer, turn priority, refit and weight loading."""
     policy = config.get("policy") or {}
     generation = (policy or config).get("generation")
@@ -234,11 +232,7 @@ def apply_vllm_overrides(
         env.setdefault("nemo_gym", {})["turn_priority"] = True
 
     # draft and mtp weight sources
-    # The simulator runs the same recipe without sending weights to the engine.
-    refit = not is_simulator and entrypoint in (
-        EntryPoint.GRPO,
-        EntryPoint.SINGLE_CONTROLLER,
-    )
+    refit = entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
     megatron = policy.get("megatron_cfg") or {}
     automodel = policy.get("automodel_cfg") or {}
     generation["_draft_weights_from_refit"] = refit and draft_refit_enabled(
@@ -258,9 +252,9 @@ def apply_vllm_overrides(
 
     # checkpoint loading
     # Training relies on the first refit to supply all weights, including
-    # frozen vision parameters. Evaluation and simulation have no refit.
+    # frozen vision parameters. Evaluation loads the checkpoint directly.
     is_eval = entrypoint == EntryPoint.EVAL
-    vllm.setdefault("load_format", "auto" if is_eval or is_simulator else "dummy")
+    vllm.setdefault("load_format", "auto" if is_eval else "dummy")
 
     # sparse refits need a complete baseline
     if generation.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
@@ -335,9 +329,7 @@ def apply_trtllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     generation["trtllm_cfg"] = resolved["trtllm_cfg"]
 
 
-def apply_config_overrides(
-    config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool = False
-) -> None:
+def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
     Group overrides by feature or backend in one apply_<feature>_overrides
@@ -346,7 +338,7 @@ def apply_config_overrides(
     """
     apply_nemo_gym_overrides(config)
     # need run after apply_nemo_gym_overrides
-    apply_vllm_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
+    apply_vllm_overrides(config, entrypoint=entrypoint)
     apply_trtllm_overrides(config, entrypoint=entrypoint)
     # need run after apply_vllm_overrides
     apply_data_overrides(config)
