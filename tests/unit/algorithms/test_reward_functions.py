@@ -148,6 +148,7 @@ class TestRewardShapingValidation:
             ("overlong_buffer_penalty", -1.0),
             ("overlong_buffer_penalty", math.nan),
             ("overlong_buffer_penalty", -math.inf),
+            ("overlong_buffer_penalty", math.inf),
             ("stop_properly_penalty_coef", -0.1),
             ("stop_properly_penalty_coef", 1.1),
         ],

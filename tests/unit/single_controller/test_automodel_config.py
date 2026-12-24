@@ -164,6 +164,8 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
     generation = config["policy"]["generation"]
     generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
     del generation["vllm_cfg"]
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
@@ -184,6 +186,8 @@ def test_router_replay_requires_vllm(config: dict[str, Any]) -> None:
     config["policy"]["generation"].update(
         backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
     )
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
     with pytest.raises(
         ValueError, match=r"policy\.router_replay\.enabled with non-vLLM generation"
     ):

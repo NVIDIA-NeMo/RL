@@ -447,7 +447,8 @@ def test_training_reader_and_processor_preserve_materialized_rows(tmp_path, sele
                         "backend": "sglang",
                         "sglang_cfg": {"quantization": {"scheme": "bf16"}},
                     }
-                }
+                },
+                "async_rl": {"generation_fleet_health": {"refit_timeout_s": None}},
             },
             "sglang generation is not supported when using SingleController with NeMo Gym",
         ),

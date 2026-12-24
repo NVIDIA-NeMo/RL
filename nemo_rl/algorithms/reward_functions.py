@@ -36,7 +36,9 @@ class RewardShapingConfig(BaseModel, extra="allow"):
     overlong_buffer_length: Optional[PositiveInt] = None
 
     # The penalty for responses that exceed the maximum response length threshold.
-    overlong_buffer_penalty: Optional[float] = Field(default=None, ge=0)
+    overlong_buffer_penalty: Optional[float] = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
 
     # The maximum response length threshold. Responses exceeding this length will be penalized.
     max_response_length: Optional[int] = None
