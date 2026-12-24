@@ -57,7 +57,8 @@ class MegatronRemoteSparseRefit:
     def stream(
         self,
         transport: VllmRefitTransportName,
-        targets: list[str],
+        # ZeroMQ: relay addresses, or one list per generator (see relay_groups).
+        targets: list[str] | list[list[str]],
         *,
         transfer_id: str,
         api_key_env_var: str | None,

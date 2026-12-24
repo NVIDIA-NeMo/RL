@@ -3725,7 +3725,7 @@ class MegatronPolicyWorkerImpl(
     def stream_remote_sparse_weights(
         self,
         transport: str,
-        targets: list[str],
+        targets: list[str] | list[list[str]],
         *,
         transfer_id: str,
         api_key_env_var: Optional[str],

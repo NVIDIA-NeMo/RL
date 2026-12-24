@@ -485,21 +485,43 @@ class ZmqSparseRefitServer:
             context.term()
 
 
+def relay_groups(refit_targets: Sequence[str | Sequence[str]]) -> list[list[str]]:
+    """Group relay addresses: one group per generator, whose relays form one tree.
+
+    A flat list of addresses is one group (one generator); a list of lists names
+    each generator's relays.
+    """
+    if all(isinstance(target, str) for target in refit_targets):
+        nested = [list(refit_targets)]
+    elif any(isinstance(target, str) for target in refit_targets):
+        raise TypeError("Give relay addresses either flat or grouped, not both.")
+    else:
+        nested = [list(group) for group in refit_targets]
+    groups = [[str(a).strip() for a in group if str(a).strip()] for group in nested]
+    if not groups or not all(groups):
+        raise ValueError("At least one ZeroMQ sparse refit address is required.")
+    return groups
+
+
 def stream_sparse_delta_payloads_via_zmq(
     iterator: Iterable[NamedTensor],
     *,
     delta_tracker: DeltaCompressionTracker,
-    refit_targets: Sequence[str],
+    refit_targets: Sequence[str | Sequence[str]],
     transfer_id: str,
     api_key_env_var: str | None,
     timeout_s: float,
     shard_rank: int,
     shard_count: int,
 ) -> dict[str, int]:
-    addresses = [address.strip() for address in refit_targets if address.strip()]
-    if not addresses:
-        raise ValueError("At least one ZeroMQ sparse refit address is required.")
-    address = addresses[shard_rank % len(addresses)]
+    """Send this shard's payloads to one relay in each generator's relay tree.
+
+    Each tree then forwards them to its own generator's other relays, so the
+    trainer sends every payload once per generator, not once per relay.
+    """
+    addresses = [
+        group[shard_rank % len(group)] for group in relay_groups(refit_targets)
+    ]
     tuning = delta_tracker.refit_config.tuning
     api_key = vllm_refit_api_key(api_key_env_var)
     local = threading.local()
@@ -507,34 +529,43 @@ def stream_sparse_delta_payloads_via_zmq(
     def send(
         body: bytes, payload_id: int, verification_candidates: int
     ) -> dict[str, Any]:
-        client = getattr(local, "client", None)
-        if client is None:
-            client = ZmqSparseRefitClient(
-                address,
-                timeout_s=timeout_s,
-                producer_id=shard_rank,
-                retries=tuning.zmq_retries,
-                api_key=api_key,
-            )
-            local.client = client
+        clients = getattr(local, "clients", None)
+        if clients is None:
+            clients = local.clients = [
+                ZmqSparseRefitClient(
+                    address,
+                    timeout_s=timeout_s,
+                    producer_id=shard_rank,
+                    retries=tuning.zmq_retries,
+                    api_key=api_key,
+                )
+                for address in addresses
+            ]
         started = time.perf_counter()
-        reply = client.send_payload(
-            transfer_id=transfer_id,
-            payload_id=payload_id,
-            checksum=sparse_payload_checksum(body),
-            verification_candidates=verification_candidates,
-            body=body,
-        )
+        checksum = sparse_payload_checksum(body)
+        replies = [
+            client.send_payload(
+                transfer_id=transfer_id,
+                payload_id=payload_id,
+                checksum=checksum,
+                verification_candidates=verification_candidates,
+                body=body,
+            )
+            for client in clients
+        ]
         return {
             "zmq_send_s": time.perf_counter() - started,
-            "receiver": reply,
+            "receiver": replies[0]
+            if len(replies) == 1
+            else merge_vllm_refit_metrics({}, replies, maximum=True),
         }
 
     def cleanup() -> None:
-        client = getattr(local, "client", None)
-        if client is not None:
-            client.close()
-            del local.client
+        clients = getattr(local, "clients", None)
+        if clients is not None:
+            for client in clients:
+                client.close()
+            del local.clients
 
     return stream_sparse_delta_payloads(
         iterator,

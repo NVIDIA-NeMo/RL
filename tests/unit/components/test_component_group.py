@@ -268,10 +268,13 @@ def test_each_member_joins_the_weight_group_after_the_previous_ones() -> None:
     ]
 
 
-
-def test_a_zmq_delta_update_cannot_span_members_yet() -> None:
-    with pytest.raises(NotImplementedError, match="several generators"):
-        _group(_Generator("a"), _Generator("b")).api.start_delta_receivers("zmq")
+def test_zmq_delta_relays_stay_grouped_by_member() -> None:
+    receivers = _group(_Generator("a"), _Generator("b")).api.start_delta_receivers(
+        "zmq"
+    )
+    assert receivers["relay_addresses"] == ["tcp://a:9000", "tcp://b:9000"]
+    # The trainer sends to one relay per group; each group forwards internally.
+    assert receivers["relay_groups"] == [["tcp://a:9000"], ["tcp://b:9000"]]
 
 
 def test_a_capability_one_member_lacks_is_unavailable() -> None:

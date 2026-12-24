@@ -738,6 +738,63 @@ def test_zmq_stream_routes_shards_and_closes_clients(monkeypatch) -> None:
     )
 
 
+def test_zmq_stream_sends_once_to_every_generator(monkeypatch) -> None:
+    """Each generator's relays forward only among themselves, so every one needs a copy."""
+    sent: list[tuple[str, int]] = []
+
+    class Client:
+        def __init__(self, address, **kwargs) -> None:
+            self.address = address
+
+        def send_payload(self, **kwargs):
+            sent.append((self.address, kwargs["payload_id"]))
+            return {"ok": True, "receiver_total_s": 0.5}
+
+        def close(self) -> None:
+            pass
+
+    def stream(_iterator, **kwargs):
+        transport = kwargs["transport"]
+        response = transport.send(b"body", 0, 1)
+        transport.cleanup()
+        return {"payloads": 1, "receiver": response["receiver"]}
+
+    monkeypatch.setattr(weight_transfer_zmq, "ZmqSparseRefitClient", Client)
+    monkeypatch.setattr(weight_transfer_zmq, "stream_sparse_delta_payloads", stream)
+    result = weight_transfer_zmq.stream_sparse_delta_payloads_via_zmq(
+        (),
+        delta_tracker=SimpleNamespace(refit_config=_refit_config()),
+        refit_targets=[["tcp://a0", "tcp://a1"], ["tcp://b0"]],
+        transfer_id="transfer",
+        api_key_env_var=None,
+        timeout_s=1.0,
+        shard_rank=1,
+        shard_count=2,
+    )
+    # Shard 1 picks a1 in the first generator's tree and b0 (its only relay) in the second.
+    assert sent == [("tcp://a1", 0), ("tcp://b0", 0)]
+    # Both replies' receiver timings are merged, as for S3 receivers.
+    assert result["receiver"]["receiver_total_s"] == 0.5
+
+
+@pytest.mark.parametrize(
+    ("targets", "groups"),
+    [
+        (["tcp://a", " tcp://b "], [["tcp://a", "tcp://b"]]),
+        ([["tcp://a"], ["tcp://b", ""]], [["tcp://a"], ["tcp://b"]]),
+    ],
+)
+def test_relay_groups_read_flat_and_grouped_targets(targets, groups) -> None:
+    assert weight_transfer_zmq.relay_groups(targets) == groups
+
+
+def test_relay_groups_refuse_a_mix_or_an_empty_group() -> None:
+    with pytest.raises(TypeError, match="flat or grouped"):
+        weight_transfer_zmq.relay_groups(["tcp://a", ["tcp://b"]])
+    with pytest.raises(ValueError, match="address is required"):
+        weight_transfer_zmq.relay_groups([["tcp://a"], [" "]])
+
+
 def test_zmq_client_filters_replies_rejects_nack_and_retries(monkeypatch) -> None:
     class Socket:
         def __init__(self, replies=(), send_failures=0) -> None:

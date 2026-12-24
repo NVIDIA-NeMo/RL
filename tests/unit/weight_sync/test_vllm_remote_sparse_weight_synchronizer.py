@@ -223,6 +223,25 @@ class TestVllmRemoteSparseWeightSynchronizer:
         assert sync._baseline_init_refs == []
         assert sync._overwrite_names == ["weight"]
 
+    def test_a_generator_group_hands_the_trainer_one_relay_list_per_member(
+        self, mock_ray, post
+    ):
+        generation = _generation(
+            receiver_urls=("http://a", "http://b"),
+            relay_addresses=("tcp://a", "tcp://b"),
+        )
+        groups = [["tcp://a"], ["tcp://b"]]
+        generation.start_delta_receivers.return_value["relay_groups"] = groups
+        mock_ray.get.side_effect = [[{"weight": ((8,), "float32")}]]
+        sync = VllmRemoteSparseWeightSynchronizer(
+            MagicMock(), generation, transport="zmq", baseline_init_refs=[MagicMock()]
+        )
+        post.return_value = [{"overwrite_names": []}]
+
+        sync.init_communicator()
+
+        assert sync._targets == groups
+
     def test_merge_refit_info_rejects_conflicting_metadata(self):
         with pytest.raises(ValueError, match="Conflicting sparse refit metadata"):
             VllmRemoteSparseWeightSynchronizer._merge_refit_info(

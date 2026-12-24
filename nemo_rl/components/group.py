@@ -148,10 +148,19 @@ def _resume_results(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _delta_receivers(results: list[dict[str, list[Any]]]) -> dict[str, list[Any]]:
-    return {
+    merged = {
         key: [address for result in results for address in result[key]]
         for key in ("receiver_urls", "relay_addresses")
     }
+    if merged["relay_addresses"]:
+        # Each member's relays forward only among themselves (ZeroMQ), so the
+        # trainer must reach one relay of every member.
+        merged["relay_groups"] = [
+            group
+            for result in results
+            for group in (result.get("relay_groups") or [result["relay_addresses"]])
+        ]
+    return merged
 
 
 # How each operation's member results become the group's result. Operations not
@@ -231,11 +240,6 @@ class GroupTransport:
             offsets = [sum(sizes[:index]) for index in range(len(sizes))]
             each = [{**inputs, "rank_offset": offset} for offset in offsets]
             return _all_true(self._on_each_with(operation, each))
-        if operation == "start_delta_receivers" and inputs["transport"] == "zmq":
-            raise NotImplementedError(
-                "A ZeroMQ delta weight update cannot span several generators yet; "
-                "use vllm_s3_sparse"
-            )
         return _MERGE.get(operation, _all_true)(self._call_each(operation, inputs))
 
     def submit(self, operation: str, inputs: dict[str, Any]) -> Future[Any]:
