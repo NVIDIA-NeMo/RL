@@ -14,6 +14,7 @@
 import math
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -60,65 +61,55 @@ ALGO_MAPPING_TO_BASE_YAML = {
 # manually add them to avoid merge conflicts during config validation
 ALLOWED_ADDITIONAL_CONFIG_KEYS = ["policy.draft", "policy.generation.vllm_kwargs"]
 
-# Weekly GPU-hour budget per (suite, SKU).
-#
-# A lane's real cost is (GPU-hours per run) x (runs per week). Suites run at very
-# different cadences, so comparing per-run numbers across lanes is misleading:
-# nightly is the largest consumer of the fleet by a wide margin even though a
-# single release run is far more expensive than a single nightly run.
-#
-# `runs_per_week` mirrors the nemo-ci pipeline schedules. Keep these in sync if
-# a schedule changes:
-#   "NeMo RL Nightly tests"          0 2 * * *  -> nightly(_gb200)
-#   "NeMo RL Weekly Release Tests"   0 4 * * 6  -> release(_gb200)
-#   "NeMo RL Weekly Perf Tests"      0 4 * * 6  -> performance(_gb200)
-#
-# The nightly_mcore lanes are deliberately absent: they run when a Megatron-Core
-# or Megatron-Bridge bump triggers them, not on a weekly schedule. Apart from the
-# megatron_generation -quick smoke legs, every entry also runs in a nightly lane.
-#
-# Budgets are per SKU because H100 and GB200 capacity are separate pools. A
-# ceiling is current usage plus `suggested_room`, rounded up to the next 100.
-# The GB200 rooms are half their H100 twin: a node there is 4 GPUs, not 8, so the
-# same test costs half the GPU-hours. A lane going over is a prompt to re-derive
-# its ceiling with the same formula, not to pick a round number.
-#
-# The nightly, release and release_gb200 ceilings carry recipes that exist to
-# back user guides -- the DAPO and Muon guides (plus the DAPO GB200 mirror), the
-# audio and audio-visual guides, and a README news entry -- rather than to catch
-# regressions. Once those can be marked as documentation-only and stop running,
-# these three lanes can come down further.
+
+@dataclass(frozen=True)
+class SuiteBudget:
+    manifest_path: str
+    runs_per_week: int
+    max_gpu_hours_per_week: int
+    suggested_room: int
+
+
+# Weekly limits follow nemo-ci schedules. Dependency bumps trigger
+# nightly_{mcore,mlm,gym}* separately, so they have no weekly limit.
+# Round weekly usage plus suggested_room up to the next 100 GPU-hours.
 SUITE_BUDGETS = {
-    ("nightly", "h100"): {
-        "runs_per_week": 7,
-        "max_gpu_hours_per_week": 34_900,
-        "suggested_room": 224,  # 32 GPU-hours x 7 runs
-    },
-    ("nightly", "gb200"): {
-        "runs_per_week": 7,
-        "max_gpu_hours_per_week": 9_600,
-        "suggested_room": 112,  # 16 GPU-hours x 7 runs
-    },
-    ("release", "h100"): {
-        "runs_per_week": 1,
-        "max_gpu_hours_per_week": 10_400,
-        "suggested_room": 128,  # 128 GPU-hours x 1 run
-    },
-    ("release", "gb200"): {
-        "runs_per_week": 1,
-        "max_gpu_hours_per_week": 3_700,
-        "suggested_room": 64,  # 64 GPU-hours x 1 run
-    },
-    ("performance", "h100"): {
-        "runs_per_week": 1,
-        "max_gpu_hours_per_week": 12_100,
-        "suggested_room": 128,  # 128 GPU-hours x 1 run
-    },
-    ("performance", "gb200"): {
-        "runs_per_week": 1,
-        "max_gpu_hours_per_week": 6_700,
-        "suggested_room": 64,  # 64 GPU-hours x 1 run
-    },
+    ("nightly", "h100"): SuiteBudget(
+        manifest_path=nightly_test_suite_path,
+        runs_per_week=7,
+        max_gpu_hours_per_week=34_900,
+        suggested_room=224,
+    ),
+    ("nightly", "gb200"): SuiteBudget(
+        manifest_path=nightly_gb200_test_suite_path,
+        runs_per_week=7,
+        max_gpu_hours_per_week=9_600,
+        suggested_room=112,
+    ),
+    ("release", "h100"): SuiteBudget(
+        manifest_path=release_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=10_400,
+        suggested_room=128,
+    ),
+    ("release", "gb200"): SuiteBudget(
+        manifest_path=release_gb200_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=3_700,
+        suggested_room=64,
+    ),
+    ("performance", "h100"): SuiteBudget(
+        manifest_path=performance_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=12_100,
+        suggested_room=128,
+    ),
+    ("performance", "gb200"): SuiteBudget(
+        manifest_path=performance_gb200_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=6_700,
+        suggested_room=64,
+    ),
 }
 
 
@@ -131,12 +122,6 @@ def _read_test_suite(path):
             if line and not line.startswith("#"):
                 entries.append(line)
     return entries
-
-
-def _suite_manifest_path(suite, sku):
-    """Map a (suite, SKU) pair to its manifest. GB200 lanes use the _gb200 suffix."""
-    name = suite if sku == "h100" else f"{suite}_gb200"
-    return os.path.join(test_suites_dir, f"{name}.txt")
 
 
 @pytest.fixture
@@ -312,7 +297,7 @@ def test_all_recipe_yamls_accounted_for_in_test_suites(
 )
 def test_suite_weekly_gpu_hours_within_budget(suite, sku, tracker):
     budget = SUITE_BUDGETS[(suite, sku)]
-    scripts = _read_test_suite(_suite_manifest_path(suite, sku))
+    scripts = _read_test_suite(budget.manifest_path)
     assert scripts, f"Test suite {suite} ({sku}) is empty"
 
     command = f"DRYRUN=1 HF_HOME=... HF_DATASETS_CACHE=... CONTAINER= ACCOUNT= PARTITION= ./tools/launch {' '.join(scripts)}"
@@ -337,16 +322,16 @@ def test_suite_weekly_gpu_hours_within_budget(suite, sku, tracker):
     )
 
     per_run = float(last_line.split(":")[-1].strip())
-    per_week = per_run * budget["runs_per_week"]
+    per_week = per_run * budget.runs_per_week
     tracker.track(f"gpu_hours_per_week_{suite}_{sku}", per_week)
 
-    if per_week > budget["max_gpu_hours_per_week"]:
-        room = budget["suggested_room"]
+    if per_week > budget.max_gpu_hours_per_week:
+        room = budget.suggested_room
         rebaselined = int(math.ceil((per_week + room) / 100) * 100)
         raise AssertionError(
             f"{suite} ({sku}) needs {per_week:.0f} GPU-hours/week "
-            f"({per_run:.0f} per run x {budget['runs_per_week']} runs/week), "
-            f"over its {budget['max_gpu_hours_per_week']} budget.\n"
+            f"({per_run:.0f} per run x {budget.runs_per_week} runs/week), "
+            f"over its {budget.max_gpu_hours_per_week} budget.\n"
             f"Set max_gpu_hours_per_week to {rebaselined} "
             f"(usage + {room} room, rounded up to the next 100), "
             f"or shrink the test you are adding to fit under the current ceiling."
