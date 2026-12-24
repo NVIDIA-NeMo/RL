@@ -17,6 +17,7 @@ from typing import Any, cast
 
 from nemo_rl.config.constants import (
     MEGATRON_ENGINE_ROLE_KEYS,
+    MTP_SPECULATIVE_METHODS,
     NATIVE_LORA_CONFIG_KEY,
     NATIVE_LORA_DTYPE_BY_PRECISION,
     SFT_V2_WORKER,
@@ -144,8 +145,8 @@ def apply_nemo_gym_overrides(config: dict[str, Any]) -> None:
         if engine is not None:
             engine["async_engine"] = True
             engine["expose_http_server"] = True
-    elif backend == "megatron":
-        # Megatron inference is always asynchronous.
+    elif backend == "megatron" and not generation.get("dynamo"):
+        # Dynamo serves HTTP itself when enabled.
         mcore_generation = generation.get("mcore_generation_config")
         if mcore_generation is not None:
             mcore_generation["expose_http_server"] = True
@@ -215,8 +216,7 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
                     video_io["num_frames"] = video.num_frames
 
     # tokenizer initialization
-    # Evaluation, stop strings and HTTP requests require the tokenizer. Preserve
-    # explicit settings such as skip_tokenizer_init=false for VLMs.
+    # Respect explicit settings because VLMs may require skip_tokenizer_init=false.
     if "skip_tokenizer_init" not in vllm:
         vllm["skip_tokenizer_init"] = (
             entrypoint != EntryPoint.EVAL
@@ -260,8 +260,7 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
     )
 
     # checkpoint loading
-    # Training relies on the first refit to supply all weights, including
-    # frozen vision parameters. Evaluation loads the checkpoint directly.
+    # The first training refit supplies all weights, including frozen vision parameters.
     is_eval = entrypoint == EntryPoint.EVAL
     vllm.setdefault("load_format", "auto" if is_eval else "dummy")
 
@@ -274,15 +273,14 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
             )
 
     # speculative decoding
-    # MTP can load its own layers. Other drafters need checkpoint weights
-    # at startup unless the trainer sends them during refit.
+    # MTP loads its own layers. Other drafters need a checkpoint or draft refit.
     speculative = (generation.get("vllm_kwargs") or {}).get("speculative_config")
     if (
         speculative
         and speculative.get("num_speculative_tokens") != 0
         and not is_eval
         and not generation["_draft_weights_from_refit"]
-        and speculative.get("method") not in ("deepseek_mtp", "mtp")
+        and speculative.get("method") not in MTP_SPECULATIVE_METHODS
     ):
         warnings.warn(
             "Speculative decoding is enabled without draft refit sync. "
@@ -561,11 +559,11 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     after any overrides it depends on.
     """
     apply_nemo_gym_overrides(config)
-    # need run after apply_nemo_gym_overrides
+    # must run after apply_nemo_gym_overrides
     apply_vllm_overrides(config, entrypoint=entrypoint)
     apply_trtllm_overrides(config, entrypoint=entrypoint)
     apply_megatron_generation_overrides(config)
-    # need run after apply_vllm_overrides
+    # must run after apply_vllm_overrides
     apply_lora_refit_overrides(config, entrypoint=entrypoint)
     apply_data_overrides(config)
     apply_nemo_gym_actor_overrides(config, entrypoint=entrypoint)

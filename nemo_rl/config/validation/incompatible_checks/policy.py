@@ -321,13 +321,13 @@ def _check_megatron(
     packing_enabled = bool(packing and packing["enabled"])
     chunk_size = policy.get("logprob_chunk_size")
     chunking_enabled = chunk_size is not None and chunk_size > 0
-    opd_megatron_configs: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
+    opd_megatron_models: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
     if path == "policy":
-        opd_megatron_configs.extend(
+        opd_megatron_models.extend(
             (f"OPD teacher '{teacher.alias}'", teacher.megatron_cfg)
             for teacher in get_opd_teachers(config)
         )
-    for model_path, model in opd_megatron_configs:
+    for model_path, model in opd_megatron_models:
         megatron_path = f"{model_path}.megatron_cfg"
 
         # model overrides

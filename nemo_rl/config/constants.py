@@ -17,6 +17,7 @@ BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
 # vLLM draft speculators
 SPECULATOR_TYPES = ("eagle3", "dflash", "dspark")
+MTP_SPECULATIVE_METHODS = ("deepseek_mtp", "mtp")
 
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")

@@ -13,13 +13,10 @@
 # limitations under the License.
 
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
-from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.config_overrides import apply_config_overrides
+from nemo_rl.config.validation.config_overrides import apply_opd_teacher_overrides
 
 
-def resolve_opd_config(*, entrypoint=EntryPoint.GRPO, policy=None, **opd):
+def resolve_opd_config(*, policy=None, **opd):
     """Apply teacher overrides before constructing the OPD schema."""
-    apply_config_overrides(
-        {"policy": policy, "on_policy_distillation": opd}, entrypoint=entrypoint
-    )
+    apply_opd_teacher_overrides({"policy": policy, "on_policy_distillation": opd})
     return OnPolicyDistillationConfig(**opd)

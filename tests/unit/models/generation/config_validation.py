@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Mapping
 
 from pydantic import BaseModel
@@ -19,6 +20,7 @@ from pydantic import BaseModel
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.config_overrides import (
     apply_megatron_generation_overrides,
+    apply_trtllm_overrides,
 )
 from nemo_rl.config.validation.incompatible_checks import generation as incompatible
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
@@ -43,14 +45,16 @@ def check_generation(
     generation: Mapping[str, Any], *, is_eval: bool = False, **policy: Any
 ) -> None:
     """Exercise the generation checks with a partial training or evaluation config."""
+    generation_copy = deepcopy(dict(generation))
     if is_eval:
-        config = GenerationTestConfig(generation=dict(generation))
         entrypoint = EntryPoint.EVAL
+        raw_config = {"generation": generation_copy}
     else:
-        policy = {**policy, "generation": dict(generation)}
-        apply_megatron_generation_overrides({"policy": policy})
-        config = GenerationTestConfig(policy=policy)
         entrypoint = EntryPoint.NONE
+        raw_config = {"policy": {**policy, "generation": generation_copy}}
+    apply_trtllm_overrides(raw_config, entrypoint=entrypoint)
+    apply_megatron_generation_overrides(raw_config)
+    config = GenerationTestConfig(**raw_config)
     incompatible.check_generation(config, entrypoint=entrypoint)
     unsupported.check_generation(config, entrypoint=entrypoint)
 

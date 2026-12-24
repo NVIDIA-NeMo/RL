@@ -74,10 +74,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     vllm = generation["vllm_cfg"]
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     is_mx = vllm.get("is_mx")
-    env = get_env_config(config)
     transport = generation.get("refit_transport")
     vllm_kwargs = generation.get("vllm_kwargs") or {}
-    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     async_engine = uses_async_rollouts(generation)
     expose_http_server = vllm.get("expose_http_server")
     api_server_count = vllm.get("http_api_server_count", 1)
@@ -277,6 +275,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # turn priority
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     if (
         entrypoint
         in (

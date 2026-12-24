@@ -250,10 +250,22 @@ def test_vllm_video_requires_request_mappings(kwargs, message):
         check_generation(Config(policy=raw["policy"]), entrypoint=EntryPoint.GRPO)
 
 
-@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
-def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
+@pytest.mark.parametrize(
+    "backend, dynamo",
+    [
+        ("vllm", False),
+        ("vllm", True),
+        ("megatron", False),
+        ("megatron", True),
+        ("trtllm", False),
+    ],
+)
+def test_gym_overrides_enable_only_the_selected_backend(
+    backend: str, dynamo: bool
+) -> None:
     generation = {
         "backend": backend,
+        "dynamo": dynamo,
         "vllm_cfg": {"async_engine": False, "expose_http_server": False},
         "mcore_generation_config": {"expose_http_server": False},
         "trtllm_cfg": {"async_engine": False, "expose_http_server": False},
@@ -269,7 +281,9 @@ def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
     assert vllm["async_engine"] is (backend == "vllm")
     assert vllm["expose_http_server"] is (backend == "vllm")
     mcore_generation = generation["mcore_generation_config"]
-    assert mcore_generation["expose_http_server"] is (backend == "megatron")
+    assert mcore_generation["expose_http_server"] is (
+        backend == "megatron" and not dynamo
+    )
     trtllm = generation["trtllm_cfg"]
     assert trtllm["async_engine"] is (backend == "trtllm")
     assert trtllm["expose_http_server"] is (backend == "trtllm")

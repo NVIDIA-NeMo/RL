@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
+    MTP_SPECULATIVE_METHODS,
     NATIVE_LORA_DTYPE_BY_PRECISION,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
@@ -145,7 +146,7 @@ def _check_draft_refit(config: BaseModel) -> None:
                 generation.get("_mtp_weights_from_refit")
                 and isinstance(speculative, dict)
                 and speculative.get("num_speculative_tokens") != 0
-                and speculative.get("method") in ("deepseek_mtp", "mtp")
+                and speculative.get("method") in MTP_SPECULATIVE_METHODS
             ):
                 raise_unsupported_feature(
                     feature=feature,
@@ -155,7 +156,6 @@ def _check_draft_refit(config: BaseModel) -> None:
 
 
 def _check_lora_refit(
-    config: BaseModel,
     policy: PolicyConfig | None,
     generation: GenerationConfig | None,
     *,
@@ -611,7 +611,7 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     _check_validation_sampling(generation, env, entrypoint=entrypoint)
     _check_draft_refit(config)
-    _check_lora_refit(config, policy, generation, entrypoint=entrypoint)
+    _check_lora_refit(policy, generation, entrypoint=entrypoint)
     _check_fp32_lm_head(policy, generation)
     _check_nvfp4_rollout(policy, generation, entrypoint=entrypoint)
     _check_nccl_reshard_refit(policy, generation, entrypoint=entrypoint)

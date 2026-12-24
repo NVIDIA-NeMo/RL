@@ -389,13 +389,13 @@ def _check_megatron(
             )
 
     # shared policy and opd teacher settings
-    opd_megatron_configs: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
+    opd_megatron_models: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
     if path == "policy":
-        opd_megatron_configs.extend(
+        opd_megatron_models.extend(
             (f"OPD teacher '{teacher.alias}'", teacher.megatron_cfg)
             for teacher in get_opd_teachers(config)
         )
-    for model_path, model in opd_megatron_configs:
+    for model_path, model in opd_megatron_models:
         # teachers never run the optimizer step that triggers garbage collection
         if model_path != path and model.get("manual_gc"):
             raise_unsupported_feature(

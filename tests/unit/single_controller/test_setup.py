@@ -760,7 +760,6 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
         "num_nodes": 1,
     }
     master_config.on_policy_distillation = resolve_opd_config(
-        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"default_teacher": "Qwen/Qwen3-1.7B"},
         default_teacher_alias="default_teacher",
@@ -787,7 +786,6 @@ def test_teacher_must_fit_on_one_cluster_node():
     mc = _make_master_config()
     mc.cluster = ClusterConfig(num_nodes=3, gpus_per_node=4)
     mc.on_policy_distillation = resolve_opd_config(
-        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
         non_colocated_teachers={
@@ -808,7 +806,6 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
         "num_nodes": 1,
     }
     master_config.on_policy_distillation = resolve_opd_config(
-        entrypoint=EntryPoint.SINGLE_CONTROLLER,
         enabled=True,
         teacher_model_by_agent_name={"default": "/ckpt/teacher"},
         default_teacher_alias="default",

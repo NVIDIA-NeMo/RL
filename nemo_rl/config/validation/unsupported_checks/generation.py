@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from nemo_rl.config.constants import (
     DYNAMO_MCORE_REFIT_BACKENDS,
     DYNAMO_REFIT_TRANSPORTS,
+    MTP_SPECULATIVE_METHODS,
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
@@ -348,7 +349,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         speculative = vllm_kwargs.get("speculative_config")
         if speculative and speculative.get("num_speculative_tokens") != 0:
             method = speculative.get("method")
-            if method in ("deepseek_mtp", "mtp"):
+            if method in MTP_SPECULATIVE_METHODS:
                 full_refit = generation.get("_mtp_weights_from_refit") is True
             else:
                 # Partial streams can omit draft-private weights such as embeddings.
