@@ -17,6 +17,7 @@ from typing import Any, cast
 
 from nemo_rl.config.constants import (
     MEGATRON_ENGINE_ROLE_KEYS,
+    SFT_V2_WORKER,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
 from nemo_rl.config.interfaces import EntryPoint
@@ -387,6 +388,36 @@ def apply_megatron_generation_overrides(config: dict[str, Any]) -> None:
     generation["mcore_generation_config"] = mcore_generation
 
 
+def apply_policy_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
+    """Forward the initial checkpoint and select the SFT v2 training worker."""
+    policy = config.get("policy")
+    if policy is None:
+        return
+
+    # initial weights
+    if entrypoint in (
+        EntryPoint.DISTILLATION,
+        EntryPoint.DPO,
+        EntryPoint.GRPO,
+        EntryPoint.MPO,
+        EntryPoint.RM,
+        EntryPoint.SFT,
+        EntryPoint.SFT_V2,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        checkpointing = config.get("checkpointing") or {}
+        pretrained = checkpointing.get("pretrained_checkpoint")
+        if pretrained is not None:
+            policy["pretrained_checkpoint"] = pretrained
+
+    # leave conflicting worker extensions for compatibility validation
+    if (
+        entrypoint == EntryPoint.SFT_V2
+        and policy.get("worker_extension_cls_fqn") is None
+    ):
+        policy["worker_extension_cls_fqn"] = SFT_V2_WORKER
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -406,3 +437,4 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     # independent overrides
     apply_dynamo_overrides(config)
     apply_opd_teacher_overrides(config)
+    apply_policy_overrides(config, entrypoint=entrypoint)

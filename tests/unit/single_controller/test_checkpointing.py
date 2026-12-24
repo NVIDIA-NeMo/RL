@@ -169,7 +169,6 @@ from nemo_rl.telemetry.vocabulary import TELEMETRY_WALL_TIME_METRIC
 from nemo_rl.utils.checkpoint import (
     CheckpointingConfig,
     CheckpointManager,
-    PretrainedCheckpointConfig,
 )
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.timer import TimeoutChecker
@@ -6208,21 +6207,6 @@ class TestSetupResumeWiring:
         assert trainer_kwargs["optimizer_path"] is None
         assert actor_args.save_state == _initial_grpo_save_state()
         assert actor_args.last_checkpoint_path is None
-
-    def test_setup_forwards_pretrained_checkpoint(
-        self,
-        patched_factories,  # noqa: F811
-        tmp_path,
-    ):
-        mc = _setup_master_config(str(tmp_path / "ckpts"))
-        pretrained = PretrainedCheckpointConfig(
-            path="/some/ckpt", format="megatron_bridge"
-        )
-        mc.checkpointing.pretrained_checkpoint = pretrained
-
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        assert mc.policy["pretrained_checkpoint"] == pretrained
 
 
 def _make_int_dataloader() -> StatefulDataLoader:

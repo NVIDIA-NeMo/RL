@@ -257,10 +257,6 @@ def setup(
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
 
-    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
-    if checkpointing_pretrained is not None:
-        policy_config["pretrained_checkpoint"] = checkpointing_pretrained
-
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )

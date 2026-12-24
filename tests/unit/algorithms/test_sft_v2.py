@@ -21,7 +21,6 @@ from typing import Any
 from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
-from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.sft_v2 import (
     SFT_V2_TEED_METRICS,
@@ -31,6 +30,7 @@ from nemo_rl.algorithms.sft_v2 import (
     _max_train_steps,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_policy_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -633,6 +633,7 @@ def test_sft_v2_rejects_a_different_policy_worker() -> None:
     config.policy["worker_extension_cls_fqn"] = (
         "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
     )
+    apply_policy_overrides({"policy": config.policy}, entrypoint=EntryPoint.SFT_V2)
     with pytest.raises(
         ValueError, match=r"SFTv2 requires policy\.worker_extension_cls_fqn="
     ):
@@ -908,31 +909,6 @@ def test_sft_v2_rejects_nonpositive_canonical_packing_alignment(
         )
 
 
-@pytest.mark.parametrize(
-    "pretrained", [None, {"format": "megatron_bridge", "path": "/checkpoint"}]
-)
-def test_setup_propagates_pretrained_checkpoint(pretrained):
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
-    config = _valid_setup_config()
-    config.checkpointing.pretrained_checkpoint = pretrained
-    with pytest.raises(ValueError, match="requires a multimodal processor"):
-        setup_sft_v2(config, MagicMock(spec=PreTrainedTokenizerBase))
-    assert config.policy.get("pretrained_checkpoint") == pretrained
-
-
-def test_setup_keeps_policy_pretrained_checkpoint_when_checkpointing_is_null():
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
-    existing = {"format": "megatron_bridge", "path": "/policy-level"}
-    config = _valid_setup_config()
-    config.policy["pretrained_checkpoint"] = existing
-    config.checkpointing.pretrained_checkpoint = None
-    with pytest.raises(ValueError, match="requires a multimodal processor"):
-        setup_sft_v2(config, MagicMock(spec=PreTrainedTokenizerBase))
-    assert config.policy["pretrained_checkpoint"] == existing
-
-
 def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
     """The placement wait is charged to cluster_init, not policy_init (fake clock gives exact phases)."""
     from nemo_rl.algorithms import sft_v2
@@ -995,6 +971,7 @@ def test_setup_selects_the_sft_worker_through_config(explicit: bool) -> None:
     config = _valid_setup_config()
     if explicit:
         config.policy["worker_extension_cls_fqn"] = sft_worker
+    apply_policy_overrides({"policy": config.policy}, entrypoint=EntryPoint.SFT_V2)
     probe = MagicMock()
     probe.get_latest_checkpoint_path.return_value = None
     probe.load_training_info.return_value = None

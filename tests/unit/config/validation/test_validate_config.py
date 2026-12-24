@@ -719,3 +719,29 @@ def test_megatron_generation_resolves_each_engine_once():
 
     validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
     assert generation["mcore_generation_config"] == megatron_generation
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.DPO,
+        EntryPoint.MPO,
+        EntryPoint.RM,
+        EntryPoint.SFT,
+        EntryPoint.SFT_V2,
+    ],
+)
+@pytest.mark.parametrize(
+    "pretrained", [None, {"format": "megatron_bridge", "path": "/checkpoint"}]
+)
+def test_pretrained_checkpoint_precedence(entrypoint, pretrained):
+    existing = {"format": "megatron_bridge", "path": "/policy-level"}
+    policy = {"pretrained_checkpoint": existing}
+    raw = {"policy": policy, "checkpointing": {"pretrained_checkpoint": pretrained}}
+    validation.apply_config_overrides(raw, entrypoint=entrypoint)
+    assert policy["pretrained_checkpoint"] == (
+        pretrained if pretrained is not None else existing
+    )
