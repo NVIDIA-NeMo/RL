@@ -50,6 +50,9 @@ policy:
   offload_policy_before_refit: false
   offload_optimizer_for_refit: true
 
+  use_fused_linear_logprobs: false
+  fused_linear_logprobs_chunk_size: 256
+
   automodel_cfg:
     enabled: true
     checkpoint:

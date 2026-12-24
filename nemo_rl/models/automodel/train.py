@@ -236,6 +236,9 @@ def shard_model_batch_for_cp(
 def model_forward(
     model: nn.Module,
     model_batch: dict[str, Any],
+    *,
+    fused_input_ids: torch.Tensor | None = None,
+    temperature: float = 1.0,
 ) -> Any:
     """Run a model on an Automodel-prepared batch.
 
@@ -246,7 +249,10 @@ def model_forward(
     Returns:
         Model-specific forward output.
     """
-    return model(**model_batch)
+    if fused_input_ids is None:
+        return model(**model_batch)
+    with model._fused_logprob_head.select_tokens(fused_input_ids, temperature):
+        return model(**model_batch)
 
 
 def extract_logits(
@@ -378,10 +384,42 @@ def forward_with_post_processing_fn(
         raise RuntimeError(
             "ContextParallelSharder is required when context_parallel_size > 1"
         )
-    # Model forward pass
-    outputs = model_forward(model, prepared.model_batch)
+    data_dict = processed_mb.data_dict
+    use_fused_linear_logprobs = getattr(
+        model, "_fused_logprob_head", None
+    ) is not None and (
+        isinstance(post_processing_fn, LogprobsPostProcessor)
+        or (
+            isinstance(post_processing_fn, LossPostProcessor)
+            and post_processing_fn.loss_fn.input_type == LossInputType.LOGPROB
+        )
+    )
+    if use_fused_linear_logprobs:
+        if prepared.cp_size > 1:
+            raise ValueError("Fused selected logprobs require CP=1.")
+        if need_top_k_or_top_p_filtering(sampling_params):
+            raise ValueError(
+                "Fused selected logprobs do not support top-k/top-p filtering."
+            )
+        outputs = model_forward(
+            model,
+            prepared.model_batch,
+            fused_input_ids=data_dict["input_ids"],
+            temperature=sampling_params.temperature
+            if sampling_params is not None
+            else 1.0,
+        )
+        selected_logprobs = outputs.logits
+        result, metrics = _post_process_selected_logprobs(
+            selected_logprobs,
+            post_processing_fn,
+            processed_mb,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+        )
+        return result, metrics, processed_mb
 
-    # Extract logits from model outputs
+    outputs = model_forward(model, prepared.model_batch)
     logits = extract_logits(model, outputs)
     del outputs
 
@@ -398,6 +436,58 @@ def forward_with_post_processing_fn(
 
     del logits
     return result, metrics, processed_mb
+
+
+def _post_process_selected_logprobs(
+    selected_logprobs: torch.Tensor,
+    post_processing_fn: PostProcessingFunction,
+    processed_mb: ProcessedMicrobatch,
+    *,
+    global_valid_seqs: Optional[torch.Tensor],
+    global_valid_toks: Optional[torch.Tensor],
+) -> tuple[Any, dict[str, Any]]:
+    data = processed_mb.data_dict
+    batch_size, seq_len = data["input_ids"].shape
+    if selected_logprobs.shape != (batch_size, seq_len - 1):
+        raise ValueError(
+            f"Expected selected logprobs of shape {(batch_size, seq_len - 1)}, "
+            f"got {tuple(selected_logprobs.shape)}."
+        )
+
+    selected_logprobs = selected_logprobs.float()
+    if isinstance(post_processing_fn, LossPostProcessor):
+        loss_fn = post_processing_fn.loss_fn
+        if (
+            loss_fn.input_type != LossInputType.LOGPROB
+            or post_processing_fn.enable_seq_packing
+            or post_processing_fn.cp_size > 1
+            or post_processing_fn.draft_runtime is not None
+            or getattr(loss_fn, "score_centering", False)
+        ):
+            raise ValueError(
+                "The configured loss cannot consume fused selected logprobs."
+            )
+        return loss_fn(
+            data=data,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+            next_token_logprobs=selected_logprobs,
+        )
+
+    if isinstance(post_processing_fn, LogprobsPostProcessor):
+        if post_processing_fn.enable_seq_packing:
+            raise ValueError("Fused selected logprobs require unpacked inputs.")
+        logprobs = torch.cat(
+            [selected_logprobs.new_zeros((batch_size, 1)), selected_logprobs], dim=1
+        )
+        positions = torch.arange(seq_len, device=logprobs.device)
+        lengths = torch.as_tensor(data["input_lengths"], device=logprobs.device)
+        logprobs = torch.where(positions < lengths.unsqueeze(-1), logprobs, 0.0)
+        return logprobs, {"logprobs": logprobs}
+
+    raise TypeError(
+        "The configured post-processor cannot consume fused selected logprobs."
+    )
 
 
 def post_process_logits(

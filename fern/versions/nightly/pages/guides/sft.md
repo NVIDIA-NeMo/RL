@@ -518,6 +518,21 @@ policy:
     fused_linear_logprobs_chunk_size: 256  # tokens per chunk; smaller = less memory, larger = more throughput
 ```
 
+For Qwen3 on AutoModel, enable fused selected-token logprobs with TP=1, CP=1, and PP=1.
+
+```yaml
+policy:
+  automodel_cfg:
+    enabled: true
+    tensor_parallel_size: 1
+    context_parallel_size: 1
+    pipeline_parallel_size: 1
+  sequence_packing:
+    enabled: false
+  use_fused_linear_logprobs: true
+  fused_linear_logprobs_chunk_size: 256
+```
+
 **Notes:**
 
 - This optimization applies to SFT training with `NLLLoss` and DPO training. See the [DPO guide](/guides/dpo#chunked-fused-linear-logprobs) for DPO-specific details.

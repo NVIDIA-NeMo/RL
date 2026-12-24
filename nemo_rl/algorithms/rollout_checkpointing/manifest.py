@@ -394,6 +394,10 @@ def bootstrap_compatibility_identity(
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)
     async_rl.pop("max_inflight_val_prompts", None)
+    policy = dumped.get("policy")
+    if policy is not None and not policy.get("use_fused_linear_logprobs", False):
+        policy.pop("use_fused_linear_logprobs", None)
+        policy.pop("fused_linear_logprobs_chunk_size", None)
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

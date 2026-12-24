@@ -195,6 +195,9 @@ policy:
   offload_optimizer_for_refit: true
   worker_extension_cls_fqn: null
 
+  use_fused_linear_logprobs: false
+  fused_linear_logprobs_chunk_size: 256
+
   automodel_cfg:
     enabled: true
     checkpoint:

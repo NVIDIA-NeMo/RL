@@ -61,6 +61,9 @@ policy:
   offload_policy_before_refit: false
   offload_optimizer_for_refit: true
 
+  use_fused_linear_logprobs: false
+  fused_linear_logprobs_chunk_size: 256
+
   automodel_cfg:
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: ""  # Refers to https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf

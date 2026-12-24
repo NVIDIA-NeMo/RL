@@ -34,6 +34,7 @@ from pydantic import TypeAdapter
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import _check_automodel
 from nemo_rl.config.validation.unsupported_checks.policy import (
     check_policy as check_policy_support,
 )
@@ -43,6 +44,7 @@ from nemo_rl.models.automodel.setup import (
     ModelAndOptimizerState,
     RuntimeConfig,
     _maybe_set_force_hf,
+    _setup_fused_linear_logprobs_for_automodel,
     get_tokenizer,
     setup_distributed,
     setup_model_and_optimizer,
@@ -50,6 +52,44 @@ from nemo_rl.models.automodel.setup import (
     validate_and_prepare_config,
 )
 from nemo_rl.models.policy import AutomodelConfig, RewardModelConfig
+
+
+class _MockDeviceMesh:
+    def __init__(self):
+        self.tp_group = object()
+
+    def __getitem__(self, key: str):
+        assert key == "tp"
+        return self
+
+    def size(self):
+        return 1
+
+    def get_group(self):
+        return self.tp_group
+
+
+class _DirectLmHeadModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lm_head = torch.nn.Linear(4, 7, bias=False)
+
+
+def _fused_logprob_config(chunk_size: int | None = 2) -> dict[str, object]:
+    config: dict[str, object] = {"use_fused_linear_logprobs": True}
+    if chunk_size is not None:
+        config["fused_linear_logprobs_chunk_size"] = chunk_size
+    return config
+
+
+@pytest.mark.automodel
+def test_setup_fused_linear_logprobs_installs_head():
+    model = _DirectLmHeadModel()
+    _setup_fused_linear_logprobs_for_automodel(
+        model, _fused_logprob_config(), _MockDeviceMesh()
+    )
+    assert model._fused_logprob_head.chunk_size == 2
+    assert model.lm_head(torch.randn(2, 3, 4)).shape == (2, 3, 7)
 
 
 @pytest.fixture
@@ -83,6 +123,70 @@ def mock_config():
             "kwargs": {"lr": 1e-4},
         },
     }
+
+
+@pytest.mark.automodel
+def test_setup_fused_linear_logprobs_does_not_duplicate_lm_head_parameters():
+    model = _DirectLmHeadModel()
+    before_parameter_names = [
+        name for name, _ in model.named_parameters(remove_duplicate=False)
+    ]
+
+    _setup_fused_linear_logprobs_for_automodel(
+        model, _fused_logprob_config(), _MockDeviceMesh()
+    )
+
+    assert [
+        name for name, _ in model.named_parameters(remove_duplicate=False)
+    ] == before_parameter_names
+
+
+@pytest.mark.automodel
+@pytest.mark.parametrize(
+    ("section", "key", "value", "message"),
+    [
+        ("automodel_cfg", "tensor_parallel_size", 2, "tensor_parallel_size=1"),
+        ("automodel_cfg", "context_parallel_size", 2, "context_parallel_size=1"),
+        ("automodel_cfg", "pipeline_parallel_size", 2, "pipeline_parallel_size=1"),
+        ("sequence_packing", "enabled", True, "sequence_packing.enabled=false"),
+        ("generation", "top_k", 8, "generation.top_k=null"),
+        ("generation", "top_p", 0.9, "generation.top_p=1.0"),
+        (None, "fused_linear_logprobs_chunk_size", None, "positive chunk size"),
+        (None, "fused_linear_logprobs_chunk_size", 0, "positive chunk size"),
+    ],
+)
+def test_automodel_fused_config_rejects_unsupported_settings(
+    mock_config, section, key, value, message
+):
+    mock_config["automodel_cfg"]["enabled"] = True
+    mock_config.update(
+        use_fused_linear_logprobs=True, fused_linear_logprobs_chunk_size=2
+    )
+    destination = mock_config if section is None else mock_config[section]
+    destination[key] = value
+
+    with pytest.raises(ValueError, match=message):
+        _check_automodel(mock_config, path="policy", entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.automodel
+def test_automodel_fused_config_rejects_draft_training(mock_config):
+    mock_config["automodel_cfg"]["enabled"] = True
+    mock_config.update(
+        use_fused_linear_logprobs=True, fused_linear_logprobs_chunk_size=2
+    )
+    mock_config["generation"].update(top_k=None, top_p=1.0)
+    draft = Mock(enabled=True, speculator_type="eagle3")
+    with (
+        patch(
+            "nemo_rl.config.validation.unsupported_checks.policy.get_draft_config",
+            return_value=draft,
+        ),
+        pytest.raises(
+            ValueError, match=r"policy\.use_fused_linear_logprobs.*draft training"
+        ),
+    ):
+        _check_automodel(mock_config, path="policy", entrypoint=EntryPoint.GRPO)
 
 
 @pytest.fixture

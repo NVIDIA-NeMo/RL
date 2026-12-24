@@ -14,7 +14,7 @@
 
 import json
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -40,12 +40,14 @@ from nemo_rl.models.automodel.data import (
     check_sequence_dim,
     make_processed_microbatch_iterator,
 )
+from nemo_rl.models.automodel.fused_logprobs import FusedLogprobHead
 from nemo_rl.models.automodel.train import (
     LogprobsPostProcessor,
     LossPostProcessor,
     PreparedModelForward,
     ScorePostProcessor,
     TopkLogitsPostProcessor,
+    _post_process_selected_logprobs,
     apply_temperature_scaling,
     automodel_forward_backward,
     extract_logits,
@@ -83,6 +85,7 @@ def mock_tokenizer():
 @pytest.fixture
 def mock_model():
     model = MagicMock()
+    model._fused_logprob_head = None
     model.return_value = MagicMock(logits=torch.randn(4, 64, 32000))
     return model
 
@@ -776,6 +779,36 @@ class TestLogprobsPostProcessor:
         assert result.shape == (batch_size, seq_len)
         assert torch.isfinite(result).all()
 
+    @pytest.mark.parametrize("packing", [False, True])
+    def test_precomputed_selected_logprobs(self, base_cfg, packing):
+        processor = LogprobsPostProcessor(cfg=base_cfg, enable_seq_packing=packing)
+        ids = torch.arange(15).reshape(3, 5)
+        selected = torch.randn(3, 4).bfloat16()
+        inputs = ProcessedInputs(input_ids=ids, seq_len=5)
+        data = BatchedDataDict(
+            {"input_ids": ids, "input_lengths": torch.tensor([5, 3, 1])}
+        )
+        batch = ProcessedMicrobatch(data, inputs, 3, 5)
+        if packing:
+            with pytest.raises(ValueError, match="unpacked inputs"):
+                _post_process_selected_logprobs(
+                    selected,
+                    processor,
+                    batch,
+                    global_valid_seqs=None,
+                    global_valid_toks=None,
+                )
+            return
+
+        result, metrics = _post_process_selected_logprobs(
+            selected, processor, batch, global_valid_seqs=None, global_valid_toks=None
+        )
+        expected = torch.zeros(3, 5)
+        expected[0, 1:] = selected[0].float()
+        expected[1, 1:3] = selected[1, :2].float()
+        torch.testing.assert_close(result, expected)
+        assert metrics["logprobs"] is result
+
     def test_logprobs_with_chunking(
         self, base_cfg, mock_device_mesh, mock_cp_mesh, mock_tp_mesh
     ):
@@ -1031,6 +1064,66 @@ class TestProcessedInputsProperties:
 # =====================
 @pytest.mark.automodel
 class TestForwardWithPostProcessingFn:
+    class _FusedLogprobModel(torch.nn.Module):
+        def __init__(
+            self,
+            batch_size: int,
+            seq_len: int,
+            hidden_size: int,
+            vocab_size: int,
+        ):
+            super().__init__()
+            self.batch_size = batch_size
+            self.seq_len = seq_len
+            self.hidden_size = hidden_size
+            self.lm_head = torch.nn.Linear(hidden_size, vocab_size, bias=False)
+            self._fused_logprob_head = FusedLogprobHead(self.lm_head, object(), 2)
+
+        def forward(self, input_ids, **kwargs):  # noqa: ARG002
+            hidden_states = torch.arange(
+                self.batch_size * self.seq_len * self.hidden_size,
+                dtype=self.lm_head.weight.dtype,
+                device=self.lm_head.weight.device,
+            ).reshape(self.batch_size, self.seq_len, self.hidden_size)
+            return MagicMock(logits=self.lm_head(hidden_states))
+
+    class _RecordingLogprobLoss:
+        input_type = LossInputType.LOGPROB
+
+        def __init__(self):
+            self.use_fused_linear_logprobs = False
+            self.seen_logprobs = None
+
+        def __call__(
+            self,
+            data,
+            next_token_logprobs,
+            global_valid_seqs,
+            global_valid_toks,
+        ):
+            _ = (data, global_valid_seqs, global_valid_toks)
+            self.seen_logprobs = next_token_logprobs
+            return next_token_logprobs.sum() * 0, {"loss": 0.0}
+
+    def _make_processed_mb(self, batch_size=2, seq_len=5, vocab_size=11):
+        input_ids = torch.randint(0, vocab_size, (batch_size, seq_len))
+        processed_inputs = ProcessedInputs(
+            input_ids=input_ids,
+            seq_len=seq_len,
+            attention_mask=torch.ones(batch_size, seq_len, dtype=torch.bool),
+            position_ids=torch.arange(seq_len).repeat(batch_size, 1),
+            flash_attn_kwargs={},
+            vlm_kwargs={},
+        )
+        data_dict = BatchedDataDict(
+            {
+                "input_ids": input_ids,
+                "input_lengths": torch.full((batch_size,), seq_len),
+                "sample_mask": torch.ones(batch_size, dtype=torch.bool),
+            }
+        )
+        return ProcessedMicrobatch(data_dict, processed_inputs, batch_size, seq_len)
+
     def test_forward_with_loss_post_processor(
         self,
         mock_model,
@@ -1099,6 +1192,139 @@ class TestForwardWithPostProcessingFn:
 
         # Verify returned microbatch is correct
         assert returned_mb is processed_mb
+
+    @patch("nemo_rl.models.automodel.train.apply_temperature_scaling")
+    @patch(
+        "nemo_rl.models.automodel.fused_logprobs.from_parallel_hidden_states_to_logprobs"
+    )
+    def test_forward_with_logprobs_uses_fused_linear_logprobs(
+        self,
+        mock_fused_logprobs,
+        mock_temperature_scaling,
+        base_cfg,
+    ):
+        batch_size = 2
+        seq_len = 5
+        hidden_size = 3
+        vocab_size = 11
+        model = self._FusedLogprobModel(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            hidden_size=hidden_size,
+            vocab_size=vocab_size,
+        )
+        selected_logprobs = torch.randn(batch_size, seq_len - 1)
+        mock_fused_logprobs.return_value = selected_logprobs
+        mock_temperature_scaling.side_effect = AssertionError(
+            "temperature scaling should not run on precomputed logprobs"
+        )
+        processed_mb = self._make_processed_mb(batch_size, seq_len, vocab_size)
+        processor = LogprobsPostProcessor(cfg=base_cfg)
+
+        result, metrics, returned_mb = forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+            post_processing_fn=processor,
+            processed_mb=processed_mb,
+            sampling_params=TrainingSamplingParams(temperature=2.0),
+        )
+
+        assert returned_mb is processed_mb
+        assert model._fused_logprob_head.input_ids is None
+        mock_fused_logprobs.assert_called_once()
+        call_kwargs = mock_fused_logprobs.call_args.kwargs
+        assert call_kwargs["tensor_parallel_hidden_states"].shape == (
+            seq_len,
+            batch_size,
+            hidden_size,
+        )
+        assert call_kwargs["chunk_size"] == 2
+        torch.testing.assert_close(
+            call_kwargs["output_weight_layer"], model.lm_head.weight / 2.0
+        )
+        torch.testing.assert_close(result[:, 1:], selected_logprobs)
+        torch.testing.assert_close(metrics["logprobs"], result)
+
+    @patch(
+        "nemo_rl.models.automodel.fused_logprobs.from_parallel_hidden_states_to_logprobs"
+    )
+    def test_forward_with_loss_uses_fused_linear_logprobs(
+        self,
+        mock_fused_logprobs,
+        base_cfg,
+    ):
+        batch_size = 2
+        seq_len = 5
+        hidden_size = 3
+        vocab_size = 11
+        model = self._FusedLogprobModel(
+            batch_size=batch_size,
+            seq_len=seq_len,
+            hidden_size=hidden_size,
+            vocab_size=vocab_size,
+        )
+        selected_logprobs = torch.randn(batch_size, seq_len - 1)
+        mock_fused_logprobs.return_value = selected_logprobs
+        processed_mb = self._make_processed_mb(batch_size, seq_len, vocab_size)
+        loss_fn = self._RecordingLogprobLoss()
+        processor = LossPostProcessor(
+            loss_fn=loss_fn,
+            cfg=base_cfg,
+            cp_mesh=None,
+            cp_size=1,
+            dp_size=1,
+        )
+
+        result, metrics, returned_mb = forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+            post_processing_fn=processor,
+            processed_mb=processed_mb,
+            global_valid_seqs=torch.tensor(batch_size),
+            global_valid_toks=torch.tensor(batch_size * seq_len),
+        )
+
+        assert returned_mb is processed_mb
+        assert result.shape == ()
+        assert metrics == {"loss": 0.0}
+        assert loss_fn.use_fused_linear_logprobs is False
+        torch.testing.assert_close(loss_fn.seen_logprobs, selected_logprobs)
+
+    def test_fused_linear_logprobs_rejects_context_parallel(self, base_cfg):
+        model = self._FusedLogprobModel(2, 5, 3, 11)
+        processed_mb = self._make_processed_mb()
+        prepared = replace(
+            _prepare_cp1(model, processed_mb.processed_inputs),
+            cp_size=2,
+            cp_sharder=MagicMock(),
+        )
+
+        with pytest.raises(ValueError, match="require CP=1"):
+            forward_with_post_processing_fn(
+                model=model,
+                prepared=prepared,
+                post_processing_fn=LogprobsPostProcessor(cfg=base_cfg),
+                processed_mb=processed_mb,
+            )
+
+    def test_fused_linear_logprobs_rejects_top_k_top_p(self, base_cfg):
+        model = self._FusedLogprobModel(
+            batch_size=2,
+            seq_len=5,
+            hidden_size=3,
+            vocab_size=11,
+        )
+        processed_mb = self._make_processed_mb()
+        processor = LogprobsPostProcessor(cfg=base_cfg)
+
+        with pytest.raises(ValueError, match="top-k/top-p"):
+            forward_with_post_processing_fn(
+                model=model,
+                prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+                post_processing_fn=processor,
+                processed_mb=processed_mb,
+                sampling_params=TrainingSamplingParams(top_k=2, top_p=1.0),
+            )
 
     def test_forward_with_score_post_processor(
         self,

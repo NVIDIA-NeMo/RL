@@ -55,7 +55,9 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+from nemo_rl.algorithms.logits_sampling_utils import (
+    TrainingSamplingParams,
+)
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.deepseek_v4_tokenizer import (
     get_deepseek_v4_tokenizer,
@@ -70,6 +72,7 @@ from nemo_rl.models.automodel.config import (
     ModelAndOptimizerState,
     RuntimeConfig,
 )
+from nemo_rl.models.automodel.fused_logprobs import FusedLogprobHead
 from nemo_rl.models.automodel.pipeline_parallel import (
     pipeline_loss_fn,
     pipeline_optimizer_part_ids,
@@ -364,6 +367,7 @@ def validate_and_prepare_config(
     max_grad_norm = config["max_grad_norm"]
     enable_seq_packing = config["sequence_packing"]["enabled"]
     model_name = config["model_name"]
+    use_fused_linear_logprobs = config.get("use_fused_linear_logprobs", False)
     # PPO values use the shared token-level regression setup.
     is_reward_model = (
         "reward_model_cfg" in config and config["reward_model_cfg"]["enabled"]
@@ -440,6 +444,9 @@ def validate_and_prepare_config(
             "[WARNING]: sequence_parallel=True, but tp_size=1 which has no effect. "
             "Enable tp_size > 1 to use sequence parallelism."
         )
+
+    if use_fused_linear_logprobs and model_config.model_type != "qwen3":
+        raise ValueError("AutoModel fused selected logprobs currently require Qwen3.")
 
     return RuntimeConfig(
         model_class=model_class,
@@ -714,6 +721,30 @@ def _load_initial_lora_adapter(
         moe_mesh=getattr(checkpoint_manager, "moe_mesh", None),
     )
     checkpoint_manager.load_lora_adapter(model, adapter_dir)
+
+
+def _setup_fused_linear_logprobs_for_automodel(
+    model: torch.nn.Module,
+    config: PolicyConfig,
+    device_mesh: Any,
+) -> None:
+    """Install the TP=1 fused projection on the Qwen3 LM head."""
+    if not config.get("use_fused_linear_logprobs", False):
+        return
+
+    chunk_size = config.get("fused_linear_logprobs_chunk_size")
+    if chunk_size is None:
+        chunk_size = config["logprob_chunk_size"]
+    assert chunk_size is not None
+    lm_head = model.get_submodule("lm_head")
+    if type(lm_head).forward is not torch.nn.Linear.forward or lm_head.bias is not None:
+        raise ValueError("Fused selected logprobs require a bias-free linear LM head.")
+    tp_mesh = device_mesh["tp"]
+    if tp_mesh.size() != 1:
+        raise ValueError("Fused selected logprobs require TP=1.")
+    model._fused_logprob_head = FusedLogprobHead(
+        lm_head, tp_mesh.get_group(), chunk_size
+    )
 
 
 def setup_model_and_optimizer(
@@ -1144,6 +1175,12 @@ def setup_model_and_optimizer(
         print(
             "No weights path provided. Loaded base HF weights via from_pretrained (default policy init)"
         )
+
+    _setup_fused_linear_logprobs_for_automodel(
+        model=model,
+        config=config,
+        device_mesh=distributed_context.device_mesh,
+    )
 
     return ModelAndOptimizerState(
         model=model,
