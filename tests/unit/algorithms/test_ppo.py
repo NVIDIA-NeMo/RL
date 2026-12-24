@@ -818,6 +818,8 @@ def _run_mock_ppo_train(
     async_mode: bool = False,
     checkpoint_path: str | None = None,
     max_num_steps: int,
+    max_num_epochs: int | None = None,
+    num_batches: int | None = None,
     ppo_epochs: int,
     seq_logprob_error_threshold: float | None,
     critic_ppo_epochs: int | None = None,
@@ -987,7 +989,9 @@ def _run_mock_ppo_train(
                 "warmup_generation_lead_steps": warmup_generation_lead_steps,
             },
             max_num_steps=max_num_steps,
-            max_num_epochs=-1 if async_mode else 1,
+            max_num_epochs=(
+                (-1 if async_mode else 1) if max_num_epochs is None else max_num_epochs
+            ),
             max_rollout_turns=1,
             num_prompts_per_step=2,
             num_generations_per_prompt=1,
@@ -1033,7 +1037,7 @@ def _run_mock_ppo_train(
     dataloader = DummyLoader(
         [
             _make_ppo_loop_batch(truncated_samples, prompt_history=prompt_history)
-            for _ in range(max_num_steps)
+            for _ in range(max_num_steps if num_batches is None else num_batches)
         ]
     )
     tokenizer = SimpleNamespace(pad_token_id=0)
@@ -1232,6 +1236,22 @@ def test_ppo_train_sums_the_flop_count_over_actor_epochs(monkeypatch, async_mode
     # would report 8e12 against a denominator that covers both.
     assert reported[TOTAL_FLOPS_KEY] == pytest.approx(16e12)
     assert reported["train_elapsed_seconds"] == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+def test_ppo_train_stops_at_max_num_epochs(monkeypatch, async_mode):
+    """Training stops after max_num_epochs passes over the dataloader when that comes first."""
+    harness = _run_mock_ppo_train(
+        monkeypatch,
+        async_mode=async_mode,
+        max_num_steps=5,
+        max_num_epochs=1,
+        num_batches=2,
+        ppo_epochs=1,
+        seq_logprob_error_threshold=None,
+    )
+
+    assert harness.policy.train.call_count == 2
 
 
 def test_ppo_train_noncolocated_refit_offload_lifecycle(monkeypatch):
@@ -2139,22 +2159,25 @@ def test_noncolocated_vllm_offload_before_refit_uses_weight_synchronizer(monkeyp
 @pytest.mark.parametrize(
     (
         "async_enabled",
+        "max_num_epochs",
         "critic_ppo_epochs",
         "policy_training_start_step",
         "expected_policy_train_iters",
         "expected_value_train_iters",
     ),
     [
-        (False, 3, 0, 3, 3),
-        (False, 5, 0, 3, 5),
-        (True, 3, 0, 30, 30),
-        (True, 5, 2, 24, 50),
-        (True, 5, 10, 1, 50),
+        (False, 1, 3, 0, 3, 3),
+        (False, 1, 5, 0, 3, 5),
+        (True, -1, 3, 0, 30, 30),
+        (True, -1, 5, 2, 24, 50),
+        (True, -1, 5, 10, 1, 50),
+        (True, 1, 3, 0, 3, 3),
     ],
 )
 def test_megatron_train_iters_matches_ppo_training_limit(
     monkeypatch,
     async_enabled,
+    max_num_epochs,
     critic_ppo_epochs,
     policy_training_start_step,
     expected_policy_train_iters,
@@ -2167,7 +2190,7 @@ def test_megatron_train_iters_matches_ppo_training_limit(
     config.policy["automodel_cfg"]["enabled"] = False
     config.policy["megatron_cfg"]["enabled"] = True
     config.ppo.max_num_steps = 10
-    config.ppo.max_num_epochs = -1 if async_enabled else 1
+    config.ppo.max_num_epochs = max_num_epochs
     config.ppo.ppo_epochs = 3
     config.ppo.critic_ppo_epochs = critic_ppo_epochs
     config.ppo.policy_training_start_step = policy_training_start_step
@@ -2452,6 +2475,10 @@ def test_async_ppo_dynamo_enables_async_engine_during_setup():
             lambda cfg: setattr(cfg.loss_fn, "force_on_policy_ratio", True),
             "force_on_policy_ratio",
         ),
+        (
+            lambda cfg: setattr(cfg.ppo, "max_num_epochs", 0),
+            "max_num_epochs",
+        ),
     ],
 )
 def test_async_ppo_requires_compatible_settings(mutate, message):
@@ -2459,6 +2486,13 @@ def test_async_ppo_requires_compatible_settings(mutate, message):
     mutate(config)
     with pytest.raises(ValueError, match=message):
         check_incompatible_config(config, entrypoint=EntryPoint.PPO)
+
+
+def test_async_ppo_accepts_an_epoch_limit():
+    config = _make_ppo_validation_config()
+    config.ppo.max_num_epochs = 2
+    check_incompatible_config(config, entrypoint=EntryPoint.PPO)
+    check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize("async_enabled", [False, True])
@@ -2501,10 +2535,6 @@ def test_ppo_rejects_skipped_reference_logprobs_with_kl_penalty(async_enabled):
         (
             lambda cfg: cfg.env.update(should_use_nemo_gym=True),
             "NeMo Gym",
-        ),
-        (
-            lambda cfg: setattr(cfg.ppo, "max_num_epochs", 2),
-            "max_num_epochs=-1",
         ),
     ],
 )

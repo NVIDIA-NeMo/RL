@@ -313,14 +313,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
 
     # async ppo
     if async_ppo_enabled:
-        # epoch limit
-        if ppo.max_num_epochs != -1:
-            raise_unsupported_feature(
-                feature="an epoch limit",
-                condition="using async PPO",
-                suggestion="set ppo.max_num_epochs=-1 and use ppo.max_num_steps to control training length.",
-            )
-
         # nemo gym
         if config.env.get("should_use_nemo_gym"):
             raise_unsupported_feature(
