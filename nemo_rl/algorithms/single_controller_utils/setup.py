@@ -1818,17 +1818,6 @@ def setup_single_controller(
                 stacklevel=2,
             )
     if token_capture_cfg.enabled:
-        if (
-            capture_media
-            and not is_ppo_run(master_config)
-            and master_config.grpo.deduplicate_multimodal_data
-        ):
-            raise ValueError(
-                "token_capture.enabled does not support "
-                "grpo.deduplicate_multimodal_data=true: capture rows carry "
-                "their own media"
-            )
-
         # check the capture host after NeMo-Gym applies its generation overrides
         generation_config_dict = cast(dict[str, Any], generation_config)
         generation_backend = generation_config["backend"]

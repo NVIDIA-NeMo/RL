@@ -19,7 +19,7 @@ Supported expert layouts, model architectures, and weight-refit formats remain s
 
 The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
 
-Vision-language GRPO requires full-batch execution, TP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
 The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
 AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, draft training, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.

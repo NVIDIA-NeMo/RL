@@ -19,6 +19,7 @@ policy:
       enabled: false
       resources:
         num_nodes: 1
+        gpus_per_node: 1
     vllm_cfg:
       async_engine: true
 data_plane:

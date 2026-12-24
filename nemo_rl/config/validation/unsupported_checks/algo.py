@@ -486,6 +486,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
 
+    # multimodal deduplication
+    if grpo is not None and grpo.deduplicate_multimodal_data:
+        raise_unsupported_feature(
+            feature="grpo.deduplicate_multimodal_data",
+            condition="using SingleController, which stores media per completion",
+            suggestion="set grpo.deduplicate_multimodal_data=false.",
+        )
+
     # dedicated critic
     if value and value.get("dedicated") and not megatron_enabled:
         raise_unsupported_feature(
@@ -516,6 +524,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         dapo = grpo is not None and grpo.use_dynamic_sampling
 
         # streaming training
+        if grpo is not None and streaming and is_vlm:
+            raise_unsupported_feature(
+                feature="policy.is_vlm with streaming",
+                condition="using SingleController with Automodel",
+                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step.",
+            )
+
         if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
@@ -559,7 +574,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
             # algorithm and rollouts
             "ppo": ppo is not None,
-            "policy.is_vlm with streaming": is_vlm and streaming,
             "loss_fn.positive_example_nll_weight": (
                 loss_fn.positive_example_nll_weight != 0
             ),

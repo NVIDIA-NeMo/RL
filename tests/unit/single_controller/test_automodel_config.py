@@ -122,6 +122,7 @@ def test_rejects_unsupported_lora_refit(
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
         ("policy.tokenizer.use_processor", True),
+        ("grpo.deduplicate_multimodal_data", True),
         ("policy.draft.enabled", True),
         ("policy.quant_cfg", "fp8"),
         ("policy.precision", "float16"),
@@ -171,7 +172,10 @@ def test_vlm_full_batch_with_processor(config):
         )
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 1
     config["async_rl"]["min_groups_for_streaming_train"] = 1
-    with pytest.raises(ValueError, match="policy.is_vlm with streaming"):
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.is_vlm with streaming.*set async_rl\.min_groups_for_streaming_train to grpo\.num_prompts_per_step",
+    ):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
@@ -215,8 +219,11 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
 def test_vlm_requires_vllm(config: dict[str, Any]) -> None:
     config["policy"]["is_vlm"] = True
     config["policy"]["tokenizer"]["use_processor"] = True
-    config["policy"]["generation"]["backend"] = "sglang"
-    del config["policy"]["generation"]["vllm_cfg"]
+    generation = config["policy"]["generation"]
+    generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
+    del generation["vllm_cfg"]
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
     with pytest.raises(ValueError, match=r"policy\.is_vlm with non-vLLM generation"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER

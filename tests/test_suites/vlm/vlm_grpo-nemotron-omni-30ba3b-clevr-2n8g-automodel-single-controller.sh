@@ -58,3 +58,4 @@ uv run tests/check_metrics.py "$metrics_tmp" \
     'mean(data["train/reward"], range_start=-10) > 0.6'
 
 mv "$metrics_tmp" "$JSON_METRICS"
+rm -rf "$CKPT_DIR"
