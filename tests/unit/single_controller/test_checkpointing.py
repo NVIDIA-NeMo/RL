@@ -3568,6 +3568,30 @@ class TestPeriodicRolloutCheckpoint:
             / "snapshot_000001"
         )
 
+    def test_restore_clears_orphaned_native_sampler_rows(self, tmp_path: Path):
+        actor = self._actor(tmp_path)
+        config = actor._master_config
+        config.token_capture.enabled = False
+        config.policy["generation"]["top_logprobs"] = 4
+        config.loss_fn.score_centering = True
+        assert config.rollout_staging_partition == _STAGING_PARTITION_ID
+        snapshot = self._saved_snapshot(actor, tmp_path)
+        actor._resume = ResumeSource(
+            path=str(snapshot),
+            data_plane_metadata=actor._dp_client.save_calls[-1]["metadata"],
+        )
+        dp = _StagingInventoryDPClient(["orphan"], partition_id=_STAGING_PARTITION_ID)
+        actor._dp_client = dp
+        attach_rollout_checkpointing(actor)
+        with patch.object(dp, "list_sample_ids", wraps=dp.list_sample_ids) as listing:
+            asyncio.run(
+                actor._rollout_restorer._restore_recovery_ledger(
+                    restored_replay_groups=0
+                )
+            )
+        listing.assert_called_once_with(partition_id=_STAGING_PARTITION_ID)
+        assert dp.clear_calls == [(["orphan"], _STAGING_PARTITION_ID)]
+
     def test_restore_rejects_capture_disabled_sidecar_under_capture(
         self, tmp_path: Path
     ):

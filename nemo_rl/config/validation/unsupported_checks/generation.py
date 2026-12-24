@@ -751,7 +751,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise_unsupported_feature(
                 feature="policy.generation.sampler_replay.enabled",
                 condition=condition,
-                suggestion="use SingleController with NeMo-Gym and vLLM.",
+                suggestion="use SingleController with async vLLM.",
             )
 
     # offload before refit

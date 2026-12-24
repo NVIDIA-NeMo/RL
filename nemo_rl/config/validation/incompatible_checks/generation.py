@@ -309,11 +309,12 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # flat_logprobs
-    if vllm.get("flat_logprobs") and not (async_engine and expose_http_server):
+    if vllm.get("flat_logprobs") and not (
+        async_engine and (expose_http_server or generation.get("top_logprobs"))
+    ):
         raise ValueError(
-            f"{path}.vllm_cfg.flat_logprobs only applies to requests "
-            "through the async engine's HTTP server; it requires async_engine: true "
-            "and expose_http_server: true."
+            f"{path}.vllm_cfg.flat_logprobs only applies to async vLLM "
+            f"with expose_http_server: true or {path}.top_logprobs > 0."
         )
 
     # turn priority

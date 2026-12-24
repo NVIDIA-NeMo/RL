@@ -90,7 +90,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise_unsupported_feature(
                 feature="score centering",
                 condition=f"using legacy {path.upper()}",
-                suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+                suggestion="use SingleController with async vLLM and policy.generation.top_logprobs > 0.",
             )
 
         # sampling and rewards
@@ -440,6 +440,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         lora_enabled = bool(lora and lora["enabled"])
         draft = get_draft_config(policy)
         dapo = grpo is not None and grpo.use_dynamic_sampling
+        replay = generation.get("sampler_replay")
 
         # streaming training
         if pp_enabled and grpo is not None and streaming:
@@ -491,6 +492,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
             "token_capture.enabled": token_capture.enabled,
+            "score centering or sampler replay with context_parallel_size > 1": (
+                automodel["context_parallel_size"] > 1
+                and (
+                    config.loss_fn.score_centering
+                    or (replay is not None and replay.enabled)
+                )
+            ),
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
@@ -550,6 +558,18 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             feature="SingleController validation",
             condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
             suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
+        )
+
+    if (
+        generation.get("dynamo")
+        and generation.get("top_logprobs")
+        and not (config.env or {}).get("should_use_nemo_gym")
+        and not token_capture.enabled
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.top_logprobs",
+            condition="using native rollouts with Dynamo",
+            suggestion="disable Dynamo and use async vLLM.",
         )
 
     # token capture

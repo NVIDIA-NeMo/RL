@@ -516,10 +516,8 @@ class RolloutRestorer(_UsesRolloutParts):
                     if group_id in canonical_group_ids
                 }
                 staging_keys: frozenset[str] = frozenset()
-                if self._master_config.token_capture.enabled:
-                    staging_partition = (
-                        self._master_config.token_capture.staging_partition
-                    )
+                staging_partition = self._master_config.rollout_staging_partition
+                if staging_partition is not None:
                     # Both checks run under this cut, so TQ cannot change between them.
                     staging_keys = await list_staging_keys(
                         self._dp_client, staging_partition
@@ -539,7 +537,7 @@ class RolloutRestorer(_UsesRolloutParts):
                     cut,
                     continued_attempts=set(restored.continued_attempts),
                 )
-                if self._master_config.token_capture.enabled:
+                if staging_partition is not None:
                     await validate_rollout_recovery_inventory(
                         cut,
                         dp_client=self._dp_client,

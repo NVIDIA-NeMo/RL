@@ -472,6 +472,7 @@ def _make_manager(
     """
     mgr = object.__new__(RolloutManager)
     mgr._impl = impl
+    mgr._stage_sampler_candidates = False
     mgr._policy_failure_kinds = None
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = 1
@@ -503,6 +504,61 @@ def _make_manager(
 
 
 class TestGenerateAndPushFlow:
+    @pytest.mark.parametrize(
+        "outcome", ["committed", "filtered", "failed", "cancelled"]
+    )
+    def test_native_sampler_clears_every_attempt(self, outcome):
+        buf = _FakeBuffer()
+        buf.clear_staging_keys = AsyncMock()
+        mgr = _make_manager(buf, _FakeImpl())
+        mgr._stage_sampler_candidates = True
+        mgr._filter_zero_variance_groups = True
+
+        async def generate(_sample, *, sampler_keys):
+            sampler_keys.extend(["first", "second"])
+            if outcome == "failed":
+                raise ValueError("generation failed")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            return _scored_record(1.0, float(outcome == "filtered"))
+
+        mgr.run_rollout = generate
+        if outcome in ("failed", "cancelled"):
+            buf.clear_staging_keys.side_effect = RuntimeError("cleanup failed")
+        task = mgr.generate_and_push({"idx": 0})
+        if outcome in ("failed", "cancelled"):
+            with pytest.raises(
+                ValueError if outcome == "failed" else asyncio.CancelledError
+            ):
+                _run(task)
+        else:
+            assert _run(task) is RolloutOutcome[outcome.upper()]
+        buf.clear_staging_keys.assert_awaited_once()
+        assert buf.clear_staging_keys.await_args.args[1] == ["first", "second"]
+        assert len(buf.commit_calls) == (outcome == "committed")
+
+    def test_native_sampler_clears_before_retry_backoff(self, monkeypatch):
+        buf = _FakeBuffer()
+        buf.clear_staging_keys = AsyncMock()
+        mgr = _make_manager(
+            buf, _FakeImpl(), RolloutRetryPolicy.single_attempt(max_infra_attempts=2)
+        )
+        mgr._stage_sampler_candidates = True
+
+        async def generate(_sample, *, sampler_keys):
+            sampler_keys.append("turn")
+            if not buf.clear_staging_keys.await_count:
+                raise GenerationUnavailable("worker disappeared")
+            return _scored_record(1.0, 0.0)
+
+        async def backoff(_delay):
+            buf.clear_staging_keys.assert_awaited_once()
+
+        monkeypatch.setattr(asyncio, "sleep", backoff)
+        mgr.run_rollout = generate
+        assert _run(mgr.generate_and_push({"idx": 0})) is RolloutOutcome.COMMITTED
+        assert buf.clear_staging_keys.await_count == 2
+
     @pytest.mark.parametrize("max_skipped_prompts", [0, 1])
     @pytest.mark.parametrize("grouped", [False, True])
     def test_terminal_gym_episode_is_not_retried(

@@ -1,0 +1,47 @@
+# Exercise native sampler replay and score centering across weight updates.
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
+
+grpo:
+  num_prompts_per_step: 4
+  num_generations_per_prompt: 4
+  max_num_steps: 50
+
+loss_fn:
+  score_centering: true
+  reference_policy_kl_penalty: 0.0
+
+policy:
+  model_name: Qwen/Qwen3-0.6B
+  train_micro_batch_size: 1
+  max_total_sequence_length: 1536
+  generation:
+    max_new_tokens: 1024
+    top_k: 12
+    top_p: 0.9
+    top_logprobs: 16
+    sampler_replay:
+      enabled: true
+    vllm_cfg:
+      enforce_eager: true
+      flat_logprobs: true
+      packed_capture_logprobs: true
+    colocated:
+      resources:
+        gpus_per_node: 4
+
+data:
+  max_input_seq_length: 512
+  train:
+    dataset_name: gsm8k
+    split_validation_size: 0
+
+logger:
+  log_dir: logs/grpo-qwen3-0.6b-1n8g-automodel-single-controller-score-centering
+  wandb:
+    name: grpo-qwen3-0.6b-1n8g-automodel-single-controller-score-centering
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-0.6b-1n8g-automodel-single-controller-score-centering
+
+cluster:
+  gpus_per_node: 8
