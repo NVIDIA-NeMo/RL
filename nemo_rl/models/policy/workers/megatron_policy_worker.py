@@ -4054,6 +4054,28 @@ class MegatronPolicyWorkerImpl(
         )
 
     @torch.no_grad()
+    @wrap_with_nvtx_name("megatron_policy_worker/export_weights")
+    def export_weights(
+        self,
+        exporter_fqn: str,
+        exporter_kwargs: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Stream Megatron-Bridge HF-layout weights into ``exporter_fqn``."""
+        from nemo_rl.models.policy.utils import run_weight_exporter
+
+        raw_info = self._refit_param_info_hf or self.prepare_refit_info() or {}
+        if self.refit_conversion_tasks is None:
+            self.refit_conversion_tasks = self.megatron_bridge.get_conversion_tasks(
+                [self.model]
+            )
+        return run_weight_exporter(
+            exporter_fqn=exporter_fqn,
+            raw_param_info=raw_info,
+            raw_param_iter=self._iter_params_with_optional_kv_scales(),
+            exporter_kwargs=exporter_kwargs,
+        )
+
+    @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/update_weights_to_sglang_colocated")
     def update_weights_to_sglang_colocated(
         self,
