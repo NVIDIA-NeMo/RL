@@ -20,10 +20,7 @@ import pytest
 import torch
 
 from nemo_rl.algorithms import grpo as grpo_mod
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GRPOAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.grpo import (
     PROMPT_GROUP_IDS_KEY,
     _initial_grpo_save_state,
@@ -36,6 +33,7 @@ from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
 )
+from nemo_rl.config.schema.algo import AdvEstimatorConfig, ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms import test_grpo as grpo_tests
 from tests.unit.algorithms.test_grpo import (
@@ -206,7 +204,7 @@ def test_duplicate_prompt_groups_have_independent_advantages():
     rewards = torch.tensor([0.0, 2.0, 10.0, 14.0])
     estimator = GRPOAdvantageEstimator(
         AdvEstimatorConfig(normalize_rewards=False, use_leave_one_out_baseline=False),
-        loss_config=grpo_tests.ClippedPGLossConfig(),
+        loss_config=ClippedPGLossConfig(),
     )
     advantages = estimator.compute_advantage(
         prompt_ids=_prompt_group_ids(4, 2),

@@ -35,7 +35,6 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     SamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
@@ -53,6 +52,7 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_common,

@@ -44,7 +44,7 @@ from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.venvs import make_actor_runtime_env
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
     from nemo_rl.models.policy import TokenizerConfig
 

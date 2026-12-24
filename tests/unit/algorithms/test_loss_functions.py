@@ -22,11 +22,8 @@ from pydantic import ValidationError
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
     ClippedPGLossFn,
-    DistillationLossConfig,
     DistillationLossFn,
-    DPOLossConfig,
     DPOLossFn,
     NLLLossFn,
     prepare_loss_input,
@@ -39,12 +36,17 @@ from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     valid_chunk_mask,
 )
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
-    CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    CrossTokenizerDistillationLossConfig,
+    DistillationLossConfig,
+    DPOLossConfig,
+)
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (

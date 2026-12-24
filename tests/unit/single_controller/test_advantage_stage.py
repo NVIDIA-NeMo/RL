@@ -27,8 +27,6 @@ import torch
 from tensordict import TensorDict
 
 from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GAEConfig,
     GDPOAdvantageEstimator,
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
@@ -37,18 +35,13 @@ from nemo_rl.algorithms.advantage_estimator import (
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
-    RewardScalingConfig,
     add_grpo_token_loss_masks_and_generation_logprobs,
 )
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.algorithms.metric_utils import REWARD_KEY
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import (
-    RewardShapingConfig,
-    apply_reward_shaping,
-)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -85,6 +78,13 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     reduce_advantage_pump_metrics,
 )
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
+    RewardScalingConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     GROUP_ID_TAG,

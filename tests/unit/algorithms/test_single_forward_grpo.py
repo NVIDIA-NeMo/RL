@@ -22,7 +22,7 @@ from nemo_rl.algorithms.grpo import (
     MasterConfig,
     compute_and_apply_seq_logprob_error_masking,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
     CURR_LOGPROBS_KEY,
     ROW_OUTPUTS_KEY,
@@ -37,6 +37,7 @@ from nemo_rl.algorithms.loss.utils import (
 from nemo_rl.algorithms.loss.wrapper import SequencePackingLossWrapper
 from nemo_rl.algorithms.utils import compute_seq_logprob_errors
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.utils import skip_policy_logprob
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.unsupported_checks.algo import (

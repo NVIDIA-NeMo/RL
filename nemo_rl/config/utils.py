@@ -24,9 +24,9 @@ from nemo_rl.config.interfaces import EntryPoint
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
-    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
     from nemo_rl.algorithms.opd import TeacherConfig
     from nemo_rl.algorithms.ppo import PPOConfig
+    from nemo_rl.config.schema.algo import ClippedPGLossConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.environments.reward_model_environment import (
         RewardModelEnvironmentConfig,

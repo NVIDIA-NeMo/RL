@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import pytest
 
-from nemo_rl.algorithms.loss import MPOLossConfig, MPOLossFn
+from nemo_rl.algorithms.loss import MPOLossFn
 from nemo_rl.algorithms.mpo import (
     MasterConfig,
     MPOConfig,
@@ -24,6 +24,7 @@ from nemo_rl.algorithms.mpo import (
     _update_reward_shift,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import MPOLossConfig
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.virtual_cluster import ClusterConfig

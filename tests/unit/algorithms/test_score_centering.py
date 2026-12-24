@@ -22,8 +22,9 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 _REPLAY = TrainingSamplingParams(top_k=4, top_p=0.9, sampler_replay=True)

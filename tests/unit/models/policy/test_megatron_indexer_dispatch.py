@@ -39,8 +39,9 @@ def test_indexer_gradient_scaling_matches_megatron_attention_dispatch(
     )
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-    from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+    from nemo_rl.algorithms.loss import ClippedPGLossFn
     from nemo_rl.algorithms.loss.interfaces import get_objective_reduction
+    from nemo_rl.config.schema.algo import ClippedPGLossConfig
     from nemo_rl.models.megatron.draft.step_state import DraftStepState
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,

@@ -46,54 +46,21 @@ Reference papers:
 
 import math
 from abc import ABC, abstractmethod
-from typing import Annotated, Callable, ClassVar, Literal, Optional
+from typing import Callable, ClassVar
 
 import torch
-from pydantic import BaseModel, Field
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_kl,
     get_gdpo_reward_component_keys,
 )
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
+)
 from nemo_rl.utils.tensor_ops import masked_mean, masked_var
-
-
-class AdvEstimatorConfig(BaseModel, extra="allow"):
-    """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
-
-    name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
-    # GRPO specific
-    normalize_rewards: bool = True
-    # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
-    full_group_std: Optional[bool] = None
-    use_leave_one_out_baseline: bool = True
-    # GDPO specific: optional per-component weights w_n for the aggregation.
-    reward_weights: dict[str, float] | None = None
-    # Reinforce++ specific
-    minus_baseline: bool = True
-    # OPD specific: TROPD proximal-teacher weight alpha in (0, 1]. The advantage
-    # targets the mixture log(alpha * p_teacher + (1 - alpha) * p_student)
-    # instead of the teacher itself; 1.0 is plain MOPD.
-    proximal_teacher_alpha: Annotated[float, Field(gt=0.0, le=1.0)] = 1.0
-    # OPD specific: subtract the mean advantage over every valid token in the
-    # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
-    subtract_global_baseline: bool = False
-
-
-class GAEConfig(BaseModel, extra="allow"):
-    """Configuration for the value-model advantage estimators (PPO)."""
-
-    name: Literal["gae", "raw_reward"] = "gae"
-    gae_lambda: float = 0.95
-    gae_gamma: float = 1.0
-    normalize_advantages: bool = True
-    # VAPO decoupled GAE (None = standard GAE, no decoupling)
-    gae_lambda_value: Optional[float] = None
-    gae_lambda_policy: Optional[float] = None
-    # Length-adaptive λ_policy = 1 - 1/(α·l). 0 = disabled.
-    length_adaptive_alpha: float = 0.0
 
 
 class AdvantageEstimator(ABC):

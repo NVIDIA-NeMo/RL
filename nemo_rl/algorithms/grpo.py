@@ -30,19 +30,12 @@ from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms import opd as opd_module
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    create_advantage_estimator,
-)
+from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    ClippedPGLossDataDict,
-    ClippedPGLossFn,
-)
+from nemo_rl.algorithms.loss import ClippedPGLossDataDict, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
@@ -58,10 +51,7 @@ from nemo_rl.algorithms.metric_utils import (
     print_setup_timing_summary,
 )
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
-from nemo_rl.algorithms.reward_functions import (
-    RewardShapingConfig,
-    apply_reward_shaping,
-)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.utils import (
     WALL_CLOCK_EFFICIENCY_CATEGORIES,
     calculate_baseline_and_std_per_prompt,
@@ -76,6 +66,13 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    RewardPenaltyConfig,
+    RewardScalingConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
@@ -275,21 +272,6 @@ def _save_async_replay_buffer_checkpoint(
     return num_buffered_trajectories
 
 
-class RewardScalingConfig(BaseModel, extra="allow"):
-    """Configure linear reward scaling with clamping.
-
-    When `enabled` is True, each reward is clamped to the source interval
-    [source_min, source_max] and linearly mapped to the target interval
-    [target_min, target_max]. Refer to the scale_rewards function for the implementation.
-    """
-
-    enabled: bool = False
-    source_min: float = 0.0
-    source_max: float = 1.0
-    target_min: float = 0.0
-    target_max: float = 1.0
-
-
 class AsyncGRPOConfig(BaseModel, extra="allow"):
     enabled: bool = False
     # Maximum trajectory age in training steps for samples drawn from the
@@ -305,37 +287,6 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     in_flight_weight_updates: bool = False
     # Recomputes the KV cache after weight updates.
     recompute_kv_cache_after_weight_updates: bool = True
-
-
-class RewardPenaltyTokenIdsConfig(BaseModel, extra="allow"):
-    """Optional token IDs for reward penalties."""
-
-    unwanted: list[int] | None = None
-    think_open: int | None = None
-    think_close: int | None = None
-
-
-class RewardPenaltyConfig(BaseModel, extra="allow"):
-    """Reward-zeroing penalties applied to NeMo-Gym rollout results."""
-
-    penalize_duplicated_reasoning: bool = False
-    penalize_empty_final_answer: bool = False
-    penalize_unwanted_tokens: bool = False
-    penalize_malformed_think_tag: bool = False
-    # Optional token IDs. token_ids.unwanted is required when
-    # penalize_unwanted_tokens is true;
-    # think-tag IDs are inferred from configured tag strings when possible.
-    token_ids: Optional[RewardPenaltyTokenIdsConfig] = None
-
-    @property
-    def any_enabled(self) -> bool:
-        """Return whether any reward penalty is enabled."""
-        return (
-            self.penalize_duplicated_reasoning
-            or self.penalize_empty_final_answer
-            or self.penalize_unwanted_tokens
-            or self.penalize_malformed_think_tag
-        )
 
 
 class AgentOverrideConfig(BaseModel, extra="forbid"):

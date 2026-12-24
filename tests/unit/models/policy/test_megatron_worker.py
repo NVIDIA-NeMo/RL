@@ -32,15 +32,10 @@ import ray
 import torch
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    ClippedPGLossFn,
-    DPOLossConfig,
-    DPOLossFn,
-    NLLLossFn,
-)
+from nemo_rl.algorithms.loss import ClippedPGLossFn, DPOLossFn, NLLLossFn
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import ClippedPGLossConfig, DPOLossConfig
 from nemo_rl.config.validation.config_overrides import (
     apply_megatron_generation_overrides,
 )

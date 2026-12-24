@@ -39,11 +39,9 @@ import pytest
 import ray
 import torch
 
-from nemo_rl.algorithms.loss.loss_functions import (
-    MseValueLossConfig,
-    MseValueLossFn,
-)
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import MseValueLossConfig
 from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster

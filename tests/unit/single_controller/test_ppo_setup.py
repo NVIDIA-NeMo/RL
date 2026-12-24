@@ -30,10 +30,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
-from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
-    GeneralizedAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import GeneralizedAdvantageEstimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
     ReadyFirstSamplerConfig,
@@ -41,10 +38,8 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     WindowedSamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.single_controller_utils import (
     AsyncRLConfig,
     MasterConfig,
@@ -55,6 +50,12 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    GAEConfig,
+    MseValueLossConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.utils import (
     get_algo_config,
     is_ppo_run,

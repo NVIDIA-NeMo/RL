@@ -310,7 +310,8 @@ def _fake_batch():
 
 def _normalization_loss_fn(normalization: str) -> Any:
     # Keep optional mcore dependencies inside the marked tests.
-    from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+    from nemo_rl.algorithms.loss import ClippedPGLossFn
+    from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
     return ClippedPGLossFn(ClippedPGLossConfig(normalization=normalization))
 
@@ -1429,10 +1430,8 @@ class TestFinish:
         The advertised mapping from a real ClippedPGLossFn must key it on
         the TIS type, not loss_type (PR #2683 review, F-SEQ)."""
         from nemo_rl.algorithms.loss.interfaces import LossType
-        from nemo_rl.algorithms.loss.loss_functions import (
-            ClippedPGLossConfig,
-            ClippedPGLossFn,
-        )
+        from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+        from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
         real_loss = ClippedPGLossFn(
             ClippedPGLossConfig(
@@ -1462,10 +1461,8 @@ class TestFinish:
 
 
 def _in_loss_seq_filter_loss_fn():
-    from nemo_rl.algorithms.loss.loss_functions import (
-        ClippedPGLossConfig,
-        ClippedPGLossFn,
-    )
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+    from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
     return ClippedPGLossFn(
         ClippedPGLossConfig(

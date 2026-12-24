@@ -26,12 +26,8 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
-    create_advantage_estimator,
-)
+from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.grpo import (
-    RewardScalingConfig,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
     extract_initial_prompt_messages,
@@ -42,28 +38,28 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    ClippedPGLossDataDict,
-    ClippedPGLossFn,
-)
+from nemo_rl.algorithms.loss import ClippedPGLossDataDict, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import LossFunction
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.metric_utils import (
     PERFORMANCE_PREFIX,
     SETUP_TIMING_PREFIX,
     TOTAL_FLOPS_KEY,
 )
-from nemo_rl.algorithms.reward_functions import (
-    RewardShapingConfig,
-    apply_reward_shaping,
-)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.utils import (
     print_efficiency_summary,
     print_performance_metrics,
     set_seed,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    GAEConfig,
+    MseValueLossConfig,
+    RewardScalingConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.utils import (
     get_inference_resources,
     get_reward_model_config,

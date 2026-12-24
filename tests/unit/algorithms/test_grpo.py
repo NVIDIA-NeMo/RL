@@ -37,13 +37,10 @@ from nemo_rl.algorithms.advantage_estimator import (
 )
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.grpo import (
-    AdvEstimatorConfig,
     AgentOverrideConfig,
     AsyncGRPOConfig,
     GRPOConfig,
     MasterConfig,
-    RewardPenaltyConfig,
-    RewardScalingConfig,
     _advantage_valid_mask,
     _apply_async_sample_masks,
     _apply_configured_message_level_advantage_penalties,
@@ -74,12 +71,9 @@ from nemo_rl.algorithms.grpo import (
     uses_fused_linear_logprobs,
     validate,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
-from nemo_rl.algorithms.reward_functions import (
-    RewardShapingConfig,
-    apply_reward_shaping,
-)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
 )
@@ -92,6 +86,13 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    RewardPenaltyConfig,
+    RewardScalingConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks import (

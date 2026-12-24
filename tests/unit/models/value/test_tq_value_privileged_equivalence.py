@@ -29,10 +29,11 @@ from typing import Any
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
 from nemo_rl.algorithms.ppo_utils.swe_privilege_prefix import build_privilege_prefix
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import MseValueLossConfig
 from nemo_rl.data_plane import KVBatchMeta, build_data_plane_client
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.experience.payload import pack_payload

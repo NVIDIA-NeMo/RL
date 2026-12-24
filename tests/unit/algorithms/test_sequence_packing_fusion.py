@@ -29,7 +29,6 @@ import torch
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
     ClippedPGLossFn,
     SequencePackingFusionLossWrapper,
     SequencePackingLossWrapper,
@@ -37,6 +36,7 @@ from nemo_rl.algorithms.loss import (
     prepare_packed_loss_input,
 )
 from nemo_rl.algorithms.loss.interfaces import LossInputType
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 

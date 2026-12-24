@@ -13,19 +13,14 @@
 # limitations under the License.
 
 from nemo_rl.algorithms.loss.loss_functions import (
-    ClippedPGLossConfig,
     ClippedPGLossDataDict,
     ClippedPGLossFn,
-    DistillationLossConfig,
     DistillationLossDataDict,
     DistillationLossFn,
-    DPOLossConfig,
     DPOLossDataDict,
     DPOLossFn,
     DraftCrossEntropyLossFn,
-    MPOLossConfig,
     MPOLossFn,
-    MseValueLossConfig,
     MseValueLossFn,
     NLLLossFn,
     PreferenceLossDataDict,
@@ -44,18 +39,13 @@ from nemo_rl.algorithms.loss.wrapper import (
 )
 
 __all__ = [
-    "ClippedPGLossConfig",
     "ClippedPGLossDataDict",
     "ClippedPGLossFn",
-    "DistillationLossConfig",
     "DistillationLossDataDict",
     "DistillationLossFn",
-    "DPOLossConfig",
     "DPOLossDataDict",
     "DPOLossFn",
-    "MPOLossConfig",
     "MPOLossFn",
-    "MseValueLossConfig",
     "MseValueLossFn",
     "NLLLossFn",
     "PreferenceLossDataDict",

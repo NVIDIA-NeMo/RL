@@ -32,7 +32,7 @@ from nemo_rl.experience.metric_utils import calculate_single_metric
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyInput
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
     from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 
@@ -362,7 +362,7 @@ class CaptureRewardSettings:
             Restored and validated capture reward settings.
         """
         # Config modules import this module for the shared calculations.
-        from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+        from nemo_rl.config.schema.algo import RewardPenaltyConfig
         from nemo_rl.experience.rollouts import EffortLevelsConfig
 
         required = {"version", "penalties", "effort"}

@@ -240,10 +240,15 @@ def main() -> None:
     sys.path.insert(0, str(repo_root))
     # Import only after selecting the source worktree so the recorded commit,
     # rather than the generator's checkout, supplies the implementation.
-    from nemo_rl.algorithms.loss.loss_functions import (  # noqa: PLC0415
-        ClippedPGLossConfig,
-        ClippedPGLossFn,
-    )
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn  # noqa: PLC0415
+
+    if (repo_root / "nemo_rl/config/schema/algo/loss.py").is_file():
+        from nemo_rl.config.schema.algo import ClippedPGLossConfig  # noqa: PLC0415
+    else:
+        # Pinned commits before the schema move defined the config alongside the loss.
+        from nemo_rl.algorithms.loss.loss_functions import (
+            ClippedPGLossConfig,  # noqa: PLC0415
+        )
 
     imported_source = Path(inspect.getfile(ClippedPGLossFn)).resolve()
     if not imported_source.is_relative_to(repo_root):

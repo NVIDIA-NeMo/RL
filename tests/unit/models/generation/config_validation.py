@@ -68,11 +68,11 @@ def single_controller_config(
     policy: Mapping[str, Any], data: dict | None = None
 ) -> "MasterConfig":
     """Build the SingleController sections used by the generation checks."""
-    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
     from nemo_rl.algorithms.single_controller_utils.config import (
         AsyncRLConfig,
         MasterConfig,
     )
+    from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
     return MasterConfig.model_construct(
         policy=policy,

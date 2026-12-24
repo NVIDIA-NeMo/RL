@@ -24,12 +24,14 @@ pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 from nemo_gym.token_id_capture.staging.capture import ActiveCall, RolloutTokenCapture
 from nemo_gym.token_id_capture.staging.records import CommitCoords
 
-from nemo_rl.algorithms.advantage_estimator import (
+from nemo_rl.algorithms.advantage_estimator import GeneralizedAdvantageEstimator
+from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
     GAEConfig,
-    GeneralizedAdvantageEstimator,
+    MseValueLossConfig,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler

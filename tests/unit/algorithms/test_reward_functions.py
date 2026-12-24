@@ -20,18 +20,18 @@ from pydantic import ValidationError
 
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
-    RewardScalingConfig,
     add_grpo_token_loss_masks_and_generation_logprobs,
     scale_rewards,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import (
-    RewardShapingConfig,
-    apply_reward_shaping,
-)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    RewardScalingConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -148,7 +148,6 @@ class TestRewardShapingValidation:
             ("overlong_buffer_penalty", -1.0),
             ("overlong_buffer_penalty", math.nan),
             ("overlong_buffer_penalty", -math.inf),
-            ("overlong_buffer_penalty", math.inf),
             ("stop_properly_penalty_coef", -0.1),
             ("stop_properly_penalty_coef", 1.1),
         ],

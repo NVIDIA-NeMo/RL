@@ -35,8 +35,9 @@ from nemo_automodel.components.moe.parallelizer import (
 )
 from transformers import Gemma4Config, LlamaConfig, Qwen3_5MoeConfig
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import get_microbatch_iterator, process_global_batch
 from nemo_rl.models.policy.workers import automodel_policy_worker as implementation

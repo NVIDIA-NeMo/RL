@@ -24,11 +24,11 @@ import ray
 import torch
 
 from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
     ClippedPGLossFn,
     SequencePackingLossWrapper,
     prepare_loss_input,
 )
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 

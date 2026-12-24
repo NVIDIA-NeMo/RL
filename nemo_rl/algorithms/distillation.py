@@ -29,17 +29,14 @@ from nemo_rl.algorithms.grpo import (
     aggregate_rollout_metrics,
     refit_policy_generation,
 )
-from nemo_rl.algorithms.loss import (
-    DistillationLossConfig,
-    DistillationLossDataDict,
-    DistillationLossFn,
-)
+from nemo_rl.algorithms.loss import DistillationLossDataDict, DistillationLossFn
 from nemo_rl.algorithms.metric_utils import (
     TOTAL_FLOPS_KEY,
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.schema.algo import DistillationLossConfig
 from nemo_rl.config.utils import get_inference_resources
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn

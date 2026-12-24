@@ -42,7 +42,6 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     WindowedSamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig, _initial_grpo_save_state
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
 from nemo_rl.algorithms.single_controller import (
     RolloutRuntimeState,
@@ -58,6 +57,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
     ZeroVarianceGroup,
 )
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_manager import RolloutManager, RolloutOutcome

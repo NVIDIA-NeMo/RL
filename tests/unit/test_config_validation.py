@@ -29,14 +29,11 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
 )
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
-from nemo_rl.algorithms.grpo import (
-    GRPOConfig,
-    RewardPenaltyConfig,
-)
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.grpo import (
     MasterConfig as GRPOMasterConfig,
 )
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
@@ -51,6 +48,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig, RewardPenaltyConfig
 from nemo_rl.config.validation.config_overrides import (
     apply_config_overrides,
     apply_megatron_generation_overrides,

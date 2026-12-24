@@ -19,10 +19,9 @@ Paper: https://arxiv.org/abs/2605.21699.
 Guide: ``fern/versions/nightly/pages/guides/cross-tokenizer-distillation.md``.
 """
 
-from typing import Any, Literal, Optional, TypedDict
+from typing import Any, Optional, TypedDict
 
 import torch
-from pydantic import BaseModel
 
 from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     LocalizedAlignment,
@@ -40,6 +39,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     valid_chunk_mask,
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType, LossType
+from nemo_rl.config.schema.algo import CrossTokenizerDistillationLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     group_all_reduce_sum,
@@ -53,64 +53,6 @@ from nemo_rl.utils.tensor_ops import masked_mean
 # =====================================================================
 # Cross-tokenizer distillation
 # =====================================================================
-
-
-class CrossTokenizerDistillationLossConfig(BaseModel, extra="allow"):
-    """Config for cross-tokenizer distillation loss.
-
-    Attributes:
-        gold_loss: If True, switch to the gold-loss formulation: split the
-            vocab into an exact-token-mapped *common* set (KL) and an
-            *uncommon* set (sorted L1).
-        xtoken_loss: Modifier inside the gold-loss path. If True, relaxes
-            the exact-map threshold to ``>= 0.6`` (vs ``== 1.0``) and adds
-            a collision-replacement rule so multi-token projections can
-            still contribute exact maps. Requires ``gold_loss=True``.
-        temperature: Softmax temperature applied symmetrically to student
-            and teacher logits before KL.
-        vocab_topk: Microbatch-global top-k size. Used by the P-KL path
-            (``gold_loss=False``) and by every same-tokenizer teacher, whatever
-            ``gold_loss`` is, except the all-same-tokenizer ``averaged_logits``
-            path, which uses the full vocab. Computed inside the loss fn from
-            full teacher logits.
-        uncommon_topk: Cap on the L1 uncommon-tail sort in the gold path.
-            Defaults to 8192. Inert when ``gold_loss=False``.
-        reverse_kl: If True, compute KL(student || teacher) instead of
-            KL(teacher || student).
-        exact_token_match_only: If True, only aligned pairs flagged as
-            'is_correct' contribute to KL; mismatched pairs are masked out.
-            Used by the P-KL path only.
-        kl_loss_weight: Scalar multiplier on the distillation (KD) term in
-            fixed-weight mode (``dynamic_loss_scaling=False``). Applies to
-            both the P-KL and gold-loss paths.
-        ce_loss_scale: Scalar multiplier on the next-token CE term in
-            fixed-weight mode. Applies to both the P-KL and gold-loss paths.
-        dynamic_loss_scaling: If True, rescale the KD term each step so its
-            detached magnitude matches CE, then add CE; ``kl_loss_weight`` /
-            ``ce_loss_scale`` are ignored in this mode. Applies to both the
-            P-KL and gold-loss paths.
-    """
-
-    gold_loss: bool = False
-    xtoken_loss: bool = False
-    temperature: float = 1.0
-    vocab_topk: int = 8192
-    uncommon_topk: int = 8192
-    reverse_kl: bool = False
-    exact_token_match_only: bool = False
-    kl_loss_weight: float = 1.0
-    ce_loss_scale: float = 0.1
-    dynamic_loss_scaling: bool = True
-    # Multi-teacher aggregation. gold_loss/xtoken_loss above are the global
-    # defaults; teachers[i].gold_loss / .xtoken_loss can override them per
-    # teacher in kd_loss_mode="sum".
-    kd_loss_mode: Literal["sum", "averaged_logits", "select_teacher"] = "sum"
-    # sum-mode only: scale each teacher's KD by log(V_t_i)/log(min_j V_t_j)
-    normalize_teacher_by_vocab: bool = False
-    # softmax temperature on dynamic teacher-weight scores (sum_weights_metric)
-    alpha: float = 1.0
-    # None selects static teacher weights in sum mode.
-    sum_weights_metric: Literal["ce", "entropy", "max_prob"] | None = None
 
 
 class CrossTokenizerDistillationLossDataDict(TypedDict):

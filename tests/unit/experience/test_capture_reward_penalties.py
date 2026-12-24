@@ -21,7 +21,10 @@ from itertools import product
 import pytest
 import torch
 
-from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+from nemo_rl.config.schema.algo import (
+    RewardPenaltyConfig,
+    RewardPenaltyTokenIdsConfig,
+)
 from nemo_rl.experience.reward_penalties import (
     CaptureRewardSettings,
     FinalizedReward,
