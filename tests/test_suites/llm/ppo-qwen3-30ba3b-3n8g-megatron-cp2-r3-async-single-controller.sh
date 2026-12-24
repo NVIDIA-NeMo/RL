@@ -1,6 +1,6 @@
 #!/bin/bash
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 export NRL_IGNORE_TP_ACCURACY_CHECK=1
 export NRL_ROUTER_REPLAY_VALIDATE=1

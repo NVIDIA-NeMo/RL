@@ -15,7 +15,7 @@
 
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=1

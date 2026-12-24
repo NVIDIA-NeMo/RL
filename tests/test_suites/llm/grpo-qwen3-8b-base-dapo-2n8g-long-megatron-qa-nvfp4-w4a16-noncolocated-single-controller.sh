@@ -17,7 +17,7 @@
 # transfer of the GPU-resident ModelOpt export. Same gates as
 # grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16, except reward (below).
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=2

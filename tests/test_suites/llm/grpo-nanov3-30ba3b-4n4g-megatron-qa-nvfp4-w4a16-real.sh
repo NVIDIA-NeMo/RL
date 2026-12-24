@@ -3,7 +3,7 @@
 # exports ModelOpt NVFP4 packed tensors, vLLM loads them through the real
 # ModelOpt kernel path, and generation/policy logprobs stay aligned.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=4

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Twenty-step GB200 smoke test for TE NVFP4 training and per-token vLLM refits.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 export NRL_ROUTER_REPLAY_VALIDATE=1
 

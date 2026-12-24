@@ -17,7 +17,7 @@
 # training (TP1, EP4) with colocated Megatron inference on the same workers, using
 # the batch-invariant kernel stack (te_native GEMMs, ordered collectives, FA4).
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=1

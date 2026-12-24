@@ -1,7 +1,7 @@
 #!/bin/bash
 # One-step W4A4 real-quant smoke for the public 300-step Super 120B-A12B recipe.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=16

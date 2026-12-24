@@ -4,7 +4,7 @@
 # NVFP4 calibration, Megatron Qwen3 MoE expert weights, quantized vLLM
 # generation, logprobs, and the quantized policy train step.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=4

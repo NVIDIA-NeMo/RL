@@ -18,7 +18,7 @@
 # (1 policy + 1 vLLM + 1 teacher). MOPD is gym-only, so this drives the
 # nemo_gym entrypoint.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=3

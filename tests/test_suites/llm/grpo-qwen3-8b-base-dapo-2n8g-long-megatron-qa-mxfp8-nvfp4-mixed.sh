@@ -4,7 +4,7 @@
 # nightly; run manually (validated in a 150-step native-loader campaign).
 # Gates follow the W4A16 control; recalibrate when re-running.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=2

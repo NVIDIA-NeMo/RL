@@ -4,7 +4,7 @@
 # policy.disable_modelopt_layer_spec=false so the Megatron import path exercises
 # modelopt_mamba_stack_spec instead of the faster standard Megatron stack spec.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=4

@@ -16,7 +16,7 @@
 # SingleController path: two steps with checkpoints, then a second run resumes
 # from step 2 to step 4, so Forest recovery is covered with a critic.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=1

@@ -1,6 +1,6 @@
 #!/bin/bash
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # MiniMax-M1 async lag-1 high-off-policy study, CISPO arm.
 # Uses 2 nodes for Megatron policy training plus 1 non-colocated vLLM node.

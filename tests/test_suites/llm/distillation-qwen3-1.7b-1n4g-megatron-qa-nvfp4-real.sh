@@ -4,7 +4,7 @@
 # vLLM serving the policy-exported NVFP4 checkpoint through its native ModelOpt
 # loader. Loss gates follow the fake-quant sibling; NVFP4 rollout needs GB200.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=1

@@ -16,7 +16,7 @@
 # GB200 variant of the H100 3n8g full-vocabulary MOPD sanity test: exact reverse
 # KL over the whole vocabulary. Qwen3-1.7B self-distillation, divergence ~0.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source $SCRIPT_DIR/common.env
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 # ===== BEGIN CONFIG =====
 NUM_NODES=3

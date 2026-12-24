@@ -15,7 +15,7 @@
 # Manual two-step check of the full 8-node TE NVFP4 recipe. The 8-node quick
 # variant provides nightly coverage; the full training recipe remains 1500 steps.
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
-source "$SCRIPT_DIR/common.env"
+source "${SCRIPT_DIR%%/tests/test_suites/*}/tests/test_suites/common.env"
 
 export NRL_ROUTER_REPLAY_VALIDATE=1
 
