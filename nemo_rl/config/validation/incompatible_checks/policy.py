@@ -211,46 +211,6 @@ def _check_automodel(
         )
 
 
-def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
-    """Check model overrides and precision for training and inference models.
-
-    TODO: Remove the call in merged_inference_megatron_cfg once startup
-    resolves generation overrides.
-    Temporary WAR until startup applies overrides before validation. Once it
-    does, inline these checks in _check_megatron and remove this helper.
-    Do not copy this pattern. Follow the contributing skill and add checks
-    to the existing backend function without creating standalone helpers.
-    """
-    # model overrides
-    overrides = megatron.get("model_overrides")
-    if overrides:
-        first_class_fields = (
-            set(policy_schema.MegatronConfig.__annotations__) | set(megatron)
-        ) - {"model_overrides"}
-        conflicts = sorted(set(overrides) & first_class_fields)
-        if conflicts:
-            conflict_paths = ", ".join(
-                f"{path}.model_overrides.{name} conflicts with {path}.{name}"
-                for name in conflicts
-            )
-            raise ValueError(
-                f"{conflict_paths}. Set the first-class field directly instead."
-            )
-
-    # low precision
-    fp8 = megatron.get("fp8_cfg")
-    fp4 = megatron.get("fp4_cfg")
-    if isinstance(fp4, dict):
-        fp4 = policy_schema.Fp4Config.model_validate(fp4)
-    if fp4 and fp4.enabled:
-        if fp8 and fp8["enabled"]:
-            raise ValueError(f"{path}.fp8_cfg and fp4_cfg cannot both be enabled.")
-
-        # fp4 format
-        if fp4.fp4 is None:
-            raise ValueError(f"Set {path}.fp4_cfg.fp4 when FP4 is enabled.")
-
-
 def _check_megatron(
     config: BaseModel,
     policy: policy_schema.PolicyConfig,
@@ -368,8 +328,40 @@ def _check_megatron(
             for teacher in get_opd_teachers(config)
         )
     for model_path, model in opd_megatron_configs:
-        # dispatch checks
-        check_megatron_model(model, path=f"{model_path}.megatron_cfg")
+        megatron_path = f"{model_path}.megatron_cfg"
+
+        # model overrides
+        overrides = model.get("model_overrides")
+        if overrides:
+            first_class_fields = (
+                set(policy_schema.MegatronConfig.__annotations__) | set(model)
+            ) - {"model_overrides"}
+            conflicts = sorted(set(overrides) & first_class_fields)
+            if conflicts:
+                conflict_paths = ", ".join(
+                    f"{megatron_path}.model_overrides.{name} conflicts with {megatron_path}.{name}"
+                    for name in conflicts
+                )
+                raise ValueError(
+                    f"{conflict_paths}. Set the first-class field directly instead."
+                )
+
+        # low precision
+        fp8 = model.get("fp8_cfg")
+        fp4 = model.get("fp4_cfg")
+        if isinstance(fp4, dict):
+            fp4 = policy_schema.Fp4Config.model_validate(fp4)
+        if fp4 and fp4.enabled:
+            if fp8 and fp8["enabled"]:
+                raise ValueError(
+                    f"{megatron_path}.fp8_cfg and fp4_cfg cannot both be enabled."
+                )
+
+            # fp4 format
+            if fp4.fp4 is None:
+                raise ValueError(
+                    f"Set {megatron_path}.fp4_cfg.fp4 when FP4 is enabled."
+                )
 
         # hybridep input prepadding
         hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(model)

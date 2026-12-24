@@ -345,19 +345,18 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
-    # megatron generation imports PolicyConfig while policy imports config
-    from nemo_rl.models.generation.megatron.dynamo_config import role_overrides
-
     # resolve config
     generation = cast("MCoreGenerationConfig", get_generation_config(config))
     policy = get_policy_config(config)
-    mcore: dict[str, Any] = dict(generation.get("mcore_generation_config") or {})
+    mcore_generation: Mapping[str, Any] = (
+        generation.get("mcore_generation_config") or {}
+    )
 
     # native mcore refit
     colocated = generation.get("colocated")
     if (
         generation.get("refit_transport") == "mcore"
-        and mcore.get("refit_backend") == "nccl_m2n"
+        and mcore_generation.get("refit_backend") == "nccl_m2n"
         and colocated
         and colocated["enabled"]
     ):
@@ -368,7 +367,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # context parallelism
-    if mcore.get("context_parallel_size") not in (None, 1):
+    if mcore_generation.get("context_parallel_size") not in (None, 1):
         raise_unsupported_feature(
             feature="context parallelism",
             condition="using Megatron generation",
@@ -376,19 +375,15 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # inference-optimized layers
-    megatron = policy.get("megatron_cfg") if policy else None
-    transformer_impl = mcore.get(
-        "transformer_impl", (megatron or {}).get("transformer_impl")
-    )
-    if transformer_impl == "inference_optimized":
+    if mcore_generation.get("transformer_impl") == "inference_optimized":
         path = "policy.generation.mcore_generation_config"
-        etp_size = mcore.get("expert_tensor_parallel_size") or 1
+        etp_size = mcore_generation.get("expert_tensor_parallel_size") or 1
         layouts = {path: etp_size}
         if generation.get("dynamo"):
             layouts = {
-                f"{path}.{role}_engine": role_overrides(generation, role).get(
-                    "expert_tensor_parallel_size", etp_size
-                )
+                f"{path}.{role}_engine": (
+                    mcore_generation.get(f"{role}_engine") or {}
+                ).get("expert_tensor_parallel_size", etp_size)
                 for role in ROLES
             }
         for engine, size in layouts.items():

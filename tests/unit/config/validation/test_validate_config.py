@@ -589,15 +589,16 @@ def test_megatron_overrides_preserve_requested_layout_for_validation():
         "freeze_params_regex": "layers",
         "model_overrides": {"training": True},
     }
-    mcore = {
+    mcore_generation_overrides = {
         "transformer_impl": "inference_optimized",
         "context_parallel_size": 2,
         "expert_tensor_parallel_size": 2,
         "model_overrides": {"inference": True},
-        "prefill_engine": {"tensor_model_parallel_size": 4},
-        "decode_engine": {"tensor_model_parallel_size": 2},
     }
-    generation = {"backend": "megatron", "mcore_generation_config": mcore}
+    generation = {
+        "backend": "megatron",
+        "mcore_generation_config": mcore_generation_overrides,
+    }
     raw = {
         "policy": {"megatron_cfg": megatron, "generation": generation},
         "env": {"should_use_nemo_gym": True},
@@ -605,16 +606,116 @@ def test_megatron_overrides_preserve_requested_layout_for_validation():
 
     validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
 
-    inference = generation["_inference_megatron_cfg"]
-    assert inference["expose_http_server"] is True
-    assert inference["activation_checkpointing"] is False
-    assert inference["context_parallel_size"] == 1
-    assert inference["expert_tensor_parallel_size"] == 1
-    assert inference["freeze_params_regex"] is None
-    assert inference["model_overrides"] == {"inference": True}
-    assert "prefill_engine" not in inference
-    assert "decode_engine" not in inference
-    assert mcore["context_parallel_size"] == 2
-    assert mcore["expert_tensor_parallel_size"] == 2
+    mcore_generation = generation["mcore_generation_config"]
+    assert mcore_generation["expose_http_server"] is True
+    assert mcore_generation["activation_checkpointing"] is False
+    assert mcore_generation["context_parallel_size"] == 2
+    assert mcore_generation["expert_tensor_parallel_size"] == 2
+    assert mcore_generation["freeze_params_regex"] is None
+    assert mcore_generation["model_overrides"] == {"inference": True}
     assert megatron["context_parallel_size"] == 4
     assert megatron["model_overrides"] == {"training": True}
+
+    config = GenerationTestConfig(**raw)
+    with pytest.raises(ValueError, match="context_parallel_size=1"):
+        check_generation_support(config, entrypoint=EntryPoint.GRPO)
+    mcore_generation["context_parallel_size"] = 1
+    with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
+        check_generation_support(
+            GenerationTestConfig(**raw), entrypoint=EntryPoint.GRPO
+        )
+
+
+@pytest.mark.parametrize(
+    ("megatron", "megatron_generation", "message"),
+    [
+        (
+            {},
+            {"model_overrides": {"tensor_model_parallel_size": 2}},
+            "model_overrides.tensor_model_parallel_size conflicts",
+        ),
+        (
+            {"fp4_cfg": {"enabled": True, "fp4": "e2m1"}},
+            {"fp8_cfg": {"enabled": True}},
+            "fp8_cfg and fp4_cfg cannot both be enabled",
+        ),
+        (
+            {},
+            {"fp4_cfg": {"enabled": True}},
+            "Set policy.generation.mcore_generation_config.fp4_cfg.fp4",
+        ),
+    ],
+)
+def test_megatron_inference_conflicts_at_startup(
+    megatron, megatron_generation, message
+):
+    raw = {
+        "policy": {
+            "megatron_cfg": {"enabled": True, **megatron},
+            "generation": {
+                "backend": "megatron",
+                "mcore_generation_config": megatron_generation,
+            },
+        }
+    }
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    with pytest.raises(ValueError, match=message):
+        check_generation(GenerationTestConfig(**raw), entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_megatron_engine_override_conflict_at_startup(role):
+    generation = {
+        "backend": "megatron",
+        "dynamo": True,
+        "mcore_generation_config": {
+            "model_overrides": {"max_requests": 32},
+            f"{role}_engine": {"max_requests": 64},
+        },
+    }
+    raw = {"policy": {"megatron_cfg": {"enabled": True}, "generation": generation}}
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            "model_overrides.max_requests conflicts with "
+            f"policy.generation.mcore_generation_config.{role}_engine.max_requests"
+        ),
+    ):
+        check_generation(GenerationTestConfig(**raw), entrypoint=EntryPoint.GRPO)
+
+
+def test_megatron_generation_resolves_each_engine_once():
+    megatron = {
+        "enabled": True,
+        "context_parallel_size": 4,
+        "expert_tensor_parallel_size": 2,
+        "tensor_model_parallel_size": 2,
+    }
+    generation = {
+        "backend": "megatron",
+        "dynamo": True,
+        "mcore_generation_config": {
+            "transformer_impl": "inference_optimized",
+            "prefill_engine": {"tensor_model_parallel_size": 4},
+            "decode_engine": {"max_requests": 16},
+        },
+    }
+    raw = {"policy": {"megatron_cfg": megatron, "generation": generation}}
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    megatron_generation = generation["mcore_generation_config"]
+    assert megatron_generation["context_parallel_size"] == 1
+    assert megatron_generation["expert_tensor_parallel_size"] == 1
+    assert megatron_generation["tensor_model_parallel_size"] == 2
+    assert megatron_generation["prefill_engine"]["tensor_model_parallel_size"] == 4
+    assert megatron_generation["prefill_engine"]["expert_tensor_parallel_size"] == 1
+    assert megatron_generation["decode_engine"]["tensor_model_parallel_size"] == 2
+    assert megatron_generation["decode_engine"]["max_requests"] == 16
+    assert "max_requests" not in megatron_generation["prefill_engine"]
+    assert "prefill_engine" not in megatron_generation["decode_engine"]
+
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+    assert generation["mcore_generation_config"] == megatron_generation

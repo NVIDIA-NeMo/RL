@@ -76,7 +76,7 @@ def role_policy_config(
     policy_config: Mapping[str, Any],
     role: Role,
 ) -> dict[str, Any]:
-    """Copy the shared policy and apply the prefill or decode layout.
+    """Select the resolved prefill or decode layout on a copy of the policy.
 
     The role selects the handoff engine. Disable Dynamo on the worker so its
     NVLink span reflects its own layout. Only the fleet serves through Dynamo.
@@ -85,7 +85,10 @@ def role_policy_config(
     generation: dict[str, Any] = dict(config["generation"])
     generation["dynamo"] = False
     generation["_disaggregation_role"] = role
-    generation.update(generation.pop("_engine_roles", {}).get(role, {}))
+    mcore_generation_config = generation["mcore_generation_config"]
+    generation["mcore_generation_config"] = mcore_generation_config.get(
+        f"{role}_engine", mcore_generation_config
+    )
     config["generation"] = generation
     return config
 
@@ -793,8 +796,8 @@ class MegatronDynamoGeneration(GenerationInterface):
         offsets = self.engine_rank_offsets(train_world_size)
         futures: list[ray.ObjectRef] = []
         if self.uses_native_refit:
-            mcore_cfg = self.cfg["mcore_generation_config"]
-            refit_backend = mcore_cfg["refit_backend"]
+            mcore_generation_config = self.cfg["mcore_generation_config"]
+            refit_backend = mcore_generation_config["refit_backend"]
             # validate_megatron_dynamo_generation admits only these two.
             assert refit_backend == "nccl" or refit_backend == "gloo", refit_backend
             for handle, offset in zip(self._engine_handles, offsets, strict=True):
@@ -804,7 +807,7 @@ class MegatronDynamoGeneration(GenerationInterface):
                         port,
                         world_size,
                         rank_offset=offset,
-                        refit_execution_batch_bytes=mcore_cfg[
+                        refit_execution_batch_bytes=mcore_generation_config[
                             "refit_execution_batch_bytes"
                         ],
                         refit_backend=refit_backend,

@@ -325,8 +325,8 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
     policy = _policy(generation)
 
     assert engine_width(policy, "prefill") == 2
-    decode = generation["_engine_roles"]["decode"]
-    assert decode["_inference_megatron_cfg"]["expert_tensor_parallel_size"] == 1
+    decode = generation["mcore_generation_config"]["decode_engine"]
+    assert decode["expert_tensor_parallel_size"] == 2
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
         check_generation_settings(generation, megatron_cfg=policy["megatron_cfg"])
 

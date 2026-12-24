@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
@@ -33,6 +33,7 @@ from nemo_rl.config.utils import (
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
+from nemo_rl.models import policy as policy_schema
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
     as_dict,
@@ -421,7 +422,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check Megatron generation prerequisites."""
     generation = cast("MCoreGenerationConfig", get_generation_config(config))
-    if generation.get("mcore_generation_config") is None:
+    mcore_generation: Mapping[str, Any] | None = generation.get(
+        "mcore_generation_config"
+    )
+    if mcore_generation is None:
         raise ValueError(
             "Megatron generation requires generation.mcore_generation_config."
         )
@@ -429,13 +433,12 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     # megatron generation imports PolicyConfig while policy imports config
     from nemo_rl.models.generation.megatron.dynamo_config import (
         reject_role_layouts_without_dynamo,
-        role_overrides,
     )
 
     # resolve config
     policy = get_policy_config(config)
-    mcore = generation["mcore_generation_config"]
     megatron = policy.get("megatron_cfg") if policy else None
+    generation_path = "policy.generation.mcore_generation_config"
     refit_transport = generation.get("refit_transport")
     colocated = generation.get("colocated")
 
@@ -479,7 +482,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             recompute_kv_cache = (
                 config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
             )
-        kv_cache_mode = mcore["kv_cache_management_mode"]
+        kv_cache_mode = mcore_generation["kv_cache_management_mode"]
         if recompute_kv_cache != (kv_cache_mode == "recompute"):
             raise ValueError(
                 f"{path}.recompute_kv_cache_after_weight_updates="
@@ -491,14 +494,13 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # inference-optimized layers
-    layout: dict[str, Any] = {**(megatron or {}), **mcore}
-    if layout.get("transformer_impl") == "inference_optimized" and not layout.get(
-        "sequence_parallel"
-    ):
-        tp_size = layout.get("tensor_model_parallel_size", 1)
+    if mcore_generation.get(
+        "transformer_impl"
+    ) == "inference_optimized" and not mcore_generation.get("sequence_parallel"):
+        tp_size = mcore_generation.get("tensor_model_parallel_size", 1)
         if generation.get("dynamo"):
             tp_size = max(
-                role_overrides(generation, role).get(
+                (mcore_generation.get(f"{role}_engine") or {}).get(
                     "tensor_model_parallel_size", tp_size
                 )
                 for role in ROLES
@@ -511,7 +513,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # native mcore refit
-    refit_backend = mcore.get("refit_backend")
+    refit_backend = mcore_generation.get("refit_backend")
     if refit_transport == "mcore":
         if refit_backend not in ("gloo", "nccl", "nccl_m2n", "nvshmem"):
             raise ValueError(
@@ -535,7 +537,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # refit staging
-    batch_bytes = mcore.get("refit_execution_batch_bytes")
+    batch_bytes = mcore_generation.get("refit_execution_batch_bytes")
     if batch_bytes is not None and batch_bytes <= 0:
         raise ValueError(
             "policy.generation.mcore_generation_config.refit_execution_batch_bytes must be positive or null."
@@ -553,6 +555,47 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
                 "requires policy.generation.dynamo=true."
             )
         reject_role_layouts_without_dynamo(generation)
+
+    # model overrides
+    overrides = mcore_generation.get("model_overrides")
+    if overrides:
+        first_class_fields = (
+            set(policy_schema.MegatronConfig.__annotations__) | set(mcore_generation)
+        ) - {"model_overrides"}
+        conflicts = sorted(set(overrides) & first_class_fields)
+        if conflicts:
+            conflict_paths = ", ".join(
+                f"{generation_path}.model_overrides.{name} conflicts with {generation_path}.{name}"
+                for name in conflicts
+            )
+            raise ValueError(
+                f"{conflict_paths}. Set the first-class field directly instead."
+            )
+
+        # dynamo engines inherit the shared model overrides
+        for role in ROLES:
+            engine = mcore_generation.get(f"{role}_engine") or {}
+            for name in overrides:
+                if name != "model_overrides" and name in engine:
+                    raise ValueError(
+                        f"{generation_path}.model_overrides.{name} conflicts with "
+                        f"{generation_path}.{role}_engine.{name}. Set the first-class field directly instead."
+                    )
+
+    # low precision
+    fp8 = mcore_generation.get("fp8_cfg")
+    fp4 = mcore_generation.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
+    if fp4 and fp4.enabled:
+        if fp8 and fp8["enabled"]:
+            raise ValueError(
+                f"{generation_path}.fp8_cfg and fp4_cfg cannot both be enabled."
+            )
+
+        # fp4 format
+        if fp4.fp4 is None:
+            raise ValueError(f"Set {generation_path}.fp4_cfg.fp4 when FP4 is enabled.")
 
 
 def _check_sglang(generation: GenerationConfig) -> None:

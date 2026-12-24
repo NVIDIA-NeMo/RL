@@ -666,8 +666,7 @@ def test_each_role_builds_with_its_own_layout(env, prefill, decode, widths, layo
     # The shared policy config is untouched; each engine got its own copy.
     assert generation._policy_config == shared
     assert (
-        "tensor_model_parallel_size"
-        not in shared["generation"]["mcore_generation_config"]
+        generation_config["mcore_generation_config"]["tensor_model_parallel_size"] == 2
     )
 
 
@@ -687,9 +686,9 @@ def test_role_policy_config_merges_overrides_into_a_copy():
     merged = generation_module.role_policy_config(shared, "decode")
 
     assert _layout(merged) == (4, 2)
-    inference = merged["generation"]["_inference_megatron_cfg"]
-    assert inference["tensor_model_parallel_size"] == 4
-    assert inference["pipeline_model_parallel_size"] == 2
+    mcore_generation = merged["generation"]["mcore_generation_config"]
+    assert mcore_generation["tensor_model_parallel_size"] == 4
+    assert mcore_generation["pipeline_model_parallel_size"] == 2
     assert merged["generation"]["_disaggregation_role"] == "decode"
     assert shared == before
     assert merged["generation"] is not shared["generation"]
@@ -707,8 +706,8 @@ def test_prefill_max_requests_caps_only_prefill(role):
     engine_config = generation_module.role_policy_config(shared, role)
 
     expected = 256 if role == "prefill" else 64
-    mcore_generation_config = engine_config["generation"]["mcore_generation_config"]
-    assert mcore_generation_config["max_requests"] == expected
+    megatron_generation = engine_config["generation"]["mcore_generation_config"]
+    assert megatron_generation["max_requests"] == expected
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])

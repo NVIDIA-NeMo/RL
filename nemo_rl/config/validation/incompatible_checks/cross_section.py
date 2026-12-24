@@ -43,7 +43,6 @@ from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
-    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import Fp8Config, PolicyConfig
@@ -632,11 +631,7 @@ def _check_nccl_reshard_refit(
 
         # megatron destination storage
         elif backend == "megatron":
-            mcore = cast("MCoreGenerationConfig", generation)
-            mcore_generation = {
-                **megatron,
-                **(mcore.get("mcore_generation_config") or {}),
-            }
+            mcore_generation = generation.get("mcore_generation_config") or {}
             gen_fp8 = mcore_generation.get("fp8_cfg") or {}
 
             # blockwise fp8 storage

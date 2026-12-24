@@ -44,7 +44,6 @@ from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
-    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
@@ -564,8 +563,7 @@ def _check_nccl_reshard_refit(
     # megatron destination
     elif backend == "megatron":
         # resolve config
-        mcore = cast("MCoreGenerationConfig", generation)
-        mcore_generation = {**megatron, **(mcore.get("mcore_generation_config") or {})}
+        mcore_generation = generation.get("mcore_generation_config") or {}
 
         # pipeline parallelism
         if mcore_generation.get("pipeline_model_parallel_size", 1) != 1:

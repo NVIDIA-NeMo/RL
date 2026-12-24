@@ -53,12 +53,20 @@ DYNAMO_MCORE_REFIT_BACKENDS: tuple[str, ...] = ("nccl", "gloo")
 
 
 def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, int]:
-    """Keys an engine of ``role`` sets on top of ``mcore_generation_config``.
-
-    Read from ``mcore_generation_config.{role}_engine``; an absent block keeps
-    the shared values.
-    """
-    raw = generation_cfg["mcore_generation_config"].get(f"{role}_engine")
+    """Validate the layout fields that differ from the shared engine settings."""
+    mcore_generation_config = generation_cfg["mcore_generation_config"]
+    raw = mcore_generation_config.get(f"{role}_engine")
+    if isinstance(raw, dict):
+        # A resolved engine repeats every shared field outside its layout.
+        inherited = (
+            mcore_generation_config.keys()
+            - EngineLayoutOverrides.model_fields.keys()
+            - set(MEGATRON_ENGINE_ROLE_KEYS)
+        )
+        if all(
+            key in raw and raw[key] == mcore_generation_config[key] for key in inherited
+        ):
+            raw = {key: value for key, value in raw.items() if key not in inherited}
     overrides = EngineLayoutOverrides.model_validate(raw or {})
     return {
         key: value for key, value in overrides.model_dump().items() if value is not None
@@ -66,15 +74,9 @@ def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, i
 
 
 def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
-    """Ranks one engine of ``role`` spans.
+    """Return the number of ranks in one prefill or decode engine.
 
-    Engines are dedicated inference policies, so their width is the layout
-    those policies are built with: ``policy.megatron_cfg`` with the
-    ``mcore_generation_config`` overrides applied, then the role's
-    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides.
-    This is the only place
-    that computes an engine width.
-
+    Use the same resolved inference settings as the worker for this role.
     The width is the wider of TP x PP x CP and ETP x EP x PP. An expert grid
     wider than TP gives an engine several attention ranks; only rank zero
     reports KV events and capacity to the Dynamo router.
@@ -101,12 +103,9 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     # MCore needs the engine's ranks divisible by both grids
     # (initialize_model_parallel); refuse here, naming the config key.
     if wide % narrow:
-        layout_key = (
-            f"policy.generation.mcore_generation_config.{role}_engine or "
-            "policy.generation.mcore_generation_config"
-            if role in policy_config["generation"].get("_engine_roles", {})
-            else "policy.generation.mcore_generation_config"
-        )
+        layout_key = "policy.generation.mcore_generation_config"
+        if f"{role}_engine" in policy_config["generation"]["mcore_generation_config"]:
+            layout_key = f"{layout_key}.{role}_engine or {layout_key}"
         raise ValueError(
             f"Megatron {role} engines behind Dynamo need one of "
             f"tensor_model_parallel_size x context_parallel_size ({dense_grid // pp}) "
@@ -259,20 +258,20 @@ def validate_megatron_dynamo_generation(generation_cfg: Mapping[str, Any]) -> No
                 f"policy.generation.{quantization_field} is not supported when "
                 "policy.generation.dynamo=true"
             )
-    mcore = generation_cfg["mcore_generation_config"]
-    if not mcore["enable_prefix_caching"]:
+    mcore_generation_config = generation_cfg["mcore_generation_config"]
+    if not mcore_generation_config["enable_prefix_caching"]:
         raise ValueError(
             "mcore_generation_config.enable_prefix_caching must be true for "
             "Megatron prefill/decode engines: decode admission reuses the "
             "prefix-cache allocator"
         )
-    if mcore["kv_cache_management_mode"] != "persist":
+    if mcore_generation_config["kv_cache_management_mode"] != "persist":
         raise ValueError(
             "mcore_generation_config.kv_cache_management_mode must be 'persist' "
             "for Megatron prefill/decode engines; offload and recompute "
             "invalidate the registered KV transfer buffers"
         )
-    if mcore["expose_http_server"]:
+    if mcore_generation_config["expose_http_server"]:
         raise ValueError(
             "mcore_generation_config.expose_http_server must be false when "
             "policy.generation.dynamo=true; the Dynamo frontend is the HTTP surface"

@@ -290,17 +290,16 @@ def _check_megatron(
                 suggestion="use vLLM or Megatron generation.",
             )
 
-        # inference inherits training pp and routing indices stay local to each stage
+        # megatron generation inherits training pp and routing indices stay local to each stage
         if generation and backend == "megatron":
-            mcore = generation.get("mcore_generation_config") or {}
-            inference_pp = mcore.get(
-                "pipeline_model_parallel_size",
-                megatron.get("pipeline_model_parallel_size", 1),
+            mcore_generation = generation.get("mcore_generation_config") or {}
+            mcore_generation_pp = mcore_generation.get(
+                "pipeline_model_parallel_size", 1
             )
-            if inference_pp != 1:
+            if mcore_generation_pp != 1:
                 raise_unsupported_feature(
                     feature=f"{path}.router_replay.enabled",
-                    condition=f"using Megatron generation with pipeline_model_parallel_size={inference_pp}",
+                    condition=f"using Megatron generation with pipeline_model_parallel_size={mcore_generation_pp}",
                     suggestion=f"set {path}.generation.mcore_generation_config.pipeline_model_parallel_size=1.",
                 )
 

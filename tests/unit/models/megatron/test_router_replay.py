@@ -18,6 +18,9 @@ import pytest
 import torch
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from tests.unit.models.generation.config_validation import GenerationTestConfig
 
@@ -78,6 +81,7 @@ def test_router_replay_rejects_inherited_inference_pp():
         "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 4},
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     with pytest.raises(ValueError, match="pipeline_model_parallel_size=1"):
         check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
@@ -93,6 +97,7 @@ def test_router_replay_allows_generation_pp_override_to_one():
         "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 4},
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 

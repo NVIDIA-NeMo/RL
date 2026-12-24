@@ -17,6 +17,9 @@ from typing import TYPE_CHECKING, Any, Mapping
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import generation as incompatible
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section as check_incompatible_cross_section,
@@ -44,7 +47,9 @@ def check_generation(
         config = GenerationTestConfig(generation=dict(generation))
         entrypoint = EntryPoint.EVAL
     else:
-        config = GenerationTestConfig(policy={**policy, "generation": generation})
+        policy = {**policy, "generation": dict(generation)}
+        apply_megatron_generation_overrides({"policy": policy})
+        config = GenerationTestConfig(policy=policy)
         entrypoint = EntryPoint.NONE
     incompatible.check_generation(config, entrypoint=entrypoint)
     unsupported.check_generation(config, entrypoint=entrypoint)
