@@ -1113,7 +1113,6 @@ def setup(
         is True
     )
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
     remote_transport = None
     remote_synchronizer_cls = None
     remote_baseline_init_refs: list[Any] = []
@@ -1137,18 +1136,6 @@ def setup(
 
     # Define initialization functions that will be used in all paths
     init_reference_model = loss_config.reference_policy_kl_penalty > 0
-
-    # Auto-enable skip_reference_policy_logprobs_calculation when the reference model is not loaded.
-    if (
-        not init_reference_model
-        and not grpo_config.skip_reference_policy_logprobs_calculation
-    ):
-        grpo_config.skip_reference_policy_logprobs_calculation = True
-        print(
-            "Auto-enabling `grpo.skip_reference_policy_logprobs_calculation=True` "
-            "because `loss_fn.reference_policy_kl_penalty == 0` "
-            "(reference model is not loaded)."
-        )
 
     def init_policy(reserved_http_server_ports: Optional[dict[int, int]] = None):
         """Initialize policy training workers."""

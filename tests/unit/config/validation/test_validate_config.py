@@ -747,6 +747,25 @@ def test_pretrained_checkpoint_precedence(entrypoint, pretrained):
     )
 
 
+@pytest.mark.parametrize("initial_skip", [None, False, True])
+@pytest.mark.parametrize("penalty", [0.0, 0.01])
+def test_grpo_reference_logprobs_and_generation_metrics(initial_skip, penalty):
+    grpo = {"debug_payload_metrics": True}
+    if initial_skip is not None:
+        grpo["skip_reference_policy_logprobs_calculation"] = initial_skip
+    generation = {"backend": "vllm", "vllm_cfg": {}}
+    raw = {
+        "grpo": grpo,
+        "loss_fn": {"reference_policy_kl_penalty": penalty},
+        "policy": {"generation": generation},
+    }
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+    assert grpo.get("skip_reference_policy_logprobs_calculation") == (
+        True if penalty == 0 else initial_skip
+    )
+    assert generation["_debug_payload_metrics"] is True
+
+
 @pytest.mark.parametrize(
     "entrypoint", [EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER]
 )

@@ -441,6 +441,23 @@ def apply_generation_overrides(
             sglang.setdefault("model_path", policy["model_name"])
 
 
+def apply_grpo_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
+    """Resolve legacy GRPO settings before logging or building the policy."""
+    grpo = config.get("grpo")
+    if entrypoint != EntryPoint.GRPO or grpo is None:
+        return
+
+    # reference policy logprobs
+    loss_fn = config.get("loss_fn") or {}
+    if loss_fn.get("reference_policy_kl_penalty") == 0:
+        grpo["skip_reference_policy_logprobs_calculation"] = True
+
+    # generation payload metrics
+    generation = (config.get("policy") or {}).get("generation")
+    if generation is not None and "debug_payload_metrics" in grpo:
+        generation["_debug_payload_metrics"] = grpo["debug_payload_metrics"]
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -462,3 +479,4 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     apply_opd_teacher_overrides(config)
     apply_policy_overrides(config, entrypoint=entrypoint)
     apply_generation_overrides(config, entrypoint=entrypoint)
+    apply_grpo_overrides(config, entrypoint=entrypoint)
