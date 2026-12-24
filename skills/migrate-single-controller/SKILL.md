@@ -10,7 +10,7 @@ when_to_use: Migrating a legacy v1 GRPO/PPO/DAPO/MOPD/VLM/Gym YAML config to Sin
 
 ## Core Principles
 
-1. **Preserve training semantics and hardware geometry.** Never silently change batch-size math, parallelism, GPU/node count, sync vs async intent, or validation/early-stopping behavior. If migration cannot preserve them, stop, explain why, and ask the user before proceeding.
+1. **Preserve training semantics and hardware geometry.** Never silently change batch-size math, parallelism, GPU/node count, sync vs async intent, or validation/early-stopping behavior. If migration cannot preserve them — including splitting a colocated config into disaggregated training and generation GPUs (which changes training DP and generation capacity even when total GPUs stay the same) — stop, explain why, and ask the user before editing.
 2. **Never infer config geometry from filenames.** Always inspect the resolved effective config together with actual launch CLI overrides rather than trusting filenames for parallelism, GPU counts, or backends.
 3. **Preserve user paths and naming.** Edit in place or write to a new file as requested — never force filename conventions or rename experiment/log/checkpoint paths unless asked.
 4. **Protect shared parent YAMLs.** If editing a shared parent YAML, find all transitive `defaults:` dependents first (inheriting `async_rl` reclassifies children as SingleController) and decouple or co-migrate affected children so untouched configs stay identical.
