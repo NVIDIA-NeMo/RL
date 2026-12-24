@@ -23,7 +23,7 @@ RUN_DIR=$(realpath "$RUN_DIR")
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 cd "$PROJECT_ROOT"
 
-CONFIG=examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml
+CONFIG=examples/configs/recipes/qwen/qwen2.5/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml
 uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" \
     --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py \
     --config "$CONFIG" \

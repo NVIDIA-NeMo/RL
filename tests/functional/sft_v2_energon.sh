@@ -41,7 +41,7 @@ uv run --no-sync nemo_rl/utils/prefetch_venvs.py SFTMegatronPolicyWorker
     --image-workers 1
 
 uv run --no-sync python examples/run_sft_v2.py \
-    --config examples/configs/recipes/vlm/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.yaml \
+    --config examples/configs/recipes/qwen/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.yaml \
     policy.train_global_batch_size=2 \
     policy.train_micro_batch_size=1 \
     sft.max_num_steps=3 \

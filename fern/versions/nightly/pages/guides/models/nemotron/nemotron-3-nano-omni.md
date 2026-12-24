@@ -22,7 +22,7 @@ Both share the same checkpoint, model code, and reward pipeline; they differ onl
 
 ### Recipe 1 — CLEVR-CoGenT (single-node)
 
-The CLEVR-CoGenT recipe uses [`examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml). It expects 8 GPUs on a single node, EP=8 across the experts, and TP=8 in vLLM.
+The CLEVR-CoGenT recipe uses [`examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml). It expects 8 GPUs on a single node, EP=8 across the experts, and TP=8 in vLLM.
 
 Key knobs in the config:
 
@@ -45,7 +45,7 @@ From inside the container on an 8-GPU node:
 ```bash
 export NRL_MAMBA_PREFILL_DECODE_SYNC="${NRL_MAMBA_PREFILL_DECODE_SYNC:-1}"
 
-uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml \
+uv run examples/run_vlm_grpo.py --config examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml \
     cluster.gpus_per_node=8 \
     cluster.num_nodes=1
 ```
@@ -53,7 +53,7 @@ uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-n
 To override the model path or any other YAML field, append Hydra-style overrides:
 
 ```bash
-uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml \
+uv run examples/run_vlm_grpo.py --config examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml \
     policy.model_name=/path/to/your/checkpoint \
     cluster.gpus_per_node=8 cluster.num_nodes=1
 ```
@@ -62,7 +62,7 @@ uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-n
 
 ### Recipe 2 — MMPR-Tiny (4-node Slurm)
 
-The MMPR-Tiny recipe uses [`examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml). Differences vs. the CLEVR recipe:
+The MMPR-Tiny recipe uses [`examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml). Differences vs. the CLEVR recipe:
 
 | Field | Value |
 |---|---|
@@ -93,7 +93,7 @@ NUM_NODES=4
 GPUS_PER_NODE=8
 JOB_NAME=grpo-nemotron-omni-mmpr
 RESULTS_DIR=$PWD/results/${JOB_NAME}
-CONFIG_PATH=examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml
+CONFIG_PATH=examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.yaml
 
 # --- Build the training command (run inside the container on every node) ---
 export COMMAND="\
@@ -138,14 +138,14 @@ Use the `nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16` Hugging Face checkp
 
 | Workload | Recipe | Topology |
 |---|---|---|
-| CLEVR-CoGenT | [`vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml) | 2 nodes, 8 GPUs per node, TP=8, EP=8 |
-| MMPR-Tiny | [`vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml) | 4 nodes, 8 GPUs per node, TP=8, EP=16, vLLM TP=2 |
+| CLEVR-CoGenT | [`vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml) | 2 nodes, 8 GPUs per node, TP=8, EP=8 |
+| MMPR-Tiny | [`vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml) | 4 nodes, 8 GPUs per node, TP=8, EP=16, vLLM TP=2 |
 
 For a Slurm run, use the `ray.sub` example above with the matching configuration path and omit the AutoModel-specific `PYTHONPATH` addition:
 
 ```bash
-CONFIG_PATH=examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml
-CONFIG_PATH=examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml
+CONFIG_PATH=examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-megatron-tp8ep8.v1.yaml
+CONFIG_PATH=examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-megatron-tp8ep16.v1.yaml
 ```
 
 The recipes keep sequence packing enabled because the model owns the packing step after multimodal embedding insertion. They also request raw generation log probabilities so that vLLM and the Megatron policy compare the same pre-processor probability values when generation constraints such as `bad_words` are active. The generation context cap prevents the processor-expanded image prompt plus generated response from exceeding the configured 8192-token context length.
@@ -174,7 +174,7 @@ The recipes contain explicit placeholder paths. Override them when launching:
 
 ```bash
 uv run examples/nemo_gym/run_grpo_nemo_gym.py \
-  --config examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.yaml \
+  --config examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.yaml \
   policy.generation.vllm_kwargs.allowed_local_media_path=/path/to/video-data \
   data.train.data_path=/path/to/train.jsonl \
   data.validation.data_path=/path/to/validation.jsonl
@@ -188,8 +188,8 @@ The remaining policy-side video settings live under `data.default`: `video_targe
 
 The synchronous and asynchronous overlays are:
 
-- [2-node synchronous recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.yaml)
-- [16-node asynchronous recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml)
+- [2-node synchronous recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.yaml)
+- [16-node asynchronous recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml)
 
 They require the corresponding Nemotron Omni support in Megatron Bridge and video request/token propagation in NeMo Gym. Policy preprocessing numerically matches unmodified stock vLLM 0.29.0; a custom vLLM fork is not required.
 

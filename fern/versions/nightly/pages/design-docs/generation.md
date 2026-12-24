@@ -362,10 +362,10 @@ All schema fields live in `nemo_rl/models/generation/trtllm/config.py`. For PD d
 
 | Model | Policy Backend | Rollout Mode | Scale | Recipe |
 |---|---|---|---|---|
-| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
-| Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8, `nccl_reshard` | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
-| Qwen3-1.7B | Megatron | Async GRPO, PD Disagg, NeMo-Gym (SWE1) | 2n4g | [`grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml) |
-| Qwen3-30B-A3B-Thinking-2507 | Megatron | Async GRPO, PD Disagg, `nccl_reshard`, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml) |
+| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen3/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
+| Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8, `nccl_reshard` | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen3.5/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
+| Qwen3-1.7B | Megatron | Async GRPO, PD Disagg, NeMo-Gym (SWE1) | 2n4g | [`grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml) |
+| Qwen3-30B-A3B-Thinking-2507 | Megatron | Async GRPO, PD Disagg, `nccl_reshard`, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen3/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml) |
 
 ## Usage Examples
 
@@ -441,7 +441,7 @@ policy:
       http_server_num_replicas: 8
 ```
 
-For a complete example, see `examples/configs/recipes/llm/grpo-nanov3-30BA3B-2n8g-megatron_generation-noncolocated-async-gym.yaml`.
+For a complete example, see `examples/configs/recipes/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-noncolocated-async-gym.yaml`.
 
 ## Extend with New Backends
 

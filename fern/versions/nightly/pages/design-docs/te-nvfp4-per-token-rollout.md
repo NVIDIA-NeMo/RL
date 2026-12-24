@@ -52,7 +52,7 @@ The complete validated Qwen3-30B-A3B configuration is:
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml
+  --config examples/configs/recipes/qwen/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml
 ```
 
 The feature-specific policy configuration is:
@@ -95,7 +95,7 @@ The SingleController path uses the same training and rollout settings with non-c
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
+  --config examples/configs/recipes/qwen/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
 ```
 
 The recipe trains on 4 nodes and serves rollouts from the other 4. Validation is not available on SingleController yet, so the recipe turns it off.

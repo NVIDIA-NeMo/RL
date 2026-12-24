@@ -23,7 +23,7 @@ export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 export PYTHONPATH="${PROJECT_ROOT}:${PYTHONPATH:-}"
 
 EXP_NAME=$(basename "$0" .sh)
-RECIPE="examples/configs/recipes/vlm/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.yaml"
+RECIPE="examples/configs/recipes/qwen/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.yaml"
 if [[ "${SFT_V2_RESUME_PACKED:-0}" == "1" ]]; then
     EXP_NAME="${EXP_NAME}_packed"
     RECIPE="${RECIPE%.yaml}.packing.yaml"

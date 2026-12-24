@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 export EXP_NAME="${EXP_NAME:-mopd-super-omni-circle-count}"
-export CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/vlm/mopd-nemotron-super-omni-120ba12b-10n8g-megatron-tp8ep16cp2-async-gym.v1.yaml}"
+export CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/nemotron/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-10n8g-megatron-tp8ep16cp2-async-gym.v1.yaml}"
 export WANDB_PROJ="${WANDB_PROJ:-mopd-nemotron-super-omni}"
 
 if [[ -n "${TEACHER_MODEL_PATH:-}" ]]; then

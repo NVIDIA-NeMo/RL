@@ -41,8 +41,8 @@ Model-specific examples inherit the same exemplar:
 
 | Recipe | Training resources | Rollout resources |
 | --- | --- | --- |
-| [Gemma4 E2B IT, lookahead one](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
-| [Qwen3.5-35B-A3B Base](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
+| [Gemma4 E2B IT, lookahead one](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
+| [Qwen3.5-35B-A3B Base](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen3.5/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
 
 The configured global batch size (GBS) must match the target rollout size.
 
@@ -238,7 +238,7 @@ To reproduce the SC batch configuration with the Gemma4 recipe above, return it 
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml \
+  --config examples/configs/recipes/gemma/gemma4/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml \
   async_rl.sampler.max_lookahead_versions=0 \
   async_rl.max_inflight_prompts=32 \
   async_rl.max_buffered_rollouts=32 \

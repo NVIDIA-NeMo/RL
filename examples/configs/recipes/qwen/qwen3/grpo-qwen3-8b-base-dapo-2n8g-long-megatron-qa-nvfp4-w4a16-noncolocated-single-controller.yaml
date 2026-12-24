@@ -4,7 +4,7 @@
 # (real_quant_export_cpu_offload: false, inherited).
 # Launch with:
 #   uv run examples/run_single_controller.py \
-#     --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
+#     --config examples/configs/recipes/qwen/qwen3/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
 defaults: grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 grpo:
   # SC reads async_rl instead of the legacy async_grpo block.

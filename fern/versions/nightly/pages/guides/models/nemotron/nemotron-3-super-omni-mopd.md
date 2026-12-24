@@ -49,7 +49,7 @@ The recipe disables in-flight weight updates and enables vLLM encoder-cache inva
 Use the four-node smoke before a production run:
 
 ```bash
-CONFIG_PATH=examples/configs/recipes/vlm/mopd-nemotron-super-omni-120ba12b-4n8g-smoke.v1.yaml \
+CONFIG_PATH=examples/configs/recipes/nemotron/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-4n8g-smoke.v1.yaml \
 EXP_NAME=mopd-super-omni-circle-count-smoke \
 examples/nemo_gym/nemotron-3-super-omni/run_mopd_circle_count.sh
 ```

@@ -81,7 +81,7 @@ uv run --no-sync examples/nemo_gym/prepare_video_dataset.py convert \
 # Cap KV cache at 32 GiB to leave room for weight refits even when vLLM's
 # automatic memory profiling underestimates non-Torch allocations.
 uv run --no-sync python examples/run_single_controller.py \
-    --config examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml \
+    --config examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml \
     cluster.num_nodes=1 \
     cluster.gpus_per_node=2 \
     ++cluster.segment_size=1 \

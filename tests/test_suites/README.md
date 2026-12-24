@@ -51,22 +51,22 @@ Known exceptions currently present:
 - Some recipes include additional short flags in the strategy token (e.g., `automodel-tp8sp`). Treat these as modifiers appended to the strategy.
 
 Directory placement and naming parity:
-- Place driver scripts under `tests/test_suites/llm/` or `tests/test_suites/vlm/`.
-- The script filename should mirror the YAML recipe filename under `examples/configs/recipes/**` but with a `.sh` suffix.
-- Add the relative script path to `tests/test_suites/nightly.txt` for nightly execution.
+- Mirror the path under `examples/configs/recipes/` in `tests/test_suites/`, changing `.yaml` to `.sh`.
+- Group by model family (e.g. `minimax/`), adding a series directory for families with multiple series (e.g. `qwen/qwen3/`). Use a `performance/` subdirectory for benchmarks and `reproduce/` at the root for reproduction runs.
+- Add the repository-relative driver path to `tests/test_suites/nightly.txt` for nightly execution.
 
 ## Running manually
 
-Each recipe can be run on the head node:
+Run these commands from the repository root on the head node.
 
 ```sh
-uv run ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
+uv run bash tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 ```
 
-and the result directory can be found at the same level of the script (w/o `.sh` prefix):
+The output directory sits beside the script and uses its name without the `.sh` suffix.
 
 ```sh
-ls -lh llm/sft-llama3.1-8b-1n8g-automodel-tp2/
+ls -lh tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2/
 # drwxr-xr-x 2 terryk dip 4.0K Apr 23 18:07 ckpts
 # drwxr-xr-x 3 terryk dip 4.0K Apr 23 18:07 logs
 # -rw-r--r-- 1 terryk dip 142K Apr 23 18:23 metrics.json
@@ -106,7 +106,7 @@ EXTERNAL_VLLM_SEGMENT_SIZE=2     # optional --segment for hetgroup 1
 # ===== END CONFIG =====
 ```
 
-`tools/launch` sources `tools/external_gym_vllm/pool_config.sh` and then the `.pools` file, and submits the job through `tools/external_gym_vllm/run_in_allocation.sh`. The `.pools` file calls `register_external_vllm_pool` once per pool (see `tools/external_gym_vllm/README.md`) and puts the Hydra overrides that carry each pool's URL placeholder in `EXTERNAL_VLLM_SCRIPT_ARGS`. The wrapper replaces the placeholders with the load balancers' addresses. Model paths must be under `EXTERNAL_VLLM_SHARED_ROOT` (default `/lustre`). Example: `llm/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.pools`.
+`tools/launch` sources `tools/external_gym_vllm/pool_config.sh` and then the `.pools` file, and submits the job through `tools/external_gym_vllm/run_in_allocation.sh`. The `.pools` file calls `register_external_vllm_pool` once per pool (see `tools/external_gym_vllm/README.md`) and puts the Hydra overrides that carry each pool's URL placeholder in `EXTERNAL_VLLM_SCRIPT_ARGS`. The wrapper replaces the placeholders with the load balancers' addresses. Model paths must be under `EXTERNAL_VLLM_SHARED_ROOT` (default `/lustre`). Example: `tests/test_suites/nemotron/nemotron3.5-super/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.pools`.
 
 ## Setup command
 
@@ -118,23 +118,23 @@ We provide a convenience script that will create a code snapshot and launch `NUM
 
 ```sh
 # Launch
-CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
+CONTAINER=... ACCOUNT=... PARTITION=... tools/launch tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Prints Estimated GPUhrs and then exits
-DRYRUN=1 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
+DRYRUN=1 CONTAINER=... ACCOUNT=... PARTITION=... tools/launch tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Prints Estimated GPUhrs, creates code snapshot, then exits
-DRYRUN=2 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
+DRYRUN=2 CONTAINER=... ACCOUNT=... PARTITION=... tools/launch tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Launch but set extra env vars
 EXTRA_ENV="NRL_FORCE_REBUILD_VENVS=true NRL_DEEPSCALER_8K_CKPT=/8k-ckpt NRL_DEEPSCALER_16K_CKPT=/16k-ckpt" \
-CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
+CONTAINER=... ACCOUNT=... PARTITION=... tools/launch tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 ```
 
 After this completes, you can find the result under
 
 ```sh
-ls -lh ../code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/recipes/llm/sft-llama3.1-8b-1n8g-automodel-tp2/
+ls -lh code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n8g-automodel-tp2/
 # drwxr-xr-x 2 terryk dip 4.0K Apr 23 18:07 ckpts
 # drwxr-xr-x 3 terryk dip 4.0K Apr 23 18:07 logs
 # -rw-r--r-- 1 terryk dip 142K Apr 23 18:23 metrics.json
@@ -145,5 +145,5 @@ As a convenience, there's also a `continue.sh` script under that will launch ano
 
 ```sh
 # This launches one more run of the same experiment
-../code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/continue.sh
+bash code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/continue.sh
 ```
