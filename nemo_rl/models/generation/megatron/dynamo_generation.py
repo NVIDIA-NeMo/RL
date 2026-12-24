@@ -40,7 +40,6 @@ from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.data_plane.interfaces import storage_unit_placement
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, _get_node_ip_local
 from nemo_rl.experience.failures import GenerationUnavailable
@@ -63,20 +62,17 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
     role_overrides,
-    validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.dynamo_rollouts import (
     generate_through_frontend,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.distributed.worker_groups import RayWorkerGroup
@@ -426,11 +422,9 @@ class MegatronDynamoEngineHandle:
 class MegatronDynamoGeneration(GenerationInterface):
     """The generation object for ``policy.generation.dynamo=true`` on the Megatron backend.
 
-    A sibling of ``MegatronGeneration``, not a subclass: ``resolve_generation_class``
-    picks it over ``MegatronGeneration`` when the switch is set. Instead of one
-    dedicated inference policy it owns one ``MegatronGeneration`` per prefill or
-    decode engine, each over its own virtual cluster on the nodes it takes and
-    built with ``skip_weight_load=True`` so its inference engine comes up at the
+    With Dynamo enabled, megatron_generation_cls selects this class.
+    It owns one MegatronGeneration per prefill or decode engine. Each engine
+    runs on its own virtual cluster and uses skip_weight_load=True to start at the
     first weight refit. An engine wider than a node takes whole nodes inside one
     pinned NVLink segment. Every engine has
     the layout the policy config gives plus its role's
@@ -470,60 +464,6 @@ class MegatronDynamoGeneration(GenerationInterface):
     ``generate_async`` posts native rollouts to the frontend as token-ID
     completions, one request per prompt.
     """
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject what prefill/decode engines behind the Dynamo frontend cannot serve."""
-        MegatronGeneration.validate_settings(master_config)
-        policy_config = master_config.policy
-        validate_megatron_dynamo_generation(policy_config["generation"])
-        if (
-            master_config.env.get("should_use_nemo_gym")
-            and not (
-                policy_config["generation"]["mcore_generation_config"][
-                    "expose_http_server"
-                ]
-            )
-        ):
-            raise ValueError(
-                "env.should_use_nemo_gym=true with policy.generation.dynamo=true "
-                "needs mcore_generation_config.expose_http_server=true: the "
-                "Dynamo frontend serves NeMo-Gym's chat calls only when it is set."
-            )
-        if policy_config["generation"].get("ignore_eos"):
-            raise ValueError(
-                "policy.generation.ignore_eos must be false with "
-                "policy.generation.dynamo=true: the Dynamo frontend's ignore_eos "
-                "also drops stop strings, unlike the direct Megatron path."
-            )
-        if policy_config.get("is_vlm"):
-            raise ValueError(
-                "policy.is_vlm=true is not supported with policy.generation.dynamo="
-                "true; the frontend serves text prompts only."
-            )
-        if router_replay_enabled(policy_config):
-            raise ValueError(
-                "policy.router_replay.enabled must be false when "
-                "policy.generation.dynamo=true: the KV handoff does not transfer "
-                "the prompt's routing-replay buffers."
-            )
-        dp_config = master_config.data_plane
-        placement = storage_unit_placement(dp_config)
-        if placement is not None and (placement == "all" or "inference" in placement):
-            # The engines own the inference GPUs through per-engine clusters;
-            # planning the inference cluster would book them a second time.
-            raise ValueError(
-                f"data_plane.{dp_config['backend']}.storage_unit_placement="
-                f"{placement!r} must not include the 'inference' cluster with "
-                "policy.generation.dynamo=true; the Megatron engines reserve the "
-                "inference GPUs through their own clusters. Place storage units "
-                "on 'train' instead."
-            )
-        if master_config.policy.get("quant_cfg") is not None:
-            raise ValueError(
-                "policy.quant_cfg must be unset when policy.generation.dynamo=true: "
-                "quantized prefill/decode engines are not supported."
-            )
 
     def __init__(
         self,
@@ -588,7 +528,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         assert cluster is not None, "Megatron engines behind Dynamo need a cluster."
         # The state the weight synchronizer and setup read off a generation object.
         self._policy_config = config
-        # validate_megatron_dynamo_generation below checks it is a Megatron one.
         self.cfg = cast(MCoreGenerationConfig, config["generation"])
         self._dynamo_cfg = dynamo_cfg(self.cfg)
         # No engine serves HTTP: NeMo-Gym calls the frontend (client_base_urls).
@@ -621,7 +560,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         self._dynamo_frontend_urls: tuple[str, ...] = ()
         self._dynamo_fleet_ready = False
 
-        validate_megatron_dynamo_generation(self.cfg)
         roles, widths = plan_megatron_engines(self._policy_config, cluster.world_size())
         try:
             self._start_engines(roles, widths)

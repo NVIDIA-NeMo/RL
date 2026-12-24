@@ -46,6 +46,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted
@@ -90,7 +92,12 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
-from tests.unit.models.generation.config_validation import check_generation
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+    check_single_controller_generation,
+    single_controller_config,
+)
 
 model_name = "Qwen/Qwen3-0.6B"
 # Define basic vLLM test config
@@ -902,7 +909,7 @@ def test_generation_config_rejects_worker_extension_for_other_backends(
         ValueError,
         match=rf"generation\.worker_extension_cls_fqn is not supported when using the {backend} backend",
     ):
-        check_generation(config)
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "megatron", "trtllm"])
@@ -922,7 +929,7 @@ def test_generation_config_allows_no_worker_extension(
     if include_null:
         config["worker_extension_cls_fqn"] = None
 
-    check_generation(config)
+    check_generation(config, megatron_cfg={"enabled": True})
 
 
 def test_generation_config_allows_vllm_worker_extension() -> None:
@@ -3263,6 +3270,17 @@ def test_generation_requires_processed_logprobs_for_filtering(
         check_generation(vllm_config)
 
 
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION]
+)
+def test_legacy_generation_rejects_unused_top_logprobs(entrypoint):
+    generation = deepcopy(basic_vllm_test_config)
+    generation["top_logprobs"] = 4
+    config = GenerationTestConfig(policy={"generation": generation})
+    with pytest.raises(ValueError, match="top_logprobs > 0"):
+        unsupported.check_generation(config, entrypoint=entrypoint)
+
+
 @pytest.mark.parametrize("backend", ["vllm", "megatron"])
 def test_generation_requires_top_k_for_top_p_replay(
     backend: str,
@@ -3273,7 +3291,7 @@ def test_generation_requires_top_k_for_top_p_replay(
     config["colocated"]["enabled"] = False
     config.update(backend=backend, top_p=0.9, top_k=None, top_logprobs=20)
     config["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
-    check_generation(config)
+    check_generation(config, megatron_cfg={"enabled": True})
 
     # Replay itself needs vLLM (see the test below).
     config.update(backend="vllm", sampler_replay=SamplerReplayConfig(enabled=True))
@@ -3299,7 +3317,7 @@ def test_generation_sampler_replay_requires_vllm(
         top_logprobs=0,
     )
     with pytest.raises(ValueError, match="use the vLLM generation backend"):
-        check_generation(config)
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize(
@@ -4271,24 +4289,25 @@ def test_vllm_generation_rejects_unsupported_reload_refit_config(
         VllmGeneration(DummyCluster(), vllm_config)
 
 
-def test_vllm_validate_settings_accepts_default_non_colocated_reload_refit():
+def test_vllm_accepts_default_non_colocated_reload_refit():
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["colocated"]["enabled"] = False
     vllm_config["refit_transport"] = None
     vllm_config["vllm_cfg"]["refit_with_reload_api"] = True
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
 
-def test_vllm_validate_settings_accepts_missing_vllm_cfg_as_refit_disabled():
+def test_vllm_rejects_missing_vllm_cfg_on_single_controller():
     vllm_config = {
         "backend": "vllm",
         "colocated": {"enabled": False, "resources": {}},
     }
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    with pytest.raises(ValueError, match="requires generation.vllm_cfg"):
+        check_single_controller_generation(master_config)
 
 
 def _dynamo_master_config(
@@ -4299,14 +4318,12 @@ def _dynamo_master_config(
     vllm_config["vllm_cfg"]["async_engine"] = True
     vllm_config["vllm_cfg"]["expose_http_server"] = True
     vllm_config["vllm_cfg"]["skip_tokenizer_init"] = skip_tokenizer_init
-    return types.SimpleNamespace(
-        env={"should_use_nemo_gym": gym},
-        policy={"generation": vllm_config},
-        async_rl=types.SimpleNamespace(
-            generation_router=types.SimpleNamespace(enabled=router),
-            generation_fleet_health=types.SimpleNamespace(enabled=fleet_health),
-        ),
-    )
+    vllm_config["colocated"]["enabled"] = False
+    config = single_controller_config({"generation": vllm_config})
+    config.env["should_use_nemo_gym"] = gym
+    config.async_rl.generation_router.enabled = router
+    config.async_rl.generation_fleet_health.enabled = fleet_health
+    return config
 
 
 @pytest.mark.parametrize(
@@ -4314,7 +4331,22 @@ def _dynamo_master_config(
     [
         ({}, None),
         ({"router": True}, "each of which routes to the whole fleet"),
-        ({"fleet_health": True}, "Disable fleet health"),
+        ({"fleet_health": True}, "generation_fleet_health.enabled.*dynamo=true"),
+    ],
+)
+def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
+    master_config = _dynamo_master_config(**settings)
+    if error is None:
+        check_single_controller_generation(master_config)
+        return
+    with pytest.raises(ValueError, match=error):
+        check_single_controller_generation(master_config)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"gym": True, "skip_tokenizer_init": False}, None),
         # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
         ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
         ({"skip_tokenizer_init": True}, None),

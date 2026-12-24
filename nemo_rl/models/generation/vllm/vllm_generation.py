@@ -213,24 +213,10 @@ class VllmGeneration(GenerationInterface):
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject pure-config vLLM settings the SC entrypoint cannot honor."""
+        """Check vLLM settings derived during SingleController setup."""
         generation_config = cast(VllmConfig, master_config.policy["generation"])
         assert_reload_refit_config_supported(generation_config)
         if dynamo_enabled(generation_config):
-            if master_config.async_rl.generation_router.enabled:
-                raise ValueError(
-                    "async_rl.generation_router.enabled=true does not apply with "
-                    "policy.generation.dynamo=true: NeMo-Gym calls the Dynamo "
-                    "frontends, each of which routes to the whole fleet. "
-                    "Disable the generation router."
-                )
-            if master_config.async_rl.generation_fleet_health.enabled:
-                raise ValueError(
-                    "async_rl.generation_fleet_health.enabled=true is not supported "
-                    "with policy.generation.dynamo=true yet: the Dynamo frontend "
-                    "picks engines itself, and a restarted shard does not register "
-                    "with it. Disable fleet health."
-                )
             if master_config.env.get("should_use_nemo_gym") and generation_config[
                 "vllm_cfg"
             ].get("skip_tokenizer_init"):

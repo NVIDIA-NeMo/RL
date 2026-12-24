@@ -36,7 +36,7 @@ from hydra.utils import get_class
 from matplotlib import pyplot as plt
 from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from rich.box import ROUNDED
 from rich.console import Console
 from rich.logging import RichHandler
@@ -110,20 +110,6 @@ class LoggerConfig(BaseModel, extra="allow"):
     num_val_samples_to_print: int = 0
     # LoggerInterface subclasses as "pkg.module.Class", constructed without arguments.
     extra_backends: list[str] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _require_block_for_enabled_backends(self) -> "LoggerConfig":
-        for name, enabled, block in (
-            ("wandb", self.wandb_enabled, self.wandb),
-            ("swanlab", self.swanlab_enabled, self.swanlab),
-            ("tensorboard", self.tensorboard_enabled, self.tensorboard),
-            ("mlflow", self.mlflow_enabled, self.mlflow),
-        ):
-            if enabled and block is None:
-                raise ValueError(
-                    f"logger.{name}_enabled=true requires a logger.{name} block."
-                )
-        return self
 
 
 def should_log_nemo_gym_full_result_tables(

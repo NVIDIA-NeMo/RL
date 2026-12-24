@@ -512,7 +512,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         self._dynamo_gym_stager = TQMegatronTokenStager(
             TQTokenSink(dp_client, staging_partition=staging_partition),
             # Router replay is refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
+            # (the unsupported-config checks for Dynamo generation).
             require_routed_experts=False,
         )
         return None

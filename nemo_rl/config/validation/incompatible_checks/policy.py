@@ -21,11 +21,14 @@ from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_draft_config,
     get_policy_configs,
     is_automodel_enabled,
     is_hybridep_prepadding_enabled,
     is_megatron_enabled,
+    skip_policy_logprob,
+    skip_reference_logprob,
 )
 from nemo_rl.models import policy as policy_schema
 
@@ -57,6 +60,7 @@ def _check_automodel(
     lora = automodel.get("lora_cfg")
     draft = get_draft_config(policy)
     reward_model = policy.get("reward_model_cfg")
+    dynamic_batching = policy.get("dynamic_batching")
 
     # value head
     if path == "value" and (
@@ -139,6 +143,45 @@ def _check_automodel(
                 f"{path}.sequence_packing requires attn_implementation='flash_attention_2', "
                 f"but the recipe set automodel_kwargs.attn_implementation={attn_implementation}."
             )
+
+    # single controller dynamic batching
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and path == "policy"
+        and dynamic_batching is not None
+        and dynamic_batching["enabled"] is True
+    ):
+        # resolve config
+        sequence_round = dynamic_batching["sequence_length_round"]
+        alignment = policy["make_sequence_length_divisible_by"]
+        algo = get_algo_config(config)
+        logprobs_required = not (
+            skip_policy_logprob(config.loss_fn, algo)
+            and skip_reference_logprob(config.loss_fn, algo)
+        )
+
+        # sequence alignment
+        if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
+            raise ValueError(
+                "AutoModel SC dynamic sequence_length_round must be positive and "
+                "divisible by make_sequence_length_divisible_by, got "
+                f"sequence_length_round={sequence_round} and make_sequence_length_divisible_by={alignment}"
+            )
+
+        # padded token budgets
+        length = policy["max_total_sequence_length"]
+        padded_max = (length + sequence_round - 1) // sequence_round * sequence_round
+        budgets: dict[str, int | None] = {
+            "train_mb_tokens": dynamic_batching.get("train_mb_tokens")
+        }
+        if logprobs_required:
+            budgets["logprob_mb_tokens"] = dynamic_batching.get("logprob_mb_tokens")
+        for key, budget in budgets.items():
+            if budget is None or budget <= 0 or budget < padded_max:
+                raise ValueError(
+                    f"AutoModel SC dynamic {key} must fit the padded "
+                    f"max_total_sequence_length ({padded_max}), got {budget}"
+                )
 
     # lora warm start
     if lora and lora.get("restore_from") and not lora["enabled"]:
@@ -308,6 +351,7 @@ def check_megatron_settings(policy: policy_schema.PolicyConfig, *, path: str) ->
 
 
 def _check_megatron(
+    config: BaseModel,
     policy: policy_schema.PolicyConfig,
     *,
     path: str,
@@ -387,6 +431,29 @@ def _check_megatron(
             f"{path}.megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
         )
 
+    # single controller policy logits
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
+        # resolve config
+        generation = policy.get("generation")
+        replay = generation.get("sampler_replay") if generation else None
+        replay_enabled = replay is not None and replay.enabled
+        needs_logits = config.loss_fn.score_centering or replay_enabled
+
+        # fused linear logprobs
+        if needs_logits and use_fused_linear_logprobs:
+            raise ValueError(
+                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "need vocabulary logits; disable "
+                "policy.megatron_cfg.use_fused_linear_logprobs"
+            )
+
+        # logits storage reuse
+        if needs_logits and megatron.get("reuse_logits_storage"):
+            raise ValueError(
+                "loss_fn.score_centering and sampler replay need the original packed logits. Disable "
+                "policy.megatron_cfg.reuse_logits_storage"
+            )
+
     # zero train-gen mismatch
     if (
         entrypoint == EntryPoint.GRPO
@@ -409,30 +476,18 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     for path, policy in get_policy_configs(config):
         megatron = policy.get("megatron_cfg")
         automodel = policy.get("automodel_cfg")
-        if (
-            entrypoint in (EntryPoint.EVAL, EntryPoint.NONE)
-            and megatron is None
-            and automodel is None
-        ):
+        if megatron is None and automodel is None:
             continue
 
         # resolve config
         megatron_enabled = is_megatron_enabled(megatron)
-        automodel_enabled = is_automodel_enabled(automodel)
         dynamic_batching = policy.get("dynamic_batching")
         packing = policy.get("sequence_packing")
         draft = get_draft_config(policy)
 
-        # training backend selection
-        if megatron_enabled == automodel_enabled:
-            raise ValueError(
-                f"Exactly one of {path}.megatron_cfg.enabled or "
-                f"{path}.automodel_cfg.enabled must be true."
-            )
-
         # dispatch checks
         if megatron_enabled:
-            _check_megatron(policy, path=path, entrypoint=entrypoint)
+            _check_megatron(config, policy, path=path, entrypoint=entrypoint)
         else:
             _check_automodel(config, policy, path=path, entrypoint=entrypoint)
 
@@ -446,6 +501,22 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 f"{path}.dynamic_batching and {path}.sequence_packing cannot both be enabled."
             )
+
+        # fused packing loss
+        if (
+            entrypoint == EntryPoint.SINGLE_CONTROLLER
+            and path == "policy"
+            and packing
+            and packing["enabled"]
+            and packing.get("fuse_loss")
+        ):
+            opd = config.on_policy_distillation
+            full = opd.full if opd is not None and opd.enabled else None
+            if full is not None and full.enabled:
+                raise ValueError(
+                    "on_policy_distillation.full is incompatible with policy.sequence_packing.fuse_loss. "
+                    "Set policy.sequence_packing.fuse_loss=false to preserve student logits."
+                )
 
         # draft optimizer
         if draft and draft.speculator_type == "eagle3" and draft.optimizer:

@@ -43,3 +43,6 @@ LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR = "NRL_VLLM_FP32_LM_HEAD"
 
 # SFT v2 policy worker
 SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
+
+# HTTP statuses retried internally by NeMo-Gym
+GYM_RETRY_STATUSES = (429, 500, 502, 503, 504, 520)

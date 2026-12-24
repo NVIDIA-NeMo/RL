@@ -47,6 +47,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     RolloutRecoveryConfig,
     TokenCaptureConfig,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import DataConfig
 from nemo_rl.models.generation.vllm.config import VllmConfig, VllmSpecificArgs
 from nemo_rl.models.policy import PolicyConfig
@@ -400,8 +402,14 @@ def test_bootstrap_fingerprint_extra_excluded_dotpaths_support_lists() -> None:
 def test_rollout_checkpoint_config_rejects_invalid_extra_excluded_path(
     path: str,
 ) -> None:
+    config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
+        rollout_checkpointing=RolloutCheckpointConfig(
+            extra_fingerprint_excluded_paths=[path]
+        ),
+    )
     with pytest.raises(ValueError, match="extra_fingerprint_excluded_paths"):
-        RolloutCheckpointConfig(extra_fingerprint_excluded_paths=[path])
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_builtin_fingerprint_exclusions_reference_declared_config_fields() -> None:

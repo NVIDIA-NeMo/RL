@@ -103,9 +103,7 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     is_mx: NotRequired[bool]
     expose_http_server: NotRequired[bool]
     async_engine: NotRequired[bool]
-    # Duplicated from grpo.async_grpo because the generation backend never sees
-    # master_config.grpo. The exemplar interpolates them from there, so they
-    # cannot drift.
+    # The generation backend reads these settings without access to the trainer config.
     in_flight_weight_updates: NotRequired[bool]
     recompute_kv_cache_after_weight_updates: NotRequired[bool]
     default_chat_template_kwargs: NotRequired[dict[str, Any]]

@@ -228,7 +228,7 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
             if wire["request"].get("logprobs"):
                 output["log_probs"] = log_probs
             # DRAFT: router replay stays refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
+            # (the unsupported-config checks for Dynamo generation).
             result = GymCallResult(
                 prompt_token_ids=prompt_token_ids,
                 generation_token_ids=token_ids,
