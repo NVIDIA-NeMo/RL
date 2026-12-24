@@ -102,12 +102,12 @@ class _Generator:
         self._record("start_token_capture", dp_cfg=dp_cfg)
         return self.media
 
-    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+    def start_delta_receivers(self, transport: str) -> dict[str, list[Any]]:
+        relays = [f"tcp://{self.name}:9000"] if transport == "zmq" else []
         return {
             "receiver_urls": [f"http://{self.name}:8000"],
-            "relay_addresses": [f"tcp://{self.name}:9000"]
-            if transport == "zmq"
-            else [],
+            "relay_addresses": relays,
+            "relay_groups": [relays] if relays else [],
         }
 
     def prepare_delta_update(self) -> bool:
@@ -281,6 +281,7 @@ def test_s3_delta_receivers_of_every_member_are_listed() -> None:
     assert receivers == {
         "receiver_urls": ["http://a:8000", "http://b:8000"],
         "relay_addresses": [],
+        "relay_groups": [],
     }
 
 
@@ -307,10 +308,31 @@ def test_each_member_joins_the_weight_group_after_the_previous_ones() -> None:
     ]
 
 
-
-def test_a_zmq_delta_update_cannot_span_members_yet() -> None:
-    with pytest.raises(NotImplementedError, match="several generators"):
-        _group(_Generator("a"), _Generator("b")).api.start_delta_receivers("zmq")
+def test_zmq_delta_relays_stay_grouped_by_member() -> None:
+    """Members with 2 and 3 relays, so grouping per relay would show."""
+    a, b = _Generator("a"), _Generator("b")
+    for generator, count in ((a, 2), (b, 3)):
+        relays = [f"tcp://{generator.name}:{9000 + i}" for i in range(count)]
+        generator.start_delta_receivers = (  # type: ignore[method-assign]
+            lambda transport, name=generator.name, relays=relays: {
+                "receiver_urls": [f"http://{name}:8000"],
+                "relay_addresses": relays,
+                "relay_groups": [relays],
+            }
+        )
+    receivers = _group(a, b).api.start_delta_receivers("zmq")
+    assert receivers["relay_addresses"] == [
+        "tcp://a:9000",
+        "tcp://a:9001",
+        "tcp://b:9000",
+        "tcp://b:9001",
+        "tcp://b:9002",
+    ]
+    # The trainer sends to one relay per group; each group forwards internally.
+    assert receivers["relay_groups"] == [
+        ["tcp://a:9000", "tcp://a:9001"],
+        ["tcp://b:9000", "tcp://b:9001", "tcp://b:9002"],
+    ]
 
 
 def test_a_capability_one_member_lacks_is_unavailable() -> None:

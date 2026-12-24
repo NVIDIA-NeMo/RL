@@ -60,7 +60,8 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
         self._api_key_env_var = api_key_env_var
         self._request_timeout_s = request_timeout_s
         self._refit_urls: list[str] = []
-        self._targets: list[str] = []
+        # Receiver URLs (S3), or relay addresses grouped by generator (ZeroMQ).
+        self._targets: list[Any] = []
         self._overwrite_names: list[str] = []
         self._baseline_init_refs = list(baseline_init_refs or ())
         self._baseline_commit_refs: list[Any] = []
@@ -298,7 +299,7 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
         receivers = self._generator.start_delta_receivers(self._transport)
         self._refit_urls = list(receivers["receiver_urls"])
         self._targets = (
-            list(receivers["relay_addresses"])
+            list(receivers["relay_groups"])
             if self._transport == "zmq"
             else self._refit_urls
         )

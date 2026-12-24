@@ -307,13 +307,16 @@ class GeneratorAPI(Protocol):
     # changed bits, over ZeroMQ or S3, to receivers served by the engines' HTTP
     # servers, then drives them over HTTP. These set the receivers up.
     @optional("delta_weights")
-    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+    def start_delta_receivers(self, transport: str) -> dict[str, list[Any]]:
         """Get the receivers ready for a delta transport ("zmq" or "s3").
 
         Returns:
-            ``{"receiver_urls": [...], "relay_addresses": [...]}``: each receiver's
-            HTTP base URL, and for ZeroMQ each relay the trainer sends payloads to.
-            For S3 there are no relays.
+            ``{"receiver_urls": [...], "relay_addresses": [...], "relay_groups":
+            [[...], ...]}``: each receiver's HTTP base URL; for ZeroMQ each relay,
+            and the same relays grouped by generator (one list for one generator,
+            one per member for a group). A generator's relays forward payloads
+            only among themselves, so the trainer sends to one relay per group.
+            For S3 there are no relays and no groups.
         """
         ...
 

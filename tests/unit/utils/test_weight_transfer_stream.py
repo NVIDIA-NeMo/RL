@@ -703,7 +703,7 @@ def test_zmq_stream_routes_shards_and_closes_clients(monkeypatch) -> None:
         "delta_tracker": SimpleNamespace(
             refit_config=_refit_config(zmq_transfer_workers=2)
         ),
-        "refit_targets": ["tcp://receiver-a", " tcp://receiver-b "],
+        "refit_targets": [["tcp://receiver-a", " tcp://receiver-b "]],
         "transfer_id": "transfer",
         "api_key_env_var": "NRL_TEST_REFIT_KEY",
         "timeout_s": 7.0,
@@ -736,6 +736,58 @@ def test_zmq_stream_routes_shards_and_closes_clients(monkeypatch) -> None:
     assert all(
         item["checksum"] == sparse_payload_checksum(item["body"]) for item in sent
     )
+
+
+def test_zmq_stream_sends_once_to_every_generator(monkeypatch) -> None:
+    """Each generator's relays forward only among themselves, so every one needs a copy."""
+    sent: list[tuple[str, int]] = []
+
+    class Client:
+        def __init__(self, address, **kwargs) -> None:
+            self.address = address
+
+        def send_payload(self, **kwargs):
+            sent.append((self.address, kwargs["payload_id"]))
+            return {"ok": True, "receiver_total_s": 0.5}
+
+        def close(self) -> None:
+            pass
+
+    def stream(_iterator, **kwargs):
+        transport = kwargs["transport"]
+        response = transport.send(b"body", 0, 1)
+        transport.cleanup()
+        return {"payloads": 1, "receiver": response["receiver"]}
+
+    monkeypatch.setattr(weight_transfer_zmq, "ZmqSparseRefitClient", Client)
+    monkeypatch.setattr(weight_transfer_zmq, "stream_sparse_delta_payloads", stream)
+    result = weight_transfer_zmq.stream_sparse_delta_payloads_via_zmq(
+        (),
+        delta_tracker=SimpleNamespace(refit_config=_refit_config()),
+        refit_targets=[["tcp://a0", "tcp://a1"], ["tcp://b0"]],
+        transfer_id="transfer",
+        api_key_env_var=None,
+        timeout_s=1.0,
+        shard_rank=1,
+        shard_count=2,
+    )
+    # Shard 1 picks a1 in the first generator's tree and b0 (its only relay) in the second.
+    assert sent == [("tcp://a1", 0), ("tcp://b0", 0)]
+    # Both replies' receiver timings are merged, as for S3 receivers.
+    assert result["receiver"]["receiver_total_s"] == 0.5
+
+
+def test_relay_groups_clean_each_generators_addresses() -> None:
+    assert weight_transfer_zmq.relay_groups(
+        [[" tcp://a0 ", "tcp://a1"], ["tcp://b", ""]]
+    ) == [["tcp://a0", "tcp://a1"], ["tcp://b"]]
+
+
+def test_relay_groups_refuse_bare_addresses_or_an_empty_group() -> None:
+    with pytest.raises(TypeError, match="one list per generator"):
+        weight_transfer_zmq.relay_groups(["tcp://a", "tcp://b"])
+    with pytest.raises(ValueError, match="address is required"):
+        weight_transfer_zmq.relay_groups([["tcp://a"], [" "]])
 
 
 def test_zmq_client_filters_replies_rejects_nack_and_retries(monkeypatch) -> None:
