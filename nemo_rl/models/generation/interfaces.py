@@ -18,10 +18,13 @@ from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, Union
 
 import ray
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
+from nemo_rl.distributed.virtual_cluster import (
+    DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW,
+    DEFAULT_EPHEMERAL_PORT_FLOOR,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -208,7 +211,7 @@ class DisaggConfig(BaseModel, extra="allow"):
     # Frontend servers per replica, each its own actor with a distinct URL. The
     # rollout client shards conversations across them by session, so one
     # frontend's CPU stops being the replica's throughput ceiling.
-    num_frontend_workers: int = 1
+    num_frontend_workers: int = Field(default=1, ge=1, le=256)
 
     # Render and tokenize on the frontends instead of the prefill adapter,
     # which is one thread per engine and scales only by adding GPUs.
@@ -220,7 +223,11 @@ class DisaggConfig(BaseModel, extra="allow"):
     # Like every service port it must stay below 9000, the ephemeral floor on
     # some DGX/GB200 nodes; the default band is virtual_cluster's
     # DEFAULT_DISAGG_FRONTEND_PORT_RANGE_*.
-    frontend_base_port: int = DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
+    frontend_base_port: int = Field(
+        default=DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW,
+        ge=1024,
+        lt=DEFAULT_EPHEMERAL_PORT_FLOOR,
+    )
 
 
 class ColocationConfig(TypedDict):

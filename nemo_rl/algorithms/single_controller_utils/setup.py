@@ -952,7 +952,7 @@ def _build_generation(
     Args:
         inference_cluster: Ray virtual cluster the generation workers run on.
         master_config: SC MasterConfig.
-        defer_model_load: If True (for the NeMo-Gym flow), reserve OpenAI server URLs without loading weights; caller runs gen.load_and_start() later (vLLM only).
+        defer_model_load: If True (for the NeMo-Gym flow), reserve OpenAI server URLs without loading weights; caller runs gen.load_and_start() later (vLLM and TRT-LLM).
         reserved_http_server_ports: OpenAI server ports pre-published to NeMo-Gym,
             keyed by the distributed rank that adopts each one (Megatron only).
         tokenizer: Tokenizer for the dedicated Megatron inference policy (Megatron only).
@@ -984,17 +984,15 @@ def _build_generation(
         )
 
     elif backend == "trtllm":
-        assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
-        )
         gen = TrtllmGeneration(
             cluster=inference_cluster,
             config=cast(TrtllmConfig, generation_config),
+            defer_model_load=defer_model_load,
         )
 
     elif backend == "sglang":
         assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
+            "defer_model_load is only supported for the vllm and trtllm backends"
         )
         sglang_config = cast(SGLangConfig, generation_config)
         sglang_config["sglang_cfg"].setdefault(
@@ -1007,7 +1005,7 @@ def _build_generation(
 
     elif backend == "megatron":
         assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
+            "defer_model_load is only supported for the vllm and trtllm backends"
         )
         assert tokenizer is not None, "Megatron generation requires a tokenizer"
         # Non-colocated only: colocated Megatron routes to `_build_trainer_then_megatron_generation`
@@ -1145,19 +1143,24 @@ def _spinup_gym(
     tokenizer: PreTrainedTokenizerBase,
     policy_api_key: Optional[str],
 ) -> tuple[NemoGymShardSet, float]:
-    """Spin up the NeMo-Gym shard set against the reserved vLLM URLs.
+    """Spin up the NeMo-Gym shard set against the reserved generation URLs.
 
     Args:
         master_config: SC MasterConfig.
-        base_urls: Reserved vLLM OpenAI server URLs.
+        base_urls: Reserved OpenAI-compatible server URLs.
         tokenizer: Installed on the actor at spinup rather than passed per rollout
             call. See NemoGym.set_tokenizer.
-        policy_api_key: The bearer token the vLLM server requires on its OpenAI
-            routes (VllmGeneration.http_server_api_key), or None when it checks none.
+        policy_api_key: The bearer token the generation server requires on its
+            OpenAI routes (``http_server_api_key``), or None when it checks none.
 
     Returns:
         A tuple of (NeMo-Gym shard set, wall time spent in this call).
     """
+    if not base_urls or not all(base_urls):
+        raise ValueError(
+            "NeMo-Gym needs an OpenAI server URL from every generation shard; "
+            f"expose_http_server must be enabled (got {base_urls!r})."
+        )
     t0 = time.perf_counter()
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
@@ -1196,42 +1199,6 @@ def _spinup_gym(
         checkpoint_state_root=checkpoint_state_root,
     )
     return shard_set, time.perf_counter() - t0
-
-
-def _spinup_gym_after_generation(
-    master_config: MasterConfig,
-    tokenizer: PreTrainedTokenizerBase,
-    generation_future: Future,
-) -> tuple[NemoGymShardSet, float]:
-    """Spin up NeMo-Gym once a backend that cannot reserve URLs has started.
-
-    TRT-LLM reports its OpenAI server (or PD frontend) URLs only after its
-    engines are up. Waiting here, on a build-pool thread, lets that startup
-    overlap trainer initialization instead of running ahead of it.
-
-    Args:
-        master_config: SC MasterConfig.
-        tokenizer: Forwarded to :func:`_spinup_gym`.
-        generation_future: Future of the ``_build_generation`` task. A failed
-            build re-raises here, so Gym never starts against missing engines.
-
-    Returns:
-        A tuple of (NeMo-Gym shard set, wall time spent in Gym spinup only).
-    """
-    generation, _ = generation_future.result()
-    base_urls = list(generation.dp_openai_server_base_urls or [])
-    if not base_urls or not all(base_urls):
-        raise ValueError(
-            "NeMo-Gym needs an OpenAI server URL from every generation shard; "
-            f"got {base_urls!r}. For TRT-LLM set trtllm_cfg.expose_http_server=true."
-        )
-    # TRT-LLM's OpenAI servers and PD frontends do not check an API key.
-    return _spinup_gym(
-        master_config=master_config,
-        base_urls=base_urls,
-        tokenizer=tokenizer,
-        policy_api_key=None,
-    )
 
 
 def _generation_max_seq_len(generation_config) -> int:
@@ -2465,9 +2432,6 @@ def setup_single_controller(
     generation = None
     defer_generation_model_load = False
     gen_reserve_time = 0.0
-    # True when the Gym spinup needs URLs only a finished generation build reports
-    # (TRT-LLM); the Gym task then waits on that build instead of reserving ahead.
-    gym_waits_for_generation = False
     # Started inside the use_nemo_gym branch below, not here: main's parallel-build
     # restructure leaves `generation` as None at this point, and the router needs a
     # live generation to front. None is also the correct value whenever the router
@@ -2582,6 +2546,14 @@ def setup_single_controller(
         _build_no_op_trainer if no_op_trainer else _build_trainer_and_value
     )
 
+    def _shutdown_generation_quietly(gen: Any) -> None:
+        if gen is None:
+            return
+        try:
+            gen.shutdown()
+        except Exception as e:
+            print(f"Error shutting down generation after setup failure: {e}")
+
     def _build_generation_then_trainer(
         defer_generation_model_load: bool, generation=None
     ) -> tuple[Any, Any, Optional[TQValue], dict[str, float]]:
@@ -2610,7 +2582,12 @@ def setup_single_controller(
             )
 
         # trainer (+ critic when PPO)
-        trainer, value, train_side_metrics = _build_trainer_and_value()
+        try:
+            trainer, value, train_side_metrics = _build_trainer_and_value()
+        except BaseException:
+            if not defer_generation_model_load:
+                _shutdown_generation_quietly(generation)
+            raise
         time_metrics.update(train_side_metrics)
 
         return generation, trainer, value, time_metrics
@@ -2709,10 +2686,6 @@ def setup_single_controller(
                 flush=True,
             )
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
-        elif generation_config["backend"] == "trtllm":
-            # Gym waits on the generation future for TRT-LLM's post-startup URLs (router rejected in unsupported_checks).
-            gym_waits_for_generation = True
-            gym_base_urls = []
         else:
             # defer generation, only get base_urls for nemo_gym spinup
             generation, gen_reserve_time = _build_generation(
@@ -2723,35 +2696,42 @@ def setup_single_controller(
             )
             defer_generation_model_load = True
             gym_base_urls = generation.client_base_urls
-        # Before the Gym task is built, so Gym can be handed the router's single URL.
-        # These two statements are the only failable ones related to the port holder's creation.
+        # Before the Gym task is built, so Gym gets the router's single URL or
+        # every shard's reserved URL; tear down reservations if anything here fails.
         try:
             generation_router = _maybe_start_generation_router(
                 gym_base_urls, master_config
             )
-            gym_spinup_base_urls = (
+            raw_gym_urls = (
                 [ray.get(generation_router.base_url.remote())]
                 if generation_router is not None
                 else gym_base_urls
             )
+            if not raw_gym_urls or not all(raw_gym_urls):
+                raise ValueError(
+                    "NeMo-Gym needs an OpenAI server URL from every generation "
+                    f"shard; expose_http_server must be enabled (got {raw_gym_urls!r})."
+                )
+            gym_spinup_base_urls = cast(list[str], raw_gym_urls)
         except BaseException:
+            if generation_router is not None:
+                ray.kill(generation_router)
+            _shutdown_generation_quietly(generation)
             for megatron_port_holder in megatron_port_holders:
                 ray.kill(megatron_port_holder)
             raise
-        # add nemo_gym spinup task (when gym_waits_for_generation is True, it is
-        # submitted directly below once the generation future exists).
-        if not gym_waits_for_generation:
-            build_tasks["nemo_gym"] = partial(
-                _spinup_gym,
-                master_config=master_config,
-                base_urls=cast(list[str], gym_spinup_base_urls),
-                tokenizer=tokenizer,
-                # Only the deferred vLLM backend exists at this point and can carry
-                # a key; a Megatron generation server is built later and checks none.
-                policy_api_key=(
-                    generation.http_server_api_key if generation is not None else None
-                ),
-            )
+        # add nemo_gym spinup task
+        build_tasks["nemo_gym"] = partial(
+            _spinup_gym,
+            master_config=master_config,
+            base_urls=gym_spinup_base_urls,
+            tokenizer=tokenizer,
+            # Deferred backends exist at this point (vLLM may carry a key, TRT-LLM
+            # leaves it None); Megatron builds later and checks no key.
+            policy_api_key=(
+                generation.http_server_api_key if generation is not None else None
+            ),
+        )
 
     if megatron_backend and colocated:
         # Colocated Megatron generation wraps the trainer's worker group,
@@ -2844,9 +2824,7 @@ def setup_single_controller(
     submitted: dict[str, Any] = {}
     nemo_gym_shards = None
     try:
-        with ThreadPoolExecutor(
-            max_workers=len(build_tasks) + int(gym_waits_for_generation)
-        ) as executor:
+        with ThreadPoolExecutor(max_workers=len(build_tasks)) as executor:
             # A Megatron trainer waits for the dataset; see _TRAINER_BUILD_DATASET_WAIT_S.
             defer_trainer = (
                 overlap_dataset_load
@@ -2861,15 +2839,6 @@ def setup_single_controller(
             }
             if early_trainer_future is not None:
                 submitted["trainer"] = early_trainer_future
-            if gym_waits_for_generation:
-                # Its own pool thread blocks on the generation build, never the
-                # trainer's, so the two still come up in parallel.
-                submitted["nemo_gym"] = executor.submit(
-                    _spinup_gym_after_generation,
-                    generation_future=submitted["generation"],
-                    master_config=master_config,
-                    tokenizer=tokenizer,
-                )
             if preloaded_training_data is not None:
                 (
                     dataset,
@@ -3022,6 +2991,15 @@ def setup_single_controller(
                     pass
             if nemo_gym_shards is not None:
                 nemo_gym_shards.shutdown()
+        gen_future = submitted.get("generation") or submitted.get("generation_trainer")
+        if generation is None and gen_future is not None:
+            try:
+                generation, *_ = gen_future.result()
+            except BaseException:
+                pass
+        _shutdown_generation_quietly(generation)
+        if generation_router is not None:
+            ray.kill(generation_router)
         raise
     finally:
         for megatron_port_holder in megatron_port_holders:

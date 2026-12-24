@@ -25,7 +25,6 @@ import math
 import os
 import threading
 import warnings
-from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -133,7 +132,7 @@ from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.mask_sample_rules import MaskSampleRule
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
-from nemo_rl.models.generation.interfaces import SamplerReplayConfig
+from nemo_rl.models.generation.interfaces import DisaggConfig, SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
@@ -7849,10 +7848,19 @@ def test_build_generation_passes_trtllm_config():
     cluster = MagicMock()
     with patch.object(sc_setup_mod, "TrtllmGeneration") as constructor:
         generation, _ = _REAL_BUILD_GENERATION(cluster, mc)
-    constructor.assert_called_once_with(cluster=cluster, config=mc.policy["generation"])
+    constructor.assert_called_once_with(
+        cluster=cluster, config=mc.policy["generation"], defer_model_load=False
+    )
     generation.finish_generation.assert_called_once_with()
-    with pytest.raises(AssertionError, match="defer_model_load"):
-        _REAL_BUILD_GENERATION(cluster, mc, defer_model_load=True)
+
+    with patch.object(sc_setup_mod, "TrtllmGeneration") as constructor:
+        deferred_generation, _ = _REAL_BUILD_GENERATION(
+            cluster, mc, defer_model_load=True
+        )
+    constructor.assert_called_once_with(
+        cluster=cluster, config=mc.policy["generation"], defer_model_load=True
+    )
+    deferred_generation.finish_generation.assert_not_called()
 
 
 def test_trtllm_max_sequence_length():
@@ -7867,106 +7875,141 @@ def test_trtllm_inference_gpus_per_instance():
     assert sc_setup_mod._inference_gpus_per_instance(mc) == 4
 
 
-def test_trtllm_pd_gym_builds_generation_once_before_gym(patched_factories):
-    """Gym gets the PD frontend URLs the single TRT-LLM build reports."""
+def test_trtllm_pd_gym_reserves_urls_and_defers_model_load(patched_factories):
+    """TRT-LLM uses the standard deferred-load path to hand reserved URLs to Gym."""
     mc = _trtllm_sc_config()
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
     fake_gen = patched_factories["fake_gen"]
-    fake_gen.dp_openai_server_base_urls = ["http://pd1:8000/v1", "http://pd2:8000/v1"]
-    events = []
+    fake_gen.client_base_urls = ["http://pd1:8300/v1", "http://pd2:8301/v1"]
+    fake_gen.http_server_api_key = None
 
     def build(*args, **kwargs):
-        assert not kwargs.get("defer_model_load")
-        events.append("generation")
+        assert kwargs.get("defer_model_load") is True
         return fake_gen, 3.0
 
     def gym(**kwargs):
-        assert events == ["generation"]
-        assert kwargs["base_urls"] == fake_gen.dp_openai_server_base_urls
+        assert kwargs["base_urls"] == fake_gen.client_base_urls
         assert kwargs["policy_api_key"] is None
-        events.append("gym")
         return MagicMock(name="gym_shards"), 2.0
 
     patched_factories["_build_generation"].side_effect = build
-    with patch.object(sc_setup_mod, "_spinup_gym", side_effect=gym):
+    with patch.object(sc_setup_mod, "_spinup_gym", side_effect=gym) as spinup:
         args, timing = setup_single_controller(mc, MagicMock(pad_token_id=0))
-    assert events == ["generation", "gym"]
     patched_factories["_build_generation"].assert_called_once()
-    fake_gen.load_and_start.assert_not_called()
+    spinup.assert_called_once()
+    fake_gen.load_and_start.assert_called_once_with()
+    fake_gen.finish_generation.assert_called_once_with()
     assert args.gen_handle is fake_gen
-    assert timing.generation_init_time_s == 3.0
+    assert timing.generation_init_reserve_time_s == 3.0
+    assert timing.generation_init_load_time_s is not None
+    assert timing.generation_init_time_s >= 3.0
     sync_kwargs = patched_factories["create_weight_synchronizer"].call_args.kwargs
     assert sync_kwargs["generation_backend"] == "trtllm"
     assert sync_kwargs["refit_timeout_s"] is None
 
 
-def test_trtllm_gym_generation_build_overlaps_trainer(patched_factories):
-    """TRT-LLM engine startup runs concurrently with trainer init, not before it.
-
-    The generation build blocks until the trainer build has started; a serial
-    setup would never start the trainer, so the wait would time out.
-    """
+def test_trtllm_gym_deferred_load_overlaps_trainer_and_gym(patched_factories):
+    """Deferred TRT-LLM load runs concurrently with both trainer init and Gym spinup."""
     mc = _trtllm_sc_config()
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
     fake_gen = patched_factories["fake_gen"]
-    fake_gen.dp_openai_server_base_urls = ["http://pd1:8000/v1"]
+    fake_gen.client_base_urls = ["http://pd1:8300/v1"]
+    fake_gen.http_server_api_key = None
+    load_started = threading.Event()
     trainer_started = threading.Event()
-    generation_done = threading.Event()
+    gym_started = threading.Event()
 
     def build_generation(*args, **kwargs):
-        assert trainer_started.wait(timeout=10), "trainer build did not overlap"
-        generation_done.set()
-        return fake_gen, 3.0
+        assert kwargs.get("defer_model_load") is True
+        return fake_gen, 1.0
+
+    def load_and_start():
+        load_started.set()
+        assert trainer_started.wait(timeout=10), "trainer build did not overlap load"
+        assert gym_started.wait(timeout=10), "gym spinup did not overlap load"
 
     def build_trainer(*args, **kwargs):
         trainer_started.set()
+        assert load_started.wait(timeout=10), "deferred load did not overlap trainer"
         return patched_factories["fake_policy"], 0.0
 
     def gym(**kwargs):
-        assert generation_done.is_set()
+        gym_started.set()
+        assert load_started.wait(timeout=10), "deferred load did not overlap gym"
         return MagicMock(name="gym_shards"), 2.0
 
+    fake_gen.load_and_start.side_effect = load_and_start
     patched_factories["_build_generation"].side_effect = build_generation
     patched_factories["_build_trainer"].side_effect = build_trainer
     with patch.object(sc_setup_mod, "_spinup_gym", side_effect=gym) as spinup:
         args, timing = setup_single_controller(mc, MagicMock(pad_token_id=0))
     spinup.assert_called_once()
     assert args.gen_handle is fake_gen
-    assert timing.generation_init_time_s == 3.0
+    assert timing.generation_init_reserve_time_s == 1.0
+    assert timing.generation_init_load_time_s is not None
     assert timing.nemo_gym_init_time_s == 2.0
 
 
-def test_spinup_gym_after_generation_rejects_missing_urls():
-    """Gym never starts against a shard that reported no OpenAI server URL."""
-    generation = MagicMock(dp_openai_server_base_urls=["http://a:1/v1", None])
-    future: Future = Future()
-    future.set_result((generation, 1.0))
+@pytest.mark.parametrize("base_urls", [[], ["http://a:1/v1", None]])
+def test_spinup_gym_rejects_missing_urls_before_executor(patched_factories, base_urls):
+    mc = _trtllm_sc_config()
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    fake_gen = patched_factories["fake_gen"]
+    fake_gen.client_base_urls = base_urls
+    fake_gen.http_server_api_key = None
+
     with (
         patch.object(sc_setup_mod, "_spinup_gym") as spinup,
         pytest.raises(ValueError, match="expose_http_server"),
     ):
-        sc_setup_mod._spinup_gym_after_generation(
-            master_config=_trtllm_sc_config(),
-            tokenizer=MagicMock(),
-            generation_future=future,
-        )
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
     spinup.assert_not_called()
+    patched_factories["_build_trainer"].assert_not_called()
+    fake_gen.shutdown.assert_called_once_with()
 
-
-def test_spinup_gym_after_generation_propagates_build_failure():
-    """A failed generation build surfaces from the Gym task instead of hanging it."""
-    future: Future = Future()
-    future.set_exception(RuntimeError("engine failed"))
     with (
-        patch.object(sc_setup_mod, "_spinup_gym") as spinup,
-        pytest.raises(RuntimeError, match="engine failed"),
+        patch.object(sc_setup_mod, "build_nemo_gym_actors") as build_gym,
+        pytest.raises(ValueError, match="expose_http_server"),
     ):
-        sc_setup_mod._spinup_gym_after_generation(
-            master_config=_trtllm_sc_config(),
-            tokenizer=MagicMock(),
-            generation_future=future,
-        )
-    spinup.assert_not_called()
+        sc_setup_mod._spinup_gym(mc, base_urls, MagicMock(), None)
+    build_gym.assert_not_called()
+
+
+@pytest.mark.parametrize("use_gym", [True, False])
+def test_setup_failure_shuts_down_generation_without_masking_error(
+    patched_factories, use_gym
+):
+    mc = _trtllm_sc_config()
+    mc.env["should_use_nemo_gym"] = use_gym
+    if use_gym:
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    else:
+        mc.policy["generation"]["disaggregation"] = DisaggConfig(enabled=False)
+    fake_gen = patched_factories["fake_gen"]
+    fake_gen.client_base_urls = ["http://pd1:8300/v1"]
+    fake_gen.http_server_api_key = None
+    fake_gen.shutdown.side_effect = RuntimeError("secondary shutdown failure")
+    patched_factories["_build_trainer"].side_effect = RuntimeError(
+        "primary trainer failure"
+    )
+
+    with (
+        patch.object(sc_setup_mod, "_spinup_gym", return_value=(MagicMock(), 0.1)),
+        pytest.raises(RuntimeError, match="primary trainer failure"),
+    ):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+    fake_gen.shutdown.assert_called_once_with()
+
+
+def test_trtllm_disagg_frontend_port_overflow_fails_incompatible_check():
+    mc = _trtllm_sc_config()
+    mc.policy["generation"]["disaggregation"] = DisaggConfig(
+        enabled=True,
+        frontend_base_port=8999,
+        num_frontend_workers=2,
+    )
+    with pytest.raises(ValueError, match="frontend_base_port <= 8998"):
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(

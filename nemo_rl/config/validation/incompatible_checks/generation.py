@@ -28,6 +28,7 @@ from nemo_rl.config.utils import (
     is_async_ppo_enabled,
     uses_async_rollouts,
 )
+from nemo_rl.distributed.virtual_cluster import DEFAULT_EPHEMERAL_PORT_FLOOR
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
@@ -569,7 +570,8 @@ def _check_trtllm(config: BaseModel) -> None:
     resolved = resolve_role_overrides(generation)
     async_engine = uses_async_rollouts(config, generation)
     colocated = generation.get("colocated")
-    disagg_enabled = resolve_disagg_layout(resolved).enabled
+    disagg = resolve_disagg_layout(resolved)
+    disagg_enabled = disagg.enabled
     if disagg_enabled:
         engines = [
             (f"trtllm_cfg.{role}_engine", role_engine_config(resolved, role))
@@ -603,6 +605,20 @@ def _check_trtllm(config: BaseModel) -> None:
         raise ValueError(
             "PD disaggregation requires non-colocated generation. Set colocated.enabled=false "
             "or generation.disaggregation.enabled=false."
+        )
+
+    # disaggregation frontend ports
+    if (
+        disagg_enabled
+        and disagg.frontend_base_port + disagg.num_frontend_workers
+        > DEFAULT_EPHEMERAL_PORT_FLOOR
+    ):
+        max_base = DEFAULT_EPHEMERAL_PORT_FLOOR - disagg.num_frontend_workers
+        raise ValueError(
+            f"generation.disaggregation.frontend_base_port={disagg.frontend_base_port} "
+            f"with num_frontend_workers={disagg.num_frontend_workers} reaches "
+            f"the OS ephemeral port floor ({DEFAULT_EPHEMERAL_PORT_FLOOR}). "
+            f"Set generation.disaggregation.frontend_base_port <= {max_base}."
         )
 
     # each role can override parallelism and cache settings

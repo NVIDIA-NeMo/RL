@@ -18,9 +18,15 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import torch
+import transformers
 
+import nemo_rl.utils.fastokens as fastokens_mod
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.generation.trtllm import ucx_env
+from nemo_rl.models.generation.trtllm import (
+    trtllm_http_server,
+    trtllm_worker_async,
+    ucx_env,
+)
 from nemo_rl.models.generation.trtllm.config import resolve_role_overrides
 from nemo_rl.models.generation.trtllm.trtllm_worker_async import (
     TrtllmAsyncGenerationWorkerImpl,
@@ -50,6 +56,9 @@ def _config():
         "temperature": 0.8,
         "top_p": 0.9,
         "top_k": 20,
+        "val_temperature": 1.0,
+        "val_top_p": 1.0,
+        "val_top_k": None,
         "stop_token_ids": [9],
         "stop_strings": None,
         "_pad_token_id": 0,
@@ -613,3 +622,147 @@ async def test_async_ipc_refit_checks_every_worker_result(result):
     worker.llm.collective_rpc.return_value = result
 
     assert await worker.update_weights_via_ipc_zmq_async() is False
+
+
+def _deferred_worker(
+    monkeypatch, *, ip="10.0.0.9", expose_http=True, disagg=False, owner=True
+):
+    cfg = _disagg_worker_config() if disagg else _config()
+    cfg["trtllm_cfg"]["expose_http_server"] = expose_http
+    cfg["port_range_low"] = None
+    cfg["port_range_high"] = None
+    init_llm = MagicMock()
+    monkeypatch.setattr(TrtllmAsyncGenerationWorkerImpl, "_init_llm", init_llm)
+    monkeypatch.setattr(trtllm_worker_async, "_get_node_ip_local", lambda: ip)
+    worker = TrtllmAsyncGenerationWorkerImpl(
+        cfg,
+        bundle_indices=[0] if owner else None,
+        bundle_pg_idx=0 if owner else None,
+        defer_model_load=True,
+    )
+    return worker, init_llm
+
+
+@pytest.mark.asyncio
+async def test_defer_model_load_reserves_socket_and_shutdown_closes_it(monkeypatch):
+    worker, init_llm = _deferred_worker(monkeypatch, ip="10.0.0.7")
+    sock = worker._reserved_socket
+    try:
+        init_llm.assert_not_called()
+        assert worker.llm is None and sock is not None
+        port = sock.getsockname()[1]
+        assert 3000 <= port < 4999
+        assert await worker.get_reserved_url() == f"http://10.0.0.7:{port}/v1"
+        assert worker.shutdown() is True
+        assert worker._reserved_socket is None and sock.fileno() == -1
+        assert await worker.get_reserved_url() is None
+    finally:
+        if sock is not None and sock.fileno() != -1:
+            sock.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("disagg", "expose_http", "owner"),
+    [(False, False, True), (True, True, True), (False, True, False)],
+)
+async def test_defer_model_load_skips_port_reservation_when_not_needed(
+    monkeypatch, disagg, expose_http, owner
+):
+    worker, init_llm = _deferred_worker(
+        monkeypatch, expose_http=expose_http, disagg=disagg, owner=owner
+    )
+    init_llm.assert_not_called()
+    assert worker._reserved_socket is None
+    assert await worker.get_reserved_url() is None
+
+
+@pytest.mark.asyncio
+async def test_post_init_async_loads_deferred_model_once_and_skips_non_owners(
+    monkeypatch,
+):
+    calls = []
+
+    def fake_init(self):
+        calls.append(self)
+        self.llm = SimpleNamespace(setup_async=AsyncMock())
+
+    monkeypatch.setattr(TrtllmAsyncGenerationWorkerImpl, "_init_llm", fake_init)
+    cfg = _config()
+    owner = TrtllmAsyncGenerationWorkerImpl(
+        cfg, bundle_indices=[0], bundle_pg_idx=0, defer_model_load=True
+    )
+    non_owner = TrtllmAsyncGenerationWorkerImpl(
+        cfg, bundle_indices=None, bundle_pg_idx=None, defer_model_load=True
+    )
+
+    await non_owner.post_init_async()
+    assert calls == []
+
+    await owner.post_init_async()
+    owner.load_model()
+    assert calls == [owner]
+    owner.llm.setup_async.assert_awaited_once()
+
+
+@pytest.mark.parametrize("fail_start", [False, True])
+def test_start_http_server_adopts_reserved_socket_and_cleans_up_on_error(
+    monkeypatch, fail_start
+):
+    monkeypatch.setattr(fastokens_mod, "maybe_patch_fastokens", lambda *a, **kw: None)
+    monkeypatch.setattr(fastokens_mod, "check_fastokens_applied", lambda *a, **kw: "hf")
+    monkeypatch.setattr(
+        transformers.AutoTokenizer, "from_pretrained", lambda *a, **kw: MagicMock()
+    )
+    worker, _ = _deferred_worker(monkeypatch, ip="10.0.0.9")
+    worker.llm = object()
+    sock = worker._reserved_socket
+    assert sock is not None
+    port = sock.getsockname()[1]
+
+    try:
+        if fail_start:
+            monkeypatch.setattr(
+                trtllm_http_server,
+                "start_server",
+                MagicMock(side_effect=RuntimeError("bind boom")),
+            )
+            with pytest.raises(RuntimeError, match="bind boom"):
+                worker.start_http_server()
+            assert worker._reserved_socket is None and sock.fileno() == -1
+            return
+
+        with pytest.raises(ValueError, match="does not match reserved port"):
+            worker.start_http_server(port=port - 1 if port > 1 else port + 1)
+        assert worker._reserved_socket is sock
+
+        seen = {}
+        monkeypatch.setattr(
+            trtllm_http_server,
+            "start_server",
+            lambda **kw: (
+                seen.update(kw)
+                or (MagicMock(), f"http://{kw['node_ip']}:{port}/v1", MagicMock())
+            ),
+        )
+        assert worker.start_http_server() == f"http://10.0.0.9:{port}/v1"
+        assert seen["reserved_socket"] is sock and seen["node_ip"] == "10.0.0.9"
+        assert worker._reserved_socket is None
+    finally:
+        if sock.fileno() != -1:
+            sock.close()
+
+
+@pytest.mark.asyncio
+async def test_report_node_addr_returns_local_ip_and_ray_node_id(monkeypatch):
+    worker = _worker()
+    monkeypatch.setattr(trtllm_worker_async, "_get_node_ip_local", lambda: "10.0.0.12")
+    monkeypatch.setattr(
+        trtllm_worker_async.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "node-abc"),
+    )
+    assert await worker.report_node_addr() == {
+        "host": "10.0.0.12",
+        "node_id": "node-abc",
+    }

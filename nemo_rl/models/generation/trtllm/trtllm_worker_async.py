@@ -22,12 +22,20 @@ Weight updates use llm.collective_rpc() to call NcclExtension on each RayGPUWork
 import asyncio
 import gc
 import os
+import random
+import socket
 from typing import Any, Literal, Optional
 
 import ray
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.distributed.virtual_cluster import (
+    DEFAULT_GENERATION_PORT_RANGE_HIGH,
+    DEFAULT_GENERATION_PORT_RANGE_LOW,
+    _bind_socket_in_range,
+    _get_node_ip_local,
+)
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -136,6 +144,7 @@ class TrtllmAsyncGenerationWorkerImpl:
         bundle_pg_idx: Optional[int] = None,
         fraction_of_gpus: float = 1.0,
         seed: Optional[int] = None,
+        defer_model_load: bool = False,
     ) -> None:
         self.cfg = config
         self._bundle_pg_idx = bundle_pg_idx
@@ -165,15 +174,59 @@ class TrtllmAsyncGenerationWorkerImpl:
         )
         self._fraction_of_gpus = fraction_of_gpus
         self._seed = seed
+        self._colocated = self.cfg["colocated"]["enabled"]
         self.llm = None
         self.TrtSamplingParams = None
         self._http_thread = None
         self._http_base_url: Optional[str] = None
         self._http_addr: Optional[tuple[str, int]] = None
         self._http_server = None
+        self._reserved_socket: Optional[socket.socket] = None
+        self._reserved_node_ip: Optional[str] = None
 
         if not self.is_model_owner:
             return
+
+        if defer_model_load:
+            # Under PD disaggregation, NeMo-Gym talks to DisaggServerActor's
+            # deterministic frontend port, not the engine's internal HTTP port.
+            if self._disagg_role is None and self.cfg["trtllm_cfg"].get(
+                "expose_http_server"
+            ):
+                self._reserve_port()
+            return
+
+        self._init_llm()
+
+    def _reserve_port(self) -> None:
+        """Bind and hold a listening socket in the generation port range."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            # Omit SO_REUSEADDR before bind so concurrent Linux binds retry in _bind_socket_in_range.
+            port_low = self.cfg.get("port_range_low")
+            port_high = self.cfg.get("port_range_high")
+            port = _bind_socket_in_range(
+                sock,
+                DEFAULT_GENERATION_PORT_RANGE_LOW if port_low is None else port_low,
+                DEFAULT_GENERATION_PORT_RANGE_HIGH if port_high is None else port_high,
+                rng=random.Random(),
+            )
+            sock.listen(128)
+            sock.setblocking(False)
+        except BaseException:
+            sock.close()
+            raise
+        self._reserved_socket = sock
+        self._reserved_node_ip = _get_node_ip_local()
+        print(
+            f"[TrtllmAsyncWorker] Reserved port {port} on "
+            f"{self._reserved_node_ip} for HTTP server",
+            flush=True,
+        )
+
+    def _init_llm(self) -> None:
+        """Construct the underlying ``AsyncLLM`` on this engine's placement group."""
+        assert self._bundle_indices is not None
 
         from ray.util.placement_group import get_current_placement_group
         from tensorrt_llm import AsyncLLM
@@ -191,7 +244,6 @@ class TrtllmAsyncGenerationWorkerImpl:
 
         engine_cfg = self.engine_cfg
         tp_size = len(self._bundle_indices)
-        self._colocated = self.cfg["colocated"]["enabled"]
 
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
 
@@ -394,10 +446,17 @@ class TrtllmAsyncGenerationWorkerImpl:
     def is_alive(self) -> bool:
         return True
 
+    def load_model(self) -> None:
+        """Create the deferred ``AsyncLLM`` on model-owner workers."""
+        if self.is_model_owner and self.llm is None:
+            self._init_llm()
+
     async def post_init_async(self) -> None:
         """Finish async engine setup on the Ray actor's asyncio loop and (optionally) start HTTP server."""
-        if not self.is_model_owner or self.llm is None:
+        if not self.is_model_owner:
             return
+        self.load_model()
+        assert self.llm is not None
 
         print("[TrtllmAsyncWorker] post_init_async: awaiting setup_async…", flush=True)
         await self.llm.setup_async()
@@ -449,35 +508,54 @@ class TrtllmAsyncGenerationWorkerImpl:
         )
         tokenizer_backend = check_fastokens_applied(tokenizer)
         print(f"[TrtllmAsyncWorker] HTTP tokenizer backend: {tokenizer_backend}")
-        self._http_thread, self._http_base_url, self._http_server = start_server(
-            llm=self.llm,
-            tokenizer=tokenizer,
-            model_name=self.model_name,
-            port=port,
-            # engine_cfg, not trtllm_cfg: the server must not accept requests
-            # longer than the engine it fronts was built for, and a role may
-            # have overridden that length.
-            max_seq_len=self.engine_cfg["max_model_len"],
-            sampling_config={
-                "temperature": self.cfg["temperature"],
-                "top_p": self.cfg["top_p"],
-                "top_k": self.cfg["top_k"],
-            },
-            # grpo.validate() stamps validation rollouts with this profile.
-            val_sampling_config={
-                "temperature": self.cfg["val_temperature"],
-                "top_p": self.cfg["val_top_p"],
-                "top_k": self.cfg["val_top_k"],
-            },
-            stop_token_ids=list(self.cfg.get("stop_token_ids") or []),
-            logprobs_mode=self.cfg["trtllm_cfg"].get("logprobs_mode"),
-            default_chat_template_kwargs=self.engine_cfg.get(
-                "default_chat_template_kwargs"
-            ),
-            tool_parser=self.engine_cfg.get("tool_parser"),
-            reasoning_parser=self.engine_cfg.get("reasoning_parser"),
-            chat_template=self.engine_cfg.get("chat_template"),
-        )
+
+        reserved_socket = self._reserved_socket
+        reserved_node_ip = self._reserved_node_ip
+        if reserved_socket is not None:
+            sock_port = reserved_socket.getsockname()[1]
+            if port not in (0, sock_port):
+                raise ValueError(
+                    f"port={port} does not match reserved port {sock_port}"
+                )
+            self._reserved_socket = None
+            self._reserved_node_ip = None
+
+        try:
+            self._http_thread, self._http_base_url, self._http_server = start_server(
+                llm=self.llm,
+                tokenizer=tokenizer,
+                model_name=self.model_name,
+                port=port,
+                reserved_socket=reserved_socket,
+                node_ip=reserved_node_ip,
+                # engine_cfg, not trtllm_cfg: the server must not accept requests
+                # longer than the engine it fronts was built for, and a role may
+                # have overridden that length.
+                max_seq_len=self.engine_cfg["max_model_len"],
+                sampling_config={
+                    "temperature": self.cfg["temperature"],
+                    "top_p": self.cfg["top_p"],
+                    "top_k": self.cfg["top_k"],
+                },
+                # grpo.validate() stamps validation rollouts with this profile.
+                val_sampling_config={
+                    "temperature": self.cfg["val_temperature"],
+                    "top_p": self.cfg["val_top_p"],
+                    "top_k": self.cfg["val_top_k"],
+                },
+                stop_token_ids=list(self.cfg.get("stop_token_ids") or []),
+                logprobs_mode=self.cfg["trtllm_cfg"].get("logprobs_mode"),
+                default_chat_template_kwargs=self.engine_cfg.get(
+                    "default_chat_template_kwargs"
+                ),
+                tool_parser=self.engine_cfg.get("tool_parser"),
+                reasoning_parser=self.engine_cfg.get("reasoning_parser"),
+                chat_template=self.engine_cfg.get("chat_template"),
+            )
+        except BaseException:
+            if reserved_socket is not None:
+                reserved_socket.close()
+            raise
         # host:port of the URL just returned; the disagg server is configured
         # with addresses, not URLs.
         _hostport = self._http_base_url.rsplit("/v1", 1)[0].rsplit("//", 1)[1]
@@ -491,12 +569,31 @@ class TrtllmAsyncGenerationWorkerImpl:
         return self._http_base_url
 
     def stop_http_server(self) -> None:
+        if self._reserved_socket is not None:
+            self._reserved_socket.close()
+            self._reserved_socket = None
+            self._reserved_node_ip = None
         if self._http_server is not None:
             self._http_server.should_exit = True
+            if self._http_thread is not None:
+                self._http_thread.join(timeout=5.0)
             self._http_server = None
             self._http_thread = None
             self._http_base_url = None
             self._http_addr = None
+
+    async def get_reserved_url(self) -> Optional[str]:
+        """Return the reserved HTTP server base URL before model loading."""
+        if self._reserved_socket is not None:
+            return f"http://{self._reserved_node_ip}:{self._reserved_socket.getsockname()[1]}/v1"
+        return None
+
+    async def report_node_addr(self) -> dict[str, str]:
+        """Return this engine's node IP and Ray node ID before model loading."""
+        return {
+            "host": _get_node_ip_local(),
+            "node_id": ray.get_runtime_context().get_node_id(),
+        }
 
     async def report_dp_openai_server_base_url(self) -> Optional[str]:
         return self._http_base_url
