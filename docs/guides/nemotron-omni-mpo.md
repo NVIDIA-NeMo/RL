@@ -23,7 +23,7 @@ The recipe accepts the existing MMPR meta-recipe JSON. Override its placeholder 
 
 ```bash
 uv run --extra mcore python examples/run_vlm_mpo.py \
-  --config examples/configs/recipes/vlm/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml \
+  --config examples/configs/recipes/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml \
   data.train.data_path=/absolute/path/to/mmpr/meta.json
 ```
 

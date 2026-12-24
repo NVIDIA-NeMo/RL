@@ -36,8 +36,8 @@ Model-specific examples inherit the same exemplar:
 
 | Recipe | Training resources | Rollout resources |
 | --- | --- | --- |
-| [Gemma4 E2B IT, lookahead one](../../examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
-| [Qwen3.5-35B-A3B Base](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
+| [Gemma4 E2B IT, lookahead one](../../examples/configs/recipes/gemma4/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
+| [Qwen3.5-35B-A3B Base](../../examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
 
 One rollout batch must supply exactly one global training batch:
 
@@ -176,7 +176,7 @@ Dispatch metadata is isolated per consuming model so one model's alignment or an
 
 The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64` for `CP=1`.
 This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the per-rank token capacity to be a multiple of the chunk size.
-With microbatch size 1 and default chunks, global alignment must therefore be divisible by `64 * context_parallel_size` so each rank's post-split capacity stays a multiple of 64 (for `CP=2`, see `examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml`, which sets `make_sequence_length_divisible_by: 128`).
+With microbatch size 1 and default chunks, global alignment must therefore be divisible by `64 * context_parallel_size` so each rank's post-split capacity stays a multiple of 64 (for `CP=2`, see `examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml`, which sets `make_sequence_length_divisible_by: 128`).
 For a longest sequence of 2336 at `CP=1`, the padded target is 2368.
 TQ honors the configured alignment; it does not infer the dispatcher's requirements or change its chunk size.
 The generic TQ calculation also handles dynamic-rounding constraints, although AutoModel SC currently rejects dynamic batching.
@@ -232,7 +232,7 @@ To reproduce the SC batch configuration with the Gemma4 recipe above, return it 
 
 ```bash
 uv run examples/run_grpo_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml \
+  --config examples/configs/recipes/gemma4/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml \
   async_rl.sampler.max_lookahead_versions=0 \
   async_rl.max_inflight_prompts=32 \
   async_rl.max_buffered_rollouts=32 \
