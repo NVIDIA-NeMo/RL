@@ -166,7 +166,7 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     ratio_clip_min: float = 0.2
     ratio_clip_max: float = 0.2
     # Dual-clipping value (should be >1 if enabled; usually set to 3 empirically). None to disable.
-    ratio_clip_c: Optional[float] = None
+    ratio_clip_c: Optional[float] = Field(default=None, gt=1)
 
     # --- KL regularization ---
     reference_policy_kl_penalty: float = Field(default=0.01, ge=0, allow_inf_nan=False)
@@ -355,21 +355,6 @@ class ClippedPGLossFn(LossFunction):
         self.normalization = cfg.resolved_normalization
         self.seq_logprob_error_in_loss = cfg.seq_logprob_error_in_loss
         self.seq_logprob_error_threshold = seq_logprob_error_threshold
-        if self.seq_logprob_error_in_loss:
-            if seq_logprob_error_threshold is None:
-                raise ValueError(
-                    "loss_fn.seq_logprob_error_in_loss requires seq_logprob_error_threshold"
-                )
-            if (
-                not cfg.force_on_policy_ratio
-                or self.normalization != "global_token_mean"
-            ):
-                raise ValueError(
-                    "In-loss sequence filtering requires force_on_policy_ratio "
-                    "and normalization=global_token_mean"
-                )
-            if cfg.positive_example_nll_weight != 0:
-                raise ValueError("In-loss sequence filtering does not support NLL")
         # When True, the model forward is patched to return precomputed next-token
         # logprobs (via chunked linear CE fusion) instead of full logits. This is
         # consumed by prepare_loss_input, which short-circuits the logits->logprobs
@@ -381,16 +366,16 @@ class ClippedPGLossFn(LossFunction):
             if self.opd_full is not None
             else LossInputType.LOGPROB
         )
-        if self.opd_full is not None:
-            _validate_opd_full_loss_config(cfg, use_fused_linear_logprobs)
+        if self.opd_full is not None and cfg.reference_policy_kl_penalty != 0:
+            warnings.warn(
+                "opd_full is already a KL objective against the teacher. "
+                "reference_policy_kl_penalty adds a second KL against the frozen reference policy.",
+                stacklevel=2,
+            )
         self.disable_ppo_ratio = cfg.disable_ppo_ratio
         self.ratio_clip_min = cfg.ratio_clip_min
         self.ratio_clip_max = cfg.ratio_clip_max
         self.ratio_clip_c = cfg.ratio_clip_c  # set to None to disable dual-clipping
-        if self.ratio_clip_c is not None:
-            assert self.ratio_clip_c > 1, (
-                f"ratio_clip_c must exceed 1 representing a lower bound of the ratios, got {self.ratio_clip_c}."
-            )
         self.reference_policy_kl_penalty = (
             cfg.reference_policy_kl_penalty if not cfg.use_kl_in_reward else 0
         )
@@ -435,96 +420,7 @@ class ClippedPGLossFn(LossFunction):
         self._compiled_actor_objective = None
         self.objective_reduction = make_objective_reduction(self.normalization)
         self.loss_type = self.objective_reduction.loss_type
-        # Authoritative check for every construction path (legacy trainers, tests);
-        # validate_single_controller_config repeats it to fail before cluster start.
-        self.objective_reduction.validate_loss_options(
-            sequence_level_importance_ratios=cfg.sequence_level_importance_ratios,
-            opd_full=self.opd_full is not None,
-            positive_example_nll_weight=cfg.positive_example_nll_weight,
-            seq_logprob_error_in_loss=cfg.seq_logprob_error_in_loss,
-        )
-        if self.sequence_level_importance_ratios:
-            assert self.loss_type == LossType.SEQUENCE_LEVEL, (
-                "sequence-level importance sampling (e.g. GSPO) is mutually exclusive with token-level loss"
-            )
-
         self.use_cispo = cfg.use_cispo
-        if self.use_cispo:
-            assert not self.disable_ppo_ratio, (
-                "use_cispo is incompatible with disable_ppo_ratio; "
-                "CISPO needs the pi_theta/pi_theta_old ratio but disable_ppo_ratio removes it"
-            )
-            if self.force_on_policy_ratio:
-                assert (
-                    self.use_importance_sampling_correction
-                    and self.truncated_importance_sampling_type == "tis"
-                ), "CISPO with force_on_policy_ratio requires IS correction with TIS"
-            assert not self.sequence_level_importance_ratios, (
-                "use_cispo is incompatible with sequence_level_importance_ratios; "
-                "CISPO uses token-level importance weights"
-            )
-            assert self.ratio_clip_c is None, (
-                "use_cispo is incompatible with dual clipping (ratio_clip_c); "
-                "the dual-clip block runs after the CISPO loss assembly and would "
-                "silently overwrite it. Set ratio_clip_c=null when use_cispo=True."
-            )
-            assert self.loss_type == LossType.TOKEN_LEVEL, (
-                "use_cispo requires global_token_mean or group_token_mean normalization."
-            )
-        if self.truncated_importance_sampling_type is not None:
-            assert self.use_importance_sampling_correction, (
-                "truncated importance sampling is only supported when use_importance_sampling_correction is True"
-            )
-            assert self.truncated_importance_sampling_type in (
-                "tis",
-                "icepop",
-                "adaptive-ppo-clip",
-                "seq-mask-tis",
-            ), (
-                "truncated_importance_sampling_type must be 'tis', 'icepop', "
-                "'adaptive-ppo-clip', or 'seq-mask-tis', "
-                f"got {self.truncated_importance_sampling_type}"
-            )
-            assert (
-                self.truncated_importance_sampling_ratio is not None
-                and self.truncated_importance_sampling_ratio > 0
-            ), "truncated_importance_sampling_ratio should be positive"
-            if self.truncated_importance_sampling_ratio_min is not None:
-                assert (
-                    self.truncated_importance_sampling_ratio_min
-                    <= self.truncated_importance_sampling_ratio
-                ), (
-                    "truncated_importance_sampling_ratio_min must be <= "
-                    "truncated_importance_sampling_ratio"
-                )
-            if self.truncated_importance_sampling_type in (
-                "icepop",
-                "adaptive-ppo-clip",
-                "seq-mask-tis",
-            ):
-                assert self.truncated_importance_sampling_ratio_min is not None, (
-                    "truncated_importance_sampling_ratio_min should be set when "
-                    "truncated_importance_sampling_type is 'icepop', "
-                    "'adaptive-ppo-clip', or 'seq-mask-tis'"
-                )
-            if self.truncated_importance_sampling_type == "seq-mask-tis":
-                assert not self.sequence_level_importance_ratios, (
-                    "seq-mask-tis uses token-level IS correction with sequence-level masking, "
-                    "and is incompatible with sequence_level_importance_ratios=True"
-                )
-            if self.truncated_importance_sampling_type == "adaptive-ppo-clip":
-                assert self.force_on_policy_ratio, (
-                    "adaptive-ppo-clip is intended for async RL; set "
-                    "force_on_policy_ratio=True to use it"
-                )
-                assert self.metrics_level == "full", (
-                    "adaptive-ppo-clip adapts its upper bound from approx_entropy, "
-                    "which only metrics_level='full' computes"
-                )
-                assert not self.sequence_level_importance_ratios, (
-                    "adaptive-ppo-clip uses token-level advantage-aware filtering "
-                    "and is incompatible with sequence_level_importance_ratios=True"
-                )
 
         # adaptive-ppo-clip controller state. The driver advances it once per
         # training step; workers receive it with the serialized loss function.
@@ -533,18 +429,6 @@ class ClippedPGLossFn(LossFunction):
         )
 
         self.score_centering = cfg.score_centering
-        if self.score_centering:
-            assert self.opd_full is None and not use_fused_linear_logprobs, (
-                "score_centering needs the policy-gradient loss on full logits"
-            )
-            assert not self.sequence_level_importance_ratios and (
-                not self.use_importance_sampling_correction
-                or self.truncated_importance_sampling_type
-                in (None, "tis", "icepop", "adaptive-ppo-clip")
-            ), (
-                "score_centering composes only with importance sampling off or "
-                "token-level untruncated IS, 'tis', 'icepop', or 'adaptive-ppo-clip'"
-            )
         self._score_centering_is_mode = (
             (self.truncated_importance_sampling_type or "is")
             if self.use_importance_sampling_correction
@@ -1396,88 +1280,6 @@ class ClippedPGLossFn(LossFunction):
         return loss, metrics
 
 
-def _validate_opd_full_loss_config(
-    cfg: ClippedPGLossConfig, use_fused_linear_logprobs: bool
-) -> None:
-    """Reject loss knobs that have no code path under the full-vocabulary objective.
-
-    ``opd_full`` replaces the whole policy-gradient objective with an exact
-    reverse KL, so the ratio, CISPO, and importance-sampling machinery is dead
-    code on that branch. Erroring out beats silently ignoring user config.
-
-    Args:
-        cfg: The clipped-PG loss config supplied by the user.
-        use_fused_linear_logprobs: Whether the fused linear-CE forward is on.
-
-    Raises:
-        ValueError: If any incompatible option is set.
-    """
-    if use_fused_linear_logprobs:
-        raise ValueError(
-            "opd_full is incompatible with use_fused_linear_logprobs: the fused "
-            "forward returns precomputed logprobs, but the full-vocabulary "
-            "reverse KL needs the raw vocabulary-parallel logits."
-        )
-
-    # Policy-gradient ratio machinery: no ratio exists under opd_full.
-    if not cfg.disable_ppo_ratio:
-        raise ValueError("opd_full requires loss_fn.disable_ppo_ratio=true.")
-    if cfg.ratio_clip_c is not None:
-        raise ValueError("opd_full is incompatible with dual PPO clipping.")
-    if cfg.use_cispo:
-        raise ValueError("opd_full is incompatible with CISPO.")
-    if cfg.force_on_policy_ratio:
-        raise ValueError("opd_full is incompatible with force_on_policy_ratio.")
-    if cfg.use_on_policy_kl_approximation:
-        raise ValueError(
-            "opd_full is incompatible with use_on_policy_kl_approximation: it "
-            "reweights the reference-KL term by a generation-to-current ratio "
-            "that only the policy-gradient branch computes. The opd_full branch "
-            "never reads it, so leaving it on would be silently ignored."
-        )
-    if cfg.sequence_level_importance_ratios:
-        raise ValueError(
-            "opd_full is incompatible with sequence_level_importance_ratios."
-        )
-
-    # Importance-sampling machinery: the reverse KL is an exact expectation over
-    # the student distribution, so no sampling-distribution correction applies.
-    if cfg.use_importance_sampling_correction:
-        raise ValueError(
-            "opd_full is incompatible with use_importance_sampling_correction: the "
-            "full-vocabulary reverse KL is an exact expectation and carries no "
-            "sampled-token score-function term to correct."
-        )
-    if cfg.truncated_importance_sampling_type is not None:
-        raise ValueError(
-            "opd_full is incompatible with truncated_importance_sampling_type."
-        )
-
-    # Advantage/reward-shaped terms: opd_full never reads advantages or rewards.
-    if cfg.positive_example_nll_weight != 0:
-        raise ValueError(
-            "opd_full is incompatible with a non-zero positive_example_nll_weight."
-        )
-
-    if cfg.use_kl_in_reward:
-        raise ValueError(
-            "opd_full is incompatible with use_kl_in_reward: it routes the "
-            "reference KL through the reward, which reaches the objective only "
-            "via advantages, and opd_full ignores advantages entirely. It also "
-            "zeroes the loss-side reference_policy_kl_penalty, so the penalty "
-            "would be dropped on both paths. Set use_kl_in_reward=false; the "
-            "loss-side penalty is applied directly."
-        )
-
-    if cfg.reference_policy_kl_penalty != 0:
-        warnings.warn(
-            "opd_full is already a KL objective against the teacher; "
-            "reference_policy_kl_penalty adds a second KL against the frozen "
-            "reference policy on top of it.",
-            stacklevel=3,
-        )
-
-
 class NLLLossFn(LossFunction):
     """Negative Log Likelihood Loss function."""
 
@@ -1870,7 +1672,7 @@ class MPOLossConfig(BaseModel, extra="allow"):
     preference_average_log_probs: bool = False
     sft_average_log_probs: bool = False
     quality_average_log_probs: bool = False
-    reward_shift_momentum: float = 0.99
+    reward_shift_momentum: float = Field(default=0.99, ge=0, lt=1)
     reward_shift: float = 0.0
 
 
@@ -1902,9 +1704,6 @@ class MPOLossFn(PreferenceLossFn):
         self.reward_shift_momentum = cfg.reward_shift_momentum
         self.reward_shift = float(cfg.reward_shift)
         self.use_fused_linear_logprobs = use_fused_linear_logprobs
-
-        if not 0.0 <= self.reward_shift_momentum < 1.0:
-            raise ValueError("reward_shift_momentum must be in [0, 1)")
 
         self.metric_normalizations = {
             "loss": MetricNormalizer.SEQUENCES,
@@ -2076,8 +1875,8 @@ class MPOLossFn(PreferenceLossFn):
 
 
 class DistillationLossConfig(BaseModel, extra="allow"):
-    kl_type: str = "mixed"
-    mixed_kl_weight: float = 0.5
+    kl_type: Literal["forward", "reverse", "mixed"] = "mixed"
+    mixed_kl_weight: float = Field(default=0.5, ge=0, le=1)
     zero_outside_topk: bool = False
 
 
@@ -2101,11 +1900,6 @@ class DistillationLossFn(LossFunction):
         self.mixed_kl_weight = cfg.mixed_kl_weight
         self.zero_outside_topk = cfg.zero_outside_topk
         self.log_infinitesimal = -100
-
-        assert self.kl_type in ["forward", "reverse", "mixed"], "Invalid KL type"
-        assert self.mixed_kl_weight >= 0 and self.mixed_kl_weight <= 1, (
-            "Invalid mixed KL weight"
-        )
 
     def __call__(
         self,

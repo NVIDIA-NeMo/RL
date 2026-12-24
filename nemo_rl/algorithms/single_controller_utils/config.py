@@ -55,7 +55,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
 from nemo_rl.algorithms.metric_utils import (
     VALIDATION_ACCURACY_KEY,
@@ -101,8 +100,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import DynamicBatchingConfig, MegatronConfig, PolicyConfig
-from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
+from nemo_rl.models.policy import DynamicBatchingConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -149,7 +147,8 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     """Fault tolerance for a rollout that fails.
 
     The budgets at the top level are consumed by ``generate_and_push``, which sits above
-    the native/NeMo-Gym split, so they govern **both** paths. Everything path-specific
+    the native/NeMo-Gym split, so they govern **both** paths, and by
+    ``generate_for_finalization``, the dispatch under token capture. Everything path-specific
     lives in the ``native`` and ``nemo_gym`` sub-blocks, so the structure itself says
     which knob applies where -- these used to dangle on ``async_rl`` among unrelated
     pump and buffer settings, where a native-path operator could set the most
@@ -169,10 +168,13 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     Once a prompt has been given up on, ``on_dropped_prompt`` decides what happens to
     the training step it is charged to (the step it was stamped for, or the step being
     assembled when the sampler stamps none): train the step on fewer groups, or
-    substitute a fresh prompt so the step keeps its configured batch size.
+    substitute a fresh prompt so the step keeps its configured batch size. Under token
+    capture, the controller substitutes no spare for a prompt that
+    ``generate_for_finalization`` gives up on, so setup rejects ``"replace"`` with a
+    nonzero drop budget there.
     """
 
-    # ── shared: consumed by generate_and_push, above the impl split ──
+    # ── shared: consumed by generate_and_push (above the impl split) and generate_for_finalization ──
     # Attempts for infrastructure failures (timeout, dead shard, transport). Each retry
     # re-enters shard selection, so it lands elsewhere. Exhausting this means the fleet
     # is broken rather than the prompt; whether that ends the run is then decided by
@@ -238,6 +240,11 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     # It is bounded by max_replacement_attempts and by the spare pool below, and falls
     # back to shrinking when either runs out; without that fallback a step whose
     # replacements keep failing would never close at all.
+    #
+    # Under token capture, the controller substitutes no spare for a prompt that the
+    # dispatch gives up on, so setup rejects "replace" with a nonzero drop budget
+    # there. With both budgets at 0, "replace" still substitutes for a group that the
+    # finalizer drops below min_valid_fraction_per_group.
     #
     # Where the fresh prompt is *sent* is an optimization, not a knob. If a later step
     # already has a finished group, that group is re-stamped into the step that was
@@ -566,6 +573,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
+    # Validation may need more prompts to saturate generation when it samples fewer completions per prompt.
+    max_inflight_val_prompts: Optional[PositiveInt] = None
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -815,7 +824,7 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # (policy.generation.dynamo): same workers and capture code, but Gym's
     # dynamo_worker handler sends capture fields in nvext, because the frontend
     # carries only OpenAI fields plus nvext.
-    generation_backend: Optional[Literal["vllm", "megatron", "dynamo"]] = None
+    generation_backend: Optional[Literal["vllm", "megatron", "dynamo", "trtllm"]] = None
     # Keep routed_experts out of canonical rows and assemble them on policy
     # workers from strict staged-fragment plans.
     defer_routed_experts_to_policy: bool = False
@@ -1379,17 +1388,6 @@ def _validate_opd_full_config(
             "teacher payload and the distributed reverse-KL kernels both run on "
             "the vocabulary-parallel logit path."
         )
-    # Narrowed by the check above: megatron_cfg.enabled true means this is a
-    # MegatronConfig, so its parallelism fields can be read directly.
-    megatron_cfg = cast(MegatronConfig, policy_config["megatron_cfg"])
-    if megatron_cfg.get("use_fused_linear_logprobs", False):
-        raise ValueError(
-            "on_policy_distillation.full is incompatible with "
-            "megatron_cfg.use_fused_linear_logprobs: the fused forward bypasses "
-            "output_layer, so the teacher hidden-state hook never fires and the "
-            "student never exposes full-vocabulary logits."
-        )
-
     sequence_packing_config = policy_config.get("sequence_packing", {})
     if sequence_packing_config.get("enabled", False) and sequence_packing_config.get(
         "fuse_loss", False
@@ -1445,6 +1443,8 @@ def _validate_opd_full_config(
 def _validate_failure_settings(
     async_config: AsyncRLConfig,
     num_prompts_per_step: int,
+    *,
+    token_capture_enabled: bool,
 ) -> None:
     """Check rollout_failure settings that cannot do what they were set for.
 
@@ -1455,7 +1455,9 @@ def _validate_failure_settings(
     Most checks warn rather than raise: strict full batches, per-experiment sampler
     overrides, and deep spare pools can be intentional. A nonzero drop budget
     requires a boolean class declaration of the sampler's single-weight requirement
-    and rejects policies that need a complete single-weight batch.
+    and rejects policies that need a complete single-weight batch. Under token
+    capture, the floor warning does not advise ``on_dropped_prompt="replace"``,
+    which setup rejects there with a nonzero drop budget.
     """
     failure_config = async_config.rollout_failure
     drop_budget = (
@@ -1501,8 +1503,12 @@ def _validate_failure_settings(
             f"{failure_config.max_skipped_prompts} / max_consecutive_dropped_prompts="
             f"{failure_config.max_consecutive_dropped_prompts} permit drops, and the "
             "first one will fail the run mid-training rather than shrinking the step. "
-            "Lower min_step_batch_fraction to buy the tolerance the budgets promise, "
-            "or set on_dropped_prompt='replace' to hold the batch size instead.",
+            "Lower min_step_batch_fraction to buy the tolerance the budgets promise"
+            + (
+                "."
+                if token_capture_enabled
+                else ", or set on_dropped_prompt='replace' to hold the batch size instead."
+            ),
             stacklevel=2,
         )
 
@@ -2241,15 +2247,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    loss_config = master_config.loss_fn
-    reduction = make_objective_reduction(loss_config.resolved_normalization)
-    # Also checked in ClippedPGLossFn.__init__; here it fails before the cluster starts.
-    reduction.validate_loss_options(
-        sequence_level_importance_ratios=loss_config.sequence_level_importance_ratios,
-        opd_full=opd_module.get_opd_full_config(master_config) is not None,
-        positive_example_nll_weight=loss_config.positive_example_nll_weight,
-        seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
-    )
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
@@ -2488,13 +2485,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
             )
         _validate_automodel_dynamic_batching(master_config)
-        validate_automodel_pipeline_policy_config(
-            master_config.policy,
-            is_vlm=bool(
-                master_config.policy.get("is_vlm")
-                or master_config.policy["tokenizer"].get("use_processor")
-            ),
-        )
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
             f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
@@ -2568,6 +2558,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
+        if generation_cfg["backend"] == "sglang":
+            temperature = generation_cfg["val_temperature"]
+            if not math.isfinite(temperature) or temperature < 0:
+                raise ValueError(
+                    "SGLang val_temperature must be finite and nonnegative"
+                )
+            if not 0 < generation_cfg["val_top_p"] <= 1:
+                raise ValueError("SGLang val_top_p must be in (0, 1]")
+            # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
+            top_k = generation_cfg["val_top_k"]
+            if temperature >= 1e-6 and top_k is not None and top_k != -1 and top_k < 1:
+                raise ValueError("SGLang val_top_k must be null, -1 or positive")
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
         ):
@@ -2667,17 +2669,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "async_rl.max_buffered_rollouts; excess finalizer actors cannot be busy",
             stacklevel=2,
         )
-    if (
-        token_capture_config.enabled
-        and async_config.rollout_failure.max_skipped_prompts
-    ):
-        warnings.warn(
-            "async_rl.rollout_failure.max_skipped_prompts does nothing with "
-            "token_capture.enabled=true: the capture dispatch path re-raises a "
-            "deterministic failure instead of skipping the prompt, so the run "
-            "ends on the first prompt that exhausts max_data_attempts.",
-            stacklevel=2,
-        )
 
     reference_policy_kl_penalty = getattr(
         master_config.loss_fn, "reference_policy_kl_penalty", 0
@@ -2752,7 +2743,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "model was initialized."
         )
 
-    _validate_failure_settings(async_config, algo_cfg.num_prompts_per_step)
+    _validate_failure_settings(
+        async_config,
+        algo_cfg.num_prompts_per_step,
+        token_capture_enabled=token_capture_config.enabled,
+    )
 
     # Nesting says which knob applies to which path, but nothing stops an operator
     # filling in the block for the path this run is not taking -- and a populated

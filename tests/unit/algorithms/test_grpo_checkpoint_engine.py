@@ -14,56 +14,44 @@
 
 """Tests for GRPO checkpoint-engine refit routing."""
 
-from typing import cast
 from unittest.mock import MagicMock
+
+import pytest
+
+from tests.unit.models.generation.config_validation import check_vllm
 
 
 def test_reset_encoder_cache_flag_rejected_on_unsupported_refit_transports():
     """The encoder-cache reset is honored only on collective/IPC and nccl_reshard."""
-    import pytest
-
-    from nemo_rl.models.generation.vllm.config import (
-        VllmConfig,
-        normalize_vllm_refit_config,
-    )
 
     def _config(transport):
-        return cast(
-            VllmConfig,
-            {
-                "vllm_cfg": {"reset_encoder_cache_after_weight_update": True},
-                "refit_transport": transport,
-            },
-        )
+        return {
+            "vllm_cfg": {"reset_encoder_cache_after_weight_update": True},
+            "refit_transport": transport,
+        }
 
     # Supported transports pass through unchanged.
-    assert normalize_vllm_refit_config(_config(None)) is None
-    assert normalize_vllm_refit_config(_config("nccl_reshard")) is None
+    check_vllm(_config(None))
+    check_vllm(_config("nccl_reshard"))
 
     # Transports whose refit path never resets the encoder cache fail loudly.
     for transport in ("nixl", "vllm_s3_sparse", "vllm_zmq_sparse"):
         with pytest.raises(ValueError, match="reset_encoder_cache_after_weight_update"):
-            normalize_vllm_refit_config(_config(transport))
+            check_vllm(_config(transport))
 
 
 def test_native_mxfp8_linear_backend_rejected_on_non_native_refit_transports():
     """Native MXFP8 linear kernels need the IPC/collective layerwise reload."""
-    import pytest
-
-    from nemo_rl.models.generation.vllm.config import (
-        VllmConfig,
-        normalize_vllm_refit_config,
-    )
 
     def _config(transport, vllm_kwargs, is_mx=True):
-        return cast(
-            VllmConfig,
-            {
-                "vllm_cfg": {"precision": "fp8", "is_mx": is_mx},
-                "vllm_kwargs": vllm_kwargs,
-                "refit_transport": transport,
-            },
-        )
+        generation = {
+            "vllm_cfg": {"precision": "fp8", "is_mx": is_mx},
+            "vllm_kwargs": vllm_kwargs,
+            "refit_transport": transport,
+        }
+        if transport and ":" in transport:
+            generation["refit_cfg"] = {transport: {}}
+        return generation
 
     for vllm_kwargs in (
         {"linear_backend": "flashinfer_trtllm"},
@@ -78,7 +66,7 @@ def test_native_mxfp8_linear_backend_rejected_on_non_native_refit_transports():
             "kernel_config": {"linear_backend": "flashinfer_cutlass"},
         },
     ):
-        assert normalize_vllm_refit_config(_config(None, vllm_kwargs)) is None
+        check_vllm(_config(None, vllm_kwargs))
         for transport in (
             "nccl_reshard",
             "nixl",
@@ -87,33 +75,20 @@ def test_native_mxfp8_linear_backend_rejected_on_non_native_refit_transports():
             "my_pkg.engine:Engine",
         ):
             with pytest.raises(ValueError, match="native MXFP8 linear kernels"):
-                normalize_vllm_refit_config(_config(transport, vllm_kwargs))
+                check_vllm(_config(transport, vllm_kwargs))
 
     # Non-native backends and non-MX precision keep the existing transports.
-    assert (
-        normalize_vllm_refit_config(
-            _config("nccl_reshard", {"linear_backend": "flashinfer_cutlass"})
+    check_vllm(_config("nccl_reshard", {"linear_backend": "flashinfer_cutlass"}))
+    check_vllm(
+        _config(
+            "nccl_reshard",
+            {
+                "linear_backend": "flashinfer_cutlass",
+                "kernel_config": {"linear_backend": "flashinfer_cutedsl"},
+            },
         )
-        is None
     )
-    assert (
-        normalize_vllm_refit_config(
-            _config(
-                "nccl_reshard",
-                {
-                    "linear_backend": "flashinfer_cutlass",
-                    "kernel_config": {"linear_backend": "flashinfer_cutedsl"},
-                },
-            )
-        )
-        is None
-    )
-    assert (
-        normalize_vllm_refit_config(
-            _config("nccl_reshard", {"linear_backend": "flashinfer_trtllm"}, False)
-        )
-        is None
-    )
+    check_vllm(_config("nccl_reshard", {"linear_backend": "flashinfer_trtllm"}, False))
 
 
 def test_refit_policy_generation_uses_attached_checkpoint_engine_synchronizer():

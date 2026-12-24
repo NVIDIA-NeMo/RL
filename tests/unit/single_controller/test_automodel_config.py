@@ -28,6 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
@@ -79,6 +80,30 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
 
 
 @pytest.mark.parametrize(
+    "mode,lora_overrides,error",
+    [
+        ("native", {}, "lora_refit_mode=merged"),
+        ("merged", {"use_dora": True}, "use_dora"),
+        (
+            "merged",
+            {"expert_weight_format": "mxfp4"},
+            "expert_weight_format=unquantized",
+        ),
+    ],
+)
+def test_rejects_unsupported_lora_refit(
+    config: dict[str, Any], mode: str, lora_overrides: dict[str, bool | str], error: str
+) -> None:
+    config["policy"]["quant_cfg"] = None
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(lora_overrides, enabled=True)
+    config["policy"]["generation"]["lora_refit_mode"] = mode
+    with pytest.raises(ValueError, match=error):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
@@ -95,7 +120,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.automodel_cfg.lora_cfg.enabled", True),
         ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
@@ -313,11 +337,15 @@ def test_automodel_sc_rejects_positive_example_nll(
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("is_replay_enabled", [False, True])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_context_parallel_supported(
-    config: dict[str, Any], streaming: bool, is_replay_enabled: bool
+    config: dict[str, Any], streaming: bool, is_replay_enabled: bool, use_lora: bool
 ) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
     config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     master = MasterConfig(**config)
@@ -358,6 +386,7 @@ def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(
     config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
     config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
     master = MasterConfig(**config)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
 
@@ -416,6 +445,7 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
     mutate(config)
     master = MasterConfig(**config)
     with pytest.raises(ValueError, match=match):
+        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         validate_single_controller_config(master)
 

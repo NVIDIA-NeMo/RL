@@ -484,7 +484,7 @@ def _stub_gym_spinup(run_helper):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("forest_training", [False, True])
-@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo"])
+@pytest.mark.parametrize("generation_backend", ["vllm", "dynamo", "trtllm"])
 def test_spinup_passes_parent_resolution_to_gym(
     forest_training, generation_backend, tmp_path, monkeypatch
 ):
@@ -1704,7 +1704,9 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
 
 def test_non_vllm_generation_ignores_vllm_turn_priority():
     config = _turn_priority_config(
-        {"should_use_nemo_gym": False}, backend="trtllm", trtllm_cfg={}
+        {"should_use_nemo_gym": False},
+        backend="trtllm",
+        trtllm_cfg={"async_engine": True},
     )
     check_generation(config, entrypoint=EntryPoint.GRPO)
 
@@ -1723,11 +1725,11 @@ def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
 
 def test_prioritize_later_turns_rejects_another_scheduling_policy() -> None:
     config = _turn_priority_config(
-        {"nemo_gym": {}}, vllm_kwargs={"scheduling_policy": "fcfs"}
+        {"should_use_nemo_gym": True}, vllm_kwargs={"scheduling_policy": "fcfs"}
     )
 
-    with pytest.raises(ValueError, match="scheduling_policy is 'fcfs'"):
-        setup_nemo_gym_config(config, tokenizer=None)
+    with pytest.raises(ValueError, match="scheduling_policy='priority'.*got 'fcfs'"):
+        check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_build_nemo_gym_actors_gives_every_actor_the_turn_priority(

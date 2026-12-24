@@ -20,11 +20,11 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports text GRPO on dense and MoE models with full-parameter FSDP2, TP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
+AutoModel supports text GRPO on dense and MoE models with full-parameter training or [LoRA](#automodel-lora) using FSDP2, TP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
-Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture remain unsupported.
+Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
+Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
@@ -78,6 +78,23 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 ```
 
 See the [AutoModel full-batch design](/design-docs/automodel-single-controller-full-batch) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
+
+### AutoModel LoRA
+
+For full-batch or streaming GRPO, use the [LoRA exemplar](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml) on one training GPU and one rollout GPU:
+
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml
+```
+
+The FSDP2 trainer (TP=PP=1) updates only the adapters. For models that support context parallelism, set `policy.automodel_cfg.context_parallel_size` to the desired CP degree. Set `policy.generation.lora_refit_mode: merged` so the rollout engine receives full weights at startup and after each update. [Merged refit](/guides/lora#grpo) can round small adapter updates away in reduced precision. Native adapter refit and DoRA are unsupported. For expert weights, SC LoRA supports only `unquantized`, the default for `policy.automodel_cfg.lora_cfg.expert_weight_format`.
+
+- The exemplar targets `["*_proj"]` with `match_all_linear: false`. Do not adapt `lm_head` when the model ties it to the input embeddings.
+- To include grouped MoE experts, use `["*_proj", "*experts"]` with a compatible AutoModel expert backend. Set `gate_bias_update_factor` to zero: adapter checkpoints do not save dynamic router bias.
+- To start from an existing adapter, set `policy.automodel_cfg.lora_cfg.restore_from` to its PEFT directory or `step_N/policy/weights`. Use a fresh checkpoint directory. On resume, keep the same `restore_from`: the live policy and optimizer resume from the run checkpoint, while the KL reference stays at the initial adapter (or the base model for a fresh start).
+
+Run `bash tests/functional/automodel_sc_full_batch_smoke.sh --lora` to test checkpoint/resume and then warm-start a streaming run from the saved adapter with lookahead one.
 
 ### AutoModel streaming
 
@@ -143,6 +160,8 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
             num_nodes: 1
             gpus_per_node: 1  # inference GPUs; remainder go to training
     ```
+
+    TensorRT-LLM generation (`backend: "trtllm"`) is supported in non-colocated mode (`colocated.enabled: false`) with `trtllm_cfg.async_engine: true` and `trtllm_cfg.expose_http_server: true` for NeMo-Gym rollouts. Prefill-decode (PD) disaggregation requires NeMo-Gym, and token capture is text-only and hosted on the PD frontends with `frontend_tokenize: true`. TRT-LLM runs with a fixed fleet: shard restart, refit deadline, generation router, and router replay are not supported. See [examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml).
 
     For default non-colocated vLLM refit, the SingleController entrypoint uses the same vLLM generation path as legacy GRPO/PPO, so you can opt into vLLM's native reload API with:
 
@@ -705,12 +724,12 @@ The SC path is still under active development. Feature gaps are tracked in [issu
     - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
 - Train backend: Megatron supports the configurations described in this guide.
   AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
-- Generation backend: vLLM, Megatron and SGLang generation are supported.
+- Generation backend: vLLM, Megatron, SGLang, and TRT-LLM generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
-  - TRT-LLM has not been tested on SC.
-- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
+  - TRT-LLM: non-colocated only (`trtllm_cfg.async_engine: true`) with Megatron policy workers only (AutoModel is not supported); colocated inference, fleet health/shard restart, refit deadline, VLM token capture, `top_logprobs` with `token_capture`, router replay, and generation router are not supported.
+- [Training-time validation](#training-time-validation) is supported for GRPO with direct, non-colocated vLLM (native environments or NeMo Gym) or non-colocated SGLang (native environments).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration requires `source_min < source_max`.
@@ -729,10 +748,13 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | Setting | Behavior |
 | --- | --- |
 | `grpo.val_at_start`, `grpo.val_period`, `grpo.val_start_at`, `grpo.val_at_end` | Evaluate at step zero, on absolute multiples of the period at or above the start step, or at the final step. |
-| `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, evaluation batch size, and completions per prompt. |
+| `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, number of prompts loaded per DataLoader batch, and completions per prompt. |
+| `async_rl.max_inflight_val_prompts` | Limit concurrent validation prompts across all batches. Set a positive integer or leave it at `null` to inherit `async_rl.max_inflight_prompts`. Training concurrency stays unchanged. |
 | `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
 | `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+
+If training samples eight completions per prompt and validation samples one, the same prompt limit gives validation one eighth as many concurrent completions. For example, set `async_rl.max_inflight_prompts=8` and `async_rl.max_inflight_val_prompts=120` to allow up to 120 validation prompts at once, even with `grpo.val_batch_size=32`. As soon as a slot opens, validation can start the next prompt even if earlier batches are still running. Size the limit for the generation and environment capacity, accounting for `grpo.val_num_generations_per_prompt` completions per prompt.
 
 Periodic and final validation require a sampler other than `queue_recycle`, whose completed queue may need trainer consumption before in-flight rollouts can finish.
 Validation logs its metrics under `validation/` and writes completion records to `val_data_step{N}.jsonl`.

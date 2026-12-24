@@ -19,9 +19,17 @@
 set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
+CONFIG=examples/configs/grpo_math_1B_automodel_single_controller.yaml
+LORA=false
+if [[ ${1:-} == --lora ]]; then
+    shift
+    LORA=true
+    CONFIG=examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml
+fi
 # A fresh directory prevents stale checkpoints/metrics from satisfying assertions.
 if [[ -z "${EXP_DIR:-}" ]]; then
     EXP_DIR=$SCRIPT_DIR/$(basename "$0" .sh)
+    if $LORA; then EXP_DIR+=_lora; fi
     rm -rf "$EXP_DIR"
 fi
 mkdir -p "$EXP_DIR"
@@ -37,7 +45,7 @@ cd "$PROJECT_ROOT"
 TRAIN_CMD=(
     uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage"
     --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py
-    --config examples/configs/grpo_math_1B_automodel_single_controller.yaml
+    --config "$CONFIG"
     grpo.max_num_steps=4
     grpo.num_prompts_per_step=2
     grpo.num_generations_per_prompt=4
@@ -68,6 +76,11 @@ check_checkpoint() {
             echo "FAIL: missing step_$step/$artifact"; return 1;
         }
     done
+    if $LORA; then
+        local adapter="$CKPT_DIR/step_$step/policy/weights/model"
+        test -s "$adapter/adapter_model.safetensors"
+        test -s "$adapter/adapter_config.json"
+    fi
     grep -q "\"current_step\": $step" "$CKPT_DIR/step_$step/training_info.json"
     grep -q '"sampler_name": "in_order"' "$CKPT_DIR/step_$step/training_info.json"
     test ! -e "$CKPT_DIR/step_$step/replay_buffer.pt"
@@ -107,3 +120,12 @@ for run in 1 2; do
         'max(data["train/probs_ratio_clamped_max"]) < 1.21'
 done
 echo "PASS: AutoModel full-batch SC training and checkpoint/resume ($EXP_DIR)"
+
+if $LORA; then
+    # Exercise a nonzero first refit with a fresh optimizer and KL reference.
+    EXP_DIR="$EXP_DIR/streaming" SC_CONFIG="$CONFIG" \
+        bash "$SCRIPT_DIR/automodel_sc_streaming_smoke.sh" "$@" \
+        async_rl.sampler.max_lookahead_versions=1 \
+        async_rl.max_inflight_prompts=4 async_rl.max_buffered_rollouts=4 \
+        policy.automodel_cfg.lora_cfg.restore_from="$CKPT_DIR/step_4/policy/weights"
+fi

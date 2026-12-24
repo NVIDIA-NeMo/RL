@@ -24,11 +24,16 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 pytest.importorskip("nemo_automodel")
+from nemo_automodel.components._peft.lora import (
+    PeftConfig,
+    apply_lora_to_linear_modules,
+)
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.parallelizer import (
     _preserve_gate_load_during_recompute,
 )
+from transformers import Gemma4Config, LlamaConfig, Qwen3_5MoeConfig
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
@@ -45,6 +50,7 @@ def worker(monkeypatch):
     worker = object.__new__(implementation.AutomodelPolicyWorkerImpl)
     worker._train_step_state = None
     worker._train_step_commit_failed = False
+    worker.lora_enabled = False
     worker.cfg = {
         "train_global_batch_size": 4,
         "train_micro_batch_size": 1,
@@ -754,6 +760,43 @@ def partial_batch(worker: Any, *, masked: bool = False) -> None:
     )
     batch.to = lambda *args: batch
     worker.train_microbatch(batch)
+
+
+def test_sc_lora_rejects_dynamic_router_bias(
+    worker: implementation.AutomodelPolicyWorkerImpl,
+) -> None:
+    worker.lora_enabled = True
+    worker.model.add_module("gate", _real_gate())
+    with pytest.raises(ValueError, match="gate_bias_update_factor=0"):
+        worker.validate_sc_lora()
+
+
+@pytest.mark.parametrize("is_tied", [True, False])
+@pytest.mark.parametrize("composite", [False, True])
+def test_sc_lora_checks_only_adapted_output_head(
+    worker: implementation.AutomodelPolicyWorkerImpl, *, is_tied: bool, composite: bool
+) -> None:
+    if composite:
+        config_cls = Gemma4Config if is_tied else Qwen3_5MoeConfig
+        worker.model_config = config_cls(
+            tie_word_embeddings=is_tied,
+            text_config={"tie_word_embeddings": not is_tied},
+        )
+    else:
+        worker.model_config = LlamaConfig(tie_word_embeddings=is_tied)
+    worker.lora_enabled = True
+    worker.model = torch.nn.Module()
+    worker.model.config = worker.model_config
+    worker.model.proj = torch.nn.Linear(2, 2)
+    worker.model.lm_head = torch.nn.Linear(2, 4)
+    apply_lora_to_linear_modules(worker.model, PeftConfig(target_modules=["proj"]))
+    worker.validate_sc_lora()
+    apply_lora_to_linear_modules(worker.model, PeftConfig(target_modules=["lm_head"]))
+    if is_tied:
+        with pytest.raises(ValueError, match="tied lm_head"):
+            worker.validate_sc_lora()
+    else:
+        worker.validate_sc_lora()
 
 
 @pytest.mark.parametrize("token_level", [True, False])
