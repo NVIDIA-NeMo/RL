@@ -485,7 +485,6 @@ def setup(
     #    Student Generation Interface
     # ==========================
     backend = generation_config["backend"]
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     student_policy = None
 
     if backend == "vllm":
@@ -527,7 +526,7 @@ def setup(
                 shard_set = build_nemo_gym_actors(
                     env_configs,
                     base_urls=cast(list[str], deferred_vllm.client_base_urls),
-                    model_name=generation_config["model_name"],
+                    model_name=policy_config["model_name"],
                     tokenizer=tokenizer,
                     # Distillation does not configure vLLM for router replay.
                     enable_router_replay=False,

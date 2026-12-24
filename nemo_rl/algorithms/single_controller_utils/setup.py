@@ -866,7 +866,6 @@ def _build_generation(
     """
     t0 = time.perf_counter()
     generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
     backend = generation_config["backend"]
 
     if backend == "vllm":
@@ -896,9 +895,6 @@ def _build_generation(
             "defer_model_load is only supported for the vllm backend"
         )
         sglang_config = cast(SGLangConfig, generation_config)
-        sglang_config["sglang_cfg"].setdefault(
-            "model_path", master_config.policy["model_name"]
-        )
         gen = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=sglang_config,
@@ -2255,8 +2251,6 @@ def setup_single_controller(
     weight_synchronizer: Optional[WeightSynchronizer] = None
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
     grpo_group_multiple = 1
-    if megatron_backend:
-        generation_config["model_name"] = master_config.policy["model_name"]
 
     def _build_trainer_and_value(
         reserved_http_server_ports: Optional[dict[int, int]] = None,

@@ -1113,7 +1113,6 @@ def setup(
         is True
     )
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
     remote_transport = None
     remote_synchronizer_cls = None
@@ -1321,7 +1320,7 @@ def setup(
 
             def init_nemo_gym():
                 """Spin up NeMo Gym servers against the reserved URLs."""
-                return _spinup_nemo_gym(reserved_urls, generation_config["model_name"])
+                return _spinup_nemo_gym(reserved_urls, policy_config["model_name"])
 
             # Exactly one task adopts the reserved port: the policy when colocated
             # (generation wraps it), else the dedicated generation policy.
@@ -1472,7 +1471,7 @@ def setup(
                 """Spin up NeMo Gym servers with the pre-assigned vLLM URLs."""
                 return _spinup_nemo_gym(
                     deferred_vllm.client_base_urls,
-                    generation_config["model_name"],
+                    policy_config["model_name"],
                     policy_api_key=deferred_vllm.http_server_api_key,
                 )
 
@@ -1554,10 +1553,6 @@ def setup(
     elif backend == "sglang":
         generation_config = cast(SGLangConfig, generation_config)
 
-        # Set model_path if not already set
-        if "model_path" not in generation_config["sglang_cfg"]:
-            generation_config["sglang_cfg"]["model_path"] = policy_config["model_name"]
-
         policy_generation, policy = initialize_generation_with_policy(
             init_generation_fn=init_sglang,
             colocated_inference=colocated_inference,
@@ -1593,7 +1588,7 @@ def setup(
         if enable_nemo_gym:
             nemo_gym_actor, nemo_gym_time = _spinup_nemo_gym(
                 policy_generation.dp_openai_server_base_urls,
-                generation_config["model_name"],
+                policy_config["model_name"],
             )
             setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
 

@@ -597,8 +597,6 @@ def setup(
     # ==========================
     print("\n▶ Setting up model and training...", flush=True)
 
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
-
     # Dictionary to store worker initialization timing stats for logging
     worker_init_timing_metrics = {}
 
@@ -759,10 +757,6 @@ def setup(
 
     elif backend == "sglang":
         generation_config = cast(SGLangConfig, generation_config)
-
-        # Set model_path if not already set
-        if "model_path" not in generation_config["sglang_cfg"]:
-            generation_config["sglang_cfg"]["model_path"] = policy_config["model_name"]
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
             init_generation_fn=init_sglang,

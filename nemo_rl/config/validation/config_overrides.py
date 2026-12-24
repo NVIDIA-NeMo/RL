@@ -418,6 +418,29 @@ def apply_policy_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
         policy["worker_extension_cls_fqn"] = SFT_V2_WORKER
 
 
+def apply_generation_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint
+) -> None:
+    """Use the training policy's model for rollouts unless SGLang has a separate path."""
+    if entrypoint not in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        return
+    policy = config.get("policy") or {}
+    generation = policy.get("generation")
+    if not generation or "model_name" not in policy:
+        return
+
+    generation["model_name"] = policy["model_name"]
+    if generation.get("backend") == "sglang" and entrypoint != EntryPoint.DISTILLATION:
+        sglang = generation.get("sglang_cfg")
+        if sglang is not None:
+            sglang.setdefault("model_path", policy["model_name"])
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -438,3 +461,4 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     apply_dynamo_overrides(config)
     apply_opd_teacher_overrides(config)
     apply_policy_overrides(config, entrypoint=entrypoint)
+    apply_generation_overrides(config, entrypoint=entrypoint)

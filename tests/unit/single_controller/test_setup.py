@@ -106,6 +106,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.config_overrides import (
+    apply_generation_overrides,
     apply_megatron_generation_overrides,
     apply_nemo_gym_overrides,
 )
@@ -245,6 +246,9 @@ def _make_master_config(
         }
         apply_megatron_generation_overrides({"policy": policy_config})
         policy_config["model_name"] = "test-model"
+        apply_generation_overrides(
+            {"policy": policy_config}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
     if backend == "sglang":
         generation_config["sglang_cfg"] = {
             "sglang_fault_tolerance_config": {"use_fault_tolerance": False}
@@ -435,6 +439,9 @@ def test_build_generation_passes_sglang_config():
     """SGLangGeneration receives the complete generation config by keyword."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    apply_generation_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
     inference_cluster = MagicMock(name="inference_cluster")
 
     with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:

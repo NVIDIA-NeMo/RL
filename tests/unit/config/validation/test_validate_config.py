@@ -745,3 +745,16 @@ def test_pretrained_checkpoint_precedence(entrypoint, pretrained):
     assert policy["pretrained_checkpoint"] == (
         pretrained if pretrained is not None else existing
     )
+
+
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER]
+)
+@pytest.mark.parametrize("explicit_path", [None, "/rollout"])
+def test_sglang_uses_policy_model_unless_overridden(entrypoint, explicit_path):
+    sglang = {} if explicit_path is None else {"model_path": explicit_path}
+    generation = {"backend": "sglang", "sglang_cfg": sglang}
+    raw = {"policy": {"model_name": "/policy", "generation": generation}}
+    validation.apply_config_overrides(raw, entrypoint=entrypoint)
+    assert generation["model_name"] == "/policy"
+    assert sglang["model_path"] == (explicit_path or "/policy")
