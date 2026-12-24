@@ -385,10 +385,14 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # sparse storage
         if entrypoint == EntryPoint.GRPO and transport == "vllm_s3_sparse":
-            bucket = refit.sparse.storage.s3_bucket
-            if not bucket or not bucket.strip():
+            storage = refit.sparse.storage
+            if not storage.s3_bucket or not storage.s3_bucket.strip():
                 raise ValueError(
                     f"vllm_s3_sparse requires {path}.refit_cfg.sparse.storage.s3_bucket."
+                )
+            if not storage.s3_region.strip():
+                raise ValueError(
+                    f"vllm_s3_sparse requires a nonempty {path}.refit_cfg.sparse.storage.s3_region."
                 )
 
     # video sampling

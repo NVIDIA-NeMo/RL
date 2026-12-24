@@ -27,6 +27,7 @@ from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    VllmRefitConfig,
     merge_vllm_hf_overrides,
     parse_nvfp4_pertoken_rollout,
     resolve_vllm_video_config,
@@ -264,9 +265,13 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
     is_eval = entrypoint == EntryPoint.EVAL
     vllm.setdefault("load_format", "auto" if is_eval else "dummy")
 
-    # sparse refits need a complete baseline
+    # sparse refits need a complete baseline and share one transport config
     if generation.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
         vllm["load_format"] = "auto"
+        if entrypoint == EntryPoint.GRPO:
+            generation["refit_cfg"] = VllmRefitConfig.model_validate(
+                generation.get("refit_cfg") or {}
+            )
 
     # speculative decoding
     # MTP can load its own layers. Other drafters need checkpoint weights

@@ -22,7 +22,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.vllm.config import (
     VllmCheckpointEnginePluginConfig,
     VllmConfig,
-    normalize_vllm_refit_config,
+    VllmRefitConfig,
 )
 
 
@@ -32,14 +32,10 @@ def checkpoint_engine_refit_config(
     """Translate a checkpoint-engine refit scope into the internal schema."""
     config = cast(VllmConfig, generation_config)
     transport = config.get("refit_transport")
-    refit_config = normalize_vllm_refit_config(config)
-    if (
-        refit_config is None
-        or transport is None
-        or transport in VLLM_SPARSE_REFIT_TRANSPORTS
-    ):
+    if transport in (None, "nccl_reshard") or transport in VLLM_SPARSE_REFIT_TRANSPORTS:
         return None
 
+    refit_config = VllmRefitConfig.model_validate(config.get("refit_cfg") or {})
     if transport == "nixl":
         scoped_config = refit_config.nixl
         backend = "nixl"

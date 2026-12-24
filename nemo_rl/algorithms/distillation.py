@@ -76,7 +76,6 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
@@ -264,7 +263,6 @@ def setup(
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
-        normalize_vllm_refit_config(vllm_config)
         checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]

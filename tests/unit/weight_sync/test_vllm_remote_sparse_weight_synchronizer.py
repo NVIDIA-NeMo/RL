@@ -19,12 +19,12 @@ import pytest
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_vllm_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmRefitConfig,
-    normalize_vllm_refit_config,
 )
 from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
     VllmRemoteSparseWeightSynchronizer,
@@ -116,7 +116,9 @@ def test_validate_remote_sparse_refit_accepts_supported_scope():
     config = _valid_config()
     _check_sparse_refit(config)
     assert config == _valid_config()
-    assert normalize_vllm_refit_config(config) == VllmRefitConfig(
+    config["backend"] = "vllm"
+    apply_vllm_overrides({"policy": {"generation": config}}, entrypoint=EntryPoint.GRPO)
+    assert config["refit_cfg"] == VllmRefitConfig(
         sparse={
             "delta_compression": {"encoding": "overwrite"},
             "storage": {"s3_bucket": "bucket"},
@@ -137,6 +139,15 @@ def test_reject_unknown_refit_transport():
         ({}, {"colocated": True}, "refit_transport=vllm_s3_sparse"),
         ({}, {"megatron_enabled": False}, "refit_transport=vllm_s3_sparse"),
         ({"refit_cfg": {"sparse": {"storage": {"s3_bucket": None}}}}, {}, "s3_bucket"),
+        (
+            {
+                "refit_cfg": {
+                    "sparse": {"storage": {"s3_bucket": "bucket", "s3_region": " "}}
+                }
+            },
+            {},
+            "s3_region",
+        ),
         ({"quant_cfg": "fp8"}, {}, "refit_transport=vllm_s3_sparse"),
         (
             {"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "auto"}},

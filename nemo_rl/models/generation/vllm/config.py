@@ -533,12 +533,3 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
             "generation.nvfp4_pertoken_rollout requires a model with routed "
             f"experts; no routed-expert count was found for {architectures or 'the HF config'}."
         )
-
-
-def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
-    """Resolve transport-scoped defaults for downstream refit consumers."""
-    if config.get("refit_transport") in (None, "nccl_reshard"):
-        return None
-    refit = VllmRefitConfig.model_validate(config.get("refit_cfg") or {})
-    config["refit_cfg"] = refit
-    return refit

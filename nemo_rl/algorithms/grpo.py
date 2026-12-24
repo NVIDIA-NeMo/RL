@@ -153,7 +153,6 @@ from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
 )
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
@@ -680,7 +679,6 @@ def setup(
     )
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="grpo")
-        normalize_vllm_refit_config(cast(VllmConfig, generation_config))
     enable_nemo_gym = should_use_nemo_gym(master_config)
 
     # Set seed for all random number generators

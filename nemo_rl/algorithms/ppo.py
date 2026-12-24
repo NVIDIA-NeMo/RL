@@ -107,7 +107,6 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
@@ -353,9 +352,7 @@ def setup(
     cluster_config = master_config.cluster
 
     if generation_config["backend"] == "vllm":
-        vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
-        normalize_vllm_refit_config(vllm_config)
     # Set seed for all random number generators
     set_seed(ppo_config.seed)
 
