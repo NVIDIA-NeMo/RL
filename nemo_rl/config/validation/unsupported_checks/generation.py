@@ -21,7 +21,6 @@ from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
 from nemo_rl.config.interfaces import EntryPoint
@@ -39,7 +38,10 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.models.generation.vllm.config import (
+    calibrates_fp8_kv_cache_scales,
+    parse_nvfp4_pertoken_rollout,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -178,10 +180,17 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # fp8 kv-scale synchronization
-    if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES and vllm.get(
-        "calibrate_kv_cache_scales"
-    ):
+    if calibrates_fp8_kv_cache_scales(vllm):
         disable_calibration = f"set {path}.vllm_cfg.calibrate_kv_cache_scales=false."
+        attention = vllm_kwargs.get("attention_config") or {}
+        backend = vllm_kwargs.get("attention_backend") or attention.get("backend")
+        if backend and backend.upper() == "FLASHINFER":
+            raise_unsupported_feature(
+                feature="FlashInfer",
+                condition="using FP8 KV cache calibration",
+                suggestion=disable_calibration,
+            )
+
         if async_ppo_enabled:
             raise_unsupported_feature(
                 feature="FP8 KV-scale synchronization",

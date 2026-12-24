@@ -147,9 +147,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
         raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
 
-    if (
-        kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
-        and "calibrate_kv_cache_scales" not in vllm
+    if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES and not isinstance(
+        vllm.get("calibrate_kv_cache_scales"), bool
     ):
         raise ValueError(
             f"kv_cache_dtype={kv_cache_dtype!r} requires {path}.vllm_cfg.calibrate_kv_cache_scales "
