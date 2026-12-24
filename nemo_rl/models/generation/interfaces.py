@@ -26,7 +26,13 @@ from typing import (
 
 import ray
 import torch
-from pydantic import BaseModel, Field, PositiveFloat, model_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    NonNegativeFloat,
+    PositiveFloat,
+    model_validator,
+)
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
@@ -266,6 +272,7 @@ class RemoteGeneratorEndpoint(BaseModel, extra="forbid"):
     run_id: str | None = None
     timeout_s: PositiveFloat | None = None
     api_key_env: str | None = None
+    wait_for_ready_s: NonNegativeFloat | None = None
 
 
 class RemoteGenerationConfig(BaseModel, extra="forbid"):
@@ -286,6 +293,8 @@ class RemoteGenerationConfig(BaseModel, extra="forbid"):
     timeout_s: PositiveFloat = 600.0
     # Environment variable holding the hosts' bearer token, if they require one.
     api_key_env: str | None = None
+    # How long to wait for a generator host that is still starting (0: fail at once).
+    wait_for_ready_s: NonNegativeFloat = 0.0
 
     @model_validator(mode="after")
     def _one_target(self) -> "RemoteGenerationConfig":
