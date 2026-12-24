@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 
+from nemo_rl.config.constants import ENGRAM_ROW_SLICE_MARKER
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     MXFP8_BLOCK_SIZE,
     MXFP8_SCALE_DTYPE,
@@ -37,7 +38,7 @@ def load_engram_rows(
     model: "DeepseekV41ForCausalLM", name: str, payload: torch.Tensor
 ) -> bool:
     """Consume a row slice on every TP rank, quantizing only locally owned rows."""
-    base, marker, bounds = name.rpartition(".__nrl_rows_")
+    base, marker, bounds = name.rpartition(ENGRAM_ROW_SLICE_MARKER)
     if not marker:
         return False
     if not re.fullmatch(r"layers\.\d+\.engram\.embed\.weight", base):
@@ -48,10 +49,14 @@ def load_engram_rows(
         "ParallelEngramEmbedding", model.get_submodule(mapped.removesuffix(".weight"))
     )
     if not 0 <= start < start + count <= table.num_embeddings:
-        raise ValueError(f"Engram row slice exceeds table bounds: {name}")
+        raise ValueError(
+            f"Engram row slice exceeds table bounds for {name}: "
+            f"[{start}, {start + count}) must be within [0, {table.num_embeddings})"
+        )
     if payload.shape != (count, table.dim) or payload.dtype != torch.bfloat16:
         raise ValueError(
-            f"Invalid Engram payload: {name} {payload.shape} {payload.dtype}"
+            f"Invalid Engram payload for {name}: expected {(count, table.dim)} "
+            f"torch.bfloat16, got {tuple(payload.shape)} {payload.dtype}"
         )
 
     lo, hi = table.vocab_start_idx, table.vocab_end_idx
@@ -63,22 +68,35 @@ def load_engram_rows(
         or table.block_size != MXFP8_BLOCK_SIZE
         or table.dim % MXFP8_BLOCK_SIZE
     ):
-        raise ValueError(f"Unsupported Engram shard layout: {name}")
+        raise ValueError(
+            f"Unsupported Engram shard layout for {name}: peer_rows={table.peer_rows}, "
+            f"dp_shared_memory={table.dp_shared_memory}, rows=[{lo}, {hi}) "
+            f"of {table.num_embeddings}, dim={table.dim}, "
+            f"block_size={table.block_size} (expected {MXFP8_BLOCK_SIZE})"
+        )
 
     first, last = max(start, lo), min(start + count, hi)
     if first >= last:
         return True
 
     weight, scale = table.weight, table.weight_scale_inv
+    weight_shape = (hi - lo, table.dim)
+    scale_shape = (hi - lo, table.dim // MXFP8_BLOCK_SIZE)
     if (
         weight.is_meta
         or scale.is_meta
         or weight.dtype != MXFP8_VALUE_DTYPE
         or scale.dtype != MXFP8_SCALE_DTYPE
-        or weight.shape != (hi - lo, table.dim)
-        or scale.shape != (hi - lo, table.dim // MXFP8_BLOCK_SIZE)
+        or weight.shape != weight_shape
+        or scale.shape != scale_shape
     ):
-        raise ValueError(f"Unsupported Engram MXFP8 storage: {name}")
+        raise ValueError(
+            f"Unsupported Engram MXFP8 storage for {name}: "
+            f"expected weight {weight_shape} {MXFP8_VALUE_DTYPE}, "
+            f"got {tuple(weight.shape)} {weight.dtype} on {weight.device}, "
+            f"expected scale {scale_shape} {MXFP8_SCALE_DTYPE}, "
+            f"got {tuple(scale.shape)} {scale.dtype} on {scale.device}"
+        )
 
     # Keep the optional vLLM quantization backend off unrelated refit paths.
     from vllm.model_executor.model_loader.reload.direct import mark_loaded

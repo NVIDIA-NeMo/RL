@@ -21,6 +21,8 @@ from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard
 
+from nemo_rl.config.constants import ENGRAM_ROW_SLICE_MARKER
+
 # Bound staging on non-owner ranks independently of the embedding table size.
 _REFIT_ROW_CHUNK_BYTES = 64 * 1024**2
 
@@ -53,15 +55,20 @@ def engram_row_slices(
             f"Expected rank-local tensors for {[name for name, _ in views]}"
         )
     fqn, view = views[0]
+    if not isinstance(view, DTensor):
+        raise TypeError(
+            f"Expected an Engram DTensor for {fqn!r}, got {type(view).__name__}"
+        )
     if (
         not fqn.endswith(".engram.embed.weight")
-        or not isinstance(view, DTensor)
         or view.ndim != 2
         or view.placements != (Shard(0),)
         or view.device_mesh.get_group() is not process_group
     ):
         raise TypeError(
-            f"Expected a Shard(0) Engram table on the owner mesh for {fqn!r}"
+            f"Expected a 2D Shard(0) Engram table on the owner mesh for {fqn!r}, "
+            f"got shape={tuple(view.shape)}, placements={view.placements}, "
+            f"mesh={view.device_mesh}, expected group={process_group.group_name}"
         )
 
     # The adapter trims padding, so the last owner may have fewer or no rows.
@@ -75,6 +82,6 @@ def engram_row_slices(
     slices = []
     for offset in range(0, local.size(0), chunk_rows):
         chunk = local[offset : offset + chunk_rows]
-        key = f"{fqn}.__nrl_rows_{start + offset}_{chunk.size(0)}"
+        key = f"{fqn}{ENGRAM_ROW_SLICE_MARKER}{start + offset}_{chunk.size(0)}"
         slices.append((key, chunk))
     return slices
