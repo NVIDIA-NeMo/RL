@@ -24,7 +24,7 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 ### 3. Broken `${grpo.async_grpo.*}` / `${ppo.async_ppo.*}` Interpolations
 - **Applies to:** Configs inheriting from base YAMLs that interpolate legacy async keys (e.g., `examples/configs/grpo_math_1B_trtllm.yaml`).
 - **Trap:** Setting `grpo.async_grpo: null` (or `ppo.async_ppo: null`) breaks OmegaConf resolution on those interpolated fields.
-- **Fix:** Audit resolved interpolations before nulling and override affected fields explicitly (e.g., under `trtllm_cfg`, bind `recompute_kv_cache_after_weight_updates: ${async_rl.recompute_kv_cache_after_weight_updates}`).
+- **Fix:** Audit resolved interpolations before nulling and override every affected field explicitly (e.g., under `trtllm_cfg`, replace both `in_flight_weight_updates` and `recompute_kv_cache_after_weight_updates`; if interpolating `${async_rl.recompute_kv_cache_after_weight_updates}`, also define that key explicitly in YAML because OmegaConf resolves interpolations before schema defaults).
 
 ### 4. VLM Multimodal Processor Flag (`policy.is_vlm: true`)
 - **Applies to:** Multimodal / VLM configs migrated from `examples/run_vlm_grpo.py`.
