@@ -60,7 +60,7 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
             os.path.dirname(__file__),
             "configs",
             "recipes",
-            "vlm",
+            "qwen2.5",
             "vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.yaml",
         ),
     )
