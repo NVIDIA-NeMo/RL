@@ -2818,6 +2818,7 @@ class MegatronPolicyWorkerImpl(
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
         keep_on_gpu: bool = False,
+        apply_sampling_filter: Optional[bool] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -2872,8 +2873,10 @@ class MegatronPolicyWorkerImpl(
             "use_fused_linear_logprobs", False
         )
         sampling_params = self.sampling_params
-        if self._opd_full_enabled and sampling_params is not None:
-            # Full KL has no sampled-target support restriction; leave rollout unchanged.
+        if (
+            self._opd_full_enabled or apply_sampling_filter is False
+        ) and sampling_params is not None:
+            # Full KL / unfiltered logprobs have no sampled-target support restriction; leave rollout unchanged.
             sampling_params = replace(sampling_params, top_k=None, top_p=1.0)
         logprobs_post_processor = LogprobsPostProcessor(
             cfg=self.cfg,
