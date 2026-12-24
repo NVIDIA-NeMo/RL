@@ -18,13 +18,14 @@ from typing import Any, Literal
 
 import torch
 
-from nemo_rl.config.constants import NATIVE_LORA_CONFIG_KEY
-
 LoraRefitMode = Literal["native", "merged"]
 
 NATIVE_LORA_ADAPTER_ID = 1
 NATIVE_LORA_ADAPTER_NAME = "nemo-rl-online"
 NATIVE_LORA_ADAPTER_PATH = "/nemo-rl/in-memory-online-lora"
+# TODO: Move this key to nemo_rl/config/constants.py once vLLM schemas no longer
+# import lora_utils during config initialization.
+NATIVE_LORA_CONFIG_KEY = "nemo_rl_native_lora"
 
 
 @dataclass(frozen=True)

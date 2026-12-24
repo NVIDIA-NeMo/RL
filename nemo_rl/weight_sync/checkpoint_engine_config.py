@@ -14,15 +14,9 @@
 
 from typing import Any, cast
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.interfaces import (
     CheckpointEngineConfig,
     GenerationConfig,
-)
-from nemo_rl.models.generation.vllm.config import (
-    VllmCheckpointEnginePluginConfig,
-    VllmConfig,
-    VllmRefitConfig,
 )
 
 
@@ -30,6 +24,15 @@ def checkpoint_engine_refit_config(
     generation_config: GenerationConfig,
 ) -> CheckpointEngineConfig | None:
     """Translate a checkpoint-engine refit scope into the internal schema."""
+    # TODO: Restore top-level imports once vLLM schemas move to nemo_rl/config/schema/.
+    # Both imports load vLLM workers, which import this function.
+    from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+    from nemo_rl.models.generation.vllm.config import (
+        VllmCheckpointEnginePluginConfig,
+        VllmConfig,
+        VllmRefitConfig,
+    )
+
     config = cast(VllmConfig, generation_config)
     transport = config.get("refit_transport")
     if transport in (None, "nccl_reshard") or transport in VLLM_SPARSE_REFIT_TRANSPORTS:

@@ -21,7 +21,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from nemo_rl.config.constants import NATIVE_LORA_CONFIG_KEY
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
@@ -32,6 +31,7 @@ def test_native_lora_request_uses_stable_identity(mode):
         NATIVE_LORA_ADAPTER_ID,
         NATIVE_LORA_ADAPTER_NAME,
         NATIVE_LORA_ADAPTER_PATH,
+        NATIVE_LORA_CONFIG_KEY,
         make_native_lora_request,
     )
 

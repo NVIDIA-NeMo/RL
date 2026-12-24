@@ -16,7 +16,6 @@ from copy import deepcopy
 
 import pytest
 
-from nemo_rl.config.constants import NATIVE_LORA_CONFIG_KEY
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.config_overrides import apply_lora_refit_overrides
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
@@ -26,6 +25,7 @@ from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section as check_cross_section_support,
 )
 from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
 from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 

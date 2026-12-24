@@ -18,7 +18,6 @@ from typing import Any, cast
 from nemo_rl.config.constants import (
     MEGATRON_ENGINE_ROLE_KEYS,
     MTP_SPECULATIVE_METHODS,
-    NATIVE_LORA_CONFIG_KEY,
     NATIVE_LORA_DTYPE_BY_PRECISION,
     SFT_V2_WORKER,
     VLLM_SPARSE_REFIT_TRANSPORTS,
@@ -33,6 +32,7 @@ from nemo_rl.models.generation.vllm.config import (
     parse_nvfp4_pertoken_rollout,
     resolve_vllm_video_config,
 )
+from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
 from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
 
