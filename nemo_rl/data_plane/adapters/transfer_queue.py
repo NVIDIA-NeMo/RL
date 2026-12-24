@@ -823,11 +823,15 @@ def export_tq_connection() -> TQConnection:
             "Cross-cluster TQ attachment currently supports simple storage"
         )
 
+    from nemo_rl.distributed.advertise import advertised_host
+
     def endpoint(info: Any) -> TQEndpoint:
+        # Another cluster reaches these through the advertised host (see
+        # NEMO_RL_ADVERTISE_HOSTS); this cluster keeps using the bound address.
         return TQEndpoint(
             role=info.role.value,
             server_id=info.id,
-            host=info.ip,
+            host=advertised_host(info.ip),
             ports=dict(info.ports),
         )
 
