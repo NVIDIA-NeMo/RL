@@ -854,8 +854,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             )
         if _is_gemma4_unified_text_only(model_config):
             weights = _filter_gemma4_unified_multimodal_weights(weights)
-        if self._uses_deepseek_v41_refit():
-            weights = load_deepseek_v41_weights(self.model_runner.model, weights)
         model = getattr(self.model_runner, "model", None)
         aliases = _tied_embedding_aliases(model)
         if aliases:
@@ -1498,8 +1496,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         policy_weights, draft_weights = self._split_policy_and_draft_weights(weights)
         is_deepseek_v41 = self._uses_deepseek_v41_refit()
         if is_deepseek_v41:
-            policy_weights = list(
-                load_deepseek_v41_weights(self.model_runner.model, policy_weights)
+            policy_weights = load_deepseek_v41_weights(
+                self.model_runner.model, policy_weights
             )
         if policy_weights or not is_deepseek_v41:
             self._load_hf_weights(self._without_tied_embedding_aliases(policy_weights))
@@ -1706,8 +1704,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         )
 
     def _uses_deepseek_v41_refit(self) -> bool:
-        model_config = self.model_runner.vllm_config.model_config
-        return "DeepseekV41ForCausalLM" in model_config.architectures
+        config = getattr(self.model_runner.model, "config", None)
+        return getattr(config, "model_type", None) == "deepseek_v41"
 
     def _uses_deepseek_v4_fp8_refit(self) -> bool:
         """Return whether the realized rollout model needs DSV4 FP8 reload hooks."""
@@ -2522,6 +2520,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             "Please call prepare_refit_info when initializing the worker."
         )
 
+        if refit_with_reload_api and self._uses_deepseek_v41_refit():
+            raise RuntimeError(
+                "DeepSeek V4.1 requires the Engram row loader. "
+                "Set refit_with_reload_api=False to use collective refit."
+            )
+
         if refit_with_reload_api and self._uses_deepseek_v4_fp8_refit():
             raise RuntimeError(
                 "DeepSeek V4 FP8 does not support refit_with_reload_api=True "
@@ -2560,7 +2564,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     # batch completes the layer; keep their stream ordered.
                     num_buffers=1
                     if self._uses_native_layerwise_refit("collective")
-                    or self._uses_deepseek_v41_refit()
                     else None,
                 )
                 assert weight_iterator is not None
