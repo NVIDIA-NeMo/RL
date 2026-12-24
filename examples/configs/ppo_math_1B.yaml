@@ -160,6 +160,7 @@ policy:
       target_modules: []
       exclude_modules: []
       match_all_linear: true
+      moe_rank_scaling: false  # Set to true to divide the routed expert rank by the number of experts activated per token.
       dim: 8
       alpha: 32
       dropout: 0.0
@@ -427,6 +428,7 @@ value:
       target_modules: []
       exclude_modules: []
       match_all_linear: true
+      moe_rank_scaling: false  # Set to true to divide the routed expert rank by the number of experts activated per token.
       dim: 8
       alpha: 32
       dropout: 0.0
