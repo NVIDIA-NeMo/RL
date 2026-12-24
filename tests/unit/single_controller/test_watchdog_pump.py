@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import pytest
 import ray.exceptions
 
+from nemo_rl.algorithms import single_controller
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
@@ -211,6 +212,32 @@ class TestStallDetection:
                 await task
 
         # stall_timeout_s=0 would fire instantly if progress were not being seen.
+        asyncio.run(_main())
+
+    def test_warmup_discards_reset_the_idle_timer_until_they_stop(self, monkeypatch):
+        clock = [0.0]
+        monkeypatch.setattr(
+            single_controller, "time", SimpleNamespace(monotonic=lambda: clock[0])
+        )
+        stats = RolloutStats()
+
+        async def _main():
+            ctrl = _make_controller(
+                stats=stats, inflight=4, stall_timeout_s=1.5, stall_action="abort"
+            )
+            task = asyncio.ensure_future(ctrl._stall_watchdog_pump())
+            for _ in range(4):
+                clock[0] += 1.0
+                stats.warmup_discarded_groups += 1
+                ticks = len(ctrl._logger.metrics)
+                async with asyncio.timeout(5.0):
+                    while len(ctrl._logger.metrics) == ticks and not task.done():
+                        await asyncio.sleep(0.001)
+                assert not task.done()
+            clock[0] += 2.0
+            with pytest.raises(RolloutStall):
+                await asyncio.wait_for(task, 5.0)
+
         asyncio.run(_main())
 
     def test_no_progress_while_work_remains_aborts_when_configured(self):

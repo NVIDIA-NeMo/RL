@@ -62,6 +62,8 @@ async_rl:
   max_inflight_prompts: ${ppo.num_prompts_per_step}
   # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
   max_buffered_rollouts: 64
+  # Discard the first this-many prompt groups to finish after each (re)start. GRPO-only; keep 0.
+  rollout_warmup_discard_groups: 0
   # Enable per-rollout diagnostic prints (prompt content / completion previews).
   diagnostics: false
   # Write every consumed sample to the log dir (debug); the format follows debug_writer.

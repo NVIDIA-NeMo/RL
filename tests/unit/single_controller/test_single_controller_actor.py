@@ -4123,7 +4123,9 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
-    ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
+    ctrl._rollout_restorer = SimpleNamespace(
+        restore=AsyncMock(return_value=False), continued_group_ids=frozenset({"g"})
+    )
     ctrl._trainer_warmup_kwargs = None
     ctrl._algo_cfg = GRPOConfig(val_period=0)
     ctrl._train_steps = 0
@@ -4155,6 +4157,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         asyncio.run(ctrl._run_pumps())
 
     assert events == ["snapshot", "dispatch"]
+    assert ctrl._rollout_warmup_exempt_groups == {"g"}
 
 
 @pytest.mark.parametrize(
@@ -4190,7 +4193,9 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     ctrl._algo_cfg = SimpleNamespace(val_at_start=stop_at_start or bool(resume_step))
     ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
     ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
-    ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
+    ctrl._rollout_restorer = SimpleNamespace(
+        restore=AsyncMock(return_value=False), continued_group_ids=frozenset()
+    )
     ctrl._trainer_warmup_kwargs = None
     ctrl._trainer_warmup_task = None
     ctrl._gen = SimpleNamespace(snapshot_step_metrics=MagicMock())
