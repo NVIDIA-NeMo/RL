@@ -20,6 +20,9 @@ import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.models.generation.constants import (
@@ -1383,6 +1386,7 @@ class TestFactory:
         policy.cfg = {
             "offload_policy_before_refit": False,
             "megatron_cfg": {
+                "enabled": True,
                 "tensor_model_parallel_size": 2,
                 "expert_model_parallel_size": 4,
                 "pipeline_model_parallel_size": 1,
@@ -1396,6 +1400,7 @@ class TestFactory:
                 },
             },
         }
+        apply_megatron_generation_overrides({"policy": policy.cfg})
         generation = _mock_megatron_generation(refit_transport="nccl_reshard")
         generation.cfg = policy.cfg["generation"]
 

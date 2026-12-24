@@ -51,7 +51,10 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.config_overrides import apply_config_overrides
+from nemo_rl.config.validation.config_overrides import (
+    apply_config_overrides,
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
@@ -350,6 +353,7 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
         pytest.skip(
             "Neither zero_train_gen_mismatch nor batch_invariant_mode is enabled"
         )
+    apply_megatron_generation_overrides({"policy": policy})
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 

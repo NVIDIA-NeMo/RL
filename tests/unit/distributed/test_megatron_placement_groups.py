@@ -16,6 +16,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.models.generation.megatron import MegatronGeneration
 
 
@@ -30,8 +33,9 @@ def _placement_policy_config(
     mcore_overrides: dict | None = None,
 ) -> dict:
     """Minimal PolicyConfig slice consumed by init_cluster_placement_groups."""
-    return {
+    policy = {
         "megatron_cfg": {
+            "enabled": True,
             "tensor_model_parallel_size": tp,
             "pipeline_model_parallel_size": pp,
             "context_parallel_size": cp,
@@ -39,10 +43,13 @@ def _placement_policy_config(
             "expert_tensor_parallel_size": etp,
         },
         "generation": {
+            "backend": "megatron",
             "colocated": {"enabled": colocated},
             "mcore_generation_config": mcore_overrides or {},
         },
     }
+    apply_megatron_generation_overrides({"policy": policy})
+    return policy
 
 
 @pytest.mark.parametrize(

@@ -25,6 +25,9 @@ import nemo_rl.models.policy.lm_policy as lm_policy
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import generation as incompatible
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -194,6 +197,7 @@ def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
         MegatronGeneration, "prepare_for_generation", prepare_for_generation
     )
 
+    apply_megatron_generation_overrides({"policy": config})
     generation = MegatronGeneration(
         config=config,
         tokenizer=MagicMock(),
@@ -243,6 +247,7 @@ def test_null_refit_transport_selects_packed_collective() -> None:
     config["generation"]["refit_transport"] = None
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
+    apply_megatron_generation_overrides({"policy": config})
     generation = MegatronGeneration(
         config=config,
         tokenizer=MagicMock(),
@@ -292,6 +297,7 @@ def test_inference_optimized_pins_generation_etp_to_one() -> None:
         "expert_tensor_parallel_size", None
     )
 
+    apply_megatron_generation_overrides({"policy": config})
     merged = merged_inference_megatron_cfg(config)
 
     assert merged["expert_tensor_parallel_size"] == 1
@@ -306,6 +312,7 @@ def test_merged_inference_rejects_conflicting_model_overrides() -> None:
         "tensor_model_parallel_size": 2
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     with pytest.raises(
         ValueError, match="model_overrides.tensor_model_parallel_size conflicts"
     ):
@@ -318,6 +325,7 @@ def test_merged_inference_rejects_fp8_with_inherited_fp4() -> None:
     config["megatron_cfg"]["fp4_cfg"] = Fp4Config(enabled=True, fp4="e2m1")
     config["generation"]["mcore_generation_config"]["fp8_cfg"] = {"enabled": True}
 
+    apply_megatron_generation_overrides({"policy": config})
     with pytest.raises(ValueError, match="fp8_cfg and fp4_cfg cannot both be enabled"):
         merged_inference_megatron_cfg(config)
 
@@ -328,6 +336,7 @@ def test_merged_inference_megatron_cfg_clears_freeze_params_regex() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["megatron_cfg"]["freeze_params_regex"] = r"\.indexer\."
 
+    apply_megatron_generation_overrides({"policy": config})
     merged = merged_inference_megatron_cfg(config)
 
     assert merged["freeze_params_regex"] is None
@@ -1171,6 +1180,7 @@ def test_megatron_policy_generation(
     # config-level stop string, unioned with the per-sample stop strings below.
     config["generation"]["stop_strings"] = ["</s>"]
 
+    apply_megatron_generation_overrides({"policy": config})
     mg = None
     try:
         mg = MegatronGeneration(config=config, tokenizer=tokenizer, cluster=cluster)
@@ -1239,6 +1249,7 @@ def test_megatron_policy_generation(
 async def test_megatron_policy_generation_async(cluster, test_input_data, tokenizer):
     """Standalone Megatron async generation."""
     config = deepcopy(basic_megatron_test_config)
+    apply_megatron_generation_overrides({"policy": config})
     mg = None
     try:
         mg = MegatronGeneration(config=config, tokenizer=tokenizer, cluster=cluster)
@@ -1294,6 +1305,7 @@ def test_megatron_generation_colocated(
         # (DP=2 on the 2-GPU cluster); the logprob microbatch must divide it.
         config["logprob_batch_size"] = 1
 
+    apply_megatron_generation_overrides({"policy": config})
     # construction guard: exactly one of `cluster` / `policy` is required
     with pytest.raises(AssertionError):
         MegatronGeneration(config=config, tokenizer=tokenizer)
@@ -1456,6 +1468,7 @@ def test_megatron_generation_non_colocated_refit(
 
     config = deepcopy(basic_megatron_test_config)
 
+    apply_megatron_generation_overrides({"policy": config})
     policy = None
     mg = None
     try:
@@ -1664,6 +1677,7 @@ def test_reserve_http_server_addresses_pins_every_frontend_bundle(
     )
     config = {
         "megatron_cfg": {
+            "enabled": True,
             "tensor_model_parallel_size": model_parallel_size,
             "pipeline_model_parallel_size": 1,
             "expert_model_parallel_size": 1,
@@ -1671,6 +1685,7 @@ def test_reserve_http_server_addresses_pins_every_frontend_bundle(
             "context_parallel_size": 1,
         },
         "generation": {
+            "backend": "megatron",
             "colocated": {"enabled": True},
             "mcore_generation_config": {
                 # This is an override block, not a complete Megatron config.
@@ -1679,6 +1694,7 @@ def test_reserve_http_server_addresses_pins_every_frontend_bundle(
         },
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     urls, rank_to_port, holders = MegatronGeneration.reserve_http_server_addresses(
         cluster, config
     )
@@ -1707,6 +1723,7 @@ def test_frontend_ranks_uses_dedicated_colocated_inference_layout():
     cluster = SimpleNamespace(world_size=lambda: 2)
     config = {
         "megatron_cfg": {
+            "enabled": True,
             "tensor_model_parallel_size": 2,
             "pipeline_model_parallel_size": 1,
             "expert_model_parallel_size": 1,
@@ -1716,6 +1733,7 @@ def test_frontend_ranks_uses_dedicated_colocated_inference_layout():
             "sequence_parallel": False,
         },
         "generation": {
+            "backend": "megatron",
             "colocated": {"enabled": True},
             "mcore_generation_config": {
                 "tensor_model_parallel_size": 1,
@@ -1725,6 +1743,7 @@ def test_frontend_ranks_uses_dedicated_colocated_inference_layout():
         },
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     assert MegatronGeneration.frontend_ranks(cluster, config) == [0, 1]
 
 
@@ -1766,6 +1785,7 @@ def test_frontend_ranks_matches_is_mp_coordinator(tp, cp, pp, world_size):
     cluster = SimpleNamespace(world_size=lambda: world_size)
     config = {
         "megatron_cfg": {
+            "enabled": True,
             "tensor_model_parallel_size": tp,
             "pipeline_model_parallel_size": pp,
             "expert_model_parallel_size": 1,
@@ -1773,11 +1793,13 @@ def test_frontend_ranks_matches_is_mp_coordinator(tp, cp, pp, world_size):
             "context_parallel_size": cp,
         },
         "generation": {
+            "backend": "megatron",
             "colocated": {"enabled": True},
             "mcore_generation_config": {"expose_http_server": True},
         },
     }
 
+    apply_megatron_generation_overrides({"policy": config})
     assert MegatronGeneration.frontend_ranks(cluster, config) == _mp_coordinator_ranks(
         tp, pp, world_size
     )
@@ -1839,3 +1861,17 @@ def test_finish_generation_clears_router_replay_record_state(monkeypatch):
         assert RouterReplay.global_router_replay_instances == [replay]
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+def test_inference_inherits_validated_fp4_and_runtime_train_iters() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    apply_megatron_generation_overrides({"policy": config})
+    fp4 = Fp4Config(enabled=False)
+    config["megatron_cfg"]["fp4_cfg"] = fp4
+    config["megatron_cfg"]["train_iters"] = 42
+
+    merged = merged_inference_megatron_cfg(config)
+
+    assert merged["fp4_cfg"] is fp4
+    assert merged["train_iters"] == 42

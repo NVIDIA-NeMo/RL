@@ -579,3 +579,42 @@ def test_vllm_speculative_load_format(method, draft_refit):
         validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
         assert generation["vllm_cfg"]["load_format"] == "dummy"
     assert generation["_draft_weights_from_refit"] is draft_refit
+
+
+def test_megatron_overrides_preserve_requested_layout_for_validation():
+    megatron = {
+        "enabled": True,
+        "context_parallel_size": 4,
+        "activation_checkpointing": True,
+        "freeze_params_regex": "layers",
+        "model_overrides": {"training": True},
+    }
+    mcore = {
+        "transformer_impl": "inference_optimized",
+        "context_parallel_size": 2,
+        "expert_tensor_parallel_size": 2,
+        "model_overrides": {"inference": True},
+        "prefill_engine": {"tensor_model_parallel_size": 4},
+        "decode_engine": {"tensor_model_parallel_size": 2},
+    }
+    generation = {"backend": "megatron", "mcore_generation_config": mcore}
+    raw = {
+        "policy": {"megatron_cfg": megatron, "generation": generation},
+        "env": {"should_use_nemo_gym": True},
+    }
+
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    inference = generation["_inference_megatron_cfg"]
+    assert inference["expose_http_server"] is True
+    assert inference["activation_checkpointing"] is False
+    assert inference["context_parallel_size"] == 1
+    assert inference["expert_tensor_parallel_size"] == 1
+    assert inference["freeze_params_regex"] is None
+    assert inference["model_overrides"] == {"inference": True}
+    assert "prefill_engine" not in inference
+    assert "decode_engine" not in inference
+    assert mcore["context_parallel_size"] == 2
+    assert mcore["expert_tensor_parallel_size"] == 2
+    assert megatron["context_parallel_size"] == 4
+    assert megatron["model_overrides"] == {"training": True}

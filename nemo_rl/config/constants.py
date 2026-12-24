@@ -46,3 +46,6 @@ SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
 
 # HTTP statuses retried internally by NeMo-Gym
 GYM_RETRY_STATUSES = (429, 500, 502, 503, 504, 520)
+
+# Megatron engine layouts behind Dynamo
+MEGATRON_ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")

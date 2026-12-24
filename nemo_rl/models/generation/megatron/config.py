@@ -85,11 +85,6 @@ class EngineLayoutOverrides(BaseModel, extra="forbid"):
     max_requests: PositiveInt | None = None
 
 
-# Per-role keys of mcore_generation_config: they size one prefill or
-# decode engine behind Dynamo and never reach a model's megatron_cfg.
-ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")
-
-
 class MCoreGenerationSpecificArgs(TypedDict):
     """Megatron fields related only to inference.
 
@@ -219,8 +214,7 @@ class MCoreGenerationSpecificArgs(TypedDict):
     # parity checks should select raw_logprobs explicitly.
     logprobs_mode: Literal["processed_logprobs", "raw_logprobs"]
 
-    # FP8/MXFP8 for the dedicated (non-colocated) inference model;
-    # merged into its `megatron_cfg` by `merged_inference_megatron_cfg`.
+    # FP8/MXFP8 settings for the dedicated inference model.
     fp8_cfg: NotRequired[Fp8Config]
     # Megatron Bridge provider fields without a first-class NeMo-RL setting.
     model_overrides: NotRequired[dict[str, Any]]
@@ -249,38 +243,28 @@ class MCoreGenerationConfig(GenerationConfig):
     # of the config, as TrtllmGeneration injects trtllm_cfg._engine_roles. A
     # worker whose config carries it builds the prefill/decode handoff engine.
     _disaggregation_role: NotRequired[Literal["prefill", "decode"]]
+    # Startup resolves the shared model before Dynamo selects an engine role.
+    _inference_megatron_cfg: NotRequired[dict[str, Any]]
+    _engine_roles: NotRequired[dict[str, dict[str, Any]]]
 
 
 def merged_inference_megatron_cfg(
-    policy_config: PolicyConfig, overrides: Optional[Mapping[str, Any]] = None
+    policy_config: PolicyConfig, *, role: Optional[str] = None
 ) -> dict[str, Any]:
-    """The `megatron_cfg` a dedicated inference model runs with.
+    """Return a fresh inference config for the shared model or one Dynamo engine."""
+    generation = cast(MCoreGenerationConfig, policy_config["generation"])
+    megatron: Mapping[str, Any] = policy_config["megatron_cfg"]
+    engine = (
+        generation.get("_engine_roles", {}).get(role, generation)
+        if role
+        else generation
+    )
+    merged = dict(engine["_inference_megatron_cfg"])
 
-    Args:
-        policy_config: The policy config whose ``megatron_cfg`` is the base and
-            whose ``generation.mcore_generation_config`` overrides it.
-        overrides: Layout keys applied on top of ``mcore_generation_config``,
-            for an inference model whose layout differs from the shared one
-            (a prefill or decode worker with its own TP, PP, EP or ETP). Applied before
-            the keys this merge pins, so context parallelism stays off.
-    """
-    generation_config = cast(MCoreGenerationConfig, policy_config["generation"])
-    gen_overrides: dict[str, Any] = {
-        **(generation_config.get("mcore_generation_config") or {}),
-        **(overrides or {}),
-    }
-    for role_key in ENGINE_ROLE_KEYS:
-        gen_overrides.pop(role_key, None)
-    merged: dict[str, Any] = {
-        **cast(dict[str, Any], policy_config["megatron_cfg"]),
-        **gen_overrides,
-        "activation_checkpointing": False,
-        "context_parallel_size": 1,
-        "freeze_params_regex": None,
-    }
-    # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
-    if merged.get("transformer_impl") == "inference_optimized":
-        merged["expert_tensor_parallel_size"] = 1
+    # Schema validation constructs Fp4Config and setup computes train_iters.
+    for key in ("fp4_cfg", "train_iters"):
+        if key in megatron and key not in engine["mcore_generation_config"]:
+            merged[key] = megatron[key]
 
     # TODO: remove this call once startup validation sees resolved generation overrides
     check_megatron_model(merged, path="policy.generation.mcore_generation_config")

@@ -25,6 +25,7 @@ engine layout from ``mcore_generation_config.prefill_engine`` / ``decode_engine`
 from collections.abc import Mapping
 from typing import Any
 
+from nemo_rl.config.constants import MEGATRON_ENGINE_ROLE_KEYS
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
     Role,
@@ -33,7 +34,6 @@ from nemo_rl.models.generation.disagg_layout import (
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.megatron.config import (
-    ENGINE_ROLE_KEYS,
     EngineLayoutOverrides,
     merged_inference_megatron_cfg,
 )
@@ -84,12 +84,9 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
             divides the other, or when ETP alone makes the expert grid wider
             than TP x CP.
     """
-    overrides = role_overrides(policy_config["generation"], role)
-    # The same merged layout the role's workers are built with (its
-    # context_parallel_size is pinned to 1 by the merge).
     layout = merged_inference_megatron_cfg(
         policy_config,  # type: ignore[arg-type]
-        overrides=overrides,
+        role=role,
     )
     pp = layout["pipeline_model_parallel_size"]
     dense_grid = int(
@@ -107,7 +104,7 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
         layout_key = (
             f"policy.generation.mcore_generation_config.{role}_engine or "
             "policy.generation.mcore_generation_config"
-            if overrides
+            if role in policy_config["generation"].get("_engine_roles", {})
             else "policy.generation.mcore_generation_config"
         )
         raise ValueError(
@@ -152,7 +149,7 @@ def reject_role_layouts_without_dynamo(generation_config: Mapping[str, Any]) -> 
             is set.
     """
     mcore_generation_config = generation_config.get("mcore_generation_config") or {}
-    if any(key in mcore_generation_config for key in ENGINE_ROLE_KEYS):
+    if any(key in mcore_generation_config for key in MEGATRON_ENGINE_ROLE_KEYS):
         raise ValueError(
             "policy.generation.mcore_generation_config.prefill_engine / "
             "decode_engine size Megatron engines behind Dynamo and are ignored "

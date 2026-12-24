@@ -57,7 +57,6 @@ from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
-    role_overrides,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.policy import PolicyConfig
@@ -76,40 +75,17 @@ LOGGER = logging.getLogger(__name__)
 def role_policy_config(
     policy_config: Mapping[str, Any],
     role: Role,
-    overrides: Mapping[str, int],
 ) -> dict[str, Any]:
-    """The policy config a worker of one role builds its engine from.
+    """Copy the shared policy and apply the prefill or decode layout.
 
-    A deep copy of ``policy_config`` with the role in
-    ``generation._disaggregation_role`` (what makes the worker build the handoff
-    engine for that role) and ``overrides`` (the role's
-    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` keys) merged into
-    ``generation.mcore_generation_config``, which is where the dedicated
-    inference policy takes its layout from. ``generation.dynamo`` is turned
-    off: each engine is a plain Megatron engine sized by its own layout, and
-    only ``MegatronDynamoGeneration`` serves through Dynamo. ``policy_config``
-    is left as is.
-
-    Args:
-        policy_config: The full ``policy`` config.
-        role: ``prefill`` or ``decode``.
-        overrides: Keys from ``dynamo_config.role_overrides``; empty for
-            a role that keeps the shared ``mcore_generation_config``.
-
-    Returns:
-        A fresh config for one engine of ``role``.
+    The role selects the handoff engine. Disable Dynamo on the worker so its
+    NVLink span reflects its own layout. Only the fleet serves through Dynamo.
     """
     config = copy.deepcopy(dict(policy_config))
     generation: dict[str, Any] = dict(config["generation"])
-    # Off, so each plain MegatronGeneration derives its NVLink span from its
-    # own layout rather than using the fleet's widest engine.
     generation["dynamo"] = False
     generation["_disaggregation_role"] = role
-    if overrides:
-        generation["mcore_generation_config"] = {
-            **generation["mcore_generation_config"],
-            **overrides,
-        }
+    generation.update(generation.pop("_engine_roles", {}).get(role, {}))
     config["generation"] = generation
     return config
 
@@ -1237,10 +1213,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         # Each role's engines are built from the policy config with that
         # role and its overrides.
         policy_config_by_role: dict[str, dict[str, Any]] = {
-            role: role_policy_config(
-                self._policy_config, role, role_overrides(self.cfg, role)
-            )
-            for role in ROLES
+            role: role_policy_config(self._policy_config, role) for role in ROLES
         }
         # One call per engine, in launch order, that starts it.
         starts: list[

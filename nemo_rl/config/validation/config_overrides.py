@@ -15,8 +15,12 @@
 import warnings
 from typing import Any, cast
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+from nemo_rl.config.constants import (
+    MEGATRON_ENGINE_ROLE_KEYS,
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+)
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -329,6 +333,56 @@ def apply_trtllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     generation["trtllm_cfg"] = resolved["trtllm_cfg"]
 
 
+def apply_megatron_generation_overrides(config: dict[str, Any]) -> None:
+    """Resolve the shared Megatron inference model and any Dynamo engine layouts.
+
+    Keep the requested CP and ETP values in mcore_generation_config so startup
+    checks can reject unsupported settings before workers use the resolved ones.
+    """
+    policy = config.get("policy") or {}
+    generation = policy.get("generation")
+    if not generation or generation.get("backend") != "megatron":
+        return
+    megatron = policy.get("megatron_cfg")
+    mcore = generation.get("mcore_generation_config")
+    if not megatron or not megatron.get("enabled") or mcore is None:
+        return
+
+    # shared inference model
+    inference = {**megatron, **mcore}
+    for key in MEGATRON_ENGINE_ROLE_KEYS:
+        inference.pop(key, None)
+    inference["activation_checkpointing"] = False
+    inference["context_parallel_size"] = 1
+    inference["freeze_params_regex"] = None
+    generation["_inference_megatron_cfg"] = inference
+
+    # dynamo engine layouts
+    generation.pop("_engine_roles", None)
+    layouts = [inference]
+    if generation.get("dynamo"):
+        # Megatron imports the policy checks during package initialization.
+        from nemo_rl.models.generation.megatron.dynamo_config import role_overrides
+
+        engines = {}
+        for role in ROLES:
+            overrides = role_overrides(generation, role)
+            if overrides:
+                layout = {**inference, **overrides}
+                layouts.append(layout)
+                engines[role] = {
+                    "mcore_generation_config": {**mcore, **overrides},
+                    "_inference_megatron_cfg": layout,
+                }
+        if engines:
+            generation["_engine_roles"] = engines
+
+    # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
+    if inference.get("transformer_impl") == "inference_optimized":
+        for layout in layouts:
+            layout["expert_tensor_parallel_size"] = 1
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -340,6 +394,7 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     # need run after apply_nemo_gym_overrides
     apply_vllm_overrides(config, entrypoint=entrypoint)
     apply_trtllm_overrides(config, entrypoint=entrypoint)
+    apply_megatron_generation_overrides(config)
     # need run after apply_vllm_overrides
     apply_data_overrides(config)
     apply_nemo_gym_actor_overrides(config, entrypoint=entrypoint)

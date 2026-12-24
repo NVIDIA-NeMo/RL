@@ -41,6 +41,9 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_token_ids
@@ -4118,7 +4121,7 @@ def create_megatron_test_config(
     attention_backend: Optional[str] = None,
 ) -> PolicyConfig:
     """Create a test config for Megatron policy worker."""
-    return {
+    config: PolicyConfig = {
         "model_name": model_name,
         "tokenizer": {"name": model_name},
         "generation_batch_size": 2,  # Small batch size for testing
@@ -4266,6 +4269,8 @@ def create_megatron_test_config(
         "scheduler": None,  # Remove default scheduler
         "max_grad_norm": 1.0,
     }
+    apply_megatron_generation_overrides({"policy": config})
+    return config
 
 
 @pytest.fixture(scope="function")

@@ -19,6 +19,9 @@ from types import SimpleNamespace
 import pytest
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
@@ -98,7 +101,9 @@ def _megatron_config(prefill_engine=None, decode_engine=None, **overrides) -> di
 
 
 def _policy(generation: dict | None = None) -> dict:
-    return {**MEGATRON_POLICY, "generation": generation or _megatron_config()}
+    policy = {**MEGATRON_POLICY, "generation": generation or _megatron_config()}
+    apply_megatron_generation_overrides({"policy": policy})
+    return policy
 
 
 def _set(*path, value):
@@ -186,6 +191,7 @@ def test_engines_take_their_width_from_the_policy_layout() -> None:
     assert engine_widths(policy) == {"prefill": 2, "decode": 2}
     # The same mcore_generation_config overrides the engine workers are built with.
     policy["generation"]["mcore_generation_config"]["tensor_model_parallel_size"] = 4
+    apply_megatron_generation_overrides({"policy": policy})
     widths = engine_widths(policy)
     assert widths == {"prefill": 4, "decode": 4}
     layout = resolve_disagg_layout(policy["generation"])
@@ -298,7 +304,7 @@ def test_each_role_builds_its_engines_with_its_own_expert_grid() -> None:
     for role, ep, etp in (("prefill", 4, 2), ("decode", 1, 1)):
         layout = merged_inference_megatron_cfg(
             policy,  # type: ignore[arg-type]
-            overrides=role_overrides(generation, role),
+            role=role,
         )
         assert layout["expert_model_parallel_size"] == ep
         assert layout["expert_tensor_parallel_size"] == etp
@@ -319,6 +325,8 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
     policy = _policy(generation)
 
     assert engine_width(policy, "prefill") == 2
+    decode = generation["_engine_roles"]["decode"]
+    assert decode["_inference_megatron_cfg"]["expert_tensor_parallel_size"] == 1
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
         check_generation_settings(generation, megatron_cfg=policy["megatron_cfg"])
 

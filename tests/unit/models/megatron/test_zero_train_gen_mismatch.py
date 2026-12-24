@@ -30,6 +30,9 @@ from typing import Any
 import pytest
 from packaging.version import Version
 
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.models.megatron import zero_train_gen_mismatch as zgm
 
 # Installed-package versions that satisfy every gate in `_validate_packages`.
@@ -43,12 +46,13 @@ GOOD_VERSIONS = {
 
 def _policy_config() -> dict[str, Any]:
     """Smallest policy config that passes every zero-KL gate (recipe-complete)."""
-    return {
+    policy = {
         "precision": "bfloat16",
         "make_sequence_length_divisible_by": 64,
         "sequence_packing": {"enabled": False},
         "dynamic_batching": {"enabled": False, "sequence_length_round": 64},
         "megatron_cfg": {
+            "enabled": True,
             "zero_train_gen_mismatch": True,
             "batch_invariant_mode": True,
             "batch_invariant_backend": "te_native",
@@ -80,6 +84,8 @@ def _policy_config() -> dict[str, Any]:
             },
         },
     }
+    apply_megatron_generation_overrides({"policy": policy})
+    return policy
 
 
 def _install_fake_module(
@@ -198,6 +204,7 @@ def test_batch_invariant_allows_matched_tensor_parallel():
     config = _policy_config()
     config["megatron_cfg"]["tensor_model_parallel_size"] = 2
     config["generation"]["mcore_generation_config"]["tensor_model_parallel_size"] = 2
+    apply_megatron_generation_overrides({"policy": config})
     assert zgm.validate_batch_invariant_mode(config).violations == []
 
 
@@ -205,6 +212,7 @@ def test_batch_invariant_rejects_tensor_parallel_above_two():
     config = _policy_config()
     config["megatron_cfg"]["tensor_model_parallel_size"] = 4
     config["generation"]["mcore_generation_config"]["tensor_model_parallel_size"] = 4
+    apply_megatron_generation_overrides({"policy": config})
     result = zgm.validate_batch_invariant_mode(config)
     assert any("tensor_model_parallel_size <= 2" in v for v in result.violations)
 
@@ -213,6 +221,7 @@ def test_batch_invariant_reports_a_train_generation_tp_mismatch():
     config = _policy_config()
     config["megatron_cfg"]["tensor_model_parallel_size"] = 2
     config["generation"]["mcore_generation_config"]["tensor_model_parallel_size"] = 1
+    apply_megatron_generation_overrides({"policy": config})
     result = zgm.validate_batch_invariant_mode(config)
     assert any(
         "same Megatron settings" in v and "tensor_model_parallel_size" in v
@@ -273,6 +282,7 @@ def test_batch_invariant_requires_the_batch_invariant_fields():
 
 
 def _validate(config: dict[str, Any], **kwargs: Any) -> zgm.ZeroTrainGenValidation:
+    apply_megatron_generation_overrides({"policy": config})
     return zgm.validate_zero_train_gen_mismatch(
         config, check_packages=False, check_platform=False, **kwargs
     )
@@ -878,6 +888,7 @@ def test_validate_kl_checks_batch_invariant_mode_without_the_preset():
 def test_batch_invariant_requires_recipe_values_instead_of_rewriting(mutate, expected):
     config = _policy_config()
     mutate(config)
+    apply_megatron_generation_overrides({"policy": config})
     before = copy.deepcopy(config)
     result = zgm.validate_batch_invariant_mode(config)
     assert any(expected in v for v in result.violations), result.violations

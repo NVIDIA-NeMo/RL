@@ -105,7 +105,10 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
-from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+    apply_nemo_gym_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -240,6 +243,7 @@ def _make_master_config(
             "expose_http_server": False,
             "kv_cache_management_mode": "recompute",
         }
+        apply_megatron_generation_overrides({"policy": policy_config})
         policy_config["model_name"] = "test-model"
     if backend == "sglang":
         generation_config["sglang_cfg"] = {
@@ -1168,6 +1172,7 @@ def test_build_clusters_sizes_megatron_dynamo_replicas_from_the_engine_layouts(
     }
     master_config.policy["megatron_cfg"] = dict(MEGATRON_POLICY["megatron_cfg"])
     master_config.policy["generation"] = generation
+    apply_megatron_generation_overrides({"policy": master_config.policy})
     cluster_nodes = 2 + inference_nodes
     master_config.cluster = ClusterConfig(
         num_nodes=cluster_nodes, gpus_per_node=8, segment_size=1
