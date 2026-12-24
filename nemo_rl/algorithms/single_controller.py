@@ -84,6 +84,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
@@ -137,12 +138,7 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     MasterConfig,
-    algo_config,
     dedicated_value_enabled,
-    is_ppo_run,
-    rollout_snapshots_enabled,
-    validate_forest_objective,
-    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
@@ -178,6 +174,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
+from nemo_rl.config.utils import get_algo_config, is_ppo_run, rollout_snapshots_enabled
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
@@ -467,7 +464,7 @@ class SingleControllerActor:
                 wandb_config=master_config.logger.wandb,
             )
         )
-        self._algo_cfg = algo_config(master_config)
+        self._algo_cfg = get_algo_config(master_config)
         self._async_cfg = master_config.async_rl
         self._is_ppo: bool = is_ppo_run(master_config)
         self._streaming_ppo: bool = (
@@ -6165,7 +6162,6 @@ class SingleControllerActor:
         logical = has_logical_owners(meta)
         if logical:
             validate_forest_estimator(self._advantage_estimator, is_ppo=self._is_ppo)
-            validate_forest_objective(self._algo_cfg, self._master_config.loss_fn)
         if self._advantage_estimator is None:
             return meta, True
 

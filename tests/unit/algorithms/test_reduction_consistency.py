@@ -28,6 +28,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import group_token_mean_weights
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
@@ -35,7 +36,10 @@ from nemo_rl.algorithms.opd import (
     OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.algo import check_common
@@ -292,7 +296,9 @@ def test_batch_distinguishes_the_reductions() -> None:
 def test_unsupported_combinations_are_rejected(normalization: str, term: str) -> None:
     cfg, extra = _loss_config(normalization, term)
     config = MasterConfig.model_construct(
-        policy={"megatron_cfg": {"enabled": True}},
+        async_rl=AsyncRLConfig(),
+        grpo=GRPOConfig(async_grpo=None, adv_estimator={"name": "opd"}),
+        policy={"megatron_cfg": {"enabled": True}, "generation": {"temperature": 1.0}},
         loss_fn=cfg,
         on_policy_distillation=OnPolicyDistillationConfig(
             enabled=True, full=extra["opd_full"]

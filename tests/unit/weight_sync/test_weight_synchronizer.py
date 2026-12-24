@@ -1265,7 +1265,8 @@ class TestMegatronWeightSynchronizer:
                     "backend": "megatron",
                     "mcore_generation_config": {},
                     "colocated": {"enabled": True},
-                }
+                },
+                megatron_cfg={"enabled": True},
             )
 
     def test_colocated_allows_mcore_refit_transport(self):

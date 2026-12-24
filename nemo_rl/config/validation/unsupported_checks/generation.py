@@ -39,6 +39,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
+from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.sglang.config import SGLangConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
@@ -143,6 +145,19 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             feature=f"{path}.vllm_cfg.enable_prefix_caching=false",
             condition="using router replay with vLLM generation",
             suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
+        )
+
+    # fleet health probes
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and vllm.get("http_api_server_count", 1) > 1
+        and config.async_rl.generation_fleet_health.enabled
+    ):
+        raise_unsupported_feature(
+            feature="multiple HTTP API servers",
+            condition="using async_rl.generation_fleet_health.enabled=true",
+            suggestion="set policy.generation.vllm_cfg.http_api_server_count=1.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/pull/5075",
         )
 
     # worker profiling
@@ -439,6 +454,34 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
+def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Reject unsupported SGLang generation configurations."""
+    # resolve config
+    generation = cast("SGLangConfig", get_generation_config(config))
+    sglang = generation["sglang_cfg"]
+
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # rollout health monitor
+        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+            sglang.get("sglang_fault_tolerance_config", {})
+        )
+        if fault_tolerance.use_fault_tolerance:
+            raise_unsupported_feature(
+                feature="SGLang fault tolerance",
+                condition="using SingleController",
+                suggestion="set policy.generation.sglang_cfg.sglang_fault_tolerance_config.use_fault_tolerance=false.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/5354",
+            )
+
+        # refit deadline
+        if config.async_rl.generation_fleet_health.refit_timeout_s is not None:
+            raise_unsupported_feature(
+                feature="a refit deadline",
+                condition="using SingleController with SGLang",
+                suggestion="set async_rl.generation_fleet_health.refit_timeout_s=null.",
+            )
+
+
 def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
     # resolve config
@@ -530,10 +573,13 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
 
-def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Dynamo generation configurations."""
     # resolve config
+    generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
+    policy = get_policy_config(config)
+    router_replay = policy.get("router_replay") if policy else None
 
     # generation backend
     if backend not in ("vllm", "megatron"):
@@ -543,6 +589,39 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
             suggestion="use vLLM or Megatron, or disable Dynamo.",
         )
 
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        if backend == "vllm":
+            # fleet health
+            if config.async_rl.generation_fleet_health.enabled:
+                raise_unsupported_feature(
+                    feature="async_rl.generation_fleet_health.enabled=true",
+                    condition="using vLLM with policy.generation.dynamo=true",
+                    suggestion="disable fleet health because restarted shards do not register with Dynamo.",
+                )
+        elif backend == "megatron":
+            # router replay
+            if router_replay and router_replay.get("enabled"):
+                raise_unsupported_feature(
+                    feature="policy.router_replay.enabled=true",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="disable router replay because the KV handoff does not transfer replay buffers.",
+                )
+
+            # quantization
+            if policy and policy.get("quant_cfg") is not None:
+                raise_unsupported_feature(
+                    feature="policy.quant_cfg",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="remove policy.quant_cfg.",
+                )
+
+            # rollout serving
+            raise_unsupported_feature(
+                feature="policy.generation.dynamo=true",
+                condition="using Megatron generation for SingleController rollouts",
+                suggestion="disable Dynamo until rollouts can be sent to the frontend.",
+            )
+
     # megatron generation
     if backend == "megatron" and entrypoint in (
         EntryPoint.GRPO,
@@ -551,7 +630,7 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
         raise_unsupported_feature(
             feature="policy.generation.dynamo=true with backend=megatron",
             condition=f"using legacy {entrypoint.value}",
-            suggestion="use SingleController or disable Dynamo.",
+            suggestion="disable Dynamo.",
         )
 
 
@@ -568,6 +647,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
+    top_logprobs = generation.get("top_logprobs", 0)
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     async_rl_enabled = async_grpo_enabled or async_ppo_enabled
@@ -583,9 +663,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     if dynamo:
-        _check_dynamo(generation, entrypoint=entrypoint)
+        _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
+    elif backend == "sglang":
+        _check_sglang(config, entrypoint=entrypoint)
     elif backend == "trtllm":
         _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
@@ -667,15 +749,60 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # single controller with nemo gym
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and enable_nemo_gym
-        and backend not in ("vllm", "megatron", "trtllm")
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and enable_nemo_gym:
+        if backend not in ("vllm", "megatron", "trtllm"):
+            raise_unsupported_feature(
+                feature=f"{backend} generation",
+                condition="using SingleController with NeMo Gym",
+                suggestion="use vLLM, Megatron or TRT-LLM generation.",
+            )
+
+        # gym omits top_k from requests, so the server must apply it
+        if generation.get("top_k") and backend not in ("vllm", "trtllm"):
+            raise_unsupported_feature(
+                feature="policy.generation.top_k",
+                condition=f"using SingleController with NeMo-Gym and {backend} generation",
+                suggestion="set policy.generation.top_k=null or use vLLM or TRT-LLM generation.",
+            )
+
+    # single controller generation backends
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend not in (
+        "vllm",
+        "megatron",
+        "sglang",
+        "trtllm",
     ):
         raise_unsupported_feature(
             feature=f"{backend} generation",
-            condition="using SingleController with NeMo Gym",
-            suggestion="use vLLM, Megatron or TRT-LLM generation.",
+            condition="using SingleController",
+            suggestion="use vLLM, Megatron, SGLang or TRT-LLM generation.",
+        )
+
+    # refit actor transport
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and config.async_rl.refit_actor.enabled
+        and (
+            backend not in ("vllm", "trtllm")
+            or refit_transport not in (None, "nccl_reshard")
+        )
+    ):
+        raise_unsupported_feature(
+            feature="async_rl.refit_actor.enabled",
+            condition=f"using {backend} generation with refit_transport={refit_transport}",
+            suggestion="use vLLM or TRT-LLM with refit_transport=null or nccl_reshard, or disable the refit actor.",
+        )
+
+    # fleet health
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and backend in ("megatron", "sglang")
+        and config.async_rl.generation_fleet_health.enabled
+    ):
+        raise_unsupported_feature(
+            feature="async_rl.generation_fleet_health.enabled=true",
+            condition=f"using policy.generation.backend={backend!r}",
+            suggestion="disable fleet health.",
         )
 
     # evaluation backend
@@ -740,26 +867,47 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=suggestion,
             )
 
-    # sampler replay
-    if replay_enabled and entrypoint != EntryPoint.EVAL:
-        # generation backend
-        if backend != "vllm":
-            raise_unsupported_feature(
-                feature="policy.generation.sampler_replay.enabled",
-                condition=f"using {backend} generation",
-                suggestion="use the vLLM generation backend.",
-            )
+    # sampler head backend
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and top_logprobs > 0
+        and backend != "vllm"
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.top_logprobs > 0",
+            condition=f"using {backend} generation in SingleController",
+            suggestion="set policy.generation.backend=vllm.",
+        )
 
-        # entrypoint
-        if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
-            if entrypoint == EntryPoint.DISTILLATION:
-                condition = "using distillation"
-            else:
-                condition = f"using legacy {entrypoint.value.upper()}"
+    # sampler replay backend
+    if replay_enabled and entrypoint != EntryPoint.EVAL and backend != "vllm":
+        raise_unsupported_feature(
+            feature="policy.generation.sampler_replay.enabled",
+            condition=f"using {backend} generation",
+            suggestion="use the vLLM generation backend.",
+        )
+
+    # sampler head capture
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
+        if entrypoint == EntryPoint.DISTILLATION:
+            condition = "using distillation"
+        else:
+            condition = f"using legacy {entrypoint.value.upper()}"
+
+        # sampler replay
+        if replay_enabled:
             raise_unsupported_feature(
                 feature="policy.generation.sampler_replay.enabled",
                 condition=condition,
                 suggestion="use SingleController with NeMo-Gym and vLLM.",
+            )
+
+        # unused sampler candidates
+        if top_logprobs > 0:
+            raise_unsupported_feature(
+                feature="policy.generation.top_logprobs > 0",
+                condition=condition,
+                suggestion="set policy.generation.top_logprobs=0.",
             )
 
     # offload before refit
