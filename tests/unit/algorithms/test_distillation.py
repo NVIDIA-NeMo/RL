@@ -38,6 +38,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
@@ -1471,6 +1472,9 @@ def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypat
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
+    apply_config_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.DISTILLATION
+    )
     generation_checks.check_generation(
         master_config, entrypoint=EntryPoint.DISTILLATION
     )

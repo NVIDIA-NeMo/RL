@@ -152,14 +152,10 @@ from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.megatron.router_replay import (
-    configure_vllm_for_router_replay,
-    router_replay_enabled,
-)
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
@@ -1405,10 +1401,6 @@ def setup(
             # not via checkpoint-engine.
             checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
             assert checkpoint_engine_config is not None
-
-        configure_vllm_for_router_replay(policy_config)
-        vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
 
         # Real-quant vLLM loads the policy-exported ModelOpt config, so the
         # policy is built first rather than in parallel with generation.

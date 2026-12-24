@@ -75,7 +75,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -486,12 +485,6 @@ def setup(
     # ==========================
     backend = generation_config["backend"]
     student_policy = None
-
-    if backend == "vllm":
-        generation_config = cast(VllmConfig, generation_config)
-        merge_vllm_hf_overrides(
-            generation_config.setdefault("vllm_kwargs", {}), policy_config
-        )
 
     # Real-quant vLLM loads the policy-exported ModelOpt config, so the policy
     # is built first.

@@ -106,6 +106,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.config_overrides import (
+    apply_config_overrides,
     apply_generation_overrides,
     apply_megatron_generation_overrides,
     apply_nemo_gym_overrides,
@@ -460,7 +461,7 @@ def test_build_generation_passes_sglang_config():
     generation.finish_generation.assert_called_once_with()
 
 
-def test_build_generation_merges_vllm_hf_overrides():
+def test_build_generation_receives_merged_vllm_hf_overrides():
     """Generation-only vLLM HF overrides survive next to the policy's."""
     master_config = _make_master_config()
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
@@ -468,6 +469,9 @@ def test_build_generation_merges_vllm_hf_overrides():
     master_config.policy["generation"]["vllm_kwargs"] = {
         "hf_overrides": {"generation_only": 1}
     }
+    apply_config_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
     with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
@@ -5777,14 +5781,17 @@ class TestStartupOverlap:
         )
 
     def test_vllm_generation_config_writes_are_idempotent(self):
-        # The early submit applies them before the reserve applies them again.
         mc = _make_master_config(backend="vllm")
         mc.policy["model_name"] = "test-model"
         mc.policy["hf_config_overrides"] = {"rope_theta": 1.0}
 
-        sc_setup_mod._apply_vllm_generation_config(mc)
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         keys_after_first = set(mc.policy["generation"])
-        sc_setup_mod._apply_vllm_generation_config(mc)
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
         assert set(mc.policy["generation"]) == keys_after_first
         assert mc.policy["generation"]["model_name"] == "test-model"
@@ -6051,6 +6058,9 @@ class TestRealQuantSetup:
         mc.policy["model_name"] = "test-model"
         if user_config is not None:
             mc.policy["hf_config_overrides"] = {"quantization_config": user_config}
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         return mc
 
     @pytest.mark.parametrize("user_config", [None, _REAL_QUANT_CONFIG])
@@ -7648,6 +7658,9 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     )
     mc.token_capture.enabled = True
     mc.policy["generation"]["top_logprobs"] = top_logprobs
+    apply_config_overrides(
+        {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
     mc.env = {"should_use_nemo_gym": True, "nemo_gym": {}}
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
 

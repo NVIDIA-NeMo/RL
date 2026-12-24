@@ -106,7 +106,6 @@ from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -739,10 +738,6 @@ def setup(
     if backend == "vllm":
         # vLLM generation: setup config, then initialize with policy
         generation_config = cast(VllmConfig, generation_config)
-
-        merge_vllm_hf_overrides(
-            generation_config.setdefault("vllm_kwargs", {}), policy_config
-        )
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
             init_generation_fn=init_vllm,

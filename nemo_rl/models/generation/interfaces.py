@@ -274,7 +274,7 @@ class GenerationConfig(TypedDict):
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
-    model_name: NotRequired[str]  # Not Required b/c GRPO writes this
+    model_name: NotRequired[str]  # Training inherits policy.model_name.
     stop_token_ids: list[int] | None
     stop_strings: list[str] | None
     bad_words: NotRequired[list[str] | None]

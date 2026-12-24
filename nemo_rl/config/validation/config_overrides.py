@@ -25,6 +25,7 @@ from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    merge_vllm_hf_overrides,
     parse_nvfp4_pertoken_rollout,
     resolve_vllm_video_config,
 )
@@ -281,6 +282,39 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
             stacklevel=2,
         )
         vllm["load_format"] = "auto"
+
+    # shared hugging face settings
+    if entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        vllm_kwargs = generation.get("vllm_kwargs") or {}
+        if policy.get("hf_config_overrides") or "hf_overrides" in vllm_kwargs:
+            merge_vllm_hf_overrides(generation.setdefault("vllm_kwargs", {}), policy)
+
+    # router replay
+    router_replay = policy.get("router_replay")
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and router_replay
+        and router_replay.get("enabled")
+    ):
+        vllm_kwargs = generation.setdefault("vllm_kwargs", {})
+        vllm_kwargs["enable_return_routed_experts"] = True
+
+    # sampler logprobs
+    top_logprobs = generation.get("top_logprobs", 0)
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and isinstance(top_logprobs, int)
+        and top_logprobs > 0
+    ):
+        vllm_kwargs = generation.setdefault("vllm_kwargs", {})
+        cap = vllm_kwargs.get("max_logprobs")
+        if cap is None or (cap != -1 and cap < top_logprobs):
+            vllm_kwargs["max_logprobs"] = top_logprobs
 
 
 def apply_nemo_gym_actor_overrides(

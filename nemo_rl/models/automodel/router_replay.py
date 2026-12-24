@@ -173,7 +173,7 @@ def microbatch_routed_experts(
         raise ValueError(
             "policy.router_replay.enabled but this microbatch carries no routed_experts. "
             "The rollout must return them (vLLM enable_return_routed_experts, set by "
-            "configure_vllm_for_router_replay), and every data path from the rollout to "
+            "apply_vllm_overrides), and every data path from the rollout to "
             "this forward must keep the field (TQ field selection, or an algorithm's own "
             "data whitelist)."
         )

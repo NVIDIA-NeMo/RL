@@ -20,15 +20,14 @@ import torch
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.config_overrides import (
     apply_megatron_generation_overrides,
+    apply_vllm_overrides,
 )
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 @pytest.mark.mcore
-def test_configure_vllm_for_router_replay_preserves_prefix_cache():
-    from nemo_rl.models.megatron.router_replay import configure_vllm_for_router_replay
-
+def test_vllm_router_replay_preserves_prefix_cache():
     config = {
         "router_replay": {"enabled": True},
         "generation": {
@@ -39,7 +38,7 @@ def test_configure_vllm_for_router_replay_preserves_prefix_cache():
         "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
     }
 
-    configure_vllm_for_router_replay(config)
+    apply_vllm_overrides({"policy": config}, entrypoint=EntryPoint.GRPO)
 
     assert config["generation"]["vllm_kwargs"]["enable_return_routed_experts"] is True
     assert config["generation"]["vllm_cfg"]["enable_prefix_caching"] is True
