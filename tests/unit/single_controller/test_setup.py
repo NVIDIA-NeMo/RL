@@ -1223,6 +1223,9 @@ def test_native_top_logprobs_rejects_dynamo():
         check_single_controller(mc)
 
     mc.env = {"should_use_nemo_gym": True}
+    check_single_controller(mc)
+    with pytest.raises(ValueError, match="token_capture.enabled"):
+        validate_single_controller_config(mc)
     mc.token_capture.enabled = True
     check_single_controller(mc)
 

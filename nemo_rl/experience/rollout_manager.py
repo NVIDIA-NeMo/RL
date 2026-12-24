@@ -19,6 +19,7 @@ import copy
 import enum
 import json
 import math
+import sys
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -2933,6 +2934,7 @@ class RolloutManager:
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
         task_indices: Optional[Mapping[int, int]] = None,
         validation: ValidationRollout | None = None,
+        sampler_keys: list[str] | None = None,
     ) -> PromptGroupRecord:
         if rollout_ids is None:
             assert generation_indices is None
@@ -2947,6 +2949,11 @@ class RolloutManager:
                         input_sample, validation
                     )
                 return await self._impl.run_rollout(input_sample, validation=validation)
+            if sampler_keys is not None:
+                assert isinstance(self._impl, AsyncRolloutImpl)
+                return await self._impl.run_rollout(
+                    input_sample, sampler_keys=sampler_keys
+                )
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
         assert validation is None
@@ -3020,6 +3027,13 @@ class RolloutManager:
     def drain_step_reward_metrics(self, step: int) -> dict[str, float]:
         """Report this step's rewards and retire this and older step tallies."""
         return drain_step_reward_metrics(self._step_rewards, step)
+
+    async def _clear_sampler_staging(self, keys: list[str]) -> None:
+        assert self._tq_buffer is not None
+        async with self._tq_buffer.data_plane_checkpoint_barrier.mutation(
+            "group_removals"
+        ) as cut:
+            await self._tq_buffer.clear_staging_keys(cut, keys)
 
     async def generate_and_push(
         self,
@@ -3125,6 +3139,10 @@ class RolloutManager:
         # separately and terminates from within, since exhausting it is a statement
         # about the prompt rather than about the fleet.
         while infra_attempts < policy.max_infra_attempts:
+            if last_infra_error is not None:
+                # Back off only after the previous attempt released its staging rows.
+                await asyncio.sleep(policy.backoff_for(infra_attempts))
+                last_infra_error = None
             start_version = self._weight_version
             # A lineage-tracked prompt reuses its durable logical ID only after the
             # prior attempt's buffer slot was removed successfully. Ordinary callers
@@ -3154,8 +3172,7 @@ class RolloutManager:
                             group_attempt
                         )
                     if self._stage_sampler_candidates:
-                        assert isinstance(self._impl, AsyncRolloutImpl)
-                        record = await self._impl.run_rollout(
+                        record = await self.run_rollout(
                             attempt_input_sample, sampler_keys=sampler_keys
                         )
                     else:
@@ -3241,9 +3258,6 @@ class RolloutManager:
                     if infra_attempts >= policy.max_infra_attempts:
                         break
                     self._stats.record_redispatch(reason)
-                    # The backpressure permit is held across this sleep, so the wait is
-                    # capped by max_backoff_s rather than growing without bound.
-                    await asyncio.sleep(policy.backoff_for(infra_attempts))
                     group_attempt += 1
                     continue
 
@@ -3281,10 +3295,16 @@ class RolloutManager:
             finally:
                 # Staging is private to this attempt, even on filtering or retry.
                 if sampler_keys:
-                    async with self._tq_buffer.data_plane_checkpoint_barrier.mutation(
-                        "group_removals"
-                    ) as cut:
-                        await self._tq_buffer.clear_staging_keys(cut, sampler_keys)
+                    unwinding = sys.exception() is not None
+                    try:
+                        await asyncio.shield(self._clear_sampler_staging(sampler_keys))
+                    except Exception as cleanup_exc:
+                        if not unwinding:
+                            raise
+                        print(
+                            f"  warn: sampler staging cleanup failed: {cleanup_exc!r}",
+                            flush=True,
+                        )
 
             self._stats.committed += 1
             rollout_metrics = record.rollout_metrics

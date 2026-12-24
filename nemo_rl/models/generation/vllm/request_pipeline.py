@@ -18,7 +18,10 @@ The worker's ``_serve_rollout`` builds the result; ``rollout_output`` assembles
 its output tensors for ``generate_async``.
 """
 
+import asyncio
 import logging
+from collections.abc import Awaitable
+from contextlib import suppress
 from typing import Any, Optional, cast
 
 import torch
@@ -35,6 +38,26 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
+
+
+_STAGING_DRAIN_TIMEOUT_S = 30.0
+
+
+async def drain_cancelled_staging(completion: Awaitable[Any]) -> None:
+    """Wait for a cancelled request's PUT before cleanup, without pinning a shard."""
+    pending = asyncio.gather(completion, return_exceptions=True)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _STAGING_DRAIN_TIMEOUT_S
+    while not pending.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            LOGGER.warning(
+                "Timed out draining sampler staging after cancellation. A late PUT may leave an orphan row."
+            )
+            return
+        # A second cancellation must neither cancel the PUT nor reset the deadline.
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((pending,), timeout=remaining)
 
 
 def _selected_logprobs(completion: Any) -> list[float]:

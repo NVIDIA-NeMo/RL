@@ -108,6 +108,7 @@ from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprob
 from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
+    drain_cancelled_staging,
     rollout_output,
     rollout_result,
 )
@@ -2147,7 +2148,7 @@ class VllmAsyncGenerationWorkerImpl(
             try:
                 await asyncio.shield(write)
             except asyncio.CancelledError:
-                await write
+                await drain_cancelled_staging(write)
                 raise
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 

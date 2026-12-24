@@ -20,7 +20,6 @@ import secrets
 import time
 import warnings
 from collections import defaultdict
-from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import (
     TYPE_CHECKING,
@@ -68,7 +67,10 @@ from nemo_rl.models.generation.vllm.draft_utils import (
     draft_module_sharing_disable_required,
 )
 from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
-from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
+from nemo_rl.models.generation.vllm.request_pipeline import (
+    drain_cancelled_staging,
+    rollout_output,
+)
 from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
     assert_reload_refit_config_supported,
@@ -471,7 +473,7 @@ class VllmGeneration(GenerationInterface):
         # and it should not be discovered with getattr at the read site.
         self._refit_membership: Optional["RefitMembership"] = None
         # restart_shard must restore the fleet's staging mode on each new leader.
-        self._sampler_staging_setup: tuple["DataPlaneConfig", str] | None = None
+        self._sampler_staging_setup: Optional[tuple["DataPlaneConfig", str]] = None
         self._token_capture_setup: Optional[_TokenCaptureSetup] = None
         self._token_capture_media: Optional["MediaColumnSpec"] = None
         self._rollout_weight_version: Optional[int] = None
@@ -1620,15 +1622,7 @@ class VllmGeneration(GenerationInterface):
         except (asyncio.CancelledError, GeneratorExit):
             ray.cancel(worker_gen_proxy)
             if "sampler_staging_key" in data:
-                # RolloutManager must wait for the PUT before clearing staging
-                # under the checkpoint barrier. A sibling timeout can cancel
-                # this task again while the worker is still writing.
-                completion = asyncio.gather(
-                    worker_gen_proxy.completed(), return_exceptions=True
-                )
-                while not completion.done():
-                    with suppress(asyncio.CancelledError):
-                        await asyncio.shield(completion)
+                await drain_cancelled_staging(worker_gen_proxy.completed())
             raise
 
     async def generate_text_async(

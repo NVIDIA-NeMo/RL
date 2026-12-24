@@ -563,6 +563,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     if (
         generation.get("dynamo")
         and generation.get("top_logprobs")
+        and not (config.env or {}).get("should_use_nemo_gym")
         and not token_capture.enabled
     ):
         raise_unsupported_feature(

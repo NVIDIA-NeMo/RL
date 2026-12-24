@@ -689,6 +689,14 @@ class GenerationInterface(ABC):
             f"{type(self).__name__} generation backend"
         )
 
+    def setup_native_sampler_staging(
+        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+    ) -> None:
+        """Stage native rollout sampler candidates in the data plane."""
+        raise NotImplementedError(
+            f"Native sampler staging is not supported by {type(self).__name__}"
+        )
+
     def setup_token_capture(
         self,
         dp_cfg: "DataPlaneConfig",

@@ -510,8 +510,7 @@ class TestGenerateAndPushFlow:
     def test_native_sampler_clears_every_attempt(self, outcome):
         buf = _FakeBuffer()
         buf.clear_staging_keys = AsyncMock()
-        impl = Mock(spec=AsyncRolloutImpl)
-        mgr = _make_manager(buf, impl)
+        mgr = _make_manager(buf, _FakeImpl())
         mgr._stage_sampler_candidates = True
         mgr._filter_zero_variance_groups = True
 
@@ -523,7 +522,9 @@ class TestGenerateAndPushFlow:
                 raise asyncio.CancelledError
             return _scored_record(1.0, float(outcome == "filtered"))
 
-        impl.run_rollout = generate
+        mgr.run_rollout = generate
+        if outcome in ("failed", "cancelled"):
+            buf.clear_staging_keys.side_effect = RuntimeError("cleanup failed")
         task = mgr.generate_and_push({"idx": 0})
         if outcome in ("failed", "cancelled"):
             with pytest.raises(
@@ -535,6 +536,28 @@ class TestGenerateAndPushFlow:
         buf.clear_staging_keys.assert_awaited_once()
         assert buf.clear_staging_keys.await_args.args[1] == ["first", "second"]
         assert len(buf.commit_calls) == (outcome == "committed")
+
+    def test_native_sampler_clears_before_retry_backoff(self, monkeypatch):
+        buf = _FakeBuffer()
+        buf.clear_staging_keys = AsyncMock()
+        mgr = _make_manager(
+            buf, _FakeImpl(), RolloutRetryPolicy.single_attempt(max_infra_attempts=2)
+        )
+        mgr._stage_sampler_candidates = True
+
+        async def generate(_sample, *, sampler_keys):
+            sampler_keys.append("turn")
+            if not buf.clear_staging_keys.await_count:
+                raise GenerationUnavailable("worker disappeared")
+            return _scored_record(1.0, 0.0)
+
+        async def backoff(_delay):
+            buf.clear_staging_keys.assert_awaited_once()
+
+        monkeypatch.setattr(asyncio, "sleep", backoff)
+        mgr.run_rollout = generate
+        assert _run(mgr.generate_and_push({"idx": 0})) is RolloutOutcome.COMMITTED
+        assert buf.clear_staging_keys.await_count == 2
 
     @pytest.mark.parametrize("max_skipped_prompts", [0, 1])
     @pytest.mark.parametrize("grouped", [False, True])

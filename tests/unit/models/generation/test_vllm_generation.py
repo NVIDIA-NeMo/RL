@@ -1194,6 +1194,7 @@ async def test_native_sampler_cancellation_drains_put_without_clearing() -> None
         try:
             await asyncio.wait_for(cancelled.wait(), 5)
             dispatch.cancel()  # A sibling also times out during the PUT.
+            producer.cancel()
             await asyncio.sleep(0)
             assert not producer.done() and not dispatch.done()
         finally:
@@ -1204,15 +1205,49 @@ async def test_native_sampler_cancellation_drains_put_without_clearing() -> None
     worker._sampler_store.clear.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_cancelled_sampler_releases_shard_when_worker_never_finishes() -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {"vllm_cfg": {"async_engine": True}}
+    generation.worker_group = MagicMock()
+    generation.fleet_selector = MagicMock()
+    generation.fleet_selector.next_shard.return_value = 0
+    stream = generation.worker_group.run_single_worker_single_data.return_value
+    stream.__anext__.side_effect = asyncio.CancelledError
+    stream.completed.return_value = asyncio.get_running_loop().create_future()
+    results = generation._async_generate_base(
+        BatchedDataDict({"sampler_staging_key": ["turn"]}),
+        method_name="generate_async",
+        data_validation_fn=lambda _: True,
+    )
+    with (
+        patch.object(ray, "cancel") as cancel,
+        patch(
+            "nemo_rl.models.generation.vllm.request_pipeline._STAGING_DRAIN_TIMEOUT_S",
+            0.01,
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await asyncio.wait_for(asyncio.shield(anext(results)), timeout=1)
+    cancel.assert_called_once_with(stream)
+    generation.fleet_selector.release.assert_called_once_with(0)
+
+
 @pytest.mark.vllm
 @pytest.mark.asyncio
 async def test_native_packed_logprobs_without_gym() -> None:
     # Only the vLLM shard installs the engine.
     from vllm import SamplingParams
+    from vllm.logprobs import FlatLogprobs
     from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
 
     llm = _ScriptedAsyncLLM([10])
-    llm.output_processor = MagicMock()
+    llm.output_processor = types.SimpleNamespace(
+        request_states={}, add_request=lambda request: None
+    )
     worker = _rollout_worker(llm, top_logprobs=1)
     worker._init_token_capture_state()
     worker.SamplingParams = SamplingParams
@@ -1222,10 +1257,29 @@ async def test_native_packed_logprobs_without_gym() -> None:
     with patch("nemo_rl.data_plane.build_data_plane_client"):
         await worker.setup_native_sampler_staging(MagicMock(), "staging")
     worker._sampler_store = MagicMock()
-    await _generate_one(worker, [1, 2, 3], sampler_key="turn")
-    params = llm.calls[0][1]
-    assert params.flat_logprobs and params.output_kind == RequestOutputKind.FINAL_ONLY
-    assert worker._packed_capture_hook is not None
+    for key in ("turn", None):
+        await _generate_one(worker, [1, 2, 3], sampler_key=key)
+        params = llm.calls[-1][1]
+        history = FlatLogprobs() if params.flat_logprobs else []
+        lp = LogprobsProcessor(
+            tokenizer=None,
+            logprobs=history,
+            prompt_logprobs=None,
+            cumulative_logprob=0.0,
+            num_logprobs=params.logprobs,
+            num_prompt_logprobs=None,
+        )
+        request_id = key or "validation"
+        llm.output_processor.request_states[request_id] = types.SimpleNamespace(
+            logprobs_processor=lp, output_kind=params.output_kind
+        )
+        llm.output_processor.add_request(types.SimpleNamespace(request_id=request_id))
+        if key is not None:
+            assert params.output_kind == RequestOutputKind.FINAL_ONLY
+            assert isinstance(lp.logprobs, PackedSelectedLogprobs)
+        else:
+            assert lp.logprobs is history
+    worker._sampler_store.put.assert_called_once()
 
 
 @pytest.mark.asyncio
