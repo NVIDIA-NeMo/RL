@@ -230,3 +230,45 @@ def test_vllm_video_requires_request_mappings(kwargs, message):
     validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
     with pytest.raises(ValueError, match=message):
         check_generation(Config(policy=raw["policy"]), entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
+def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
+    generation = {
+        "backend": backend,
+        "vllm_cfg": {"async_engine": False, "expose_http_server": False},
+        "mcore_generation_config": {"expose_http_server": False},
+        "trtllm_cfg": {"async_engine": False, "expose_http_server": False},
+    }
+    config = {
+        "policy": {"generation": generation},
+        "env": {"should_use_nemo_gym": True},
+    }
+
+    validation.apply_config_overrides(config, entrypoint=EntryPoint.GRPO)
+
+    assert generation["vllm_cfg"] == {
+        "async_engine": backend == "vllm",
+        "expose_http_server": backend == "vllm",
+    }
+    assert generation["mcore_generation_config"] == {
+        "expose_http_server": backend == "megatron"
+    }
+    assert generation["trtllm_cfg"] == {
+        "async_engine": backend == "trtllm",
+        "expose_http_server": backend == "trtllm",
+    }
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL])
+def test_dynamo_enables_async_vllm_without_exposing_http(entrypoint):
+    vllm = {"async_engine": False, "expose_http_server": False}
+    generation = {"backend": "vllm", "dynamo": True, "vllm_cfg": vllm}
+    if entrypoint == EntryPoint.EVAL:
+        config = {"generation": generation}
+    else:
+        config = {"policy": {"generation": generation}}
+
+    validation.apply_config_overrides(config, entrypoint=entrypoint)
+
+    assert vllm == {"async_engine": True, "expose_http_server": False}

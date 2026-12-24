@@ -105,6 +105,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -8129,10 +8130,12 @@ def test_trtllm_unsupported_options_fail_before_resources(option, expected_match
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
+def test_trtllm_gym_enables_omitted_async_and_http_before_validation():
     mc = _trtllm_sc_config()
     mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
     mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
+    apply_nemo_gym_overrides(dict(mc))
+    assert mc.policy["generation"]["trtllm_cfg"]["expose_http_server"]
     check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

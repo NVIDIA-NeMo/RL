@@ -203,9 +203,7 @@ def _check_resources(
         and teachers_enabled
     ):
         # async rollouts
-        if entrypoint == EntryPoint.GRPO and not uses_async_rollouts(
-            config, generation
-        ):
+        if entrypoint == EntryPoint.GRPO and not uses_async_rollouts(generation):
             raise ValueError("Non-colocated OPD teachers require async rollouts.")
 
         # teacher placement

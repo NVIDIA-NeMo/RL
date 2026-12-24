@@ -193,7 +193,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     condition="recalibrating per-tensor FP8 KV scales",
                     suggestion="set async_rl.recompute_kv_cache_after_weight_updates=true.",
                 )
-        elif uses_async_rollouts(config, generation):
+        elif uses_async_rollouts(generation):
             raise_unsupported_feature(
                 feature="async rollouts",
                 condition="using FP8 KV cache",
@@ -645,8 +645,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="set policy.generation.backend to vllm or sglang.",
             )
 
-        # gym and dynamo enable the async engine during setup
-        if backend == "vllm" and not uses_async_rollouts(config, generation):
+        # async engine
+        if backend == "vllm" and not uses_async_rollouts(generation):
             raise_unsupported_feature(
                 feature="policy.generation.vllm_cfg.async_engine=false",
                 condition="using SingleController with Automodel",

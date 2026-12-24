@@ -92,6 +92,7 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
@@ -9200,7 +9201,7 @@ def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
 
 
 @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
-def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backend):
+def test_async_grpo_uses_gym_engine_overrides(grpo_validation_config, backend):
     config = grpo_validation_config
     config.grpo.async_grpo.enabled = True
     generation = config.policy["generation"]
@@ -9213,8 +9214,9 @@ def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backen
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
     config.env["should_use_nemo_gym"] = True
+    apply_nemo_gym_overrides(dict(config))
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
-    assert not generation[f"{backend}_cfg"]["async_engine"]
+    assert generation[f"{backend}_cfg"]["async_engine"]
 
 
 def test_async_grpo_rejects_sglang(grpo_validation_config):

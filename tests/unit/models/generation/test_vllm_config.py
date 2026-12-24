@@ -18,6 +18,7 @@ from typing import cast
 import pytest
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section as check_cross_section_support,
@@ -434,7 +435,7 @@ def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
     assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
 
 
-def test_gym_enables_async_http_and_turn_priority_without_mutating_settings():
+def test_gym_validation_preserves_overridden_settings():
     vllm = {
         "async_engine": False,
         "expose_http_server": False,
@@ -445,6 +446,7 @@ def test_gym_enables_async_http_and_turn_priority_without_mutating_settings():
     config = GenerationTestConfig(
         policy={"generation": generation}, env={"should_use_nemo_gym": True}
     )
+    apply_nemo_gym_overrides(dict(config))
     original = deepcopy(config)
     check_generation(config, entrypoint=EntryPoint.NONE)
     assert config == original

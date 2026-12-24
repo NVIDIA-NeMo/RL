@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.environments.nemo_gym import NemoGym, _external_staging_backend
 from nemo_rl.experience.failures import GymTransportError
 from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
@@ -966,12 +967,7 @@ def test_postprocess_passes_the_scored_response_to_attribution() -> None:
     assert receipt["terminal_selection"] == "response_id"
 
 
-def test_setup_nemo_gym_config_megatron_keeps_async_rollout_check_satisfied() -> None:
-    """setup_nemo_gym_config must not set mcore_generation_config.async_engine.
-
-    Megatron inference is always async. Startup validation rejects an explicit
-    async_engine setting in mcore_generation_config.
-    """
+def test_gym_megatron_rollouts_are_async_without_an_engine_flag() -> None:
     from nemo_rl.algorithms.grpo import MasterConfig
     from nemo_rl.environments.nemo_gym import (
         setup_nemo_gym_config,
@@ -989,6 +985,7 @@ def test_setup_nemo_gym_config_megatron_keeps_async_rollout_check_satisfied() ->
         },
     )
 
+    apply_nemo_gym_overrides(dict(config))
     setup_nemo_gym_config(config, tokenizer=None)
 
     mcore_cfg = config.policy["generation"]["mcore_generation_config"]
@@ -1053,6 +1050,7 @@ def test_gym_actor_config_dynamo_turns_on_gyms_dynamo_dialect(
         },
     )
 
+    apply_nemo_gym_overrides(dict(config))
     setup_nemo_gym_config(config, tokenizer=None)
     assert should_use_nemo_gym(config) is True
 

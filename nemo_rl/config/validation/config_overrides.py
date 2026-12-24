@@ -172,6 +172,40 @@ def apply_opd_teacher_overrides(config: dict[str, Any]) -> None:
     raw_opd["non_colocated_teachers"]["resolved_teachers"] = resolved
 
 
+def apply_nemo_gym_overrides(config: dict[str, Any]) -> None:
+    """Expose the generation backend's HTTP server for NeMo-Gym rollouts."""
+    env = config.get("env")
+    if not env or not env.get("should_use_nemo_gym"):
+        return
+
+    generation = (config.get("policy") or {}).get("generation")
+    if not generation:
+        return
+
+    backend = generation.get("backend")
+    if backend in ("vllm", "trtllm"):
+        engine = generation.get(f"{backend}_cfg")
+        if engine is not None:
+            engine["async_engine"] = True
+            engine["expose_http_server"] = True
+    elif backend == "megatron":
+        # Megatron inference is always asynchronous.
+        mcore = generation.get("mcore_generation_config")
+        if mcore is not None:
+            mcore["expose_http_server"] = True
+
+
+def apply_dynamo_overrides(config: dict[str, Any]) -> None:
+    """Enable the async vLLM engine served by Dynamo."""
+    generation = (config.get("policy") or config).get("generation")
+    if not generation or not generation.get("dynamo"):
+        return
+
+    vllm = generation.get("vllm_cfg")
+    if generation.get("backend") == "vllm" and vllm is not None:
+        vllm["async_engine"] = True
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -182,3 +216,5 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     apply_vllm_video_overrides(config, entrypoint=entrypoint)
     apply_data_overrides(config)
     apply_opd_teacher_overrides(config)
+    apply_nemo_gym_overrides(config)
+    apply_dynamo_overrides(config)

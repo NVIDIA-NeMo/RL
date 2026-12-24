@@ -3244,26 +3244,12 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
 
     generation_config = config.policy["generation"]
 
-    # Enable the backend's OpenAI-compatible server.
     if generation_config["backend"] == "vllm":
-        generation_config["vllm_cfg"]["async_engine"] = True
-        generation_config["vllm_cfg"]["expose_http_server"] = True
         if generation_config["vllm_cfg"].get("prioritize_later_turns"):
             enable_vllm_turn_priority(generation_config)
             # Each actor applies it to its own composed config (_apply_turn_priority).
             config.env.setdefault("nemo_gym", {})["turn_priority"] = True
-    elif generation_config["backend"] == "megatron":
-        # Megatron inference is always async. At startup, outdated_checks.py
-        # rejects an explicit mcore_generation_config.async_engine setting.
-        generation_config["mcore_generation_config"]["expose_http_server"] = True
-    elif generation_config["backend"] == "trtllm":
-        # Must stay in sync with should_use_nemo_gym, which reads
-        # trtllm_cfg.expose_http_server to decide Gym owns the rollouts. Under
-        # disaggregation the server is also what the disagg frontend reaches
-        # each engine on, so there is no non-HTTP Gym path for this backend.
-        generation_config["trtllm_cfg"]["async_engine"] = True
-        generation_config["trtllm_cfg"]["expose_http_server"] = True
-    else:
+    elif generation_config["backend"] not in ("megatron", "trtllm"):
         raise ValueError(
             "NeMo-Gym setup supports vllm, megatron, or trtllm "
             f"generation; got {generation_config['backend']!r}"

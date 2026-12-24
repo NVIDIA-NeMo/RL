@@ -54,13 +54,10 @@ from nemo_rl.environments.nemo_gym_multi_harness import (
 )
 
 
-@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
-def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
+def test_setup_nemo_gym_config_clears_stop_settings() -> None:
     generation = {
-        "backend": backend,
-        "vllm_cfg": {"async_engine": False, "expose_http_server": False},
-        "mcore_generation_config": {"expose_http_server": False},
-        "trtllm_cfg": {"async_engine": False, "expose_http_server": False},
+        "backend": "vllm",
+        "vllm_cfg": {},
         "stop_strings": ["stop"],
         "stop_token_ids": [1],
     }
@@ -68,17 +65,6 @@ def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
 
     setup_nemo_gym_config(config, tokenizer=None)
 
-    assert generation["vllm_cfg"] == {
-        "async_engine": backend == "vllm",
-        "expose_http_server": backend == "vllm",
-    }
-    assert generation["mcore_generation_config"] == {
-        "expose_http_server": backend == "megatron"
-    }
-    assert generation["trtllm_cfg"] == {
-        "async_engine": backend == "trtllm",
-        "expose_http_server": backend == "trtllm",
-    }
     assert generation["stop_strings"] is None
     assert generation["stop_token_ids"] is None
 
@@ -123,7 +109,7 @@ def test_setup_nemo_gym_config_allows_unset_image_tile_cap(tile_option: dict) ->
         policy={"generation": {"backend": "vllm", "vllm_cfg": {}}},
     )
     setup_nemo_gym_config(config, tokenizer=None)
-    assert config.policy["generation"]["vllm_cfg"]["expose_http_server"] is True
+    assert config.policy["generation"]["stop_strings"] is None
 
 
 @pytest.mark.parametrize(

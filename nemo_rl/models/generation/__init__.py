@@ -18,7 +18,6 @@ from typing import cast
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
-from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
 from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm import VllmConfig
@@ -122,16 +121,7 @@ def configure_generation_config(
         # on startup refit to initialize all generator weights, including frozen
         # vision parameters; freezing alone does not exclude them from refit.
         config["vllm_cfg"].setdefault("load_format", "auto" if is_eval else "dummy")
-        if dynamo_enabled(config):
-            if not config["vllm_cfg"]["async_engine"]:
-                # Dynamo serves the engine's AsyncLLM, so turning the async engine
-                # on is required even when the user did not request it.
-                print(
-                    "  [Dynamo] policy.generation.dynamo=true: using the async "
-                    "vLLM engine (vllm_cfg.async_engine=true)",
-                    flush=True,
-                )
-                config["vllm_cfg"]["async_engine"] = True
+
         # set load_format
         if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
             config["vllm_cfg"]["load_format"] = "auto"

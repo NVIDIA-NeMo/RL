@@ -35,6 +35,7 @@ from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_dynamo_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.other import (
     check_other as check_other_compatibility,
@@ -2428,10 +2429,11 @@ def test_legacy_ppo_requires_async_ppo_block():
         check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
-def test_async_ppo_dynamo_enables_async_engine_during_setup():
+def test_async_ppo_dynamo_enables_async_engine_before_validation():
     config = _make_ppo_validation_config()
     config.policy["generation"]["dynamo"] = True
     config.policy["generation"]["vllm_cfg"]["async_engine"] = False
+    apply_dynamo_overrides(dict(config))
     check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 

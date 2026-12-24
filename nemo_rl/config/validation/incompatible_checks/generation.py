@@ -78,8 +78,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     transport = generation.get("refit_transport")
     vllm_kwargs = generation.get("vllm_kwargs") or {}
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-    async_engine = uses_async_rollouts(config, generation)
-    expose_http_server = enable_nemo_gym or vllm.get("expose_http_server")
+    async_engine = uses_async_rollouts(generation)
+    expose_http_server = vllm.get("expose_http_server")
     api_server_count = vllm.get("http_api_server_count", 1)
     interval_ms = vllm.get("actor_gil_switch_interval_ms")
     threshold = vllm.get("actor_gc_threshold")
@@ -609,7 +609,7 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # async engine
-    async_engine = uses_async_rollouts(config, generation)
+    async_engine = uses_async_rollouts(generation)
     if not async_engine:
         raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
 
@@ -1001,7 +1001,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if (
         async_grpo_enabled
         and backend in ("vllm", "trtllm")
-        and not uses_async_rollouts(config, generation)
+        and not uses_async_rollouts(generation)
     ):
         raise ValueError(
             "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."

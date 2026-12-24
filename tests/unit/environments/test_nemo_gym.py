@@ -29,7 +29,10 @@ from PIL import Image
 from yaml import safe_load
 
 from nemo_rl.algorithms.grpo import MasterConfig
-from nemo_rl.config.validation.config_overrides import apply_data_overrides
+from nemo_rl.config.validation.config_overrides import (
+    apply_data_overrides,
+    apply_nemo_gym_overrides,
+)
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.multimodal_utils import (
     MULTIMODAL_CONTENT_TYPES,
@@ -1392,8 +1395,11 @@ def test_nemo_gym_stub_module():
 def nemo_gym_vllm_generation(cluster, nemo_gym_tokenizer):  # noqa: F811
     generation_config = deepcopy(basic_vllm_test_config)
     master_config = MasterConfig.model_construct(
-        policy={"generation": generation_config}, data={}
+        policy={"generation": generation_config},
+        data={},
+        env={"should_use_nemo_gym": True},
     )
+    apply_nemo_gym_overrides(dict(master_config))
     setup_nemo_gym_config(master_config, nemo_gym_tokenizer)
 
     generation_config["vllm_cfg"]["max_model_len"] = 16_384

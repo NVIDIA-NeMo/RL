@@ -280,21 +280,11 @@ def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
     )
 
 
-def uses_async_rollouts(config: BaseModel, generation: GenerationConfig) -> bool:
-    """Return whether generation uses async rollouts after setup."""
-    env = get_env_config(config)
-    if (
-        env
-        and env.get("should_use_nemo_gym")
-        and generation["backend"] in ("vllm", "trtllm")
-    ):
-        return True
+def uses_async_rollouts(generation: GenerationConfig) -> bool:
+    """Return whether the generation backend uses asynchronous rollouts."""
     backend = generation["backend"]
     if backend == "vllm":
-        return bool(
-            generation.get("dynamo")
-            or (generation.get("vllm_cfg") or {}).get("async_engine")
-        )
+        return bool((generation.get("vllm_cfg") or {}).get("async_engine"))
     if backend == "trtllm":
         return bool((generation.get("trtllm_cfg") or {}).get("async_engine"))
     if backend == "sglang":
