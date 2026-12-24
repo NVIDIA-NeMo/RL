@@ -20,6 +20,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from nemo_rl.config.constants import ENGRAM_ROW_SLICE_MARKER
 from nemo_rl.models.generation.vllm.engram_refit import load_engram_rows
 from nemo_rl.models.generation.vllm.speculator_runtime import (
     ModelUpdateCoverage,
@@ -27,6 +28,7 @@ from nemo_rl.models.generation.vllm.speculator_runtime import (
 )
 
 TABLE = "layers.1.engram.embed.weight"
+ROW_PREFIX = TABLE + ENGRAM_ROW_SLICE_MARKER
 BIAS = "layers.1.ffn.gate.bias_vl"
 
 
@@ -76,13 +78,13 @@ def test_mixed_and_row_only_buckets(
     left = packed[1:].view(4, 64)
     left.copy_(torch.arange(1, 5)[:, None])
     right = torch.arange(5, 9, dtype=torch.bfloat16)[:, None].repeat(1, 64)
-    miss = (f"{TABLE}.__nrl_rows_0_1", left[:1])
+    miss = (f"{ROW_PREFIX}0_1", left[:1])
     mixed = [
-        (f"{TABLE}.__nrl_rows_1_4", left),
+        (f"{ROW_PREFIX}1_4", left),
         (BIAS, torch.ones(1)),
         ("norm.weight", torch.ones(2)),
     ]
-    last = (f"{TABLE}.__nrl_rows_5_4", right)
+    last = (f"{ROW_PREFIX}5_4", right)
 
     def quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert rows.is_contiguous() and rows.data_ptr() % 16 == 0
@@ -123,8 +125,8 @@ def test_mixed_and_row_only_buckets(
 @pytest.mark.parametrize(
     ("name", "error"),
     [
-        (f"{TABLE}.__nrl_rows_8_2", "bounds"),
-        (f"{TABLE}.__nrl_rows_0_1", "payload"),
+        (f"{ROW_PREFIX}8_2", "bounds"),
+        (f"{ROW_PREFIX}0_1", "payload"),
     ],
 )
 def test_bad_row_slices_fail_even_off_rank(
@@ -136,11 +138,13 @@ def test_bad_row_slices_fail_even_off_rank(
 
 def test_unsupported_engram_storage(model: torch.nn.Module) -> None:
     payload = torch.ones(2, 64, dtype=torch.bfloat16)
-    name = f"{TABLE}.__nrl_rows_3_2"
+    name = f"{ROW_PREFIX}3_2"
     model.embed_tokens.peer_rows = 2
-    with pytest.raises(ValueError, match="shard layout"):
+    with pytest.raises(ValueError, match="shard layout.*peer_rows=2"):
         load_engram_rows(model, name, payload)
     model.embed_tokens.peer_rows = 0
     model.embed_tokens.weight_scale_inv = torch.zeros(4, 1, dtype=torch.uint8)
-    with pytest.raises(ValueError, match="MXFP8 storage"):
+    with pytest.raises(
+        ValueError, match=r"MXFP8 storage.*expected scale \(4, 2\).*got \(4, 1\)"
+    ):
         load_engram_rows(model, name, payload)
