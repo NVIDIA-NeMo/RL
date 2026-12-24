@@ -209,6 +209,24 @@ def _check_automodel(
             f"pretrained draft checkpoint. Set {path}.draft.model_name."
         )
 
+    # draft embed/head shared with the policy
+    if (
+        draft
+        and draft.enabled
+        and getattr(draft, "share_embed_and_head_with_policy", False)
+    ):
+        if draft.speculator_type == "eagle3":
+            raise ValueError(
+                f"{path}.draft.share_embed_and_head_with_policy=true requires "
+                "speculator_type dspark or dflash, got eagle3."
+            )
+        if draft.train_embed_and_head:
+            raise ValueError(
+                f"{path}.draft.share_embed_and_head_with_policy=true requires "
+                f"{path}.draft.train_embed_and_head=false: the draft serves and "
+                "trains with the policy's embed_tokens/lm_head."
+            )
+
 
 def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
     """Check model overrides and precision for training and inference models.

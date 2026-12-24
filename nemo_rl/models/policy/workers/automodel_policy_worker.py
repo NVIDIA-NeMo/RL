@@ -59,6 +59,7 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.draft.embed_share import SHARED_EMBED_AND_HEAD_NAMES
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -97,6 +98,7 @@ from nemo_rl.models.automodel.utils import (
 )
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy.draft_config import draft_shares_embed_and_head
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
     LogprobOutputSpec,
@@ -383,7 +385,9 @@ def automodel_lora_params_generator(
 
 
 def _module_params_generator(
-    model: nn.Module, target_dtype: torch.dtype
+    model: nn.Module,
+    target_dtype: torch.dtype,
+    skip: frozenset[str] = frozenset(),
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Generator that yields (name, tensor) pairs, converting DTensors to local tensors and adapting to HF format.
 
@@ -392,6 +396,7 @@ def _module_params_generator(
         target_dtype: The default dtype for refit tensors. Source-FP32
             ``e_score_correction_bias``, ``A_log``, and
             ``hc_{attn,ffn}_{base,scale}`` tensors retain FP32.
+        skip: ``state_dict`` names to leave out, before any gather.
 
     Yields:
         Tuples of (fully_qualified_name, tensor) where tensors are converted to
@@ -411,6 +416,8 @@ def _module_params_generator(
     state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
     for name, tensor, owner_group in _refit_state_items(state_dict):
+        if name in skip:
+            continue
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
                 model,
@@ -455,17 +462,21 @@ def automodel_params_generator(
     model: nn.Module,
     target_dtype: torch.dtype,
     draft_model: Optional[nn.Module] = None,
+    draft_skip: frozenset[str] = frozenset(),
 ) -> Generator[tuple[str, torch.Tensor], None, None]:
     """Policy weights, followed by ``draft.<name>`` weights when co-training.
 
     The draft is a plain HF module (no LoRA, no state-dict adapter), so
     ``_module_params_generator``'s merge/adapt steps are no-ops for it.
+    ``draft_skip`` names draft ``state_dict`` entries vLLM shares with the target.
     """
     yield from _module_params_generator(model, target_dtype)
     if draft_model is not None:
         from nemo_rl.models.automodel.draft.runtime import draft_refit_export_name
 
-        for name, tensor in _module_params_generator(draft_model, target_dtype):
+        for name, tensor in _module_params_generator(
+            draft_model, target_dtype, skip=draft_skip
+        ):
             yield f"draft.{draft_refit_export_name(name)}", tensor
 
 
@@ -2127,7 +2138,10 @@ class AutomodelPolicyWorkerImpl(
 
             # The draft is a native HF module: no adapter, no LoRA. DTensor
             # .shape is already the global shape, so no gather is needed here.
+            draft_skip = self._draft_refit_skip()
             for name, tensor in self.draft_model.state_dict().items():
+                if name in draft_skip:
+                    continue
                 fqn = draft_refit_export_name(name)
                 dtype = _refit_tensor_dtype(fqn, tensor, self.dtype)
                 state_dict_info[f"draft.{fqn}"] = (tensor.shape, dtype)
@@ -2142,11 +2156,17 @@ class AutomodelPolicyWorkerImpl(
             assert self.draft_model is None
             yield from self._weight_exporter.iter_params()
             return
+        draft_model = self.draft_model if include_draft else None
+        draft_skip = frozenset() if draft_model is None else self._draft_refit_skip()
         yield from automodel_params_generator(
-            self.model,
-            self.dtype,
-            draft_model=self.draft_model if include_draft else None,
+            self.model, self.dtype, draft_model=draft_model, draft_skip=draft_skip
         )
+
+    def _draft_refit_skip(self) -> frozenset[str]:
+        """Draft ``state_dict`` names the refit omits because vLLM shares them."""
+        if draft_shares_embed_and_head(self.cfg.get("draft")):
+            return SHARED_EMBED_AND_HEAD_NAMES
+        return frozenset()
 
     def _refit_params_generator(
         self,

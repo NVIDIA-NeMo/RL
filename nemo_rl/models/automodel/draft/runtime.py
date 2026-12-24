@@ -25,9 +25,14 @@ from torch.distributed.tensor import DTensor
 from nemo_rl.models.automodel.draft.common import DSparkForwardOutput
 from nemo_rl.models.automodel.draft.draft_qwen3 import Qwen3DSparkModel
 from nemo_rl.models.automodel.draft.eagle3_llama import Eagle3DraftModel
+from nemo_rl.models.automodel.draft.embed_share import (
+    check_policy_embed_and_head,
+    copy_policy_embed_and_head,
+)
 from nemo_rl.models.automodel.draft.hidden_capture import DSparkHiddenCapture
 from nemo_rl.models.automodel.draft.loss import compute_dspark_loss
 from nemo_rl.models.policy import Eagle3DraftConfig
+from nemo_rl.models.policy.draft_config import draft_shares_embed_and_head
 
 
 def anchor_sampling_seed(
@@ -87,6 +92,8 @@ class _DraftRuntimeBase:
         self._dp_rank: int = dist.get_rank(dp_group) if dp_group is not None else 0
         self._global_batch_index: int = 0
         self._microbatch_index: int = 0
+        # Policy whose embed_tokens/lm_head values the draft takes each global batch.
+        self._embed_and_head_source: Optional[nn.Module] = None
 
     @property
     def _cp_size(self) -> int:
@@ -102,13 +109,22 @@ class _DraftRuntimeBase:
         per-slot global means, keeping the draft gradient scale independent of
         gbs/mbs — the same effective scale as the policy loss, which normalizes
         each microbatch by the whole-global-batch token denominator instead.
+
+        A draft sharing the policy's embed/head takes their current values here.
         """
+        if self._embed_and_head_source is not None:
+            copy_policy_embed_and_head(self.draft_model, self._embed_and_head_source)
         self._num_microbatch_slots = max(int(num_microbatch_slots), 1)
         self._global_batch_index += 1
         self._microbatch_index = 0
 
     def _capture_layer_ids(self) -> list[int]:
         raise NotImplementedError
+
+    def share_embed_and_head_with(self, policy_model: nn.Module) -> None:
+        """Give the draft the policy's embed_tokens/lm_head values each global batch."""
+        check_policy_embed_and_head(self.draft_model, policy_model)
+        self._embed_and_head_source = policy_model
 
     def attach_capture(self, policy_model: nn.Module) -> None:
         if self.capture is None:
@@ -561,6 +577,8 @@ def build_draft_runtime(
             **common_groups,
         )
     runtime.attach_capture(policy_model)
+    if draft_shares_embed_and_head(draft_config):
+        runtime.share_embed_and_head_with(policy_model)
 
     spec_cfg = (
         policy_config.get("generation", {})
