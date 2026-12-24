@@ -93,11 +93,10 @@ async_rl:
     # on the first one, propagating the original error. The two budgets above are
     # INDEPENDENT counters, so one prompt can consume up to their sum minus one.
     max_skipped_prompts: 0
-    # CONSECUTIVE prompts allowed to exhaust their infra budget and be dropped; any
-    # committed rollout resets the count. 0 fails the run on the first one. Raise it
-    # on a large fleet where losing the odd shard is expected and a whole run is
-    # expensive to restart -- a step short a few groups still trains, and the count
-    # only keeps climbing if nothing at all is coming back.
+    # Each prompt that exhausts its infra retries adds a drop and checks the limit.
+    # Zero fails on the first exhaustion. With token capture, an unreplaced group
+    # below min_valid_fraction_per_group also counts toward the next check.
+    # A commit or a healthy group filtered by dynamic sampling resets the count.
     max_consecutive_dropped_prompts: 0
     # Smallest batch a step may train on, as a fraction of num_prompts_per_step.
     # The budgets above are run-scoped and cannot bound how short one step gets, so

@@ -2177,7 +2177,9 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
     """
     # The first group is uniform (zero variance -> rejected); its filtered spare is
     # the second group, which has reward spread and commits.
-    results = iter([_signal_result([1.0, 1.0]), _signal_result([1.0, 0.0])])
+    replacement = _signal_result([1.0, 0.0])
+    replacement.canonical_output_tokens = 6
+    results = iter([_signal_result([1.0, 1.0]), replacement])
 
     class _ClassifyingRolloutManager:
         """Owns the voting settings and classifies finalized capture groups."""
@@ -2285,7 +2287,12 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
 
         async def finalize_with_claim(*args: Any, **kwargs: Any) -> Any:
             claims_during_finalize.append(ctrl._filtered_spares_claimed)
-            return await finalize(*args, **kwargs)
+            result = await finalize(*args, **kwargs)
+            if isinstance(result, ZeroVarianceGroup):
+                # The replacement could mask a missed reset at filter time.
+                manager.reset_consecutive_infra_drops.assert_called_once_with()
+                manager.record_canonical_publication.assert_not_called()
+            return result
 
         ctrl._finalize_with_actor = finalize_with_claim
 
@@ -2294,6 +2301,9 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
         # The zero-variance group was classified and rejected, its spare popped
         # from the filtered pool and charged, and the replacement committed.
         manager.reset_consecutive_infra_drops.assert_called_once_with()
+        manager.record_canonical_publication.assert_called_once_with(
+            replacement.canonical_output_tokens
+        )
         assert manager.stats.zero_variance_groups == 1
         assert manager.stats.committed == 1
         assert not ctrl._rollout_runtime.filtered_reserve

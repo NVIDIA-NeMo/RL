@@ -290,9 +290,8 @@ class RolloutRetryPolicy:
     # enforced across every generate_and_push and generate_for_finalization call.
     # 0 means none may be: the first exhaustion propagates the original failure.
     max_skipped_prompts: int = 0
-    # Cap on CONSECUTIVE prompts that may exhaust their infra budget and be dropped;
-    # any commit resets the run of failures. 0 means none may be, so the first
-    # exhaustion raises RolloutRedispatchExhausted as it did before this budget existed.
+    # Check the streak on infra exhaustion, including unreplaced low-validity drops
+    # under token capture. A commit or healthy dynamic-sampling filter resets it.
     max_consecutive_dropped_prompts: int = 0
 
     @classmethod

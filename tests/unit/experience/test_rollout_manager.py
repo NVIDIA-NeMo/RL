@@ -3878,18 +3878,28 @@ class TestGenerateForFinalizationFlow:
             _run(mgr.generate_for_finalization({"idx": 2}))
 
     def test_commit_during_cleanup_cannot_hide_infra_exhaustion(self) -> None:
-        async def fail(_sample: object) -> None:
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(buf)
+        run_rollout = mgr._impl.run_rollout
+
+        async def fail_after_one(sample: DatumSpec, **kwargs: object) -> None:
+            # Cleanup only has work to await if a sibling already staged a row.
+            kwargs["generation_indices"] = [0]
+            await run_rollout(sample, **kwargs)
             raise GenerationUnavailable("worker disappeared")
 
-        buf = _FakeCaptureBuffer()
-        mgr = _make_capture_manager(buf, on_run=fail)
-        # Another prompt can commit while the failed prompt clears its staged rows.
-        buf.clear_staging_keys = AsyncMock(
-            side_effect=lambda *_: mgr.record_canonical_publication(42)
-        )
+        def commit_during_clear(_cut: object, staging_keys: list[str]) -> None:
+            rollout_ids = buf.reserve_rollout_ids[0]
+            assert rollout_ids is not None
+            assert staging_keys == [f"{rollout_ids[0]}/call"]
+            mgr.record_canonical_publication(42)
 
+        mgr._impl.run_rollout = fail_after_one
+        buf.clear_staging_keys = AsyncMock(side_effect=commit_during_clear)
         with pytest.raises(RolloutRedispatchExhausted, match="drop 1, exceeding"):
             _run(mgr.generate_for_finalization({"idx": 0}))
+        assert mgr.telemetry_snapshot()["committed_groups"] == 1
+        assert len(mgr.recovery_ledger) == 0
 
     def test_exhausted_capture_cleans_internally_owned_recovery_group(self, capsys):
         buf = _FakeCaptureBuffer()
