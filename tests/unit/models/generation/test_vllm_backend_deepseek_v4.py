@@ -36,7 +36,7 @@ def test_collective_reload_api_guard(monkeypatch, model_type, fp8_enabled):
     ext.model_runner = SimpleNamespace(
         model=model,
         get_model=lambda: model,
-        vllm_config=object(),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(architectures=[])),
         reload_weights=Mock(),
     )
     ext.model_config = object()

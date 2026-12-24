@@ -15,6 +15,7 @@
 """Stream DeepSeek V4.1 Engram rows into vLLM's local MXFP8 tables."""
 
 import re
+from collections.abc import Iterable, Iterator
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -80,6 +81,8 @@ def load_engram_rows(
         raise ValueError(f"Unsupported Engram MXFP8 storage: {name}")
 
     # Keep the optional vLLM quantization backend off unrelated refit paths.
+    from vllm.model_executor.model_loader.reload.direct import mark_loaded
+
     from nemo_rl.models.generation.vllm.quantization.fp8 import quantize_mxfp8_weight
 
     rows = payload[first - start : last - start].contiguous()
@@ -89,18 +92,20 @@ def load_engram_rows(
     values, scales = quantize_mxfp8_weight(rows)
     weight[first - lo : last - lo].copy_(values)
     scale[first - lo : last - lo].copy_(scales)
+    # Report both parameters to direct reload when the last local row arrives.
+    if last == hi:
+        mark_loaded(model, mapped)
+        mark_loaded(model, f"{mapped}_scale_inv")
     return True
 
 
 def load_deepseek_v41_weights(
-    model: "DeepseekV41ForCausalLM", policy_weights: list[tuple[str, torch.Tensor]]
-) -> list[tuple[str, torch.Tensor]]:
-    """Load Engram shards and return weights for vLLM's standard HF loader."""
-    remaining = []
+    model: "DeepseekV41ForCausalLM", policy_weights: Iterable[tuple[str, torch.Tensor]]
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Write Engram rows in place and yield the remaining HF weights to vLLM."""
     for name, tensor in policy_weights:
         # vLLM only allocates visual gate biases when it builds vision layers.
         if name.endswith(".ffn.gate.bias_vl") and model.config.vision_n_layers == 0:
             continue
         if not load_engram_rows(model, name, tensor):
-            remaining.append((name, tensor))
-    return remaining
+            yield name, tensor
