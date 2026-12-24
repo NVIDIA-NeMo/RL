@@ -44,9 +44,10 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
+    AsyncRLConfig,
     ForestConfig,
+    MasterConfig,
     TokenCaptureConfig,
-    validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.masking_stats import (
@@ -55,6 +56,7 @@ from nemo_rl.algorithms.single_controller_utils.masking_stats import (
 from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
     new_rollout_stats_accumulator,
 )
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_VALUE_TRAIN_FIELDS,
@@ -62,6 +64,31 @@ from nemo_rl.data_plane.schema import (
     ROUTER_EXCLUDED_ROWS,
 )
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
+
+
+def _check_forest_objective(
+    algo: GRPOConfig | PPOConfig, loss: ClippedPGLossConfig
+) -> None:
+    policy = {
+        "megatron_cfg": {"enabled": True},
+        "dynamic_batching": {"enabled": False},
+        "generation": {"backend": "vllm", "colocated": {"enabled": False}},
+    }
+    config = MasterConfig.model_construct(
+        policy=policy,
+        value=policy if isinstance(algo, PPOConfig) else None,
+        grpo=algo if isinstance(algo, GRPOConfig) else None,
+        ppo=algo if isinstance(algo, PPOConfig) else None,
+        loss_fn=loss,
+        env={"should_use_nemo_gym": True},
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=algo.num_prompts_per_step
+        ),
+        token_capture=TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True)
+        ),
+    )
+    check_single_controller(config)
 
 
 class _DataPlane:
@@ -344,7 +371,7 @@ def test_clips_owner_advantages_once_without_activating_padding(bounds, reorder)
         order = [4, 3, 1, 0, 2]
         meta, data = meta.subset(order), data[order]
     grpo = dict(advantage_clip_low=bounds[0], advantage_clip_high=bounds[1])
-    validate_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig())
+    _check_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig())
     ctrl = _controller(meta, data, grpo=grpo)
     _, valid = asyncio.run(ctrl._advantage_stage(meta))
     assert valid
@@ -420,7 +447,7 @@ def test_forest_reward_scaling_before_owner_baseline(
             }
         },
     )
-    validate_forest_objective(ctrl._algo_cfg, ctrl._master_config.loss_fn)
+    _check_forest_objective(ctrl._algo_cfg, ctrl._master_config.loss_fn)
     store = _RowStore(
         {
             sid: {name: data[name][i].clone() for name in data.keys()}
@@ -930,9 +957,12 @@ def test_rejects_incomplete_or_inconsistent_inputs_before_writing(bad_case):
 def test_unsupported_forest_estimator_or_objective_is_rejected(grpo, loss):
     setting = ("grpo." + next(iter(grpo))) if grpo else ("loss_fn." + next(iter(loss)))
     with pytest.raises(ValueError, match=setting):
-        validate_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig(**loss))
+        _check_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig(**loss))
+
+
+def test_forest_rejects_an_unsupported_runtime_estimator():
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])])
-    ctrl = _controller(meta, data, grpo=grpo, loss=loss)
+    ctrl = _controller(meta, data, grpo={"adv_estimator": {"name": "gdpo"}})
     with pytest.raises(ValueError, match="Forest"):
         asyncio.run(ctrl._advantage_stage(meta))
     assert not ctrl._dp_client.puts
@@ -1178,14 +1208,16 @@ def test_forest_step_padding_whitening_excludes_padding_copies() -> None:
 
 
 def test_forest_objective_accepts_ppo_gae_only() -> None:
-    validate_forest_objective(PPOConfig(), ClippedPGLossConfig())
+    ppo = PPOConfig(val_at_start=False, val_period=0)
+    _check_forest_objective(ppo, ClippedPGLossConfig())
     with pytest.raises(ValueError, match="ppo.adv_estimator.name"):
-        validate_forest_objective(
-            PPOConfig(adv_estimator=GAEConfig(name="raw_reward")), ClippedPGLossConfig()
+        _check_forest_objective(
+            ppo.model_copy(update={"adv_estimator": GAEConfig(name="raw_reward")}),
+            ClippedPGLossConfig(),
         )
     with pytest.raises(ValueError, match="ppo.use_dynamic_sampling"):
-        validate_forest_objective(
-            PPOConfig(use_dynamic_sampling=True), ClippedPGLossConfig()
+        _check_forest_objective(
+            ppo.model_copy(update={"use_dynamic_sampling": True}), ClippedPGLossConfig()
         )
 
 
@@ -1334,7 +1366,7 @@ def test_forest_reinforce_plus_plus_matches_token_weighted_baseline_whitening() 
     # for whitening, and receives advantage 0.
     data["mask_sample"][4] = True
 
-    validate_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
+    _check_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
     ctrl = _controller(meta, data, grpo=grpo_cfg, loss=loss_cfg)
     assert not ctrl._advantage_stage_config.shardable
 
@@ -1426,9 +1458,7 @@ def test_forest_reinforce_plus_plus_objective_guards(
     grpo_cfg = {**grpo_cfg, **grpo_override}
     loss_cfg = {**loss_cfg, **loss_override}
     with pytest.raises(ValueError, match=expected_error):
-        validate_forest_objective(
-            GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg)
-        )
+        _check_forest_objective(GRPOConfig(**grpo_cfg), ClippedPGLossConfig(**loss_cfg))
 
 
 def _with_failure_scope(ctrl, scope: str, *, uncontinued_roots: bool = False):

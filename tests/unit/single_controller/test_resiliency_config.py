@@ -22,7 +22,7 @@ hour three of a run.
 
 import warnings
 from contextlib import AbstractContextManager, nullcontext
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -44,8 +44,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     RefitActorConfig,
     RolloutFailureConfig,
+    RolloutRecoveryConfig,
     TokenCaptureConfig,
-    logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
@@ -53,15 +53,35 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_common,
+    check_single_controller,
+)
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_common as check_common_support,
 )
-from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
-from nemo_rl.config.validation.unsupported_checks.cross_section import (
-    check_cross_section,
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_single_controller as check_single_controller_support,
 )
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
+from nemo_rl.config.validation.unsupported_checks.other import (
+    check_other as check_other_support,
+)
+from nemo_rl.data_plane.interfaces import SimpleStorageConfig, SsdOffloadConfig
+from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.logger import LoggerConfig
 
 
 def _all_sampler_names() -> list[str]:
@@ -79,11 +99,13 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
     """A config the SC validator accepts, with the fields under test overridable."""
     return MasterConfig.model_construct(
         data={"max_input_seq_length": None, "shuffle": False, "train": []},
+        data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=num_prompts_per_step,
             **async_kwargs,
         ),
         grpo=GRPOConfig.model_construct(
+            async_grpo=None,
             val_period=0,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=4,
@@ -104,7 +126,7 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
         ),
         env={"should_use_nemo_gym": True},
         checkpointing=CheckpointingConfig.model_construct(
-            enabled=False, metric_name=None
+            enabled=False, metric_name=None, checkpoint_dir="results/checkpoints"
         ),
     )
 
@@ -151,19 +173,19 @@ def test_sglang_validation_requires_native_noncolocated_rollouts(
     sglang_validation_config: MasterConfig,
 ) -> None:
     cfg = sglang_validation_config
-    check_single_controller(cfg)
+    check_single_controller_support(cfg)
+    check_cross_section_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    validate_single_controller_config(cfg)
 
     generation = cfg.policy["generation"]
     generation["colocated"]["enabled"] = True
     with pytest.raises(ValueError, match="non-colocated SGLang"):
-        check_single_controller(cfg)
+        check_single_controller_support(cfg)
 
     generation["colocated"]["enabled"] = False
     cfg.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="native environments"):
-        check_single_controller(cfg)
+        check_single_controller_support(cfg)
 
 
 @pytest.mark.parametrize(
@@ -185,7 +207,7 @@ def test_sglang_validation_rejects_invalid_sampling_before_training(
     cfg = sglang_validation_config
     cfg.policy["generation"][field] = invalid
     with pytest.raises(ValueError, match=field):
-        validate_single_controller_config(cfg)
+        check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -196,7 +218,40 @@ def test_sglang_validation_accepts_greedy_or_unrestricted_top_k(
 ) -> None:
     cfg = sglang_validation_config
     cfg.policy["generation"].update(val_temperature=temperature, val_top_k=top_k)
-    validate_single_controller_config(cfg)
+    check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_sglang_checks_validation_sampling_without_overrides(
+    sglang_validation_config: MasterConfig,
+) -> None:
+    cfg = sglang_validation_config
+    generation = cfg.policy["generation"]
+    generation.update(val_temperature=1.0, val_top_p=1.0, top_k=0, val_top_k=0)
+    with pytest.raises(ValueError, match="val_top_k"):
+        check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    cfg.grpo.val_at_end = False
+    check_cross_section(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_async_checkpoint_rejects_ssd_offload() -> None:
+    config = _master_config()
+    config.data_plane["simple"] = SimpleStorageConfig(
+        num_storage_units=2,
+        async_checkpoint=True,
+        ssd_offload=SsdOffloadConfig(enabled=True, path="/tmp/tq"),
+    )
+    with pytest.raises(ValueError, match="async checkpointing.*SSD offload"):
+        check_other_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("backend", ["wandb", "swanlab", "tensorboard", "mlflow"])
+def test_enabled_logger_requires_settings(backend: str) -> None:
+    config = _master_config()
+    config.logger = LoggerConfig(log_dir="logs")
+    setattr(config.logger, f"{backend}_enabled", True)
+    with pytest.raises(ValueError, match=f"requires a logger.{backend} block"):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
@@ -241,6 +296,7 @@ def test_queue_recycle_requires_space_for_one_waiting_group(
     cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
     cfg.grpo.max_num_epochs = None
     with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
+        check_single_controller(cfg)
         validate_single_controller_config(cfg)
 
 
@@ -250,18 +306,6 @@ def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) 
     cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
     with pytest.raises(
         ValueError, match="queue_recycle prefetch requires non-colocated"
-    ):
-        validate_single_controller_config(cfg)
-
-
-def test_queue_recycle_requires_positive_step_budget(
-    queue_sampler: SamplerConfig,
-) -> None:
-    cfg = _master_config(sampler=queue_sampler)
-    cfg.grpo.max_num_epochs = None
-    cfg.grpo.max_num_steps = 0
-    with pytest.raises(
-        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
     ):
         validate_single_controller_config(cfg)
 
@@ -289,7 +333,7 @@ def test_queue_recycle_inflight_limits(
     )
     cfg.grpo.max_num_epochs = None
     with expectation:
-        validate_single_controller_config(cfg)
+        check_single_controller(cfg)
 
 
 def _single_forward_config() -> MasterConfig:
@@ -304,9 +348,11 @@ def _single_forward_config() -> MasterConfig:
 def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
     cfg = _single_forward_config()
     validate_single_controller_config(cfg)
-    assert logprob_passes_required(cfg, cfg.grpo) == (False, False)
+    assert skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
     cfg.loss_fn.seq_logprob_error_in_loss = False
-    assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
+    assert not skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
 
 
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
@@ -317,7 +363,7 @@ def test_single_forward_threshold_rejected_for_forest_training() -> None:
         enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
-        validate_single_controller_config(cfg)
+        check_single_controller_support(cfg)
 
 
 def test_single_forward_threshold_requires_a_threshold() -> None:
@@ -344,7 +390,8 @@ def test_separate_filter_preserves_reward_policy(masked_reward_policy: str) -> N
     cfg.grpo.masked_reward_policy = masked_reward_policy
 
     validate_single_controller_config(cfg)
-    assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
+    assert not skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
 
 
 def test_reinforce_plus_plus_requires_full_batch_statistics() -> None:
@@ -376,25 +423,61 @@ def test_streaming_uses_the_estimator_batch_requirement(monkeypatch) -> None:
     validate_single_controller_config(cfg)
 
 
-def test_refit_actor_accepted_with_non_colocated_nccl_refit() -> None:
-    validate_single_controller_config(
-        _master_config(refit_actor=RefitActorConfig(enabled=True))
-    )
-
-
-def test_refit_actor_rejected_with_colocated_generation() -> None:
-    # Megatron is the one backend the SingleController runs colocated.
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+@pytest.mark.parametrize("transport", [None, "nccl_reshard"])
+def test_refit_actor_accepts_non_colocated_nccl_refit(backend, transport) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
-    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
-    with pytest.raises(ValueError, match="non-colocated"):
-        validate_single_controller_config(cfg)
+    generation = cfg.policy["generation"]
+    generation.update(backend=backend, refit_transport=transport)
+    if backend == "trtllm":
+        generation["trtllm_cfg"] = {"async_engine": True}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
+    check_generation(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_refit_actor_rejected_with_non_nccl_refit_transport() -> None:
+@pytest.mark.parametrize("backend", ["megatron", "vllm"])
+def test_refit_actor_rejects_colocated_generation(backend) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
-    cfg.policy["generation"]["refit_transport"] = "nixl"
-    with pytest.raises(ValueError, match="NCCL refit transports"):
-        validate_single_controller_config(cfg)
+    generation = cfg.policy["generation"]
+    generation["backend"] = backend
+    generation["colocated"]["enabled"] = True
+    if backend == "megatron":
+        cfg.policy["megatron_cfg"] = {"enabled": True}
+        generation["refit_transport"] = "mcore"
+        generation["mcore_generation_config"] = {
+            "kv_cache_management_mode": "recompute",
+            "refit_backend": "gloo",
+        }
+
+    with pytest.raises(ValueError, match="refit_actor.enabled requires non-colocated"):
+        check_generation(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    ("backend", "transport"),
+    [
+        ("vllm", "nixl"),
+        ("vllm", "vllm_zmq_sparse"),
+        ("trtllm", "nixl"),
+        ("megatron", None),
+        ("megatron", "mcore"),
+        ("sglang", None),
+    ],
+)
+def test_refit_actor_rejects_non_nccl_refit(backend, transport) -> None:
+    cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
+    cfg.env["should_use_nemo_gym"] = False
+    cfg.policy["generation"].update(backend=backend, refit_transport=transport)
+    if backend == "trtllm":
+        cfg.policy["generation"]["trtllm_cfg"] = {"async_engine": True}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
+    if backend == "sglang":
+        cfg.policy["generation"]["sglang_cfg"] = {}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
+
+    with pytest.raises(ValueError, match="refit_actor.enabled"):
+        check_generation_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_group_token_mean_requires_megatron_before_setup() -> None:
@@ -407,16 +490,108 @@ def test_group_token_mean_requires_megatron_before_setup() -> None:
         check_common_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
+def _check_async_rl(*, use_nemo_gym=True, **kwargs) -> AsyncRLConfig:
+    config = _master_config()
+    config.env["should_use_nemo_gym"] = use_nemo_gym
+    kwargs.setdefault(
+        "min_groups_for_streaming_train", config.grpo.num_prompts_per_step
+    )
+    config.async_rl = AsyncRLConfig(**kwargs)
+    check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_single_controller(config)
+    return config.async_rl
+
+
+def test_recovery_overrides_may_only_make_the_target_coarser() -> None:
+    config = _master_config()
+    config.rollout_recovery = RolloutRecoveryConfig(
+        target_level=RecoveryTargetLevel.SIBLING,
+        agent_target_level_overrides={
+            "too-fine": RecoveryTargetLevel.TURN,
+        },
+    )
+    with pytest.raises(ValueError, match="may only force a coarser recovery level"):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+)
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"task_source_target_level_overrides": {"genrm_compare": "prompt_group"}},
+        {"agent_target_level_overrides": {"genrm_agent": "prompt_group"}},
+        {"task_source_target_level_overrides": {"restart-call": "turn"}},
+    ],
+)
+def test_gym_state_recovery_rejects_target_overrides(
+    target_level: RecoveryTargetLevel, overrides: dict[str, Any]
+) -> None:
+    """A coarser route on a checkpointing Gym would fall outside the commit scope."""
+    config = _master_config()
+    config.rollout_recovery = RolloutRecoveryConfig(
+        target_level=target_level, **overrides
+    )
+    with pytest.raises(
+        ValueError,
+        match=f"not supported when rollout_recovery.target_level='{target_level.value}'",
+    ):
+        check_other_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "target_level", [RecoveryTargetLevel.SIBLING, RecoveryTargetLevel.PROMPT_GROUP]
+)
+def test_restart_only_gym_servers_opt_in_requires_gym_checkpoints(
+    target_level: RecoveryTargetLevel,
+) -> None:
+    """Below turn level every unfinished rollout starts over anyway."""
+    config = _master_config()
+    config.rollout_recovery = RolloutRecoveryConfig(
+        target_level=target_level, allow_restart_only_gym_servers=True
+    )
+    with pytest.raises(ValueError, match="applies only to target_level='turn'"):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
+)
+def test_restart_only_gym_servers_opt_in_accepts_gym_checkpoint_levels(
+    target_level: RecoveryTargetLevel,
+) -> None:
+    """Prefix checks Gym servers at startup too, so it must accept the opt-in."""
+    config = _master_config()
+    config.rollout_recovery = RolloutRecoveryConfig(
+        target_level=target_level, allow_restart_only_gym_servers=True
+    )
+
+    config.token_capture.enabled = True
+    config.checkpointing.enabled = True
+    config.checkpointing.save_data_plane = True
+    check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 class TestRolloutFailureValidation:
     def test_backoff_ceiling_below_base_is_rejected(self):
-        with pytest.raises(ValidationError, match="max_backoff_s"):
-            RolloutFailureConfig(backoff_base_s=10.0, max_backoff_s=1.0)
+        with pytest.raises(ValueError, match="max_backoff_s"):
+            _check_async_rl(
+                rollout_failure=RolloutFailureConfig(
+                    backoff_base_s=10.0, max_backoff_s=1.0
+                )
+            )
 
     def test_equal_backoff_bounds_are_allowed(self):
-        RolloutFailureConfig(backoff_base_s=5.0, max_backoff_s=5.0)
+        _check_async_rl(
+            rollout_failure=RolloutFailureConfig(backoff_base_s=5.0, max_backoff_s=5.0)
+        )
 
     def test_a_full_step_floor_is_allowed_and_forbids_shrinking(self):
-        RolloutFailureConfig(min_step_batch_fraction=1.0)
+        _check_async_rl(
+            rollout_failure=RolloutFailureConfig(min_step_batch_fraction=1.0)
+        )
 
     @pytest.mark.parametrize("policy", ["regenerate", "promote"])
     def test_an_unknown_drop_policy_is_rejected(self, policy):
@@ -429,13 +604,15 @@ class TestRolloutFailureValidation:
             RolloutFailureConfig(on_dropped_prompt=policy)
 
     @pytest.mark.parametrize(
-        ("field", "message"),
+        ("attempts", "reserve", "message"),
         [
-            ("max_replacement_attempts", "max_replacement_attempts"),
-            ("replacement_reserve_prompts", "replacement_reserve_prompts"),
+            (0, 1, "max_replacement_attempts"),
+            (1, 0, "replacement_reserve_prompts"),
         ],
     )
-    def test_replace_mode_that_could_never_replace_is_rejected(self, field, message):
+    def test_replace_mode_that_could_never_replace_is_rejected(
+        self, attempts, reserve, message
+    ):
         """Either zero leaves "replace" configured but behaving as "shrink".
 
         Silently degrading is the failure worth catching: the only reason to ask for
@@ -443,44 +620,31 @@ class TestRolloutFailureValidation:
         the point of setting the knob. The spare pool gates borrowing too, since a
         group is only taken from a later step when a spare can repay it.
         """
-        with pytest.raises(ValidationError, match=message):
-            RolloutFailureConfig(on_dropped_prompt="replace", **{field: 0})
+        with pytest.raises(ValueError, match=message):
+            _check_async_rl(
+                rollout_failure=RolloutFailureConfig(
+                    on_dropped_prompt="replace",
+                    max_replacement_attempts=attempts,
+                    replacement_reserve_prompts=reserve,
+                )
+            )
 
     def test_the_same_zeros_are_fine_while_shrinking(self):
         """They are only read in replace mode, so shrink runs must not trip on them."""
-        RolloutFailureConfig(max_replacement_attempts=0, replacement_reserve_prompts=0)
-
-    def test_replace_mode_accepts_a_deeper_budget(self):
-        RolloutFailureConfig(
-            on_dropped_prompt="replace",
-            max_replacement_attempts=3,
-            replacement_reserve_prompts=16,
+        _check_async_rl(
+            rollout_failure=RolloutFailureConfig(
+                max_replacement_attempts=0, replacement_reserve_prompts=0
+            )
         )
 
-    @pytest.mark.parametrize(
-        ("old", "value"),
-        [
-            ("max_attempts_per_prompt", 5),
-            ("on_data_exhausted", "skip"),
-            ("max_gym_row_attempts", 3),
-        ],
-    )
-    def test_the_previous_key_names_are_rejected_not_ignored(self, old, value):
-        """extra="allow" would let an old key parse and quietly do nothing.
-
-        For on_data_exhausted="skip" that is a behaviour change -- prompts that used to
-        be skipped start failing the run -- delivered with no diagnostic at all.
-        """
-        with pytest.raises(ValidationError, match="renamed"):
-            RolloutFailureConfig(**{old: value})
-
-    @pytest.mark.parametrize(
-        "old", ["rollout_timeout_s", "generation_timeout_s", "env_timeout_s"]
-    )
-    def test_the_relocated_timeout_keys_are_rejected_not_ignored(self, old):
-        """Same reasoning one level up: these moved into rollout_failure sub-blocks."""
-        with pytest.raises(ValidationError, match="moved"):
-            AsyncRLConfig(**{old: 60.0})
+    def test_replace_mode_accepts_a_deeper_budget(self):
+        _check_async_rl(
+            rollout_failure=RolloutFailureConfig(
+                on_dropped_prompt="replace",
+                max_replacement_attempts=3,
+                replacement_reserve_prompts=16,
+            )
+        )
 
 
 class TestStreamingChunkBounds:
@@ -489,7 +653,7 @@ class TestStreamingChunkBounds:
         assert AsyncRLConfig().max_groups_for_streaming_train is None
 
     def test_a_cap_at_or_above_the_floor_is_accepted(self):
-        cfg = AsyncRLConfig(
+        cfg = _check_async_rl(
             min_groups_for_streaming_train=8, max_groups_for_streaming_train=8
         )
         assert cfg.max_groups_for_streaming_train == 8
@@ -500,14 +664,14 @@ class TestStreamingChunkBounds:
         The run would stream at the cap and the configured floor would never
         apply -- dead config that still reads as if it bounds something.
         """
-        with pytest.raises(ValidationError, match="no effect"):
-            AsyncRLConfig(
+        with pytest.raises(ValueError, match="no effect"):
+            _check_async_rl(
                 min_groups_for_streaming_train=32, max_groups_for_streaming_train=16
             )
 
     @pytest.mark.parametrize("cap", [0, -1])
     def test_a_non_positive_cap_is_rejected(self, cap):
-        with pytest.raises(ValidationError, match="must be >= 1"):
+        with pytest.raises(ValidationError, match="max_groups_for_streaming_train"):
             AsyncRLConfig(
                 min_groups_for_streaming_train=1, max_groups_for_streaming_train=cap
             )
@@ -515,12 +679,16 @@ class TestStreamingChunkBounds:
 
 class TestWatchdogValidation:
     def test_stall_timeout_must_exceed_the_tick(self):
-        with pytest.raises(ValidationError, match="stall_timeout_s"):
-            WatchdogConfig(interval_s=30.0, stall_timeout_s=30.0)
+        with pytest.raises(ValueError, match="stall_timeout_s"):
+            _check_async_rl(
+                stall_watchdog=WatchdogConfig(interval_s=30.0, stall_timeout_s=30.0)
+            )
 
     def test_stall_timeout_below_the_tick_is_rejected(self):
-        with pytest.raises(ValidationError, match="stall_timeout_s"):
-            WatchdogConfig(interval_s=30.0, stall_timeout_s=5.0)
+        with pytest.raises(ValueError, match="stall_timeout_s"):
+            _check_async_rl(
+                stall_watchdog=WatchdogConfig(interval_s=30.0, stall_timeout_s=5.0)
+            )
 
 
 class TestGenerationRouterValidation:
@@ -533,19 +701,29 @@ class TestGenerationRouterValidation:
         them recreates the unbounded hang the router exists to prevent, so it is refused
         at config load rather than discovered in production.
         """
-        with pytest.raises(ValidationError, match="NeMo-Gym retries internally"):
-            GenerationRouterConfig(no_healthy_backend_status=status)
+        with pytest.raises(ValueError, match="NeMo-Gym retries internally"):
+            _check_async_rl(
+                generation_router=GenerationRouterConfig(
+                    no_healthy_backend_status=status
+                )
+            )
 
     @pytest.mark.parametrize("status", [400, 404, 409, 418, 422])
     def test_other_client_errors_are_allowed(self, status):
-        GenerationRouterConfig(no_healthy_backend_status=status)
+        _check_async_rl(
+            generation_router=GenerationRouterConfig(no_healthy_backend_status=status)
+        )
 
 
 class TestFleetHealthValidation:
     def test_a_probe_timeout_that_outlasts_the_interval_is_rejected(self):
         """Otherwise probes overlap and a slow fleet reads as a dead one."""
-        with pytest.raises(ValidationError, match="probe_timeout_s"):
-            FleetHealthConfig(probe_interval_s=2.0, probe_timeout_s=2.0)
+        with pytest.raises(ValueError, match="probe_timeout_s"):
+            _check_async_rl(
+                generation_fleet_health=FleetHealthConfig(
+                    probe_interval_s=2.0, probe_timeout_s=2.0
+                )
+            )
 
     def test_the_restart_budget_is_not_the_refit_deadline(self):
         """A refit moves bytes between live processes; a restart reloads a model from
@@ -598,19 +776,20 @@ class TestWatchdogVersusRolloutTimeout:
 
     @staticmethod
     def _cfg(block, key, deadline, stall_timeout_s):
-        return AsyncRLConfig(
+        return _check_async_rl(
+            use_nemo_gym=block == "nemo_gym",
             rollout_failure={block: {key: deadline}},
             stall_watchdog={"interval_s": 30.0, "stall_timeout_s": stall_timeout_s},
         )
 
     @pytest.mark.parametrize(("block", "key"), DEADLINES)
     def test_watchdog_must_outlast_every_deadline(self, block, key):
-        with pytest.raises(ValidationError, match="stall_timeout_s"):
+        with pytest.raises(ValueError, match="stall_timeout_s"):
             self._cfg(block, key, 900.0, 600.0)
 
     @pytest.mark.parametrize(("block", "key"), DEADLINES)
     def test_equal_deadlines_are_rejected(self, block, key):
-        with pytest.raises(ValidationError, match="stall_timeout_s"):
+        with pytest.raises(ValueError, match="stall_timeout_s"):
             self._cfg(block, key, 600.0, 600.0)
 
     @pytest.mark.parametrize(("block", "key"), DEADLINES)
@@ -632,44 +811,13 @@ class TestWatchdogVersusRolloutTimeout:
 
 
 class TestWrongPathFaultToleranceIsRejected:
-    """Nesting shows which knob applies where; only a setup check enforces it.
-
-    A populated sub-block for the path a run is not taking parses fine and then does
-    nothing -- the silent no-op the restructure exists to remove. The chaos harness was
-    itself guilty of this: it set the gym-only rollout_timeout_s on a native run.
-    """
+    """Reject rollout failure settings for the inactive path."""
 
     @staticmethod
     def _master_config(*, use_nemo_gym: bool, rollout_failure: dict) -> MasterConfig:
-        return MasterConfig.model_construct(
-            data={"max_input_seq_length": None, "shuffle": False, "train": []},
-            async_rl=AsyncRLConfig(
-                min_groups_for_streaming_train=2,
-                max_inflight_prompts=2,
-                rollout_failure=rollout_failure,
-            ),
-            grpo=GRPOConfig.model_construct(
-                val_period=0,
-                num_prompts_per_step=2,
-                num_generations_per_prompt=4,
-                skip_reference_policy_logprobs_calculation=False,
-            ),
-            policy={
-                "train_global_batch_size": 8,
-                "generation": {
-                    "backend": "vllm",
-                    "vllm_cfg": {"http_api_server_count": 1},
-                    "colocated": {"enabled": False},
-                },
-            },
-            loss_fn=ClippedPGLossConfig(reference_policy_kl_penalty=0),
-            env={"should_use_nemo_gym": use_nemo_gym},
-            # Read by the metric_name check upstream #3429 added to this same
-            # validator, which runs before the wrong-path check under test.
-            checkpointing=CheckpointingConfig.model_construct(
-                enabled=False, metric_name=None
-            ),
-        )
+        config = _master_config(rollout_failure=rollout_failure)
+        config.env["should_use_nemo_gym"] = use_nemo_gym
+        return config
 
     def test_gym_only_knobs_on_a_native_run_are_rejected(self):
         cfg = self._master_config(
@@ -677,7 +825,7 @@ class TestWrongPathFaultToleranceIsRejected:
             rollout_failure={"nemo_gym": {"rollout_timeout_s": 60.0}},
         )
         with pytest.raises(ValueError, match="silently ignored"):
-            validate_single_controller_config(cfg)
+            check_other(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_native_only_knobs_on_a_gym_run_are_rejected(self):
         cfg = self._master_config(
@@ -685,7 +833,7 @@ class TestWrongPathFaultToleranceIsRejected:
             rollout_failure={"native": {"generation_timeout_s": 60.0}},
         )
         with pytest.raises(ValueError, match="silently ignored"):
-            validate_single_controller_config(cfg)
+            check_other(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_the_row_attempt_budget_counts_as_gym_only(self):
         """It is not a deadline, but it is just as inert on the native path."""
@@ -693,27 +841,30 @@ class TestWrongPathFaultToleranceIsRejected:
             use_nemo_gym=False, rollout_failure={"nemo_gym": {"max_row_attempts": 7}}
         )
         with pytest.raises(ValueError, match="max_row_attempts"):
-            validate_single_controller_config(cfg)
+            check_other(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_the_applicable_block_is_accepted_on_each_path(self):
-        validate_single_controller_config(
+        check_other(
             self._master_config(
                 use_nemo_gym=False,
                 rollout_failure={"native": {"generation_timeout_s": 60.0}},
-            )
+            ),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
-        validate_single_controller_config(
+        check_other(
             self._master_config(
                 use_nemo_gym=True,
                 rollout_failure={"nemo_gym": {"rollout_timeout_s": 60.0}},
-            )
+            ),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
 
     @pytest.mark.parametrize("use_nemo_gym", [True, False])
     def test_defaults_are_accepted_on_both_paths(self, use_nemo_gym):
         """Inert by default: an untouched config must never trip this."""
-        validate_single_controller_config(
-            self._master_config(use_nemo_gym=use_nemo_gym, rollout_failure={})
+        check_other(
+            self._master_config(use_nemo_gym=use_nemo_gym, rollout_failure={}),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
 
     def test_a_config_without_env_is_skipped_not_crashed(self):
@@ -727,18 +878,26 @@ class TestWrongPathFaultToleranceIsRejected:
         cfg = self._master_config(use_nemo_gym=False, rollout_failure={})
         del cfg.env
         assert not hasattr(cfg, "env")
-        validate_single_controller_config(cfg)
+        check_other(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestGenerationRouterPortAndTimeoutValidation:
     def test_a_transposed_port_range_is_rejected(self):
         """Otherwise it surfaces as 'empty range for randrange()' far from the typo."""
-        with pytest.raises(ValidationError, match="port_range_low"):
-            GenerationRouterConfig(port_range_low=1300, port_range_high=1202)
+        with pytest.raises(ValueError, match="port_range_low"):
+            _check_async_rl(
+                generation_router=GenerationRouterConfig(
+                    port_range_low=1300, port_range_high=1202
+                )
+            )
 
     def test_an_equal_port_range_is_rejected(self):
-        with pytest.raises(ValidationError, match="port_range_low"):
-            GenerationRouterConfig(port_range_low=1202, port_range_high=1202)
+        with pytest.raises(ValueError, match="port_range_low"):
+            _check_async_rl(
+                generation_router=GenerationRouterConfig(
+                    port_range_low=1202, port_range_high=1202
+                )
+            )
 
     def test_the_connect_timeout_defaults_well_below_the_backend_timeout(self):
         """A handshake to a local vLLM is ms-or-never; the generation is minutes."""
@@ -746,59 +905,43 @@ class TestGenerationRouterPortAndTimeoutValidation:
         assert cfg.connect_timeout_s < cfg.backend_timeout_s
 
     def test_a_connect_timeout_beyond_the_total_is_rejected(self):
-        with pytest.raises(ValidationError, match="connect_timeout_s"):
-            GenerationRouterConfig(connect_timeout_s=100.0, backend_timeout_s=10.0)
+        with pytest.raises(ValueError, match="connect_timeout_s"):
+            _check_async_rl(
+                generation_router=GenerationRouterConfig(
+                    connect_timeout_s=100.0, backend_timeout_s=10.0
+                )
+            )
 
 
-class TestRenamedBlocksAreRejected:
-    """The old block names parsed fine under extra="allow" and then did nothing.
-
-    async_rl.watchdog in particular shipped in the containment PR, so a config in the
-    wild can carry it -- and silently losing stall detection is exactly the failure mode
-    this series exists to remove.
-    """
-
-    @pytest.mark.parametrize(
-        ("old", "new"),
-        [
-            ("watchdog", "stall_watchdog"),
-            ("fleet_health", "generation_fleet_health"),
-            ("policy_router", "generation_router"),
-        ],
+def test_current_async_rl_blocks_are_accepted():
+    cfg = _check_async_rl(
+        stall_watchdog={"interval_s": 30.0, "stall_timeout_s": 600.0},
+        generation_fleet_health={"enabled": True},
+        generation_router={"enabled": True},
     )
-    def test_the_previous_block_names_are_rejected_not_ignored(self, old, new):
-        with pytest.raises(ValidationError, match=new):
-            AsyncRLConfig(**{old: {"enabled": True}})
-
-    def test_the_new_names_are_accepted(self):
-        cfg = AsyncRLConfig(
-            stall_watchdog={"interval_s": 30.0, "stall_timeout_s": 600.0},
-            generation_fleet_health={"enabled": True},
-            generation_router={"enabled": True},
-        )
-        assert cfg.generation_fleet_health.enabled
-        assert cfg.generation_router.enabled
-        assert cfg.stall_watchdog.stall_timeout_s == 600.0
+    assert cfg.generation_fleet_health.enabled
+    assert cfg.generation_router.enabled
+    assert cfg.stall_watchdog.stall_timeout_s == 600.0
 
 
 class TestRouterDeadlineFitsInsideTheRollout:
     """backend_timeout_s bounds one HTTP call; rollout_timeout_s bounds the whole stream."""
 
     def test_a_router_deadline_past_the_rollout_deadline_is_rejected(self):
-        with pytest.raises(ValidationError, match="backend_timeout_s"):
-            AsyncRLConfig(
+        with pytest.raises(ValueError, match="backend_timeout_s"):
+            _check_async_rl(
                 generation_router={"enabled": True, "backend_timeout_s": 600.0},
                 rollout_failure={"nemo_gym": {"rollout_timeout_s": 300.0}},
             )
 
     def test_a_router_deadline_inside_it_is_accepted(self):
-        AsyncRLConfig(
+        _check_async_rl(
             generation_router={"enabled": True, "backend_timeout_s": 120.0},
             rollout_failure={"nemo_gym": {"rollout_timeout_s": 300.0}},
         )
 
     def test_a_disabled_router_imposes_no_constraint(self):
-        AsyncRLConfig(
+        _check_async_rl(
             generation_router={"enabled": False, "backend_timeout_s": 600.0},
             rollout_failure={"nemo_gym": {"rollout_timeout_s": 60.0}},
         )

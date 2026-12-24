@@ -79,7 +79,7 @@ def repo(tmp_path: Path) -> Path:
 
 
 def _launch(
-    repo: Path, script: str, dryrun: str = "", setup_command: str = ""
+    repo: Path, *scripts: str, dryrun: str = "", setup_command: str = ""
 ) -> subprocess.CompletedProcess:
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
@@ -103,12 +103,25 @@ def _launch(
         "SETUP_COMMAND": setup_command,
     }
     return subprocess.run(
-        ["bash", "tools/launch", script],
+        ["bash", "tools/launch", *scripts],
         cwd=repo,
         env=env,
         capture_output=True,
         text=True,
     )
+
+
+def test_gpus_per_node_resets_across_scripts(repo: Path) -> None:
+    gb200 = CONFIG.format(extra="")
+    (repo / "tests/gb200.sh").write_text(gb200)
+    (repo / "tests/h100.sh").write_text(gb200.replace("GPUS_PER_NODE=4\n", ""))
+
+    result = _launch(repo, "tests/gb200.sh", "tests/h100.sh", dryrun="1")
+
+    assert result.returncode == 0, result.stderr
+    assert "[INFO]: 4 GPUhrs to run tests/gb200.sh" in result.stdout
+    assert "[INFO]: 8 GPUhrs to run tests/h100.sh" in result.stdout
+    assert result.stdout.strip().splitlines()[-1] == "[INFO]: Total GPU hours: 12"
 
 
 def test_external_pools_submit_a_heterogeneous_job(repo):

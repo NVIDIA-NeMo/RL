@@ -46,6 +46,7 @@ from __future__ import annotations
 import abc
 import asyncio
 import importlib
+import warnings
 from typing import (
     Annotated,
     Callable,
@@ -57,7 +58,7 @@ from typing import (
     runtime_checkable,
 )
 
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt, model_validator
+from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     QUEUE_DEQUEUE_VERSION,
@@ -1001,18 +1002,6 @@ class InOrderSamplerConfig(BaseModel, extra="allow"):
     # Widened lookahead while the PPO policy is frozen; None keeps the steady value.
     warmup_lookahead_versions: Optional[NonNegativeInt] = None
 
-    @model_validator(mode="after")
-    def validate_warmup_lookahead(self) -> "InOrderSamplerConfig":
-        if (
-            self.warmup_lookahead_versions is not None
-            and self.warmup_lookahead_versions < self.max_lookahead_versions
-        ):
-            raise ValueError(
-                "warmup_lookahead_versions must be greater than or equal "
-                "to max_lookahead_versions"
-            )
-        return self
-
     @property
     def peak_lookahead_versions(self) -> int:
         """Widest window the run can reach; what buffer capacity must cover."""
@@ -1049,6 +1038,30 @@ SamplerConfig = Annotated[
     ],
     Field(discriminator="name"),
 ]
+
+
+_QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
+_QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
+
+
+def validate_queue_recycle_concurrency(
+    *, max_inflight_prompts: int, num_prompts_per_step: int, max_staleness_versions: int
+) -> None:
+    """Check the in-flight prompt limit against one staleness window of training."""
+    window_groups = num_prompts_per_step * max_staleness_versions
+    excess_fraction = (max_inflight_prompts - window_groups) / max_inflight_prompts
+    if excess_fraction <= _QUEUE_RECYCLE_EXCESS_WARN_FRACTION:
+        return
+
+    message = (
+        f"queue_recycle: {excess_fraction:.1%} of max_inflight_prompts={max_inflight_prompts} "
+        f"falls outside the {window_groups}-group training window "
+        f"({num_prompts_per_step} prompts per step × {max_staleness_versions} versions). "
+        "Lower max_inflight_prompts or raise max_staleness_versions."
+    )
+    if excess_fraction > _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION:
+        raise ValueError(message)
+    warnings.warn(message, stacklevel=2)
 
 
 def required_buffer_capacity_for_config(

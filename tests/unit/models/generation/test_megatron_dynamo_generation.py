@@ -30,12 +30,13 @@ from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
+from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     role_overrides,
 )
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoEngineHandle,
     MegatronDynamoGeneration,
@@ -46,6 +47,10 @@ from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.weight_sync.membership import desired_membership
+from tests.unit.models.generation.config_validation import (
+    check_single_controller_generation,
+    single_controller_config,
+)
 from tests.unit.models.generation.test_megatron_dynamo_config import (
     MEGATRON_POLICY,
     _megatron_config,
@@ -736,7 +741,7 @@ def test_engine_config_builds_a_plain_engine_of_its_own_width(role):
 
     assert not dynamo_enabled(engine_config["generation"])
     assert dynamo_enabled(shared["generation"])
-    assert resolve_generation_class(engine_config["generation"]) is MegatronGeneration
+    assert megatron_generation_cls(engine_config["generation"]) is MegatronGeneration
     assert MegatronGeneration.nvlink_domain_span(engine_config) == engine_width(
         shared, role
     )
@@ -2027,27 +2032,23 @@ def _master_config(
     gym: bool = False,
     is_vlm: bool = False,
     generation_overrides: dict[str, Any] | None = None,
-) -> SimpleNamespace:
+) -> MasterConfig:
     generation = _serving_config(**(generation_overrides or {}))
-    return SimpleNamespace(
-        async_rl=SimpleNamespace(
-            generation_fleet_health=SimpleNamespace(
-                enabled=False, refit_timeout_s=None
-            ),
-            recompute_kv_cache_after_weight_updates=recompute_kv_cache,
-        ),
-        data_plane=data_plane or {"backend": "simple"},
-        env={"should_use_nemo_gym": gym},
-        policy={
+    master_config = single_controller_config(
+        {
             "megatron_cfg": {"enabled": megatron_trainer},
             "is_vlm": is_vlm,
             "generation": generation,
-        },
+        }
     )
+    master_config.async_rl.recompute_kv_cache_after_weight_updates = recompute_kv_cache
+    master_config.env = {"should_use_nemo_gym": gym}
+    master_config.data_plane = data_plane or {"backend": "simple"}
+    return master_config
 
 
 _MOONCAKE_UNITS = {"storage_unit_segment_size": 1 << 30}
-_STORAGE_ON_INFERENCE = "must not include the 'inference'"
+_STORAGE_ON_INFERENCE = "storage_unit_placement=.* is not supported"
 
 
 @pytest.mark.parametrize(
@@ -2061,8 +2062,8 @@ _STORAGE_ON_INFERENCE = "must not include the 'inference'"
         pytest.param(
             {"recompute_kv_cache": True}, "kv_cache_management_mode='persist'", id="kv"
         ),
-        pytest.param({"gym": True}, "NeMo-Gym rollouts are not yet served", id="gym"),
-        pytest.param({"is_vlm": True}, "text prompts only", id="vlm"),
+        pytest.param({"gym": True}, "NeMo-Gym rollouts is not supported", id="gym"),
+        pytest.param({"is_vlm": True}, "policy.is_vlm=true is not supported", id="vlm"),
         pytest.param(
             {"generation_overrides": {"colocated": {"enabled": True}}},
             "colocated.enabled must be false",
@@ -2130,10 +2131,10 @@ _STORAGE_ON_INFERENCE = "must not include the 'inference'"
 def test_validate_settings(settings, match) -> None:
     master_config = _master_config(**settings)
     if match is None:
-        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+        check_single_controller_generation(master_config)
     else:
-        with pytest.raises((ValueError, NotImplementedError), match=match):
-            MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match=match):
+            check_single_controller_generation(master_config)
 
 
 @pytest.mark.parametrize(
@@ -2141,17 +2142,17 @@ def test_validate_settings(settings, match) -> None:
     [
         pytest.param(
             lambda policy: policy["generation"].update(ignore_eos=True),
-            "ignore_eos must be false",
+            "ignore_eos=true is not supported",
             id="ignore_eos",
         ),
         pytest.param(
             lambda policy: policy.update(router_replay={"enabled": True}),
-            "router_replay.enabled must be false",
+            "router_replay.enabled=true is not supported",
             id="router_replay",
         ),
         pytest.param(
             lambda policy: policy.update(quant_cfg={}),
-            "quant_cfg must be unset",
+            "policy.quant_cfg is not supported",
             id="quant_cfg",
         ),
     ],
@@ -2160,15 +2161,4 @@ def test_validate_settings_refuses_policy_features(set_key, match) -> None:
     master_config = _master_config()
     set_key(master_config.policy)
     with pytest.raises(ValueError, match=match):
-        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
-
-
-def test_validate_settings_refuses_gym_before_the_server_checks() -> None:
-    # A Gym config exposes the HTTP server (should_use_nemo_gym() asserts it
-    # does); it must hear about Gym, not about expose_http_server.
-    master_config = _master_config(gym=True)
-    master_config.policy["generation"]["mcore_generation_config"][
-        "expose_http_server"
-    ] = True
-    with pytest.raises(NotImplementedError, match="NeMo-Gym rollouts are not yet"):
-        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+        check_single_controller_generation(master_config)
