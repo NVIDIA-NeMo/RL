@@ -283,9 +283,19 @@ class GeneratorAPI(Protocol):
 
     @optional("collective_weights")
     def join_weight_group(
-        self, ip: str, port: int, world_size: int, *, train_world_size: int
+        self,
+        ip: str,
+        port: int,
+        world_size: int,
+        *,
+        train_world_size: int,
+        rank_offset: int | None = ...,
     ) -> bool:
-        """Join the trainer's weight-update communicator after its ranks."""
+        """Join the trainer's weight-update communicator after its ranks.
+
+        ``rank_offset`` is how many generation ranks of other generators come
+        before this one's in the communicator; None when this is the only one.
+        """
         ...
 
     @optional("collective_weights")

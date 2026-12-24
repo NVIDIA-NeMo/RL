@@ -863,6 +863,46 @@ def test_init_collective_keeps_generation_ranks_after_the_training_ranks(
     assert recording_group.instances[0].kwargs["rank"] == 4
 
 
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    ("engine_world_size", "expected_rank"),
+    [
+        # Each engine's torch world is its own TP group: prefix + local rank.
+        (1, 2 + 3 + 1),
+        # External DP: the engine's torch world spans this generator's rollout, so
+        # its rank is already global within it and the prefix must not be added.
+        (3, 2 + 3 + 0),
+    ],
+)
+def test_init_collective_places_ranks_after_earlier_generators(
+    recording_group, monkeypatch, engine_world_size, expected_rank
+):
+    """A generator sharing the communicator starts after the generators before it.
+
+    Its own span (rollout_world_size) is not world_size - train_world_size any more:
+    that also counts the other generators' ranks.
+    """
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: engine_world_size)
+    worker = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    worker.device = 0
+    # Trainer: 2 ranks; an earlier generator: 3 ranks; this one: 3 ranks.
+    worker.init_collective(
+        rank_prefix=1,
+        ip="10.0.0.1",
+        port=5000,
+        world_size=8,
+        train_world_size=2,
+        rank_offset=3,
+        rollout_world_size=3,
+    )
+
+    assert recording_group.instances[0].kwargs["rank"] == expected_rank
+
+
 def _make_unquantized_moe_model(
     moe_backend: str, expert_placement_strategy: str = "linear"
 ) -> torch.nn.Module:
