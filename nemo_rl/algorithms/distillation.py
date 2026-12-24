@@ -74,9 +74,7 @@ from nemo_rl.models.generation.interfaces import (
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
-from nemo_rl.models.generation.vllm.config import (
-    normalize_nvfp4_pertoken_policy_config,
-)
+from nemo_rl.models.generation.vllm.config import normalize_nvfp4_pertoken_policy_config
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy

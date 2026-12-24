@@ -23,9 +23,7 @@ from nemo_rl.config.validation.config_overrides import apply_vllm_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
-from nemo_rl.models.generation.vllm.config import (
-    VllmRefitConfig,
-)
+from nemo_rl.models.generation.vllm.config import VllmRefitConfig
 from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
     VllmRemoteSparseWeightSynchronizer,
 )

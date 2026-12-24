@@ -159,20 +159,25 @@ def test_dataset_overrides_fill_only_missing_fields():
     assert data["validation"] == data["default"]
 
 
-def test_nemo_gym_vllm_data_override_order(monkeypatch):
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("apply_nemo_gym_overrides", "apply_vllm_overrides"),
+        ("apply_nemo_gym_overrides", "apply_trtllm_overrides"),
+        ("apply_nemo_gym_overrides", "apply_megatron_generation_overrides"),
+        ("apply_vllm_overrides", "apply_lora_refit_overrides"),
+        ("apply_vllm_overrides", "apply_data_overrides"),
+        ("apply_vllm_overrides", "apply_nemo_gym_actor_overrides"),
+    ],
+)
+def test_override_dependencies(monkeypatch, first, second):
     stages = Mock()
-    monkeypatch.setattr(config_overrides, "apply_nemo_gym_overrides", stages.gym)
-    monkeypatch.setattr(config_overrides, "apply_vllm_overrides", stages.vllm)
-    monkeypatch.setattr(config_overrides, "apply_data_overrides", stages.data)
+    monkeypatch.setattr(config_overrides, first, stages.first)
+    monkeypatch.setattr(config_overrides, second, stages.second)
 
-    config = {}
-    validation.apply_config_overrides(config, entrypoint=EntryPoint.GRPO)
+    validation.apply_config_overrides({}, entrypoint=EntryPoint.GRPO)
 
-    assert stages.mock_calls == [
-        call.gym(config),
-        call.vllm(config, entrypoint=EntryPoint.GRPO),
-        call.data(config),
-    ]
+    assert [name for name, _, _ in stages.mock_calls] == ["first", "second"]
 
 
 @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
@@ -263,13 +268,11 @@ def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
     vllm = generation["vllm_cfg"]
     assert vllm["async_engine"] is (backend == "vllm")
     assert vllm["expose_http_server"] is (backend == "vllm")
-    assert generation["mcore_generation_config"] == {
-        "expose_http_server": backend == "megatron"
-    }
-    assert generation["trtllm_cfg"] == {
-        "async_engine": backend == "trtllm",
-        "expose_http_server": backend == "trtllm",
-    }
+    mcore_generation = generation["mcore_generation_config"]
+    assert mcore_generation["expose_http_server"] is (backend == "megatron")
+    trtllm = generation["trtllm_cfg"]
+    assert trtllm["async_engine"] is (backend == "trtllm")
+    assert trtllm["expose_http_server"] is (backend == "trtllm")
 
 
 @pytest.mark.parametrize(
@@ -557,27 +560,35 @@ def test_vllm_load_format(entrypoint, transport, explicit, expected):
 
 
 @pytest.mark.parametrize(
-    ("method", "draft_refit"),
-    [("eagle3", False), ("eagle3", True), ("deepseek_mtp", False), ("mtp", False)],
+    ("method", "draft_refit", "num_tokens", "expected"),
+    [
+        ("eagle3", False, 1, "auto"),
+        ("eagle3", False, 0, "dummy"),
+        ("eagle3", True, 1, "dummy"),
+        # MTP can load just the draft layer from disk after refit supplies the base model.
+        ("deepseek_mtp", False, 1, "dummy"),
+        ("mtp", False, 1, "dummy"),
+    ],
 )
-def test_vllm_speculative_load_format(method, draft_refit):
+def test_vllm_speculative_load_format(method, draft_refit, num_tokens, expected):
     generation = {
         "backend": "vllm",
         "vllm_cfg": {},
         "vllm_kwargs": {
-            "speculative_config": {"method": method, "num_speculative_tokens": 1}
+            "speculative_config": {
+                "method": method,
+                "num_speculative_tokens": num_tokens,
+            }
         },
     }
     raw = {"policy": {"generation": generation, "draft": {"enabled": draft_refit}}}
 
-    if method == "eagle3" and not draft_refit:
+    if expected == "auto":
         with pytest.warns(UserWarning, match="Speculative decoding is enabled"):
             validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
-        assert generation["vllm_cfg"]["load_format"] == "auto"
     else:
-        # MTP loads only the draft layer from disk when refit supplies the base model.
         validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
-        assert generation["vllm_cfg"]["load_format"] == "dummy"
+    assert generation["vllm_cfg"]["load_format"] == expected
     assert generation["_draft_weights_from_refit"] is draft_refit
 
 

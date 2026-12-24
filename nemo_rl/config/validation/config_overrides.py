@@ -279,6 +279,7 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
     speculative = (generation.get("vllm_kwargs") or {}).get("speculative_config")
     if (
         speculative
+        and speculative.get("num_speculative_tokens") != 0
         and not is_eval
         and not generation["_draft_weights_from_refit"]
         and speculative.get("method") not in ("deepseek_mtp", "mtp")
