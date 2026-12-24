@@ -85,7 +85,7 @@ For each model, we sampled 32 responses per problem at temperature 1.0 and top-p
 - **LoRA only.** Full-model training requires more nodes for gradients and optimizer state. We have yet to validate it with this SingleController setup.
 - **BF16 training and rollout.** This recipe does not train or serve dense and expert weights in the checkpoint's native low-precision formats. MXFP8 storage applies to the rollout Engram tables.
 - **Text only.** The recipe disables thinking and vision.
-- **Optional vLLM reload API.** The recipe leaves this API off by default. To enable it, pass both `++policy.generation.vllm_cfg.refit_with_reload_api=true` and `++policy.generation.vllm_cfg.env_vars.VLLM_RELOAD_MODE=direct`. Direct reload passed the three-step quick test on eight GB200 nodes. With the same settings, layerwise reload ran out of GPU memory during the first refit.
+- **Weight synchronization.** Keep `policy.generation.vllm_cfg.refit_with_reload_api=false` (the default). DeepSeek V4.1 requires the standard collective refit path to load Engram rows.
 - **Router replay.** R3 is disabled because the pinned AutoModel V4.1 gate does not implement replay.
 
 ### Earlier development branch

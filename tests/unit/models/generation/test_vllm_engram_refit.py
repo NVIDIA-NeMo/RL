@@ -35,6 +35,7 @@ BIAS = "layers.1.ffn.gate.bias_vl"
 @pytest.fixture
 def model() -> torch.nn.Module:
     model = torch.nn.Module()
+    model.config = SimpleNamespace(model_type="deepseek_v41", vision_n_layers=0)
     model.load_weights = Mock()
     names = {TABLE: "embed_tokens.weight"}
     model.hf_to_vllm_mapper = SimpleNamespace(
@@ -52,20 +53,27 @@ def model() -> torch.nn.Module:
 
 
 @pytest.mark.vllm
+def test_reload_api_rejected_before_receive(model: torch.nn.Module) -> None:
+    from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
+
+    worker = VllmInternalWorkerExtension()
+    worker.model_runner = SimpleNamespace(model=model)
+    worker.state_dict_info = {}
+    with pytest.raises(RuntimeError, match="Set refit_with_reload_api=False"):
+        worker._update_weights_from_collective(refit_with_reload_api=True)
+
+
+@pytest.mark.vllm
 @pytest.mark.parametrize("has_bias", [True, False])
-@pytest.mark.parametrize("reload_api", [True, False])
 def test_mixed_and_row_only_buckets(
-    model: torch.nn.Module,
-    monkeypatch: pytest.MonkeyPatch,
-    has_bias: bool,
-    reload_api: bool,
+    model: torch.nn.Module, monkeypatch: pytest.MonkeyPatch, has_bias: bool
 ) -> None:
     # Only the vLLM test environment supplies the backend and quantization kernel.
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
 
     from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
 
-    model.config = SimpleNamespace(vision_n_layers=int(has_bias))
+    model.config.vision_n_layers = int(has_bias)
     worker = VllmInternalWorkerExtension()
     worker.model_runner = SimpleNamespace(
         model=model,
@@ -95,23 +103,19 @@ def test_mixed_and_row_only_buckets(
     kernel = Mock(side_effect=quantize)
     monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", kernel)
     weights = [miss, *mixed, last]
-    expected_weights = mixed[1:] if has_bias else mixed[2:]
-    if reload_api:
-        remaining = worker._prepare_reload_weight_iterator(iter(weights))
-        kernel.assert_not_called()
-        assert list(remaining) == expected_weights
-    else:
-        manifest = ModelUpdateManifest.from_state_dict_info(
-            {key: (value.shape, value.dtype) for key, value in weights},
-            target_owner_ranks=(0,),
-            draft_owner_ranks=(),
-        )
-        coverage = ModelUpdateCoverage(manifest, rank=0)
-        worker._load_weights([miss], coverage=coverage)
-        worker._load_weights(mixed, coverage=coverage)
-        worker._load_weights([last], coverage=coverage)
-        coverage.require_complete()
-        model.load_weights.assert_called_once_with(weights=expected_weights)
+    manifest = ModelUpdateManifest.from_state_dict_info(
+        {key: (value.shape, value.dtype) for key, value in weights},
+        target_owner_ranks=(0,),
+        draft_owner_ranks=(),
+    )
+    coverage = ModelUpdateCoverage(manifest, rank=0)
+    worker._load_weights([miss], coverage=coverage)
+    worker._load_weights(mixed, coverage=coverage)
+    worker._load_weights([last], coverage=coverage)
+    coverage.require_complete()
+    model.load_weights.assert_called_once_with(
+        weights=mixed[1:] if has_bias else mixed[2:]
+    )
 
     assert kernel.call_count == 2
     assert kernel.call_args.args[0].data_ptr() == right.data_ptr()
