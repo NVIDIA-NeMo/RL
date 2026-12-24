@@ -21,7 +21,10 @@ from pydantic import BaseModel, ValidationError
 from nemo_rl.config import EntryPoint, validate_config, validation
 from nemo_rl.config.validation import config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
-from tests.unit.models.generation.config_validation import single_controller_config
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    single_controller_config,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -149,16 +152,18 @@ def test_dataset_overrides_fill_only_missing_fields():
     assert data["validation"] == data["default"]
 
 
-def test_vllm_video_overrides_run_before_data_overrides(monkeypatch):
+def test_nemo_gym_vllm_data_override_order(monkeypatch):
     stages = Mock()
-    monkeypatch.setattr(config_overrides, "apply_vllm_video_overrides", stages.video)
+    monkeypatch.setattr(config_overrides, "apply_nemo_gym_overrides", stages.gym)
+    monkeypatch.setattr(config_overrides, "apply_vllm_overrides", stages.vllm)
     monkeypatch.setattr(config_overrides, "apply_data_overrides", stages.data)
 
     config = {}
     validation.apply_config_overrides(config, entrypoint=EntryPoint.GRPO)
 
     assert stages.mock_calls == [
-        call.video(config, entrypoint=EntryPoint.GRPO),
+        call.gym(config),
+        call.vllm(config, entrypoint=EntryPoint.GRPO),
         call.data(config),
     ]
 
@@ -329,3 +334,34 @@ def test_dynamo_gym_requires_tokenizer(expose_http_server, skip_tokenizer_init):
             check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
         check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("dynamo", [False, True])
+@pytest.mark.parametrize(
+    "vllm_kwargs",
+    [
+        None,
+        {},
+        {"scheduling_policy": None},
+        {"scheduling_policy": "priority", "seed": 3},
+    ],
+)
+def test_vllm_turn_priority_overrides(dynamo, vllm_kwargs):
+    generation = {
+        "backend": "vllm",
+        "dynamo": dynamo,
+        "vllm_cfg": {"prioritize_later_turns": True},
+    }
+    if vllm_kwargs is not None:
+        generation["vllm_kwargs"] = vllm_kwargs.copy()
+    raw = {"policy": {"generation": generation}, "env": {"should_use_nemo_gym": True}}
+
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    assert generation["vllm_kwargs"] == {
+        **(vllm_kwargs or {}),
+        "scheduling_policy": "priority",
+    }
+    assert raw["env"]["nemo_gym"]["turn_priority"] is True
+    config = GenerationTestConfig(policy=raw["policy"], env=raw["env"])
+    check_generation(config, entrypoint=EntryPoint.GRPO)

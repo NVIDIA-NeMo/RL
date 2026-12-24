@@ -22,63 +22,6 @@ from nemo_rl.models.generation.vllm.config import (
 )
 
 
-def apply_vllm_video_overrides(
-    config: dict[str, Any], *, entrypoint: EntryPoint
-) -> None:
-    """Share vLLM video sampling settings across the tokenizer, datasets and requests."""
-    if entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
-        return
-
-    policy = config.get("policy")
-    if not isinstance(policy, dict):
-        return
-
-    generation = policy.get("generation")
-    if not isinstance(generation, dict) or generation.get("backend") != "vllm":
-        return
-    vllm = generation.get("vllm_cfg")
-    if not isinstance(vllm, dict):
-        return
-    video = resolve_vllm_video_config(cast(VllmConfig, generation))
-    if video is None:
-        return
-
-    # Keep the normalized settings serializable by OmegaConf and Ray.
-    vllm["video"] = video.model_dump()
-
-    tokenizer = policy.get("tokenizer")
-    if isinstance(tokenizer, dict):
-        tokenizer_video = tokenizer.setdefault("video", {})
-        if isinstance(tokenizer_video, dict):
-            tokenizer_video["num_frames"] = video.num_frames
-
-    # TODO(rohitrango): Let ProcessorInterface materialize model-specific data keys.
-    data = config.get("data")
-    if isinstance(data, dict):
-        if data.get("default") is None:
-            data["default"] = {}
-        data_default = data["default"]
-        if isinstance(data_default, dict):
-            data_default.update(
-                num_frames=video.num_frames,
-                video_sampling_style=video.sampling_style,
-                video_temporal_patch_size=video.temporal_patch_size,
-            )
-
-    vllm_kwargs = generation.get("vllm_kwargs")
-    if isinstance(vllm_kwargs, dict):
-        limit = vllm_kwargs.get("limit_mm_per_prompt")
-        if isinstance(limit, dict) and isinstance(limit.get("video"), dict):
-            limit["video"]["num_frames"] = video.num_frames
-
-        # VideoMediaIO otherwise uses its own 32-frame default.
-        media_io = vllm_kwargs.setdefault("media_io_kwargs", {})
-        if isinstance(media_io, dict):
-            video_io = media_io.setdefault("video", {})
-            if isinstance(video_io, dict):
-                video_io["num_frames"] = video.num_frames
-
-
 def apply_data_overrides(config: dict[str, Any]) -> None:
     """Fill missing train and validation dataset fields from data.default."""
     data = config.get("data")
@@ -206,39 +149,94 @@ def apply_dynamo_overrides(config: dict[str, Any]) -> None:
         vllm["async_engine"] = True
 
 
-def apply_vllm_tokenizer_overrides(
-    config: dict[str, Any], *, entrypoint: EntryPoint
-) -> None:
-    """Set skip_tokenizer_init only when the user omits it.
-
-    Evaluation, stop strings and HTTP requests require the tokenizer. Preserve
-    explicit settings such as skip_tokenizer_init=false for VLMs.
-    """
-    generation = (config.get("policy") or config).get("generation")
+def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
+    """Resolve vLLM video sampling, tokenizer initialization and turn priority."""
+    policy = config.get("policy") or {}
+    generation = (policy or config).get("generation")
     if not generation or generation.get("backend") != "vllm":
         return
-
     vllm = generation.get("vllm_cfg")
-    if vllm is None or "skip_tokenizer_init" in vllm:
+    if vllm is None:
         return
 
-    vllm["skip_tokenizer_init"] = (
-        entrypoint != EntryPoint.EVAL
-        and generation.get("stop_strings") is None
-        and not vllm.get("expose_http_server")
+    # video sampling
+    video = (
+        resolve_vllm_video_config(cast(VllmConfig, generation))
+        if policy and entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        else None
     )
+    if video is not None:
+        # Keep the normalized settings serializable by OmegaConf and Ray.
+        vllm["video"] = video.model_dump()
+
+        tokenizer = policy.get("tokenizer")
+        if isinstance(tokenizer, dict):
+            tokenizer_video = tokenizer.setdefault("video", {})
+            if isinstance(tokenizer_video, dict):
+                tokenizer_video["num_frames"] = video.num_frames
+
+        # TODO(rohitrango): Let ProcessorInterface materialize model-specific data keys.
+        data = config.get("data")
+        if isinstance(data, dict):
+            if data.get("default") is None:
+                data["default"] = {}
+            data_default = data["default"]
+            if isinstance(data_default, dict):
+                data_default.update(
+                    num_frames=video.num_frames,
+                    video_sampling_style=video.sampling_style,
+                    video_temporal_patch_size=video.temporal_patch_size,
+                )
+
+        vllm_kwargs = generation.get("vllm_kwargs")
+        if isinstance(vllm_kwargs, dict):
+            limit = vllm_kwargs.get("limit_mm_per_prompt")
+            if isinstance(limit, dict) and isinstance(limit.get("video"), dict):
+                limit["video"]["num_frames"] = video.num_frames
+
+            # VideoMediaIO otherwise uses its own 32-frame default.
+            media_io = vllm_kwargs.setdefault("media_io_kwargs", {})
+            if isinstance(media_io, dict):
+                video_io = media_io.setdefault("video", {})
+                if isinstance(video_io, dict):
+                    video_io["num_frames"] = video.num_frames
+
+    # tokenizer initialization
+    # Evaluation, stop strings and HTTP requests require the tokenizer. Preserve
+    # explicit settings such as skip_tokenizer_init=false for VLMs.
+    if "skip_tokenizer_init" not in vllm:
+        vllm["skip_tokenizer_init"] = (
+            entrypoint != EntryPoint.EVAL
+            and generation.get("stop_strings") is None
+            and not vllm.get("expose_http_server")
+        )
+
+    # turn priority
+    env = config.get("env")
+    if (
+        policy
+        and env
+        and env.get("should_use_nemo_gym")
+        and vllm.get("prioritize_later_turns")
+    ):
+        # Leave conflicting scheduling policies for compatibility validation.
+        vllm_kwargs = generation.setdefault("vllm_kwargs", {})
+        if vllm_kwargs.get("scheduling_policy") is None:
+            vllm_kwargs["scheduling_policy"] = "priority"
+
+        # Each Gym actor applies turn_priority to its own composed policy model config.
+        env.setdefault("nemo_gym", {})["turn_priority"] = True
 
 
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
-    Define a separate apply_<feature>_overrides function for each independent
-    override and call it once here. Keep the conditions for applying the
-    override inside that function.
+    Group overrides by feature or backend in one apply_<feature>_overrides
+    function. Check applicability inside each function and call it once here
+    after any overrides it depends on.
     """
-    apply_vllm_video_overrides(config, entrypoint=entrypoint)
-    apply_data_overrides(config)
-    apply_opd_teacher_overrides(config)
     apply_nemo_gym_overrides(config)
     apply_dynamo_overrides(config)
-    apply_vllm_tokenizer_overrides(config, entrypoint=entrypoint)
+    apply_vllm_overrides(config, entrypoint=entrypoint)
+    apply_data_overrides(config)
+    apply_opd_teacher_overrides(config)

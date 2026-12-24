@@ -391,15 +391,6 @@ def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
     return logprobs_mode
 
 
-def enable_vllm_turn_priority(config: VllmConfig) -> None:
-    """Serve vLLM with the priority scheduling policy for ``prioritize_later_turns``.
-
-    NeMo-Gym setup calls this; Gym's policy model server sends the priorities.
-    """
-    vllm_kwargs = config.setdefault("vllm_kwargs", {})
-    vllm_kwargs["scheduling_policy"] = "priority"
-
-
 def aged_turn_priority(priority: int, *, aging_s: float, arrival_ms: int) -> int:
     """The vLLM priority that serves ``priority`` with ``turn_priority_aging_s`` aging.
 

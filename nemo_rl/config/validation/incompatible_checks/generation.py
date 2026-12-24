@@ -293,15 +293,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # scheduling policy
     scheduling_policy = vllm_kwargs.get("scheduling_policy")
-    if (
-        vllm.get("prioritize_later_turns")
-        and scheduling_policy != "priority"
-        and not (enable_nemo_gym and scheduling_policy is None)
-    ):
+    if vllm.get("prioritize_later_turns") and scheduling_policy != "priority":
         raise ValueError(
             f"{path}.vllm_cfg.prioritize_later_turns requires "
-            f"{path}.vllm_kwargs.scheduling_policy='priority', which "
-            f"NeMo-Gym setup sets; got {scheduling_policy!r}."
+            f"{path}.vllm_kwargs.scheduling_policy='priority', got {scheduling_policy!r}."
         )
 
     # turn priority aging

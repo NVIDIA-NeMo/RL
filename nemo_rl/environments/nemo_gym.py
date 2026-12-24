@@ -154,7 +154,6 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.score_centering import (
     build_score_centering_request_overrides,
 )
-from nemo_rl.models.generation.vllm.config import enable_vllm_turn_priority
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
@@ -3244,12 +3243,7 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
 
     generation_config = config.policy["generation"]
 
-    if generation_config["backend"] == "vllm":
-        if generation_config["vllm_cfg"].get("prioritize_later_turns"):
-            enable_vllm_turn_priority(generation_config)
-            # Each actor applies it to its own composed config (_apply_turn_priority).
-            config.env.setdefault("nemo_gym", {})["turn_priority"] = True
-    elif generation_config["backend"] not in ("megatron", "trtllm"):
+    if generation_config["backend"] not in ("vllm", "megatron", "trtllm"):
         raise ValueError(
             "NeMo-Gym setup supports vllm, megatron, or trtllm "
             f"generation; got {generation_config['backend']!r}"

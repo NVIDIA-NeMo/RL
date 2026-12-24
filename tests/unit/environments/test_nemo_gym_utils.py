@@ -33,6 +33,7 @@ import ray.exceptions
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
@@ -1542,7 +1543,8 @@ def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(
 
 
 def _turn_priority_config(env: dict, **generation) -> SimpleNamespace:
-    return SimpleNamespace(
+    env.setdefault("should_use_nemo_gym", True)
+    config = SimpleNamespace(
         env=env,
         data={},
         policy={
@@ -1553,6 +1555,8 @@ def _turn_priority_config(env: dict, **generation) -> SimpleNamespace:
             }
         },
     )
+    apply_config_overrides(vars(config), entrypoint=EntryPoint.GRPO)
+    return config
 
 
 def _build_policy_model(config: SimpleNamespace) -> dict:
@@ -1597,8 +1601,9 @@ def test_prioritize_later_turns_sets_the_engine_policy_and_gyms_turn_priority(
 def test_prioritize_later_turns_off_leaves_gym_and_the_engine_alone(
     detected_uv_dirs,
 ):
-    config = _turn_priority_config({"nemo_gym": {}})
-    config.policy["generation"]["vllm_cfg"]["prioritize_later_turns"] = False
+    config = _turn_priority_config(
+        {"nemo_gym": {}}, vllm_cfg={"prioritize_later_turns": False}
+    )
 
     setup_nemo_gym_config(config, tokenizer=None)
 
@@ -1673,11 +1678,10 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
     # Both keys set, but nothing sends a priority: NeMo RL's own rollouts send none.
     config = _turn_priority_config(
         {"should_use_nemo_gym": False},
+        vllm_cfg={"prioritize_later_turns": prioritize_later_turns},
         vllm_kwargs={"scheduling_policy": "priority"},
     )
-    config.policy["generation"]["vllm_cfg"]["prioritize_later_turns"] = (
-        prioritize_later_turns
-    )
+    assert "nemo_gym" not in config.env
 
     if prioritize_later_turns:
         with pytest.raises(
@@ -1701,9 +1705,6 @@ def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
     config = _turn_priority_config(
         {"should_use_nemo_gym": True},
         vllm_kwargs={"scheduling_policy": "priority"},
-    )
-    config.policy["generation"]["vllm_cfg"].update(
-        async_engine=True, expose_http_server=True
     )
 
     check_generation(config, entrypoint=EntryPoint.GRPO)
