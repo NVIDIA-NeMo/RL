@@ -112,6 +112,8 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
 class InheritedQueueRecycleSampler(QueueRecycleSampler):
     """Custom sampler using the built-in FIFO selection and prefetch policy."""
 
+    capabilities = QueueRecycleSampler.capabilities
+
 
 @pytest.fixture(
     params=[
@@ -1045,5 +1047,5 @@ class TestADropBudgetIsAcceptedUnderEverySampler:
                 target="tests.unit.single_controller.test_sampler_interface:NoDropAccounting"
             )
         )
-        with pytest.raises(ValueError, match="missing the required"):
+        with pytest.raises(TypeError, match="capabilities = SamplerCapabilities"):
             validate_single_controller_config(cfg)
