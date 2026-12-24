@@ -1035,7 +1035,9 @@ def test_distillation_rejects_mask_sample_rules():
 
 def test_distillation_rejects_sglang_generation(mock_components):
     master_config = mock_components["master_config"]
-    master_config.policy["generation"]["backend"] = "sglang"
+    master_config.policy["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
     with pytest.raises(ValueError, match="sglang generation.*distillation"):
         check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
 
@@ -1044,7 +1046,11 @@ def test_distillation_rejects_sglang_generation(mock_components):
 def test_gym_distillation_recommends_only_vllm(mock_components, backend):
     config = mock_components["master_config"]
     config.env["should_use_nemo_gym"] = True
-    config.policy["generation"].update(backend=backend, mcore_generation_config={})
+    config.policy["generation"].update(
+        backend=backend,
+        mcore_generation_config={},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
+    )
 
     with pytest.raises(ValueError, match=r"distillation\. Please use vLLM\."):
         check_generation(config, entrypoint=EntryPoint.DISTILLATION)

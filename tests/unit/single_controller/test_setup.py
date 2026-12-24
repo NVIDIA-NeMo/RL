@@ -6741,7 +6741,11 @@ class TestOPDFullValidation:
         """Automodel has no vocabulary-parallel logit path for the kernels."""
         config = _load_fullvocab_master_config()
         config.policy["megatron_cfg"]["enabled"] = False
-        config.policy["automodel_cfg"] = {"enabled": True}
+        config.policy["automodel_cfg"] = {
+            "enabled": True,
+            "tensor_parallel_size": 1,
+            "cpu_offload": False,
+        }
         with pytest.raises(ValueError, match="on_policy_distillation.enabled"):
             check_single_controller(config)
 

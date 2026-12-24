@@ -363,7 +363,7 @@ def test_single_forward_threshold_rejected_for_forest_training() -> None:
         enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
-        validate_single_controller_config(cfg)
+        check_single_controller_support(cfg)
 
 
 def test_single_forward_threshold_requires_a_threshold() -> None:

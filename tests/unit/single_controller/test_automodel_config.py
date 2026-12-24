@@ -162,7 +162,7 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
     config: dict[str, Any],
 ) -> None:
     generation = config["policy"]["generation"]
-    generation["backend"] = "sglang"
+    generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
     del generation["vllm_cfg"]
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
@@ -181,7 +181,9 @@ def test_router_replay_requires_vllm(config: dict[str, Any]) -> None:
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
 
-    config["policy"]["generation"]["backend"] = "sglang"
+    config["policy"]["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
     with pytest.raises(
         ValueError, match=r"policy\.router_replay\.enabled with non-vLLM generation"
     ):

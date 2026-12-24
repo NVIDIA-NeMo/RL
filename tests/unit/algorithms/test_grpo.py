@@ -1665,7 +1665,9 @@ def test_multimodal_dedup_rejects_unqualified_transfer_paths(
 ):
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.deduplicate_multimodal_data = True
-    master_config.policy["generation"]["backend"] = "sglang"
+    master_config.policy["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
 
     with pytest.raises(ValueError, match="backend=vllm"):
         check_generation(master_config, entrypoint=EntryPoint.GRPO)

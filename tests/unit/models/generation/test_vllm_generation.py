@@ -47,7 +47,6 @@ from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks import generation as incompatible
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -3272,19 +3271,6 @@ def test_generation_requires_processed_logprobs_for_filtering(
     vllm_config["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
         check_generation(vllm_config)
-
-
-@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
-def test_dynamo_gym_requires_tokenizer(entrypoint):
-    generation = deepcopy(basic_vllm_test_config)
-    generation["dynamo"] = True
-    generation["colocated"]["enabled"] = False
-    generation["vllm_cfg"]["skip_tokenizer_init"] = True
-    config = GenerationTestConfig(
-        policy={"generation": generation}, env={"should_use_nemo_gym": True}
-    )
-    with pytest.raises(ValueError, match="skip_tokenizer_init=true"):
-        incompatible.check_generation(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize(

@@ -596,7 +596,12 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
 
-        mc.policy["automodel_cfg"] = {"enabled": True}
+        mc.policy["precision"] = "bfloat16"
+        mc.policy["automodel_cfg"] = {
+            "enabled": True,
+            "tensor_parallel_size": 1,
+            "cpu_offload": False,
+        }
         with pytest.raises(ValueError, match="ppo.*Automodel"):
             check_single_controller(mc)
 
