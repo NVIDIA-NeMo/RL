@@ -27,6 +27,7 @@ controller then drives them through one group client
 from __future__ import annotations
 
 import os
+import time
 from typing import TYPE_CHECKING, Any, cast
 
 from nemo_rl.components.api import GeneratorAPI
@@ -82,19 +83,58 @@ def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
         raise
 
 
+def _open_transport(
+    remote: RemoteGenerationConfig,
+    *,
+    sleep: Any = time.sleep,
+    clock: Any = time.monotonic,
+) -> Any:
+    """Bind to the generator host, waiting up to ``wait_for_ready_s`` for it to answer.
+
+    A host still starting refuses connections (or answers 5xx); those are retried.
+    A host that answers but serves something else, or refuses the token, is not.
+    """
+    import httpx
+
+    from nemo_rl.components.http import HttpTransport
+
+    # One generator's block (RemoteGenerationConfig.targets), so it names an endpoint.
+    endpoint = cast(str, remote.endpoint)
+    wait_s = remote.wait_for_ready_s
+    deadline = clock() + wait_s
+    announced = None
+    while True:
+        try:
+            return HttpTransport(
+                endpoint,
+                role="generator",
+                run_id=remote.run_id,
+                timeout_s=remote.timeout_s,
+                api_key=os.environ[remote.api_key_env] if remote.api_key_env else None,
+            )
+        except httpx.UnsupportedProtocol:
+            # An endpoint without http:// never starts answering; fail at once.
+            raise
+        except (httpx.TransportError, httpx.HTTPStatusError) as error:
+            retryable = not isinstance(error, httpx.HTTPStatusError) or (
+                error.response.status_code >= 500
+            )
+            if not retryable or clock() >= deadline:
+                raise
+            if announced is None or clock() - announced >= 30:
+                announced = clock()
+                print(
+                    f"Waiting for the generator at {endpoint} "
+                    f"({type(error).__name__}); up to {wait_s:.0f}s in total",
+                    flush=True,
+                )
+            sleep(2.0)
+
+
 def _connect_one(
     config: Any, remote: RemoteGenerationConfig
 ) -> ComponentClient[GeneratorAPI]:
-    from nemo_rl.components.http import HttpTransport
-
-    transport = HttpTransport(
-        # One generator's block (RemoteGenerationConfig.targets), so it names one.
-        cast(str, remote.endpoint),
-        role="generator",
-        run_id=remote.run_id,
-        timeout_s=remote.timeout_s,
-        api_key=os.environ[remote.api_key_env] if remote.api_key_env else None,
-    )
+    transport = _open_transport(remote)
     client: ComponentClient[GeneratorAPI] = ComponentClient(GeneratorAPI, transport)
     info = client.info
     generation = config.policy["generation"]

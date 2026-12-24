@@ -70,14 +70,18 @@ def test_the_block_is_validated_with_its_defaults() -> None:
     remote = remote_generation_config(_config())
     assert remote is not None
     assert (remote.endpoint, remote.run_id) == ("http://127.0.0.1:1", "run-1")
-    assert (remote.timeout_s, remote.api_key_env) == (600.0, None)
+    assert (remote.timeout_s, remote.api_key_env, remote.wait_for_ready_s) == (
+        600.0,
+        None,
+        0.0,
+    )
 
 
 @pytest.mark.parametrize(
     "block",
     [
         {"endpont": "http://a:1", "run_id": "r"},
-        {"endpoint": "http://a:1", "run_id": "r", "timeout": 30},
+        {"endpoint": "http://a:1", "run_id": "r", "wait_for_ready": 300},
         {"run_id": "r", "generators": [{"endpoint": "http://a:1", "run": "x"}]},
     ],
 )
@@ -308,3 +312,97 @@ def test_a_malformed_generator_list_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match=problem):
         _remote(**remote)
+
+
+class _StartingHost:
+    """Stands in for HttpTransport: fails as a host still starting would."""
+
+    def __init__(self, failures: list[BaseException]) -> None:
+        self.failures = failures
+        self.attempts = 0
+
+    def __call__(self, endpoint: str, **kwargs: Any) -> str:
+        self.attempts += 1
+        if self.failures:
+            raise self.failures.pop(0)
+        return f"bound to {endpoint}"
+
+
+def _http_error(status: int) -> BaseException:
+    import httpx
+
+    request = httpx.Request("GET", "http://gen:1/v1/info")
+    return httpx.HTTPStatusError(
+        "error", request=request, response=httpx.Response(status, request=request)
+    )
+
+
+def _open(monkeypatch, host: _StartingHost, **remote: Any) -> str:
+    import nemo_rl.components.http as http
+    from nemo_rl.components.remote import _open_transport
+
+    monkeypatch.setattr(http, "HttpTransport", host)
+    now = [0.0]
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    return _open_transport(
+        _remote(endpoint="http://gen:1", run_id="run-1", **remote),
+        sleep=sleep,
+        clock=lambda: now[0],
+    )
+
+
+def test_connect_waits_for_a_generator_that_is_still_starting(monkeypatch) -> None:
+    httpx = pytest.importorskip("httpx")
+    host = _StartingHost([httpx.ConnectError("refused"), _http_error(503)])
+    assert _open(monkeypatch, host, wait_for_ready_s=60) == "bound to http://gen:1"
+    assert host.attempts == 3
+
+
+def test_connect_gives_up_after_the_wait(monkeypatch) -> None:
+    httpx = pytest.importorskip("httpx")
+    host = _StartingHost([httpx.ConnectError("refused")] * 100)
+    with pytest.raises(httpx.ConnectError):
+        _open(monkeypatch, host, wait_for_ready_s=10)
+    # Every 2 s for 10 s, plus the first try.
+    assert host.attempts == 6
+
+
+def test_connect_does_not_wait_by_default(monkeypatch) -> None:
+    httpx = pytest.importorskip("httpx")
+    host = _StartingHost([httpx.ConnectError("refused")])
+    with pytest.raises(httpx.ConnectError):
+        _open(monkeypatch, host)
+    assert host.attempts == 1
+
+
+def test_a_refused_token_is_not_retried(monkeypatch) -> None:
+    pytest.importorskip("httpx")
+    host = _StartingHost([_http_error(401)])
+    with pytest.raises(Exception, match="error"):
+        _open(monkeypatch, host, wait_for_ready_s=60)
+    assert host.attempts == 1
+
+
+def test_a_url_the_client_cannot_speak_is_not_retried(monkeypatch) -> None:
+    """It would never start answering; the wait would only delay the same error."""
+    httpx = pytest.importorskip("httpx")
+    host = _StartingHost([httpx.UnsupportedProtocol("missing an 'http://'")])
+    with pytest.raises(httpx.UnsupportedProtocol):
+        _open(monkeypatch, host, wait_for_ready_s=600)
+    assert host.attempts == 1
+
+
+def test_each_generator_may_wait_its_own_time() -> None:
+    """wait_for_ready_s is per generator too; unset, the block's value applies."""
+    remote = _remote(
+        run_id="run-1",
+        wait_for_ready_s=60.0,
+        generators=[
+            {"endpoint": "http://a:1"},
+            {"endpoint": "http://b:1", "wait_for_ready_s": 600.0},
+        ],
+    )
+    assert [target.wait_for_ready_s for target in remote.targets()] == [60.0, 600.0]
