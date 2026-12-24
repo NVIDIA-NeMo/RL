@@ -37,7 +37,6 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_widths,
     plan_megatron_engines,
     role_overrides,
-    validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoGeneration,
@@ -413,14 +412,16 @@ def test_engine_width_holds_the_dense_and_expert_grids(
         ),
     ],
 )
-def test_engine_width_refuses_grids_that_do_not_nest(layout, decode, match) -> None:
-    """Grids that do not nest are refused at setup, naming the config key."""
+def test_dynamo_refuses_grids_that_do_not_nest(layout, decode, match) -> None:
+    """Startup validation identifies the engine whose grids do not nest."""
     generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
 
     with pytest.raises(ValueError, match=match):
-        engine_widths(policy)
+        check_generation(
+            single_controller_config(policy), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize(
@@ -440,7 +441,7 @@ def test_engine_width_refuses_grids_that_do_not_nest(layout, decode, match) -> N
         ),
     ],
 )
-def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
+def test_dynamo_refuses_an_expert_grid_widened_by_etp_alone(
     layout, decode, match
 ) -> None:
     """MCore reserves the dummy-forward state slot only for EP > 1, so ETP alone cannot widen an engine."""
@@ -449,7 +450,9 @@ def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
     policy = _policy(generation)
 
     with pytest.raises(ValueError, match=match):
-        engine_widths(policy)
+        check_generation(
+            single_controller_config(policy), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize(
@@ -477,7 +480,7 @@ def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
         ),
         pytest.param(
             _set("refit_transport", value="nccl_reshard"),
-            r"refit_transport must be null \(packed collective\) or 'mcore'",
+            "refit_transport=nccl_reshard is not supported.*dynamo=true",
             id="refit_transport",
         ),
         pytest.param(
@@ -523,21 +526,25 @@ def test_validation_rejects_unsupported_shapes(mutate, match) -> None:
     config = _megatron_config()
     mutate(config)
     with pytest.raises(ValueError, match=match):
-        validate_megatron_dynamo_generation(config)
+        check_single_controller_generation(single_controller_config(_policy(config)))
 
 
 def test_validation_accepts_the_reference_shape_and_null_colocated() -> None:
-    validate_megatron_dynamo_generation(_megatron_config())
-    validate_megatron_dynamo_generation(_megatron_config(colocated=None))
+    for generation in (_megatron_config(), _megatron_config(colocated=None)):
+        check_generation(
+            single_controller_config(_policy(generation)),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        )
 
 
 @pytest.mark.parametrize("refit_backend", ["nccl", "gloo"])
-def test_validation_accepts_the_native_mcore_refit(refit_backend) -> None:
+def test_native_mcore_refit_reaches_the_rollout_guard(refit_backend) -> None:
     # The aggregated Megatron engines' refit: each training rank sends its own
     # shards to the engine ranks that hold them.
     config = _megatron_config(refit_transport="mcore")
     config["mcore_generation_config"]["refit_backend"] = refit_backend
-    validate_megatron_dynamo_generation(config)
+    with pytest.raises(ValueError, match="dynamo=true.*SingleController rollouts"):
+        check_single_controller_generation(single_controller_config(_policy(config)))
 
 
 @pytest.mark.parametrize(
@@ -556,10 +563,12 @@ def test_validation_rejects_native_refit_backends_the_engines_cannot_use(
     # The base config carries no refit_backend; "absent" leaves it that way.
     if refit_backend is not _DELETE:
         config["mcore_generation_config"]["refit_backend"] = refit_backend
-    with pytest.raises(
-        ValueError, match=r"refit_backend must be one of \['nccl', 'gloo'\]"
-    ):
-        validate_megatron_dynamo_generation(config)
+    if refit_backend is _DELETE or refit_backend is None:
+        match = "refit_backend must be.*when refit_transport='mcore'"
+    else:
+        match = f"refit_backend={refit_backend} is not supported.*dynamo=true"
+    with pytest.raises(ValueError, match=match):
+        check_single_controller_generation(single_controller_config(_policy(config)))
 
 
 @pytest.mark.parametrize(
@@ -690,19 +699,26 @@ def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
 
 def test_dynamo_cfg_is_the_shared_dynamo_schema() -> None:
     """Megatron reads the same ``dynamo_cfg`` block as vLLM, Gym fields included."""
-    validate_megatron_dynamo_generation(
-        _megatron_config(
-            dynamo_cfg={
-                "request_timeout_s": 30.0,
-                "frontend_args": {
-                    "session_affinity_ttl_secs": 600,
-                    "render_workers": 2,
-                },
-            }
-        )
+    generation = _megatron_config(
+        dynamo_cfg={
+            "request_timeout_s": 30.0,
+            "frontend_args": {
+                "session_affinity_ttl_secs": 600,
+                "render_workers": 2,
+            },
+        }
     )
+    check_generation(
+        single_controller_config(_policy(generation)),
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
+    )
+
+    generation = _megatron_config(dynamo_cfg={"bogus": 1})
     with pytest.raises(ValueError, match="extra_forbidden|Extra inputs"):
-        validate_megatron_dynamo_generation(_megatron_config(dynamo_cfg={"bogus": 1}))
+        check_generation(
+            single_controller_config(_policy(generation)),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        )
 
 
 def test_nvlink_domain_span_is_the_widest_engine() -> None:

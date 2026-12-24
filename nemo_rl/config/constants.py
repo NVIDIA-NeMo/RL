@@ -49,3 +49,7 @@ GYM_RETRY_STATUSES = (429, 500, 502, 503, 504, 520)
 
 # Megatron engine layouts behind Dynamo
 MEGATRON_ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")
+
+# Megatron refit behind Dynamo
+DYNAMO_REFIT_TRANSPORTS = (None, "mcore")
+DYNAMO_MCORE_REFIT_BACKENDS = ("nccl", "gloo")

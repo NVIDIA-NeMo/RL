@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
+    DYNAMO_MCORE_REFIT_BACKENDS,
+    DYNAMO_REFIT_TRANSPORTS,
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
@@ -550,6 +552,30 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         elif backend == "megatron":
             # resolve config
             policy = get_policy_config(config)
+            refit_transport = generation.get("refit_transport")
+
+            # refit transport
+            if refit_transport not in DYNAMO_REFIT_TRANSPORTS:
+                raise_unsupported_feature(
+                    feature=f"policy.generation.refit_transport={refit_transport}",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="set policy.generation.refit_transport to null (packed collective) or 'mcore' (native refit).",
+                )
+
+            # native refit
+            if refit_transport == "mcore":
+                mcore_generation = cast("MCoreGenerationConfig", generation)[
+                    "mcore_generation_config"
+                ]
+                refit_backend = mcore_generation.get("refit_backend")
+                # nccl_m2n and nvshmem are untested across engine widths.
+                # nvshmem also requires initialization before the first transfer.
+                if refit_backend not in DYNAMO_MCORE_REFIT_BACKENDS:
+                    raise_unsupported_feature(
+                        feature=f"policy.generation.mcore_generation_config.refit_backend={refit_backend}",
+                        condition="using Megatron with policy.generation.dynamo=true and refit_transport='mcore'",
+                        suggestion="set policy.generation.mcore_generation_config.refit_backend to 'nccl' or 'gloo'.",
+                    )
 
             # router replay
             router_replay = policy.get("router_replay") if policy else None
@@ -561,6 +587,13 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # quantization
+            for field in ("quant_cfg", "real_quant"):
+                if generation.get(field):
+                    raise_unsupported_feature(
+                        feature=f"policy.generation.{field}",
+                        condition="using Megatron with policy.generation.dynamo=true",
+                        suggestion=f"remove policy.generation.{field}.",
+                    )
             if policy and policy.get("quant_cfg") is not None:
                 raise_unsupported_feature(
                     feature="policy.quant_cfg",

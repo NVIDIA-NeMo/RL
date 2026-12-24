@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import GYM_RETRY_STATUSES
+from nemo_rl.config.constants import GYM_RETRY_STATUSES, MEGATRON_ENGINE_ROLE_KEYS
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
@@ -430,11 +430,6 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             "Megatron generation requires generation.mcore_generation_config."
         )
 
-    # megatron generation imports PolicyConfig while policy imports config
-    from nemo_rl.models.generation.megatron.dynamo_config import (
-        reject_role_layouts_without_dynamo,
-    )
-
     # resolve config
     policy = get_policy_config(config)
     megatron = policy.get("megatron_cfg") if policy else None
@@ -554,7 +549,14 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
                 "policy.generation.disaggregation.enabled=true with Megatron generation "
                 "requires policy.generation.dynamo=true."
             )
-        reject_role_layouts_without_dynamo(generation)
+
+        # per-role layouts
+        if any(key in mcore_generation for key in MEGATRON_ENGINE_ROLE_KEYS):
+            raise ValueError(
+                "policy.generation.mcore_generation_config.prefill_engine and "
+                "decode_engine require Dynamo and are ignored without it. "
+                "Set policy.generation.dynamo=true or remove the per-role layouts."
+            )
 
     # model overrides
     overrides = mcore_generation.get("model_overrides")
@@ -821,14 +823,100 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "does."
             )
 
-    if backend == "megatron" and entrypoint == EntryPoint.SINGLE_CONTROLLER:
-        # megatron generation imports PolicyConfig while policy imports config
-        from nemo_rl.models.generation.megatron.dynamo_config import (
-            validate_megatron_dynamo_generation,
-        )
+    if backend == "megatron" and generation.get("mcore_generation_config") is not None:
+        # resolve config
+        mcore_generation: Mapping[str, Any] = cast("MCoreGenerationConfig", generation)[
+            "mcore_generation_config"
+        ]
 
-        if generation.get("mcore_generation_config") is not None:
-            validate_megatron_dynamo_generation(generation)
+        # per-engine parallelism
+        for role in ROLES:
+            layout = mcore_generation.get(f"{role}_engine", mcore_generation)
+            tp = layout.get("tensor_model_parallel_size", 1)
+            cp = layout.get("context_parallel_size", 1)
+            etp = layout.get("expert_tensor_parallel_size", 1)
+            ep = layout.get("expert_model_parallel_size", 1)
+
+            # Both grids share PP, so it cancels in the divisibility check.
+            dense_grid = tp * cp
+            expert_grid = etp * ep
+            narrow = min(dense_grid, expert_grid)
+            if narrow <= 0 or max(dense_grid, expert_grid) % narrow:
+                layout_key = f"{path}.mcore_generation_config"
+                if f"{role}_engine" in mcore_generation:
+                    layout_key = f"{layout_key}.{role}_engine or {layout_key}"
+                raise ValueError(
+                    f"Megatron {role} engines behind Dynamo need one of "
+                    f"tensor_model_parallel_size x context_parallel_size ({dense_grid}) "
+                    "and expert_tensor_parallel_size x expert_model_parallel_size "
+                    f"({expert_grid}) to divide the other. Set {layout_key} so they nest."
+                )
+
+            # MCore reserves the dummy-forward state slot only for EP > 1.
+            if expert_grid > dense_grid and ep == 1:
+                raise ValueError(
+                    f"Megatron {role} engines behind Dynamo cannot use "
+                    f"expert_tensor_parallel_size={etp} with tensor_model_parallel_size={tp}, "
+                    f"context_parallel_size={cp} and expert_model_parallel_size=1. "
+                    f"Set {path}.mcore_generation_config.{role}_engine or the shared "
+                    "layout so expert_tensor_parallel_size <= tensor_model_parallel_size "
+                    "x context_parallel_size."
+                )
+
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            # disaggregation
+            disaggregation = resolve_disagg_layout(generation)
+            if not disaggregation.enabled:
+                raise ValueError(
+                    "policy.generation.dynamo=true requires policy.generation.disaggregation.enabled=true "
+                    "for Megatron prefill and decode engines."
+                )
+            if (
+                disaggregation.num_prefill_engines < 1
+                or disaggregation.num_decode_engines < 1
+            ):
+                raise ValueError(
+                    "policy.generation.disaggregation needs at least one prefill and one "
+                    "decode engine per replica when policy.generation.dynamo=true."
+                )
+
+            # managed frontend
+            if (
+                disaggregation.num_frontend_workers != 1
+                or disaggregation.frontend_tokenize
+            ):
+                raise ValueError(
+                    "policy.generation.disaggregation.num_frontend_workers must be 1 and "
+                    "frontend_tokenize false because the Dynamo frontend routes and "
+                    "tokenizes requests for every replica."
+                )
+            if mcore_generation["expose_http_server"]:
+                raise ValueError(
+                    "mcore_generation_config.expose_http_server must be false when "
+                    "policy.generation.dynamo=true because the Dynamo frontend serves HTTP."
+                )
+
+            # colocation
+            colocated = generation.get("colocated")
+            if colocated is not None and colocated["enabled"]:
+                raise ValueError(
+                    "policy.generation.colocated.enabled must be false when "
+                    "policy.generation.dynamo=true because Megatron requires dedicated engines."
+                )
+
+            # kv cache
+            if not mcore_generation["enable_prefix_caching"]:
+                raise ValueError(
+                    "mcore_generation_config.enable_prefix_caching must be true for "
+                    "Megatron prefill/decode engines because decode admission reuses "
+                    "the prefix-cache allocator."
+                )
+            if mcore_generation["kv_cache_management_mode"] != "persist":
+                raise ValueError(
+                    "mcore_generation_config.kv_cache_management_mode must be 'persist' "
+                    "for Megatron prefill/decode engines because offload and recompute "
+                    "invalidate the registered KV transfer buffers."
+                )
 
     elif backend == "vllm":
         # dynamo frontend

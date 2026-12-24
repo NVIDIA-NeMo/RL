@@ -798,7 +798,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         if self.uses_native_refit:
             mcore_generation_config = self.cfg["mcore_generation_config"]
             refit_backend = mcore_generation_config["refit_backend"]
-            # validate_megatron_dynamo_generation admits only these two.
             assert refit_backend == "nccl" or refit_backend == "gloo", refit_backend
             for handle, offset in zip(self._engine_handles, offsets, strict=True):
                 futures.extend(

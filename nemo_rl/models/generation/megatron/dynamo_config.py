@@ -27,12 +27,10 @@ from typing import Any
 
 from nemo_rl.config.constants import MEGATRON_ENGINE_ROLE_KEYS
 from nemo_rl.models.generation.disagg_layout import (
-    ROLES,
     Role,
     plan_engines,
     resolve_disagg_layout,
 )
-from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.megatron.config import (
     EngineLayoutOverrides,
     merged_inference_megatron_cfg,
@@ -41,15 +39,6 @@ from nemo_rl.models.generation.megatron.config import (
 # Dynamo component each role registers under: the frontend's prefill router
 # sends the prefill leg to "prefill" and the decode leg to "backend".
 DYNAMO_COMPONENT_BY_ROLE: dict[Role, str] = {"prefill": "prefill", "decode": "backend"}
-
-# How the engines take new weights. None is NeMo RL's packed collective: train
-# rank zero exports HF tensors and broadcasts them to every engine rank, which
-# imports them into Megatron. "mcore" is Megatron-Core's native refit, where
-# each training rank sends its own shards straight to the engine ranks that
-# hold them, as the aggregated Megatron engines do.
-DYNAMO_REFIT_TRANSPORTS: tuple[str | None, ...] = (None, "mcore")
-# Copy services the native refit may use behind Dynamo.
-DYNAMO_MCORE_REFIT_BACKENDS: tuple[str, ...] = ("nccl", "gloo")
 
 
 def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, int]:
@@ -80,11 +69,6 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     The width is the wider of TP x PP x CP and ETP x EP x PP. An expert grid
     wider than TP gives an engine several attention ranks; only rank zero
     reports KV events and capacity to the Dynamo router.
-
-    Raises:
-        ValueError: When neither the role's TP x CP grid nor its ETP x EP grid
-            divides the other, or when ETP alone makes the expert grid wider
-            than TP x CP.
     """
     layout = merged_inference_megatron_cfg(
         policy_config,  # type: ignore[arg-type]
@@ -99,34 +83,7 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
         * layout["expert_model_parallel_size"]
         * pp
     )
-    wide, narrow = max(dense_grid, expert_grid), min(dense_grid, expert_grid)
-    # MCore needs the engine's ranks divisible by both grids
-    # (initialize_model_parallel); refuse here, naming the config key.
-    if wide % narrow:
-        layout_key = "policy.generation.mcore_generation_config"
-        if f"{role}_engine" in policy_config["generation"]["mcore_generation_config"]:
-            layout_key = f"{layout_key}.{role}_engine or {layout_key}"
-        raise ValueError(
-            f"Megatron {role} engines behind Dynamo need one of "
-            f"tensor_model_parallel_size x context_parallel_size ({dense_grid // pp}) "
-            "and expert_tensor_parallel_size x expert_model_parallel_size "
-            f"({expert_grid // pp}) to divide the other. Set {layout_key} "
-            "so they nest."
-        )
-    # MCore reserves the dummy-forward state slot only when EP > 1, so an
-    # expert grid widened by ETP alone would crash once handoffs fill every slot.
-    if expert_grid > dense_grid and layout["expert_model_parallel_size"] == 1:
-        raise ValueError(
-            f"Megatron {role} engines behind Dynamo can be wider than "
-            "tensor_model_parallel_size only through expert_model_parallel_size; got "
-            f"expert_tensor_parallel_size={layout['expert_tensor_parallel_size']} > "
-            f"tensor_model_parallel_size={layout['tensor_model_parallel_size']} with "
-            "expert_model_parallel_size=1. Set "
-            f"policy.generation.mcore_generation_config.{role}_engine (or the shared "
-            "mcore_generation_config) so expert_tensor_parallel_size <= "
-            "tensor_model_parallel_size."
-        )
-    return wide
+    return max(dense_grid, expert_grid)
 
 
 def engine_widths(policy_config: Mapping[str, Any]) -> dict[Role, int]:
@@ -135,25 +92,6 @@ def engine_widths(policy_config: Mapping[str, Any]) -> dict[Role, int]:
         "prefill": engine_width(policy_config, "prefill"),
         "decode": engine_width(policy_config, "decode"),
     }
-
-
-def reject_role_layouts_without_dynamo(generation_config: Mapping[str, Any]) -> None:
-    """Refuse per-role engine layouts on a Megatron config with ``dynamo`` off.
-
-    Only Megatron engines behind Dynamo read them; without it they are dropped
-    from the inference layout without a word.
-
-    Raises:
-        ValueError: ``mcore_generation_config.prefill_engine`` / ``decode_engine``
-            is set.
-    """
-    mcore_generation_config = generation_config.get("mcore_generation_config") or {}
-    if any(key in mcore_generation_config for key in MEGATRON_ENGINE_ROLE_KEYS):
-        raise ValueError(
-            "policy.generation.mcore_generation_config.prefill_engine / "
-            "decode_engine size Megatron engines behind Dynamo and are ignored "
-            "without it. Set policy.generation.dynamo=true, or remove them."
-        )
 
 
 def plan_megatron_engines(
@@ -166,8 +104,7 @@ def plan_megatron_engines(
     from ``world_size``.
 
     Args:
-        policy_config: The full ``policy`` config, already checked by
-            :func:`validate_megatron_dynamo_generation`.
+        policy_config: The validated policy config.
         world_size: GPUs in the inference cluster.
 
     Returns:
@@ -177,8 +114,6 @@ def plan_megatron_engines(
         ValueError: When the engines do not tile ``world_size`` GPUs.
     """
     layout = resolve_disagg_layout(policy_config["generation"])
-    # validate_megatron_dynamo_generation refuses aggregated engines, so the
-    # planner never returns its "aggregated" role here.
     assert layout.enabled, "Megatron engines behind Dynamo are always disaggregated"
     widths = engine_widths(policy_config)
     roles, per_engine_widths, _ = plan_engines(
@@ -195,84 +130,3 @@ def plan_megatron_engines(
         assert role == "prefill" or role == "decode", role
         planned_roles.append(role)
     return planned_roles, per_engine_widths
-
-
-def validate_megatron_dynamo_generation(generation_cfg: Mapping[str, Any]) -> None:
-    """What prefill/decode Megatron engines behind Dynamo can and cannot carry.
-
-    Raises:
-        ValueError: For a config whose shape the engines cannot serve.
-    """
-    assert generation_cfg["backend"] == "megatron" and dynamo_enabled(generation_cfg)
-    # The same schema as vLLM behind Dynamo: one managed frontend for both.
-    dynamo_cfg(generation_cfg)
-    for role in ROLES:
-        role_overrides(generation_cfg, role)
-    disaggregation = resolve_disagg_layout(generation_cfg)
-    if not disaggregation.enabled:
-        raise ValueError(
-            "policy.generation.dynamo=true requires "
-            "policy.generation.disaggregation.enabled=true; aggregated Megatron "
-            "engines behind Dynamo are not supported (leave dynamo false)"
-        )
-    if disaggregation.num_prefill_engines < 1 or disaggregation.num_decode_engines < 1:
-        raise ValueError(
-            "policy.generation.disaggregation needs at least one prefill and one "
-            "decode engine per replica when policy.generation.dynamo=true"
-        )
-    # One managed frontend routes the whole fleet and tokenizes itself.
-    if disaggregation.num_frontend_workers != 1 or disaggregation.frontend_tokenize:
-        raise ValueError(
-            "policy.generation.disaggregation.num_frontend_workers must be 1 and "
-            "frontend_tokenize false when policy.generation.dynamo=true; the "
-            "managed Dynamo frontend routes every replica"
-        )
-    colocated = generation_cfg.get("colocated")
-    if colocated is not None and colocated["enabled"]:
-        raise ValueError(
-            "policy.generation.colocated.enabled must be false when "
-            "policy.generation.dynamo=true; the engines are dedicated inference "
-            "policies"
-        )
-    refit_transport = generation_cfg.get("refit_transport")
-    if refit_transport not in DYNAMO_REFIT_TRANSPORTS:
-        raise ValueError(
-            "policy.generation.refit_transport must be null (packed collective) "
-            "or 'mcore' (native Megatron-Core refit) when "
-            f"policy.generation.dynamo=true, got {refit_transport!r}"
-        )
-    refit_backend = generation_cfg["mcore_generation_config"].get("refit_backend")
-    if refit_transport == "mcore" and refit_backend not in DYNAMO_MCORE_REFIT_BACKENDS:
-        # nccl_m2n and nvshmem are left out: neither has been run against
-        # engines of different widths, and nvshmem also needs a pre-transfer
-        # initialization step these engines do not have.
-        raise ValueError(
-            "policy.generation.mcore_generation_config.refit_backend must be "
-            f"one of {list(DYNAMO_MCORE_REFIT_BACKENDS)} when "
-            "policy.generation.dynamo=true and refit_transport='mcore', got "
-            f"{refit_backend!r}"
-        )
-    for quantization_field in ("quant_cfg", "real_quant"):
-        if generation_cfg.get(quantization_field):
-            raise ValueError(
-                f"policy.generation.{quantization_field} is not supported when "
-                "policy.generation.dynamo=true"
-            )
-    mcore_generation_config = generation_cfg["mcore_generation_config"]
-    if not mcore_generation_config["enable_prefix_caching"]:
-        raise ValueError(
-            "mcore_generation_config.enable_prefix_caching must be true for "
-            "Megatron prefill/decode engines: decode admission reuses the "
-            "prefix-cache allocator"
-        )
-    if mcore_generation_config["kv_cache_management_mode"] != "persist":
-        raise ValueError(
-            "mcore_generation_config.kv_cache_management_mode must be 'persist' "
-            "for Megatron prefill/decode engines; offload and recompute "
-            "invalidate the registered KV transfer buffers"
-        )
-    if mcore_generation_config["expose_http_server"]:
-        raise ValueError(
-            "mcore_generation_config.expose_http_server must be false when "
-            "policy.generation.dynamo=true; the Dynamo frontend is the HTTP surface"
-        )
