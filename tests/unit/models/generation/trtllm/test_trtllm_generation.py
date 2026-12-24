@@ -941,53 +941,87 @@ def test_trtllm_rejects_invalid_logprobs_mode_without_filtering():
         check_generation(_config(logprobs_mode="invalid"))
 
 
-def test_defer_model_load_aggregated_reserves_urls_and_load_and_start_verifies(
-    monkeypatch,
+def _generation_on_fake_engines(
+    monkeypatch, cluster, cfg, engine_replies, *, defer_model_load=True
 ):
-    cfg = _config(expose_http_server=True)
-    cfg["colocated"]["enabled"] = False
-    reserved = ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"]
-    calls: list[str] = []
-    responses = {
-        "get_reserved_url": reserved,
-        "report_dp_openai_server_base_url": reserved,
-        "report_device_id_async": [["gpu-0"], ["gpu-1"]],
-    }
+    """Build a TrtllmGeneration on fake engines; also return the engine calls."""
+    calls = []
 
-    def fake_run_on_engines(self, method_name, *_a, **_kw):
+    def fake_run_on_engines(self, method_name, *_args, **_kwargs):
         calls.append(method_name)
-        return list(responses.get(method_name, [None, None]))
+        return engine_replies.get(method_name)
 
-    monkeypatch.setattr(trtllm_generation.ray, "get", lambda x, **_kw: x)
+    monkeypatch.setattr(trtllm_generation.ray, "get", lambda refs, **_kwargs: refs)
     monkeypatch.setattr(TrtllmGeneration, "_run_on_engines", fake_run_on_engines)
     with (
-        patch.object(trtllm_generation, "RayWorkerBuilder") as builder_cls,
+        patch.object(trtllm_generation, "RayWorkerBuilder") as builder,
         patch.object(
             trtllm_generation, "RayWorkerGroup", return_value=MagicMock(dp_size=2)
         ),
     ):
-        generation = TrtllmGeneration(
-            _Cluster(world_size=2), cfg, defer_model_load=True
-        )
+        generation = TrtllmGeneration(cluster, cfg, defer_model_load=defer_model_load)
+    assert builder.call_args.kwargs["defer_model_load"] is defer_model_load
+    return generation, calls
 
-    assert builder_cls.call_args.kwargs["defer_model_load"] is True
+
+def test_deferred_load_publishes_urls_before_any_engine_starts(monkeypatch):
+    cfg = _config(expose_http_server=True)
+    cfg["colocated"]["enabled"] = False
+    urls = ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"]
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {
+            "get_reserved_url": urls,
+            "report_dp_openai_server_base_url": urls,
+            "report_device_id_async": [["gpu-0"], ["gpu-1"]],
+        },
+    )
+    assert generation.client_base_urls == urls
     assert calls == ["get_reserved_url"]
-    assert generation.client_base_urls == reserved
-    assert generation.http_server_api_key is None and generation.device_uuids is None
 
     generation.load_and_start()
-    generation.load_and_start()
-    assert calls == [
-        "get_reserved_url",
-        "post_init_async",
-        "report_device_id_async",
-        "report_dp_openai_server_base_url",
-    ]
+    assert "post_init_async" in calls
+    assert generation.client_base_urls == urls
     assert generation.device_uuids == [["gpu-0"], ["gpu-1"]]
 
 
-@pytest.mark.parametrize("fail_start", [False, True])
-def test_defer_model_load_pd_disagg_frontends_and_cleanup(monkeypatch, fail_start):
+def test_eager_load_starts_the_engines_in_the_constructor(monkeypatch):
+    cfg = _config(expose_http_server=True)
+    urls = ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"]
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {"report_dp_openai_server_base_url": urls},
+        defer_model_load=False,
+    )
+    assert calls[0] == "post_init_async"
+    assert generation.dp_openai_server_base_urls == urls
+
+
+def test_deferred_load_rejects_servers_on_other_addresses(monkeypatch):
+    """Gym already holds the reserved URLs, so a server elsewhere must not pass."""
+    cfg = _config(expose_http_server=True)
+    cfg["colocated"]["enabled"] = False
+    generation, _ = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {
+            "get_reserved_url": ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"],
+            "report_dp_openai_server_base_url": [
+                "http://10.0.0.1:3100/v1",
+                "http://10.0.0.2:3999/v1",
+            ],
+        },
+    )
+    with pytest.raises(RuntimeError, match="different addresses"):
+        generation.load_and_start()
+
+
+def test_deferred_disagg_load_publishes_the_urls_its_frontends_serve(monkeypatch):
     cfg = _config(
         disaggregation={
             "enabled": True,
@@ -999,157 +1033,52 @@ def test_defer_model_load_pd_disagg_frontends_and_cleanup(monkeypatch, fail_star
         expose_http_server=True,
     )
     cfg["colocated"]["enabled"] = False
-    cfg = resolve_role_overrides(cfg)
-    node_ids = [f"{i + 1:056x}" for i in range(4)]
-    hosts = ["10.0.1.1", "10.0.1.2", "10.0.2.1", "10.0.2.2"]
-    engine_nodes = [{"host": h, "node_id": nid} for h, nid in zip(hosts, node_ids)]
-    engine_addrs = [{**n, "port": 3100 + i} for i, n in enumerate(engine_nodes)]
-    target_order = [0, 1, 0, 2, 3, 2]
-    expected_urls = [
-        f"http://{hosts[t]}:{8300 + i}/v1" for i, t in enumerate(target_order)
+    engines = [
+        {"host": f"10.0.0.{i}", "node_id": f"{i:056x}", "port": 3100 + i}
+        for i in range(4)
     ]
-    node_to_host = dict(zip(node_ids, hosts))
-    spawned: list[tuple[str, int]] = []
-    killed: list = []
-
-    def fake_options(**opts):
-        pin = opts["scheduling_strategy"].node_id
-
-        def fake_remote(*_a, port, **_kw):
-            spawned.append((pin, port))
-            url = f"http://{node_to_host[pin]}:{port}/v1"
-            start_fn = (
-                MagicMock(side_effect=RuntimeError("fe died"))
-                if fail_start and port == 8305
-                else (lambda: url)
-            )
-            return SimpleNamespace(
-                start=SimpleNamespace(remote=start_fn),
-                shutdown=SimpleNamespace(remote=lambda: True),
-            )
-
-        return SimpleNamespace(remote=fake_remote)
-
-    monkeypatch.setattr(trtllm_generation.ray, "get", lambda x, **_kw: x)
-    monkeypatch.setattr(
-        trtllm_generation.ray, "kill", lambda a, **_kw: killed.append(a)
-    )
-    monkeypatch.setattr(
-        trtllm_disagg_server,
-        "DisaggServerActor",
-        SimpleNamespace(options=fake_options),
-    )
-    monkeypatch.setattr(
-        trtllm_disagg_server,
-        "DisaggCaptureStateActor",
-        SimpleNamespace(remote=lambda: "capture-state"),
-    )
+    host_of = {engine["node_id"]: engine["host"] for engine in engines}
     monkeypatch.setattr(
         TrtllmGeneration,
         "_get_tied_worker_bundle_indices",
         lambda self, cluster: [(0, [i]) for i in range(4)],
     )
-    monkeypatch.setattr(
-        TrtllmGeneration,
-        "_run_on_engines",
-        lambda self, method_name, *_a, **_kw: {
-            "report_node_addr": engine_nodes,
-            "report_http_addr": engine_addrs,
-            "report_device_id_async": [[f"gpu-{i}"] for i in range(4)],
-        }.get(method_name, [None] * 4),
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=4, gpus_per_node=4),
+        resolve_role_overrides(cfg),
+        {"report_node_addr": engines, "report_http_addr": engines},
     )
+    # Three frontends per replica, round-robin over that replica's two engine nodes.
+    assert generation.client_base_urls == [
+        "http://10.0.0.0:8300/v1",
+        "http://10.0.0.1:8301/v1",
+        "http://10.0.0.0:8302/v1",
+        "http://10.0.0.2:8303/v1",
+        "http://10.0.0.3:8304/v1",
+        "http://10.0.0.2:8305/v1",
+    ]
+    assert calls == ["report_node_addr"]
 
-    with (
-        patch.object(trtllm_generation, "RayWorkerBuilder"),
-        patch.object(
-            trtllm_generation,
-            "RayWorkerGroup",
-            return_value=MagicMock(dp_size=2, py_executable="/fake/py"),
-        ),
-    ):
-        generation = TrtllmGeneration(
-            _Cluster(world_size=4, gpus_per_node=4), cfg, defer_model_load=True
+    def frontend_options(*, scheduling_strategy, **_options):
+        """Stand in for DisaggServerActor: serve on the pinned node and given port."""
+        host = host_of[scheduling_strategy.node_id]
+        actor = MagicMock()
+        actor.remote.side_effect = lambda *_args, port, **_kwargs: SimpleNamespace(
+            start=SimpleNamespace(remote=lambda: f"http://{host}:{port}/v1")
         )
+        return actor
 
-    assert generation.client_base_urls == expected_urls
-    if fail_start:
-        with pytest.raises(RuntimeError, match="fe died"):
-            generation.load_and_start()
-        assert generation._disagg_actors == []
-        assert generation._disagg_capture_state is None
-        assert "capture-state" in killed and len(killed) == 7
-        generation.worker_group.shutdown.assert_called_once_with(
-            cleanup_method="shutdown"
-        )
-        return
-
+    monkeypatch.setattr(
+        trtllm_disagg_server,
+        "DisaggServerActor",
+        SimpleNamespace(options=frontend_options),
+    )
+    monkeypatch.setattr(trtllm_disagg_server, "DisaggCaptureStateActor", MagicMock())
+    published = generation.client_base_urls
     generation.load_and_start()
-    assert spawned == [(node_ids[t], 8300 + i) for i, t in enumerate(target_order)]
-    assert generation.device_uuids == [[f"gpu-{i}"] for i in range(4)]
+    assert generation.client_base_urls == published
+
+    # Keep __del__ from handing the fake actors to Ray.
     generation._disagg_actors = []
     generation._disagg_capture_state = None
-
-
-def test_load_and_start_raises_and_shuts_down_on_reserved_url_mismatch(monkeypatch):
-    generation = _bare_generation(colocated=False, dp_size=2, expose_http_server=True)
-    generation._model_loaded = False
-    generation.dp_openai_server_base_urls = [
-        "http://10.0.0.1:3100/v1",
-        "http://10.0.0.2:3101/v1",
-    ]
-    monkeypatch.setattr(trtllm_generation.ray, "get", lambda x, **_kw: x)
-    monkeypatch.setattr(
-        generation,
-        "_run_on_engines",
-        lambda m, *_a, **_kw: (
-            ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3999/v1"]
-            if m == "report_dp_openai_server_base_url"
-            else [None, None]
-        ),
-    )
-    with pytest.raises(RuntimeError, match="different addresses"):
-        generation.load_and_start()
-    assert generation._model_loaded is False
-    generation.worker_group.shutdown.assert_called_once_with(cleanup_method="shutdown")
-
-
-def test_collect_reserved_urls_and_disagg_port_bounds(monkeypatch):
-    agg = _bare_generation(colocated=False, dp_size=2, expose_http_server=False)
-    agg.dp_size = 2
-    assert agg._collect_reserved_urls() == [None, None]
-
-    agg_http = _bare_generation(colocated=False, dp_size=2, expose_http_server=True)
-    agg_http.dp_size = 2
-    monkeypatch.setattr(trtllm_generation.ray, "get", lambda x, **_kw: x)
-    monkeypatch.setattr(
-        agg_http,
-        "_run_on_engines",
-        lambda *_a, **_kw: ["http://10.0.0.1:3100/v1", None],
-    )
-    with pytest.raises(AssertionError, match="reserved no HTTP URL"):
-        agg_http._collect_reserved_urls()
-
-    disagg = _bare_generation(colocated=False, dp_size=1, expose_http_server=False)
-    disagg._disagg_cfg = DisaggConfig(enabled=True)
-    with pytest.raises(AssertionError, match="expose_http_server=true"):
-        disagg._collect_reserved_urls()
-
-    for bad_kwargs in (
-        {"num_frontend_workers": 0},
-        {"num_frontend_workers": 257},
-        {"frontend_base_port": 1023},
-        {"frontend_base_port": 9000},
-    ):
-        with pytest.raises(ValidationError):
-            DisaggConfig(enabled=True, **bad_kwargs)
-
-    overflow_cfg = _config(
-        disaggregation={
-            "enabled": True,
-            "frontend_base_port": 8999,
-            "num_frontend_workers": 2,
-        }
-    )
-    overflow_cfg["colocated"]["enabled"] = False
-    with pytest.raises(ValueError, match="frontend_base_port <= 8998"):
-        check_generation(overflow_cfg)

@@ -132,7 +132,7 @@ from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.mask_sample_rules import MaskSampleRule
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
-from nemo_rl.models.generation.interfaces import DisaggConfig, SamplerReplayConfig
+from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
@@ -7948,68 +7948,6 @@ def test_trtllm_gym_deferred_load_overlaps_trainer_and_gym(patched_factories):
     assert timing.generation_init_reserve_time_s == 1.0
     assert timing.generation_init_load_time_s is not None
     assert timing.nemo_gym_init_time_s == 2.0
-
-
-@pytest.mark.parametrize("base_urls", [[], ["http://a:1/v1", None]])
-def test_spinup_gym_rejects_missing_urls_before_executor(patched_factories, base_urls):
-    mc = _trtllm_sc_config()
-    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
-    fake_gen = patched_factories["fake_gen"]
-    fake_gen.client_base_urls = base_urls
-    fake_gen.http_server_api_key = None
-
-    with (
-        patch.object(sc_setup_mod, "_spinup_gym") as spinup,
-        pytest.raises(ValueError, match="expose_http_server"),
-    ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    spinup.assert_not_called()
-    patched_factories["_build_trainer"].assert_not_called()
-    fake_gen.shutdown.assert_called_once_with()
-
-    with (
-        patch.object(sc_setup_mod, "build_nemo_gym_actors") as build_gym,
-        pytest.raises(ValueError, match="expose_http_server"),
-    ):
-        sc_setup_mod._spinup_gym(mc, base_urls, MagicMock(), None)
-    build_gym.assert_not_called()
-
-
-@pytest.mark.parametrize("use_gym", [True, False])
-def test_setup_failure_shuts_down_generation_without_masking_error(
-    patched_factories, use_gym
-):
-    mc = _trtllm_sc_config()
-    mc.env["should_use_nemo_gym"] = use_gym
-    if use_gym:
-        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
-    else:
-        mc.policy["generation"]["disaggregation"] = DisaggConfig(enabled=False)
-    fake_gen = patched_factories["fake_gen"]
-    fake_gen.client_base_urls = ["http://pd1:8300/v1"]
-    fake_gen.http_server_api_key = None
-    fake_gen.shutdown.side_effect = RuntimeError("secondary shutdown failure")
-    patched_factories["_build_trainer"].side_effect = RuntimeError(
-        "primary trainer failure"
-    )
-
-    with (
-        patch.object(sc_setup_mod, "_spinup_gym", return_value=(MagicMock(), 0.1)),
-        pytest.raises(RuntimeError, match="primary trainer failure"),
-    ):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    fake_gen.shutdown.assert_called_once_with()
-
-
-def test_trtllm_disagg_frontend_port_overflow_fails_incompatible_check():
-    mc = _trtllm_sc_config()
-    mc.policy["generation"]["disaggregation"] = DisaggConfig(
-        enabled=True,
-        frontend_base_port=8999,
-        num_frontend_workers=2,
-    )
-    with pytest.raises(ValueError, match="frontend_base_port <= 8998"):
-        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(

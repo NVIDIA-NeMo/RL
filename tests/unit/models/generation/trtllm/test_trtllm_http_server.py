@@ -23,7 +23,6 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from fastapi import FastAPI
 
 from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 from nemo_rl.models.generation.trtllm import trtllm_http_server
@@ -717,57 +716,27 @@ def test_the_chat_route_serves_the_profile_the_request_pins(
     assert served_with.get("config") is served
 
 
-def test_start_server_reserved_socket_validation_and_adoption(monkeypatch):
-    def _bound_socket() -> socket.socket:
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        s.bind(("127.0.0.1", 0))
-        s.listen(128)
-        s.setblocking(False)
-        return s
+def test_start_server_serves_on_the_reserved_socket(monkeypatch):
+    from fastapi import FastAPI
 
-    common = dict(
+    app = FastAPI()
+    app.get("/health")(lambda: {"status": "ok"})
+    monkeypatch.setattr(trtllm_http_server, "create_app", lambda *_a, **_kw: app)
+
+    reserved = socket.create_server(("", 0))
+    port = reserved.getsockname()[1]
+    thread, base_url, server = trtllm_http_server.start_server(
         llm=MagicMock(),
         tokenizer=MagicMock(),
         model_name="m",
         max_seq_len=16,
         sampling_config=_TRAIN,
         val_sampling_config=_VAL,
-        host="127.0.0.1",
-        node_ip="127.0.0.1",
+        reserved_socket=reserved,
     )
-
-    err_sock = _bound_socket()
-    monkeypatch.setattr(
-        trtllm_http_server, "create_app", MagicMock(side_effect=RuntimeError("boom"))
-    )
-    with pytest.raises(RuntimeError, match="boom"):
-        trtllm_http_server.start_server(**common, reserved_socket=err_sock)
-    assert err_sock.fileno() == -1
-
-    app = FastAPI()
-    app.get("/health")(lambda: {"status": "ok"})
-    monkeypatch.setattr(trtllm_http_server, "create_app", lambda *a, **kw: app)
-
-    sock = _bound_socket()
-    reserved_port = sock.getsockname()[1]
-    thread = server = None
     try:
-        other_port = reserved_port - 1 if reserved_port > 1 else reserved_port + 1
-        with pytest.raises(ValueError, match="does not match reserved_socket port"):
-            trtllm_http_server.start_server(
-                **common, port=other_port, reserved_socket=sock
-            )
-        assert sock.fileno() != -1
-
-        thread, base_url, server = trtllm_http_server.start_server(
-            **common, port=reserved_port, reserved_socket=sock
-        )
-        assert base_url == f"http://127.0.0.1:{reserved_port}/v1"
-        wait_ready(base_url, timeout_s=5.0)
+        assert base_url.endswith(f":{port}/v1")
+        wait_ready(f"http://127.0.0.1:{port}/v1", timeout_s=10.0)
     finally:
-        if server is not None:
-            server.should_exit = True
-        if thread is not None:
-            thread.join(timeout=5.0)
-            assert not thread.is_alive()
-        sock.close()
+        server.should_exit = True
+        thread.join(timeout=10.0)

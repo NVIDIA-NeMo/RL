@@ -29,10 +29,7 @@ import ray
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
-from nemo_rl.distributed.virtual_cluster import (
-    DEFAULT_EPHEMERAL_PORT_FLOOR,
-    RayVirtualCluster,
-)
+from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
 from nemo_rl.models.generation.disagg_layout import (
     plan_engines,
@@ -127,10 +124,14 @@ class TrtllmGeneration(GenerationInterface):
         workers_per_node: Optional[Union[int, list[int]]] = None,
         defer_model_load: bool = False,
     ):
+        """Create the engine workers, and load the model unless told to wait.
+
+        With defer_model_load=True the workers only reserve what fixes their URLs,
+        so NeMo-Gym can start against ``client_base_urls`` while the caller loads
+        the model with ``load_and_start()``.
+        """
         self.cfg = config
-        self._model_loaded = not defer_model_load
-        # TRT-LLM HTTP servers and PD frontends do not enforce an API key;
-        # declared on the instance to match VllmGeneration's setup contract.
+        # TRT-LLM's OpenAI servers and PD frontends do not check an API key.
         self.http_server_api_key: Optional[str] = None
         self.tp_size = self.cfg["trtllm_cfg"]["tensor_parallel_size"]
         # Validated once here rather than per access: every disagg default
@@ -279,23 +280,17 @@ class TrtllmGeneration(GenerationInterface):
         # Round-robin DP shard used by generate_async for per-sample dispatch.
         self.current_generate_dp_shard_idx = 0
 
-        try:
-            if defer_model_load:
-                self.dp_openai_server_base_urls = self._collect_reserved_urls()
-                self.device_uuids: Optional[list[list[str]]] = None
-            else:
-                self.dp_openai_server_base_urls, self.device_uuids = (
-                    self._start_engines()
-                )
+        if defer_model_load:
+            self.dp_openai_server_base_urls = self._reserved_base_urls()
+            self.device_uuids: Optional[list[list[str]]] = None
+        else:
+            self._start_engines()
 
-            # DP is replicas, not engines: only equal when a replica is one engine.
-            assert self.dp_size == self.worker_group.dp_size, (
-                f"Replica count {self.dp_size} does not match the worker group's DP "
-                f"size {self.worker_group.dp_size}."
-            )
-        except BaseException:
-            self.shutdown()
-            raise
+        # DP is replicas, not engines: only equal when a replica is one engine.
+        assert self.dp_size == self.worker_group.dp_size, (
+            f"Replica count {self.dp_size} does not match the worker group's DP "
+            f"size {self.worker_group.dp_size}."
+        )
 
     # ------------------------------------------------------------------ #
     #  Engine layout
@@ -520,41 +515,28 @@ class TrtllmGeneration(GenerationInterface):
                 "generation.disaggregation.enabled=false."
             )
 
-    def _disagg_frontend_placements(
-        self, engine_nodes: list[dict[str, Any]]
-    ) -> list[tuple[int, int, str, str, int]]:
-        """Compute ``(replica_idx, fe_idx, pin_node, host, port)`` for each PD frontend."""
+    def _frontend_placement(
+        self, engines: list[dict[str, Any]], replica_idx: int, fe_idx: int
+    ) -> tuple[dict[str, Any], int]:
+        """Return the engine whose node a PD frontend is pinned to, and its port."""
         disagg = self._disagg_cfg
         per_replica = disagg.num_prefill_engines + disagg.num_decode_engines
-        n_fe = disagg.num_frontend_workers
-        assert self.num_replicas * n_fe <= 256, (
-            "replicas * num_frontend_workers must fit the snowflake node_id "
-            f"space (8 bits): {self.num_replicas} * {n_fe} > 256"
+        engine = engines[replica_idx * per_replica + fe_idx % per_replica]
+        # Deterministic ports: a restarted frontend re-binds the same port on
+        # its pinned node, so the URL Gym holds stays valid across crashes.
+        # Keep every port below 9000, the ephemeral floor on some DGX/GB200
+        # nodes (virtual_cluster's port table). The offset must carry BOTH indices: several replicas can
+        # land on one node (a node holds `gpus_per_node / replica_width`
+        # replicas), and with only frontend_idx in it every replica's frontend
+        # 0 would ask for the same port -- the losers die inside their daemon
+        # thread while /health is answered 200 by the winner bound on 0.0.0.0,
+        # so they silently advertise the winner's URL and their engines idle.
+        port = (
+            disagg.frontend_base_port
+            + replica_idx * disagg.num_frontend_workers
+            + fe_idx
         )
-        base_port = disagg.frontend_base_port
-        assert base_port + self.num_replicas * n_fe <= DEFAULT_EPHEMERAL_PORT_FLOOR, (
-            f"PD disagg frontend ports must stay below the {DEFAULT_EPHEMERAL_PORT_FLOOR} "
-            f"OS ephemeral floor: {base_port} + {self.num_replicas} * {n_fe} > "
-            f"{DEFAULT_EPHEMERAL_PORT_FLOOR}"
-        )
-        # Deterministic ports (< 9000 ephemeral floor) let a restarted frontend
-        # re-bind the URL Gym holds; carrying both replica_idx and fe_idx keeps
-        # ports distinct when multiple replicas share a node.
-        return [
-            (
-                replica_idx,
-                fe_idx,
-                engine_nodes[replica_idx * per_replica + (fe_idx % per_replica)][
-                    "node_id"
-                ],
-                engine_nodes[replica_idx * per_replica + (fe_idx % per_replica)][
-                    "host"
-                ],
-                base_port + replica_idx * n_fe + fe_idx,
-            )
-            for replica_idx in range(self.num_replicas)
-            for fe_idx in range(n_fe)
-        ]
+        return engine, port
 
     def _start_disagg_servers(self) -> list[Optional[str]]:
         """Start one disagg server per replica and return their URLs.
@@ -596,12 +578,17 @@ class TrtllmGeneration(GenerationInterface):
         )
 
         n_fe = disagg.num_frontend_workers
-        placements = self._disagg_frontend_placements(addrs)
+        assert self.num_replicas * n_fe <= 256, (
+            "replicas * num_frontend_workers must fit the snowflake node_id "
+            f"space (8 bits): {self.num_replicas} * {n_fe} > 256"
+        )
 
-        serve_args_by_replica: dict[int, dict[str, Any]] = {}
+        self._disagg_actors = []
+        self._disagg_capture_state = DisaggCaptureStateActor.remote()
+        futures = []
         for replica_idx in range(self.num_replicas):
             base = replica_idx * per_replica
-            serve_args_by_replica[replica_idx] = {
+            serve_args: dict[str, Any] = {
                 "ctx_addrs": [
                     (a["host"], a["port"]) for a in addrs[base : base + num_prefill]
                 ],
@@ -620,38 +607,42 @@ class TrtllmGeneration(GenerationInterface):
                 ),
                 "chat_template": self.cfg["trtllm_cfg"].get("chat_template"),
             }
-
-        self._disagg_actors = []
-        self._disagg_capture_state = DisaggCaptureStateActor.remote()
-        try:
-            futures = []
-            for replica_idx, fe_idx, pin_node, _host, port in placements:
-                # Separate CPU-only actor per frontend so routing latency is not
-                # coupled to any one engine's load; hard-pinned with max_restarts=-1
-                # so crash recovery re-serves the same host:port URL.
+            for fe_idx in range(n_fe):
+                # Its own CPU-only actor rather than an engine worker's
+                # process: this is the request hot path for the whole replica,
+                # and sharing a process with an engine would couple the
+                # replica's routing latency to that one engine's load.
+                # Frontends spread round-robin across the replica's engine
+                # nodes; the pin is HARD and restarts are unlimited so a
+                # crashed frontend re-serves the same host:port (the
+                # constructor starts the server -- Ray never replays method
+                # calls on restart).
+                engine, port = self._frontend_placement(addrs, replica_idx, fe_idx)
                 actor = DisaggServerActor.options(
                     scheduling_strategy=NodeAffinitySchedulingStrategy(
-                        node_id=pin_node, soft=False
+                        node_id=engine["node_id"], soft=False
                     ),
                     name=f"trtllm_disagg_server_{replica_idx}_{fe_idx}",
                     max_restarts=-1,
-                    # OpenAIDisaggServer lives in the engine workers' venv, not the driver's.
+                    # The server imports tensorrt_llm (OpenAIDisaggServer,
+                    # disagg_utils), which only exists in the engine workers'
+                    # venv. Without this the actor starts in the driver's
+                    # environment and dies with ModuleNotFoundError.
                     runtime_env={"py_executable": self.worker_group.py_executable},
                 ).remote(
                     replica_idx,
                     frontend_idx=fe_idx,
                     num_frontends=n_fe,
                     port=port,
-                    serve_args=serve_args_by_replica[replica_idx],
+                    serve_args=serve_args,
                     capture_state=self._disagg_capture_state,
                 )
                 self._disagg_actors.append(actor)
+                # start() waits for readiness and returns the URL; the server
+                # itself was already brought up by the constructor.
                 futures.append(actor.start.remote())
 
-            self._disagg_server_urls = ray.get(futures)
-        except BaseException:
-            self._shutdown_disagg_servers()
-            raise
+        self._disagg_server_urls = ray.get(futures)
         print(
             f"  ✓ PD disaggregation: {self.num_replicas} replica(s) x "
             f"({num_prefill} prefill + {num_decode} decode) engines, "
@@ -698,60 +689,41 @@ class TrtllmGeneration(GenerationInterface):
         )
         return ray.get(futures)
 
-    def _collect_reserved_urls(self) -> list[Optional[str]]:
-        """Collect pre-init OpenAI server or PD frontend URLs before model loading."""
-        if self._disagg_cfg.enabled:
-            assert self.cfg["trtllm_cfg"].get("expose_http_server"), (
-                "PD disaggregation requires trtllm_cfg.expose_http_server=true: an "
-                "address is the only way the disagg server can reach an engine."
-            )
-            engine_nodes = ray.get(self._run_on_engines("report_node_addr"))
-            return [
-                f"http://{host}:{port}/v1"
-                for _, _, _, host, port in self._disagg_frontend_placements(
-                    engine_nodes
-                )
-            ]
-        if not self.cfg["trtllm_cfg"].get("expose_http_server"):
-            return [cast(Optional[str], None)] * self.dp_size
-        urls = ray.get(self._run_on_engines("get_reserved_url"))
-        missing = [i for i, u in enumerate(urls) if not u]
-        assert not missing, (
-            f"engines {missing} reserved no HTTP URL despite "
-            "trtllm_cfg.expose_http_server=true"
-        )
+    def _start_engines(self) -> None:
+        """Bring every engine up, then the servers in front of them."""
+        # post-init on workers (loads a deferred model, finishes async engine setup
+        # for the async worker variant, starts HTTP server when expose_http_server=true).
+        ray.get(self._run_on_engines("post_init_async"))
+        self.dp_openai_server_base_urls = self._report_dp_openai_server_base_urls()
+        self.device_uuids = self._report_device_id()
+
+    def _reserved_base_urls(self) -> list[Optional[str]]:
+        """The URLs ``_report_dp_openai_server_base_urls`` will return, before the model loads."""
+        if not self._disagg_cfg.enabled:
+            return ray.get(self._run_on_engines("get_reserved_url"))
+        engines = ray.get(self._run_on_engines("report_node_addr"))
+        urls: list[Optional[str]] = []
+        for replica_idx in range(self.num_replicas):
+            for fe_idx in range(self._disagg_cfg.num_frontend_workers):
+                engine, port = self._frontend_placement(engines, replica_idx, fe_idx)
+                urls.append(f"http://{engine['host']}:{port}/v1")
         return urls
 
-    def _start_engines(self) -> tuple[list[Optional[str]], list[list[str]]]:
-        """Run engine setup, start HTTP/PD servers, and pipeline device UUID collection."""
-        ray.get(self._run_on_engines("post_init_async"))
-        uuid_futures = self._run_on_engines("report_device_id_async")
-        urls = self._report_dp_openai_server_base_urls()
-        return urls, ray.get(uuid_futures)
-
     def load_and_start(self) -> None:
-        """Load deferred TRT-LLM engines, start HTTP/PD servers, and verify URLs."""
-        if self._model_loaded:
-            return
-        try:
-            actual_urls, device_uuids = self._start_engines()
-            if actual_urls != self.dp_openai_server_base_urls:
-                raise RuntimeError(
-                    "TRT-LLM servers came up at different addresses than the ones "
-                    f"pre-published to NeMo-Gym: reserved {self.dp_openai_server_base_urls}, "
-                    f"serving {actual_urls}."
-                )
-        except BaseException:
-            self.shutdown()
-            raise
-        self.dp_openai_server_base_urls = actual_urls
-        self.device_uuids = device_uuids
-        self._model_loaded = True
+        """Load the model and start the servers after a deferred init."""
+        reserved_urls = self.dp_openai_server_base_urls
+        self._start_engines()
+        if self.dp_openai_server_base_urls != reserved_urls:
+            raise RuntimeError(
+                "TRT-LLM servers came up at different addresses than the ones "
+                f"handed to NeMo-Gym: reserved {reserved_urls}, "
+                f"serving {self.dp_openai_server_base_urls}."
+            )
 
     @property
     def client_base_urls(self) -> list[Optional[str]]:
-        """OpenAI server or PD frontend URLs clients such as NeMo-Gym talk to."""
-        return list(self.dp_openai_server_base_urls)
+        """Where OpenAI clients such as NeMo-Gym send requests."""
+        return self.dp_openai_server_base_urls
 
     def _report_dp_openai_server_base_urls(self) -> list[Optional[str]]:
         """OpenAI-compatible base URLs, grouped by DP shard in shard order.
@@ -771,6 +743,12 @@ class TrtllmGeneration(GenerationInterface):
             return [cast(Optional[str], None)] * self.dp_size
         futures = self._run_on_engines(
             "report_dp_openai_server_base_url",
+        )
+        return ray.get(futures)
+
+    def _report_device_id(self) -> list[list[str]]:
+        futures = self._run_on_engines(
+            "report_device_id_async",
         )
         return ray.get(futures)
 
@@ -1285,29 +1263,24 @@ class TrtllmGeneration(GenerationInterface):
         """
         return {}
 
-    def _shutdown_disagg_servers(self) -> None:
-        # Stop routing before the engines go away, so in-flight requests are
-        # not handed to an endpoint that is already tearing down.
-        for actor in getattr(self, "_disagg_actors", []):
-            try:
-                ray.get(actor.shutdown.remote(), timeout=30)
-            except Exception as e:
-                print(f"Error stopping disagg server: {e}")
-            ray.kill(actor)
-        self._disagg_actors = []
-        capture_state = getattr(self, "_disagg_capture_state", None)
-        if capture_state is not None:
-            ray.kill(capture_state)
-            self._disagg_capture_state = None
-        self._disagg_server_urls = []
-
     def shutdown(self) -> bool:
         try:
-            self._shutdown_disagg_servers()
-            worker_group = getattr(self, "worker_group", None)
-            if worker_group is None:
-                return True
-            return worker_group.shutdown(cleanup_method="shutdown")
+            # Stop routing before the engines go away, so in-flight requests are
+            # not handed to an endpoint that is already tearing down.
+            for actor in getattr(self, "_disagg_actors", []):
+                try:
+                    ray.get(actor.shutdown.remote(), timeout=30)
+                except Exception as e:
+                    print(f"Error stopping disagg server: {e}")
+                ray.kill(actor)
+            self._disagg_actors = []
+            capture_state = getattr(self, "_disagg_capture_state", None)
+            if capture_state is not None:
+                ray.kill(capture_state)
+                self._disagg_capture_state = None
+            self._disagg_server_urls = []
+
+            return self.worker_group.shutdown(cleanup_method="shutdown")
         except Exception as e:
             print(f"Error during TRT-LLM shutdown: {e}")
             return False

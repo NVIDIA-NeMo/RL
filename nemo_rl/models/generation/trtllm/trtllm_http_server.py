@@ -1002,7 +1002,6 @@ def start_server(
     host: str = "0.0.0.0",
     port: int = 0,
     reserved_socket: socket.socket | None = None,
-    node_ip: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
@@ -1020,10 +1019,7 @@ def start_server(
         stop_token_ids: Extra stop tokens to trim from generations.
         host: Bind address.
         port: Bind port; 0 picks a free one.
-        reserved_socket: Pre-bound listening socket handed straight to uvicorn
-            (zero-gap deferred port reservation).
-        node_ip: Advertised node IP matching *reserved_socket*; queried locally
-            when omitted.
+        reserved_socket: Listening socket to serve on instead of binding ``port``.
         default_chat_template_kwargs: Server-side chat template defaults.
         tool_parser: Registered TRT-LLM tool parser name, or None to infer.
         reasoning_parser: Registered TRT-LLM reasoning parser name, or None.
@@ -1039,49 +1035,37 @@ def start_server(
     )
 
     if reserved_socket is not None:
-        sock_port = reserved_socket.getsockname()[1]
-        if port not in (0, sock_port):
-            raise ValueError(
-                f"port={port} does not match reserved_socket port {sock_port}"
-            )
-        port = sock_port
+        port = reserved_socket.getsockname()[1]
     elif port == 0:
         port = _get_free_port_local()
 
-    resolved_node_ip = node_ip or _get_node_ip_local()
-    base_url = f"http://{resolved_node_ip}:{port}/v1"
+    node_ip = _get_node_ip_local()
+    base_url = f"http://{node_ip}:{port}/v1"
 
-    try:
-        app = create_app(
-            llm,
-            tokenizer,
-            model_name,
-            max_seq_len=max_seq_len,
-            sampling_config=sampling_config,
-            val_sampling_config=val_sampling_config,
-            stop_token_ids=stop_token_ids,
-            logprobs_mode=logprobs_mode,
-            default_chat_template_kwargs=default_chat_template_kwargs,
-            tool_parser=tool_parser,
-            reasoning_parser=reasoning_parser,
-            chat_template=chat_template,
-        )
+    app = create_app(
+        llm,
+        tokenizer,
+        model_name,
+        max_seq_len=max_seq_len,
+        sampling_config=sampling_config,
+        val_sampling_config=val_sampling_config,
+        stop_token_ids=stop_token_ids,
+        logprobs_mode=logprobs_mode,
+        default_chat_template_kwargs=default_chat_template_kwargs,
+        tool_parser=tool_parser,
+        reasoning_parser=reasoning_parser,
+        chat_template=chat_template,
+    )
 
-        config = uvicorn.Config(app, host=host, port=port, log_level="warning")
-        server = uvicorn.Server(config)
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
 
-        thread = threading.Thread(
-            target=server.run,
-            kwargs=(
-                {"sockets": [reserved_socket]} if reserved_socket is not None else None
-            ),
-            daemon=True,
-        )
-        thread.start()
-    except BaseException:
-        if reserved_socket is not None:
-            reserved_socket.close()
-        raise
+    thread = threading.Thread(
+        target=server.run,
+        kwargs={"sockets": [reserved_socket] if reserved_socket is not None else None},
+        daemon=True,
+    )
+    thread.start()
 
     logger.info("TRT-LLM HTTP server starting on %s", base_url)
 
