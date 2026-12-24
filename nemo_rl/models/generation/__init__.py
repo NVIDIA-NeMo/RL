@@ -78,6 +78,8 @@ def configure_generation_config(
     config: GenerationConfig,
     tokenizer: TokenizerType,
     is_eval: bool = False,
+    *,
+    use_nemo_gym: bool = False,
 ) -> GenerationConfig:
     """Apply specific configurations to generation config."""
     # tokenizer setting
@@ -88,7 +90,7 @@ def configure_generation_config(
             UserWarning,
         )
     config["_pad_token_id"] = tokenizer.pad_token_id
-    if config["stop_token_ids"] is None:
+    if not use_nemo_gym and config["stop_token_ids"] is None:
         config["stop_token_ids"] = [tokenizer.eos_token_id]
 
     if config["backend"] == "vllm":

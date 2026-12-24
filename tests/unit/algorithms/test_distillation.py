@@ -1712,9 +1712,8 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
         patch.object(
             runner,
             "configure_generation_config",
-            side_effect=lambda cfg, _: cfg,
+            side_effect=lambda cfg, _, **kwargs: cfg,
         ),
-        patch.object(runner, "setup_nemo_gym_config"),
         patch.object(runner, "should_use_nemo_gym", return_value=True),
         patch.object(runner, "setup_response_data", return_value=(MagicMock(), None)),
         patch.object(runner, "init_ray"),

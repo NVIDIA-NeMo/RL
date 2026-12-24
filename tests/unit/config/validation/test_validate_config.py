@@ -24,6 +24,10 @@ from nemo_rl.config.validation.incompatible_checks.generation import check_gener
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section,
 )
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
+from nemo_rl.config.validation.unsupported_checks.other import check_other
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     single_controller_config,
@@ -433,3 +437,105 @@ def test_vllm_automodel_full_draft_refit(draft_enabled):
     assert generation["_draft_weights_from_refit"] is draft_enabled
     assert generation["_draft_full_refit"] is draft_enabled
     assert generation["_mtp_weights_from_refit"] is False
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.PPO,
+    ],
+)
+def test_gym_actor_stop_settings(entrypoint):
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {},
+        "stop_strings": ["stop"],
+        "stop_token_ids": [1],
+    }
+    raw = {"policy": {"generation": generation}, "env": {"should_use_nemo_gym": True}}
+    validation.apply_config_overrides(raw, entrypoint=entrypoint)
+
+    if entrypoint == EntryPoint.PPO:
+        assert generation["stop_strings"] == ["stop"]
+        assert generation["stop_token_ids"] == [1]
+    else:
+        assert generation["stop_strings"] is None
+        assert generation["stop_token_ids"] is None
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_gym_actor_uses_resolved_vlm_tokenizer(explicit):
+    gym = {"tokenizer_config": {"name": "custom"}} if explicit else {}
+    policy = {
+        "is_vlm": True,
+        "tokenizer": {},
+        "generation": {
+            "backend": "vllm",
+            "vllm_cfg": {
+                "video": {
+                    "num_frames": 64,
+                    "sampling_style": "nemotron_vl",
+                    "temporal_patch_size": 2,
+                }
+            },
+            "vllm_kwargs": {"limit_mm_per_prompt": {"video": {}}},
+        },
+    }
+    raw = {"policy": policy, "env": {"should_use_nemo_gym": True, "nemo_gym": gym}}
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+
+    if explicit:
+        assert gym["tokenizer_config"] == {"name": "custom"}
+    else:
+        assert gym["tokenizer_config"] == {"video": {"num_frames": 64}}
+        assert gym["tokenizer_config"] is not policy["tokenizer"]
+
+
+def test_gym_rejects_unsupported_backend():
+    config = GenerationTestConfig(
+        policy={"generation": {"backend": "unsupported"}},
+        env={"should_use_nemo_gym": True},
+    )
+    with pytest.raises(ValueError, match="unsupported generation.*NeMo Gym"):
+        check_generation_support(config, entrypoint=EntryPoint.GRPO)
+
+
+class GymDataConfig(BaseModel):
+    data: dict
+    env: dict = {"should_use_nemo_gym": True}
+    token_capture: dict | None = None
+
+
+@pytest.mark.parametrize("capture_enabled", [False, True])
+@pytest.mark.parametrize("tile_cap", [0, 4])
+@pytest.mark.parametrize(
+    "section,as_list",
+    [
+        ("default", False),
+        ("train", False),
+        ("train", True),
+        ("validation", False),
+        ("validation", True),
+    ],
+)
+def test_gym_rejects_image_tile_cap_before_worker_setup(
+    section: str, as_list: bool, tile_cap: int, capture_enabled: bool
+) -> None:
+    dataset = {"image_max_num_tiles": tile_cap}
+    config = GymDataConfig(
+        data={section: [{}, dataset] if as_list else dataset},
+        token_capture={"enabled": capture_enabled},
+    )
+    with pytest.raises(ValueError, match="image_max_num_tiles is not supported"):
+        check_other(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("tile_option", [{}, {"image_max_num_tiles": None}])
+def test_gym_allows_unset_image_tile_cap(tile_option: dict) -> None:
+    config = GymDataConfig(
+        data={"default": tile_option, "train": [tile_option], "validation": None},
+    )
+    check_other(config, entrypoint=EntryPoint.GRPO)

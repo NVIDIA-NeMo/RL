@@ -254,6 +254,39 @@ def apply_vllm_overrides(
     )
 
 
+def apply_nemo_gym_actor_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint
+) -> None:
+    """Prepare Gym actors after vLLM resolves video sampling for the tokenizer."""
+    if entrypoint not in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        return
+    env = config.get("env")
+    if not env or not env.get("should_use_nemo_gym"):
+        return
+    policy = config.get("policy") or {}
+    generation = policy.get("generation")
+    if not generation:
+        return
+
+    # gym handles stopping
+    generation["stop_strings"] = None
+    generation["stop_token_ids"] = None
+
+    # dynamo frontend
+    # Each actor applies the dialect after composing its shard's policy model.
+    if generation.get("dynamo"):
+        env.setdefault("nemo_gym", {})["dynamo_dialect"] = True
+
+    # vlm actors rebuild the processor for multi-turn postprocessing
+    tokenizer = policy.get("tokenizer")
+    if policy.get("is_vlm") and tokenizer is not None:
+        env.setdefault("nemo_gym", {}).setdefault("tokenizer_config", dict(tokenizer))
+
+
 def apply_config_overrides(
     config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool = False
 ) -> None:
@@ -268,3 +301,4 @@ def apply_config_overrides(
     apply_vllm_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
     apply_data_overrides(config)
     apply_opd_teacher_overrides(config)
+    apply_nemo_gym_actor_overrides(config, entrypoint=entrypoint)

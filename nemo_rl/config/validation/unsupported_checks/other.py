@@ -234,6 +234,26 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion="use SingleController.",
         )
 
+    # per-dataset image tile caps
+    # Token capture preserves media tensors but does not change the dynamic tiler.
+    data = get_data_config(config)
+    if data and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        for section in ("default", "train", "validation"):
+            datasets = data.get(section)
+            if datasets is None:
+                continue
+            for dataset in datasets if isinstance(datasets, list) else [datasets]:
+                if dataset.get("image_max_num_tiles") is not None:
+                    raise_unsupported_feature(
+                        feature=f"data.{section}.image_max_num_tiles",
+                        condition="using NeMo Gym",
+                        suggestion=f"remove data.{section}.image_max_num_tiles.",
+                    )
+
 
 def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint != EntryPoint.SINGLE_CONTROLLER:

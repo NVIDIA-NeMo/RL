@@ -702,17 +702,28 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion=suggestion,
         )
 
-    # single controller with nemo gym
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and enable_nemo_gym:
+    # nemo gym generation backends
+    if enable_nemo_gym and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
         if backend not in ("vllm", "megatron", "trtllm"):
+            condition = "using NeMo Gym"
+            if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+                condition = "using SingleController with NeMo Gym"
             raise_unsupported_feature(
                 feature=f"{backend} generation",
-                condition="using SingleController with NeMo Gym",
+                condition=condition,
                 suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
         # gym omits top_k from requests, so the server must apply it
-        if generation.get("top_k") and backend not in ("vllm", "trtllm"):
+        if (
+            entrypoint == EntryPoint.SINGLE_CONTROLLER
+            and generation.get("top_k")
+            and backend not in ("vllm", "trtllm")
+        ):
             raise_unsupported_feature(
                 feature="policy.generation.top_k",
                 condition=f"using SingleController with NeMo-Gym and {backend} generation",

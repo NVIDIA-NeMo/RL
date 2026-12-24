@@ -42,10 +42,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.nemo_gym import (
-    setup_nemo_gym_config,
-    should_use_nemo_gym,
-)
+from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.rollouts import run_nemo_gym_rollout_sync
 from nemo_rl.models.generation import configure_generation_config
@@ -170,7 +167,7 @@ def main() -> None:
             "A generation config is required for GRPO"
         )
         config.policy["generation"] = configure_generation_config(
-            config.policy["generation"], tokenizer
+            config.policy["generation"], tokenizer, use_nemo_gym=True
         )
         if is_vlm and "vllm_cfg" in config.policy["generation"]:
             assert not config.policy["generation"]["vllm_cfg"]["skip_tokenizer_init"], (
@@ -178,10 +175,6 @@ def main() -> None:
                 "so skip_tokenizer_init must be set to False."
             )
 
-        # NeMo-Gym specific config setup.
-        setup_nemo_gym_config(config, tokenizer)
-
-    # We assert here since this is right after the final config has been materialized.
     assert should_use_nemo_gym(config)
 
     # `is_trajectory_collection` is a NeMo-RL-side control-flow knob; pop it

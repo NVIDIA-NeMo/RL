@@ -23,7 +23,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.environments.nemo_gym import NemoGym, _external_staging_backend
 from nemo_rl.experience.failures import GymTransportError
 from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
@@ -969,10 +970,7 @@ def test_postprocess_passes_the_scored_response_to_attribution() -> None:
 
 def test_gym_megatron_rollouts_are_async_without_an_engine_flag() -> None:
     from nemo_rl.algorithms.grpo import MasterConfig
-    from nemo_rl.environments.nemo_gym import (
-        setup_nemo_gym_config,
-        should_use_nemo_gym,
-    )
+    from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 
     config = MasterConfig.model_construct(
         env={"should_use_nemo_gym": True},
@@ -985,8 +983,7 @@ def test_gym_megatron_rollouts_are_async_without_an_engine_flag() -> None:
         },
     )
 
-    apply_nemo_gym_overrides(dict(config))
-    setup_nemo_gym_config(config, tokenizer=None)
+    apply_config_overrides(dict(config), entrypoint=EntryPoint.GRPO)
 
     mcore_cfg = config.policy["generation"]["mcore_generation_config"]
     assert mcore_cfg["expose_http_server"] is True
@@ -1019,7 +1016,6 @@ def test_gym_actor_config_dynamo_turns_on_gyms_dynamo_dialect(
     from nemo_rl.algorithms.grpo import MasterConfig
     from nemo_rl.environments.nemo_gym import (
         build_nemo_gym_config,
-        setup_nemo_gym_config,
         should_use_nemo_gym,
     )
 
@@ -1050,8 +1046,7 @@ def test_gym_actor_config_dynamo_turns_on_gyms_dynamo_dialect(
         },
     )
 
-    apply_nemo_gym_overrides(dict(config))
-    setup_nemo_gym_config(config, tokenizer=None)
+    apply_config_overrides(dict(config), entrypoint=EntryPoint.GRPO)
     assert should_use_nemo_gym(config) is True
 
     def build() -> dict:

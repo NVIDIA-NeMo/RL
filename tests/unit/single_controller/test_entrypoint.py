@@ -332,7 +332,7 @@ def test_main_configures_generation_with_tokenizer(
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config, "tokenizer"
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation
@@ -347,7 +347,7 @@ def test_main_accepts_policy_without_draft_config(
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config, "tokenizer"
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
 
 
@@ -488,7 +488,7 @@ def test_simulator_main_checks_checkpoint_and_configures_generation(
         "test-model"
     )
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config, "tokenizer"
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation

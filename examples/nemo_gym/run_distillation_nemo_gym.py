@@ -33,10 +33,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.nemo_gym import (
-    setup_nemo_gym_config,
-    should_use_nemo_gym,
-)
+from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.utils.config import (
     load_config,
@@ -98,17 +95,13 @@ def main() -> None:
 
     if config.policy["generation"] is not None:
         config.policy["generation"] = configure_generation_config(
-            config.policy["generation"], tokenizer
+            config.policy["generation"], tokenizer, use_nemo_gym=True
         )
     else:
         raise ValueError(
             "A vLLM generation config is required for NeMo-Gym distillation"
         )
 
-    # NeMo-Gym specific config setup.
-    setup_nemo_gym_config(config, tokenizer)
-
-    # We assert here since this is right after the final config has been materialized.
     assert should_use_nemo_gym(config)
 
     # NeMo-Gym environment needs to get client_base_urls from

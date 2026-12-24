@@ -6978,3 +6978,12 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
+
+
+@pytest.mark.parametrize("use_nemo_gym", [False, True])
+def test_tokenizer_adds_eos_only_for_native_rollouts(use_nemo_gym):
+    config = deepcopy(basic_vllm_test_config)
+    config["stop_token_ids"] = None
+    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
+    configure_generation_config(config, tokenizer, use_nemo_gym=use_nemo_gym)
+    assert config["stop_token_ids"] == (None if use_nemo_gym else [1])

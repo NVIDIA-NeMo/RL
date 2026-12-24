@@ -45,7 +45,6 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.config.utils import is_ppo_run
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import (
     configure_generation_config,
@@ -163,7 +162,9 @@ def _configure_generation(
         reject_online_quantization(config.policy["generation"])
         reject_dummy_weights_only_checkpoint(config.policy["model_name"])
     config.policy["generation"] = configure_generation_config(
-        config.policy["generation"], tokenizer
+        config.policy["generation"],
+        tokenizer,
+        use_nemo_gym=bool(config.env.get("should_use_nemo_gym")),
     )
 
 
@@ -233,13 +234,6 @@ def run_single_controller(
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
                 _configure_generation(config, tokenizer, simulator=simulator)
-
-            # Its own phase rather than part of the tokenizer block: it resolves
-            # and can launch gym resource servers, so it is one of the phases
-            # most likely to be the slow one.
-            if bool(config.env.get("should_use_nemo_gym")):
-                with setup_span("nemo_gym_config"):
-                    setup_nemo_gym_config(config, tokenizer)
 
             # No child spans here: parallel init runs in threads, which do not
             # carry the OTel context. The breakdown comes from the

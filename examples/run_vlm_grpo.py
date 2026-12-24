@@ -80,8 +80,7 @@ def main() -> None:
         if config.env.get("should_use_nemo_gym"):
             raise ValueError(
                 "env.should_use_nemo_gym=true: run this config with "
-                "examples/nemo_gym/run_grpo_nemo_gym.py, which prepares the "
-                "NeMo-Gym config and binds the Gym actor. This launcher does neither."
+                "examples/nemo_gym/run_grpo_nemo_gym.py to bind the Gym actor."
             )
         print("Applied CLI overrides")
 
