@@ -154,3 +154,43 @@ def test_a_failed_send_waits_for_the_receive_then_raises(mock_ray: MagicMock) ->
 def test_a_remote_generator_has_no_membership_to_reconcile(mock_ray: MagicMock) -> None:
     sync = _sync(_RemoteGenerator(), _policy())
     assert sync.reconcile_communicator([0]) is False
+
+
+class _OneGenerator:
+    def init_collective(self, ip, port, world_size, *, train_world_size):
+        return ("joined", ip, port, world_size, train_world_size)
+
+
+class _SharedGenerator:
+    def init_collective(
+        self, ip, port, world_size, *, train_world_size, rank_offset=None
+    ):
+        return ("joined", world_size, train_world_size, rank_offset)
+
+
+@patch(_RAY)
+def test_a_generator_joins_alone_as_before(mock_ray: MagicMock) -> None:
+    from nemo_rl.weight_sync.collective_weight_synchronizer import (
+        join_generation_group,
+    )
+
+    mock_ray.get.side_effect = lambda ref: ref
+    assert join_generation_group(_OneGenerator(), "h", 1, 3, train_world_size=1)
+    mock_ray.get.assert_called_once_with(("joined", "h", 1, 3, 1))
+
+
+@patch(_RAY)
+def test_a_generator_joins_a_shared_group_at_its_offset(mock_ray: MagicMock) -> None:
+    from nemo_rl.weight_sync.collective_weight_synchronizer import (
+        join_generation_group,
+    )
+
+    mock_ray.get.side_effect = lambda ref: ref
+    assert join_generation_group(
+        _SharedGenerator(), "h", 1, 5, train_world_size=1, rank_offset=2
+    )
+    mock_ray.get.assert_called_once_with(("joined", 5, 1, 2))
+    with pytest.raises(NotImplementedError, match="other generators"):
+        join_generation_group(
+            _OneGenerator(), "h", 1, 5, train_world_size=1, rank_offset=2
+        )

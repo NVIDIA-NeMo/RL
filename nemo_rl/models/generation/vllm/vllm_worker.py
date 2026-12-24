@@ -1156,6 +1156,8 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         port: int,
         world_size: int,
         train_world_size: int,
+        rank_offset: int = 0,
+        rollout_world_size: Optional[int] = None,
     ) -> None:
         self.llm.collective_rpc(
             "init_collective",
@@ -1165,6 +1167,8 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                 port,
                 world_size,
                 train_world_size,
+                rank_offset,
+                rollout_world_size,
             ),
         )
 

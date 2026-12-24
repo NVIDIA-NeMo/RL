@@ -35,6 +35,7 @@ default, but large quantized exports can opt in when their temporary tensors
 need more trainer GPU headroom.
 """
 
+import inspect
 from collections.abc import Sequence
 from concurrent.futures import Future
 from concurrent.futures import wait as wait_futures
@@ -157,12 +158,34 @@ def join_trainer_group(
 
 
 def join_generation_group(
-    generation: Any, ip: str, port: int, world_size: int, *, train_world_size: int
+    generation: Any,
+    ip: str,
+    port: int,
+    world_size: int,
+    *,
+    train_world_size: int,
+    rank_offset: int | None = None,
 ) -> bool:
     """GeneratorAPI.join_weight_group for a backend with init_collective."""
+    if rank_offset is None:
+        ray.get(
+            generation.init_collective(
+                ip, port, world_size, train_world_size=train_world_size
+            )
+        )
+        return True
+    if "rank_offset" not in inspect.signature(generation.init_collective).parameters:
+        raise NotImplementedError(
+            f"{type(generation).__name__} cannot share a weight-update communicator "
+            "with other generators"
+        )
     ray.get(
         generation.init_collective(
-            ip, port, world_size, train_world_size=train_world_size
+            ip,
+            port,
+            world_size,
+            train_world_size=train_world_size,
+            rank_offset=rank_offset,
         )
     )
     return True

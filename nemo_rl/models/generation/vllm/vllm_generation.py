@@ -1139,9 +1139,19 @@ class VllmGeneration(GenerationInterface):
         return step_metrics
 
     def init_collective(
-        self, ip: str, port: int, world_size: int, *, train_world_size: int
+        self,
+        ip: str,
+        port: int,
+        world_size: int,
+        *,
+        train_world_size: int,
+        rank_offset: Optional[int] = None,
     ) -> list[ray.ObjectRef]:
-        """Initialize the collective communication."""
+        """Initialize the collective communication.
+
+        ``rank_offset``: generation ranks of other generators placed before this
+        one's in the communicator; None when this is its only generator.
+        """
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
@@ -1157,17 +1167,26 @@ class VllmGeneration(GenerationInterface):
             total_workers, self.dp_size, self.vllm_dp_size
         )
 
+        common_kwargs: dict[str, Any] = {
+            "ip": ip,
+            "port": port,
+            "world_size": world_size,
+            "train_world_size": train_world_size,
+        }
+        if rank_offset is not None:
+            # The communicator holds other generators' ranks too, so this one's
+            # own span is no longer world_size - train_world_size.
+            common_kwargs["rank_offset"] = rank_offset
+            common_kwargs["rollout_world_size"] = (
+                self.dp_size * self.model_parallel_size
+            )
+
         # Send world_size and rank for init collective to all workers
         futures = self.worker_group.run_all_workers_multiple_data(
             method_name,
             rank_prefix=rank_prefix_list,
             run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            common_kwargs={
-                "ip": ip,
-                "port": port,
-                "world_size": world_size,
-                "train_world_size": train_world_size,
-            },
+            common_kwargs=common_kwargs,
         )
 
         # this function should co-work with lm_policy, so we should wait for all futures to complete outside

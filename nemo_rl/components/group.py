@@ -20,7 +20,8 @@ drive one. The members serve the same model with the same recipe; they may run
 in different jobs and use different parallel layouts.
 
 Every member pauses and updates together (lockstep), so one weight version
-covers all of them. A call succeeds only if it succeeds on every member; the
+covers all of them. A collective (NCCL) weight update uses one communicator for
+the trainer and every member, each member's ranks after the previous members'. A call succeeds only if it succeeds on every member; the
 first member error is raised, with a note naming the member.
 """
 
@@ -220,9 +221,16 @@ class GroupTransport:
             ]
             return _resume_results(self._on_each_with(operation, each))
         if operation == "join_weight_group":
-            raise NotImplementedError(
-                "A collective (NCCL) weight update cannot span several generators yet"
-            )
+            # One communicator for all: each member's ranks follow the previous
+            # members', so one broadcast from the trainer reaches every generator.
+            sizes = [member.info.world_size for member in self.members]
+            if None in sizes:
+                raise ValueError(
+                    "Every generator must report its weight-update world size"
+                )
+            offsets = [sum(sizes[:index]) for index in range(len(sizes))]
+            each = [{**inputs, "rank_offset": offset} for offset in offsets]
+            return _all_true(self._on_each_with(operation, each))
         if operation == "start_delta_receivers" and inputs["transport"] == "zmq":
             raise NotImplementedError(
                 "A ZeroMQ delta weight update cannot span several generators yet; "

@@ -245,23 +245,33 @@ def test_s3_delta_receivers_of_every_member_are_listed() -> None:
     }
 
 
-@pytest.mark.parametrize(
-    ("operation", "args", "kwargs"),
-    [
-        ("join_weight_group", ("h", 1, 3), {"train_world_size": 1}),
-        ("start_delta_receivers", ("zmq",), {}),
-    ],
-)
-def test_weight_updates_that_cannot_span_members_yet_are_refused(
-    operation: str, args: tuple[Any, ...], kwargs: dict[str, Any]
-) -> None:
-    capabilities = ("collective_weights", "delta_weights")
-    group = _group(
-        _Generator("a", capabilities=capabilities),
-        _Generator("b", capabilities=capabilities),
-    )
+def test_each_member_joins_the_weight_group_after_the_previous_ones() -> None:
+    collective = ("collective_weights",)
+    a = _Generator("a", world_size=2, capabilities=collective)
+    b = _Generator("b", world_size=3, capabilities=collective)
+    c = _Generator("c", world_size=1, capabilities=collective)
+    joined: list[tuple[str, dict[str, Any]]] = []
+    for generator in (a, b, c):
+        generator.join_weight_group = (  # type: ignore[attr-defined]
+            lambda ip, port, world_size, *, generator=generator, **kw: joined.append(
+                (generator.name, {"world_size": world_size, **kw})
+            )
+            or True
+        )
+    group = _group(a, b, c)
+    assert group.info.world_size == 6
+    assert group.api.join_weight_group("h", 1, 7, train_world_size=1) is True
+    assert sorted(joined) == [
+        ("a", {"world_size": 7, "train_world_size": 1, "rank_offset": 0}),
+        ("b", {"world_size": 7, "train_world_size": 1, "rank_offset": 2}),
+        ("c", {"world_size": 7, "train_world_size": 1, "rank_offset": 5}),
+    ]
+
+
+
+def test_a_zmq_delta_update_cannot_span_members_yet() -> None:
     with pytest.raises(NotImplementedError, match="several generators"):
-        group.call(operation, *args, **kwargs)
+        _group(_Generator("a"), _Generator("b")).api.start_delta_receivers("zmq")
 
 
 def test_a_capability_one_member_lacks_is_unavailable() -> None:
