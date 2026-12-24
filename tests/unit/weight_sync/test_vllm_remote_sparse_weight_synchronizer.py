@@ -56,6 +56,7 @@ def _generation(
     generation.start_delta_receivers.return_value = {
         "receiver_urls": list(receiver_urls),
         "relay_addresses": list(relay_addresses),
+        "relay_groups": [list(relay_addresses)] if relay_addresses else [],
     }
     generation.prepare_delta_update.return_value = ready
     return generation
@@ -223,6 +224,25 @@ class TestVllmRemoteSparseWeightSynchronizer:
         assert sync._baseline_init_refs == []
         assert sync._overwrite_names == ["weight"]
 
+    def test_a_generator_group_hands_the_trainer_one_relay_list_per_member(
+        self, mock_ray, post
+    ):
+        generation = _generation(
+            receiver_urls=("http://a", "http://b"),
+            relay_addresses=("tcp://a", "tcp://b"),
+        )
+        groups = [["tcp://a"], ["tcp://b"]]
+        generation.start_delta_receivers.return_value["relay_groups"] = groups
+        mock_ray.get.side_effect = [[{"weight": ((8,), "float32")}]]
+        sync = VllmRemoteSparseWeightSynchronizer(
+            MagicMock(), generation, transport="zmq", baseline_init_refs=[MagicMock()]
+        )
+        post.return_value = [{"overwrite_names": []}]
+
+        sync.init_communicator()
+
+        assert sync._targets == groups
+
     def test_merge_refit_info_rejects_conflicting_metadata(self):
         with pytest.raises(ValueError, match="Conflicting sparse refit metadata"):
             VllmRemoteSparseWeightSynchronizer._merge_refit_info(
@@ -313,7 +333,7 @@ class TestVllmRemoteSparseWeightSynchronizer:
         )
         generation.start_delta_receivers.assert_called_once_with(transport="zmq")
         generation.prepare_delta_update.assert_called_once_with()
-        assert sync._targets == ["tcp://relay:19090"]
+        assert sync._targets == [["tcp://relay:19090"]]
         post.assert_any_call(
             ["http://receiver/nemo-rl/refit/zmq-flush"],
             {"transfer_id": ANY, "expected_payloads": 3},
@@ -472,6 +492,7 @@ class TestVllmGenerationDeltaReceivers:
         assert receivers == {
             "receiver_urls": ["http://a"],
             "relay_addresses": ["tcp://relay"],
+            "relay_groups": [["tcp://relay"]],
         }
         assert self._methods(generation) == [
             "report_refit_server_base_url",
@@ -492,7 +513,11 @@ class TestVllmGenerationDeltaReceivers:
             receivers = generation.start_delta_receivers("s3")
             generation.stop_delta_receivers()
 
-        assert receivers == {"receiver_urls": ["http://a"], "relay_addresses": []}
+        assert receivers == {
+            "receiver_urls": ["http://a"],
+            "relay_addresses": [],
+            "relay_groups": [],
+        }
         assert self._methods(generation) == ["report_refit_server_base_url"]
 
     def test_prepare_delta_update_drops_kv_state(self):

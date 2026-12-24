@@ -2209,7 +2209,7 @@ class VllmGeneration(GenerationInterface):
             print(f"Error invalidating vLLM caches: {e}")
             return False
 
-    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+    def start_delta_receivers(self, transport: str) -> dict[str, list[Any]]:
         """GeneratorAPI: get the sparse refit receivers ready for ``transport``.
 
         Every engine serves a receiver on its HTTP server. For ZeroMQ, each also
@@ -2233,7 +2233,12 @@ class VllmGeneration(GenerationInterface):
                     "configure_zmq_sparse_refit_relay", relay_addresses=relay_addresses
                 )
         self._delta_transport = transport
-        return {"receiver_urls": receiver_urls, "relay_addresses": relay_addresses}
+        return {
+            "receiver_urls": receiver_urls,
+            "relay_addresses": relay_addresses,
+            # One generator's relays form one tree (GeneratorAPI.start_delta_receivers).
+            "relay_groups": [relay_addresses] if relay_addresses else [],
+        }
 
     def prepare_delta_update(self) -> bool:
         """GeneratorAPI: drop reusable KV state before weights are patched in place."""

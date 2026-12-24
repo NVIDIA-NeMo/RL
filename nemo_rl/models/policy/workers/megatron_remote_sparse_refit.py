@@ -14,7 +14,7 @@
 
 """Canonical Hugging Face sparse-refit state for a Megatron policy worker."""
 
-from typing import Any
+from typing import Any, cast
 
 import torch
 
@@ -57,7 +57,8 @@ class MegatronRemoteSparseRefit:
     def stream(
         self,
         transport: VllmRefitTransportName,
-        targets: list[str],
+        # S3: receiver URLs. ZeroMQ: relay addresses, one list per generator.
+        targets: list[str] | list[list[str]],
         *,
         transfer_id: str,
         api_key_env_var: str | None,
@@ -66,21 +67,30 @@ class MegatronRemoteSparseRefit:
         shard_count: int,
         overwrite_names: list[str],
     ) -> dict[str, int]:
-        streamer = {
-            "s3": stream_sparse_delta_payloads_via_s3_manifest,
-            "zmq": stream_sparse_delta_payloads_via_zmq,
-        }[transport]
         self._tracker.overwrite_names = frozenset(overwrite_names)
-        result = streamer(
-            self._worker._iter_params_with_optional_kv_scales(),
-            delta_tracker=self._tracker,
-            transfer_id=transfer_id,
-            refit_targets=targets,
-            api_key_env_var=api_key_env_var,
-            timeout_s=timeout_s,
-            shard_rank=shard_rank,
-            shard_count=shard_count,
-        )
+        if transport == "s3":
+            # Every payload is announced to every receiver URL: always a flat list.
+            result = stream_sparse_delta_payloads_via_s3_manifest(
+                self._worker._iter_params_with_optional_kv_scales(),
+                delta_tracker=self._tracker,
+                transfer_id=transfer_id,
+                refit_targets=cast(list[str], targets),
+                api_key_env_var=api_key_env_var,
+                timeout_s=timeout_s,
+                shard_rank=shard_rank,
+                shard_count=shard_count,
+            )
+        else:
+            result = stream_sparse_delta_payloads_via_zmq(
+                self._worker._iter_params_with_optional_kv_scales(),
+                delta_tracker=self._tracker,
+                transfer_id=transfer_id,
+                refit_targets=targets,
+                api_key_env_var=api_key_env_var,
+                timeout_s=timeout_s,
+                shard_rank=shard_rank,
+                shard_count=shard_count,
+            )
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         return result
