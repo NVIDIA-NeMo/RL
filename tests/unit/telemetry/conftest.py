@@ -59,6 +59,7 @@ def _clear_telemetry_env() -> None:
         if key.startswith(("NEMO_RL_OTEL", "NEMO_LENS")) or key in (
             "OTEL_SERVICE_NAME",
             "NRL_WORKER_GROUP",
+            "OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT",
         ):
             del os.environ[key]
 
@@ -120,6 +121,15 @@ def _reset_otel_and_lens() -> None:
 
     _handle_mod._INITIALIZED = False
     set_enabled_span_groups(frozenset())
+
+    # The job config is emitted once per process, so without this the first
+    # test to emit it would be the only one that can.
+    try:
+        import nemo.lens.job_config as _job_config_mod
+
+        _job_config_mod._EMITTED = False
+    except ImportError:
+        pass
 
 
 @pytest.fixture(autouse=True)

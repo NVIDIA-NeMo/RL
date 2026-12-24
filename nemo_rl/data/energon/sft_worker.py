@@ -141,7 +141,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
 
         started = time.monotonic()
 
-        with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.read_batch"):
+        with managed_span(RLSpanGroup.DATA_PROCESSING_FINE, "rl.sft_v2.read_batch"):
             # Restart when one epoch is exhausted.
             try:
                 batch = next(self._sft_loader_iterator)
@@ -149,7 +149,7 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
                 self._sft_loader_iterator = iter(self._sft_loader)
                 batch = next(self._sft_loader_iterator)
 
-        with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.prepare_batch"):
+        with managed_span(RLSpanGroup.DATA_PROCESSING_FINE, "rl.sft_v2.prepare_batch"):
             prepared = prepare_sft_batch(
                 batch,
                 tokenizer=self.tokenizer,
@@ -165,27 +165,32 @@ class SFTMegatronPolicyWorker(MegatronPolicyWorkerImpl):
         # Source IDs are controller metadata carried by the envelope and tags.
         # Policy workers do not consume them, and replica broadcasts reject
         # Python containers to keep bulk payloads off the object collective.
-        policy_batch = {
-            key: value
-            for key, value in prepared.items()
-            if key not in {"source_ids", "sample_keys"}
-        }
-        fields = local_batch_to_tensordict(policy_batch, batch_size=batch_size)
+        with managed_span(RLSpanGroup.DATA_PROCESSING_FINE, "rl.sft_v2.select_fields"):
+            policy_batch = {
+                key: value
+                for key, value in prepared.items()
+                if key not in {"source_ids", "sample_keys"}
+            }
+        with managed_span(
+            RLSpanGroup.DATA_PROCESSING_FINE, "rl.sft_v2.pack_tensordict"
+        ):
+            fields = local_batch_to_tensordict(policy_batch, batch_size=batch_size)
         field_names = list(fields.keys())
         client = self._require_dp_client()
-        client.register_partition(
-            partition_id=partition_id,
-            fields=field_names,
-            num_samples=batch_size,
-            consumer_tasks=["train"],
-        )
-        tags = self._source_tags(prepared, batch_size=batch_size)
-        published_meta = client.put_samples(
-            sample_ids=sample_ids,
-            partition_id=partition_id,
-            fields=fields,
-            tags=tags,
-        )
+        with managed_span(RLSpanGroup.DATA_PROCESSING, "rl.sft_v2.publish_batch"):
+            client.register_partition(
+                partition_id=partition_id,
+                fields=field_names,
+                num_samples=batch_size,
+                consumer_tasks=["train"],
+            )
+            tags = self._source_tags(prepared, batch_size=batch_size)
+            published_meta = client.put_samples(
+                sample_ids=sample_ids,
+                partition_id=partition_id,
+                fields=fields,
+                tags=tags,
+            )
 
         lengths_tensor = prepared["input_lengths"]
         lengths = tuple(int(value) for value in lengths_tensor.tolist())

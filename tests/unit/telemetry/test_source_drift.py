@@ -383,7 +383,15 @@ def test_every_emitted_span_name_is_documented():
     """
     documented = set(
         _span_names_in(
-            (_REPO / "docs" / "observability" / "span-groups.md").read_text()
+            (
+                _REPO
+                / "fern"
+                / "versions"
+                / "nightly"
+                / "pages"
+                / "observability"
+                / "span-groups.md"
+            ).read_text()
         )
     )
 
@@ -408,7 +416,7 @@ def test_every_emitted_span_name_is_documented():
         name: where for name, where in emitted.items() if name not in documented
     }
     assert not undocumented, (
-        "spans emitted but absent from docs/observability/span-groups.md: "
+        "spans emitted but absent from fern/versions/nightly/pages/observability/span-groups.md: "
         f"{undocumented}"
     )
     assert emitted, "found no span names -- has the matcher gone stale?"

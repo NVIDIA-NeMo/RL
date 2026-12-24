@@ -65,7 +65,8 @@ One consequence worth knowing: registration is an *import side effect*, so a gro
 | `reward` | RL | `rl.<algo>.reward_calculation` |
 | `advantage` | RL | `rl.<algo>.advantage_calculation` |
 | `policy_update` | RL | `rl.<algo>.policy_training` (and `rl.ppo.value_training` for PPO) |
-| `data_processing` | RL | `rl.<algo>.data_processing` |
+| `data_processing` | RL | `rl.<algo>.data_processing`, `rl.sft_v2.publish_batch` |
+| `data_processing_fine` | RL | sub-millisecond data-processing steps (`rl.sft_v2.read_batch`, `rl.sft_v2.prepare_batch`, `rl.sft_v2.select_fields`, `rl.sft_v2.pack_tensordict`). Kept out of `per_step`; opt in with `per_step,data_processing_fine` or `all` |
 | `data_plane` | RL | `rl.data_plane.<op>` — one span per transfer-queue operation from a batch-shaped caller. The twelve ops give `rl.data_plane.register`, `rl.data_plane.claim_meta`, `rl.data_plane.get_data`, `rl.data_plane.check_consumption_status`, `rl.data_plane.put`, `rl.data_plane.get`, `rl.data_plane.list_sample_ids`, `rl.data_plane.clear`, `rl.data_plane.capture_checkpoint`, `rl.data_plane.save_checkpoint`, `rl.data_plane.load_checkpoint`, `rl.data_plane.close`. The nixl backend's checkpoint restore adds `rl.data_plane.restore_shards`, which covers reading the saved shards back into the store |
 | `per_prompt` | RL | spans emitted once per prompt: `rl.sc.generate_and_push`, the rollout path's `rl.data_plane.put`, and `rl.gym.run_rollouts` when the single controller dispatches it. A cardinality axis rather than a phase — see [Per-prompt spans](#per-prompt-spans) |
 | `efficiency` | RL | idle phases on async GRPO — driver-side `rl.idle.buffer_starvation`, `rl.idle.refit_bubble`, and collector-side `rl.idle.refit_event_wait`, `rl.idle.generation_limit_pause` |
@@ -105,7 +106,7 @@ The controlling group is shown for each; a span is emitted whenever its group is
 | **GRPO / PPO** (async only) | `rl.grpo.generation` / `rl.ppo.generation` — `rollout` group, emitted by the collector actor, one span per rollout batch; the name follows the algorithm the collector was built for |
 | **PPO** | `rl.ppo.job`, `rl.ppo.step`, `rl.ppo.data_processing`, `rl.ppo.generation`, `rl.ppo.reward_calculation`, `rl.ppo.policy_and_reference_logprobs`, `rl.ppo.advantage_calculation`, `rl.ppo.policy_training`, `rl.ppo.value_training`, `rl.ppo.checkpointing`, `rl.ppo.evaluate` |
 | **SFT** | `rl.sft.job`, `rl.sft.step`, `rl.sft.data_processing`, `rl.sft.policy_training`, `rl.sft.checkpointing`, `rl.sft.evaluate` |
-| **SFT v2** | `rl.sft_v2.driver` wraps setup and training in the driver; `rl.sft_v2.job` and `rl.sft_v2.step` run in the controller (all unbucketed). `rl.sft_v2.setup_loaders` covers loader construction in the controller and `rl.sft_v2.build_loader` the matching work on each loader owner (both `setup`, both unbucketed) — see [the Energon worker pool](#the-energon-worker-pool). `rl.sft_v2.read_batch` and `rl.sft_v2.prepare_batch` run on loader owners (`data_processing`); `rl.sft_v2.policy_training` runs in the controller (`policy_update`). `rl.sft_v2.checkpointing` wraps the save's loop-blocking part in the controller (`checkpoint`), including the loader snapshot each owner takes inside it; with `async_save` off that is all of it, so it accounts for the gap between two `rl.sft_v2.step` spans. Under `sft.defer_async_checkpoint_finalize` the handoff moves to a later step boundary, so only `rl.checkpoint.finalize` says when that save became resumable, and the blocking wait for it is counted inside the next `rl.sft_v2.checkpointing`. Trace context crosses every Ray call whose callee opens a span; the lifecycle calls inherited from `lm_policy` do not carry it, and lose nothing by it. |
+| **SFT v2** | `rl.sft_v2.driver` wraps setup and training in the driver; `rl.sft_v2.job` and `rl.sft_v2.step` run in the controller (all unbucketed). `rl.sft_v2.setup_loaders` covers loader construction in the controller and `rl.sft_v2.build_loader` the matching work on each loader owner (both `setup`, both unbucketed) — see [the Energon worker pool](#the-energon-worker-pool). `rl.sft_v2.read_batch`, `rl.sft_v2.prepare_batch`, `rl.sft_v2.select_fields`, and `rl.sft_v2.pack_tensordict` run on loader owners (`data_processing_fine`); `rl.sft_v2.publish_batch` runs on loader owners (`data_processing`); `rl.sft_v2.policy_training` runs in the controller (`policy_update`). `rl.sft_v2.checkpointing` wraps the save's loop-blocking part in the controller (`checkpoint`), including the loader snapshot each owner takes inside it; with `async_save` off that is all of it, so it accounts for the gap between two `rl.sft_v2.step` spans. Under `sft.defer_async_checkpoint_finalize` the handoff moves to a later step boundary, so only `rl.checkpoint.finalize` says when that save became resumable, and the blocking wait for it is counted inside the next `rl.sft_v2.checkpointing`. Trace context crosses every Ray call whose callee opens a span; the lifecycle calls inherited from `lm_policy` do not carry it, and lose nothing by it. |
 | **DPO** | `rl.dpo.job`, `rl.dpo.step`, `rl.dpo.policy_training`, `rl.dpo.checkpointing`, `rl.dpo.evaluate` |
 | **RM** | `rl.rm.job`, `rl.rm.step`, `rl.rm.checkpointing`, `rl.rm.evaluate` |
 | **Distillation** | `rl.distillation.job`, `rl.distillation.step`, `rl.distillation.data_processing`, `rl.distillation.generation`, `rl.distillation.teacher_logprob_inference`, `rl.distillation.policy_training`, `rl.distillation.checkpointing`, `rl.distillation.evaluate` |
@@ -162,7 +163,7 @@ The scope travels on a `ContextVar`, which reaches nested calls and coroutines b
 | --- | --- |
 | `rl.policy.load_model` and the other worker-side leaves | the policy workers |
 | `rl.gym.run_rollouts` | the `NemoGym` actor |
-| `rl.sft_v2.build_loader`, `rl.sft_v2.read_batch`, `rl.sft_v2.prepare_batch` | the Energon SFT worker |
+| `rl.sft_v2.build_loader`, `rl.sft_v2.read_batch`, `rl.sft_v2.prepare_batch`, `rl.sft_v2.select_fields`, `rl.sft_v2.pack_tensordict`, `rl.sft_v2.publish_batch` | the Energon SFT worker |
 | the async-GRPO collector's rollout spans | the collector actor |
 
 To scope those to a step, walk up to the driver-side ancestor that is stamped, or filter on the trace rather than the attribute. `rl.policy.load_model` is the one case where nothing is lost: it is model init, not step work, so it sits outside any step regardless.
@@ -210,7 +211,7 @@ Leaf groups are tagged automatically when using `nemo_rl.telemetry.instrumentati
 |---|---|
 | `job`, `step`, `rollout`, `model_init`, `evaluate`, `setup`, `per_prompt` (aliased `U_JOB`, `U_STEP`, …) | *(none — umbrella)* |
 | `generation`, `reward`, `policy_update` | `productive` |
-| `data_processing`, `data_plane`, `checkpoint`, `logprob`, `advantage` | `overhead` — except `rl.checkpoint.finalize` and `rl.sc.rollout_checkpoint.save`, which are unbucketed because they overlap training (see below) |
+| `data_processing`, `data_processing_fine`, `data_plane`, `checkpoint`, `logprob`, `advantage` | `overhead` — except `rl.checkpoint.finalize` and `rl.sc.rollout_checkpoint.save`, which are unbucketed because they overlap training (see below) |
 | `efficiency` | `idle` for the two driver-side phases; *none* for the two collector-side ones (see below) |
 
 Rolled-up `rl.goodput` is **monitor-derived**, not emitted by NeMo-RL.
