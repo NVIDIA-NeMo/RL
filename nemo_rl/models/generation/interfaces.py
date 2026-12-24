@@ -249,16 +249,29 @@ class SamplerReplayConfig(BaseModel, extra="allow"):
     enabled: bool = False
 
 
+class RemoteGeneratorEndpoint(TypedDict):
+    """One generator of ``RemoteGenerationConfig.generators``."""
+
+    endpoint: str
+    # Override the block's shared settings for this generator.
+    run_id: NotRequired[str]
+    timeout_s: NotRequired[float]
+    api_key_env: NotRequired[str | None]
+
+
 class RemoteGenerationConfig(TypedDict):
-    """A generator served by another job (``examples/run_component.py``).
+    """Generators served by other jobs (``examples/run_component.py``).
 
     With this block the SingleController reserves no inference GPUs and reaches
-    the generator over HTTP; ``backend`` must name the backend it serves.
+    the generators over HTTP; ``backend`` must name the backend they serve.
+    Name one generator with ``endpoint``, or several with ``generators``.
     """
 
     # Base URL the generator host advertised, e.g. "http://10.0.0.5:8000".
-    endpoint: str
-    # Logical run the host was started with (its --run-id).
+    endpoint: NotRequired[str]
+    # Several generators, each in its own job, serving the same model.
+    generators: NotRequired[list[RemoteGeneratorEndpoint]]
+    # Logical run the hosts were started with (their --run-id).
     run_id: str
     # Per-call timeout; weight updates block for their full duration.
     timeout_s: NotRequired[float]

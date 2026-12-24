@@ -13,6 +13,7 @@
 # limitations under the License.
 """Check the SingleController side of a generator served by another job."""
 
+import contextlib
 import threading
 from collections.abc import Iterator
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from nemo_rl.components.api import GeneratorInfo
 from nemo_rl.components.remote import (
     connect_remote_generator,
     remote_generation_config,
+    remote_generator_endpoints,
     validate_remote_generation,
 )
 
@@ -121,8 +123,8 @@ class _Served:
         return True
 
 
-@pytest.fixture
-def served() -> Iterator[tuple[_Served, str, threading.Event]]:
+@contextlib.contextmanager
+def _serving() -> Iterator[tuple[_Served, str, threading.Event]]:
     pytest.importorskip("fastapi")
     from nemo_rl.components.http import ComponentServer, ComponentService
     from nemo_rl.components.local import local_generator
@@ -140,6 +142,34 @@ def served() -> Iterator[tuple[_Served, str, threading.Event]]:
         yield backend, f"http://127.0.0.1:{server.port}", stopped
     finally:
         server.close()
+
+
+@pytest.fixture
+def served() -> Iterator[tuple[_Served, str, threading.Event]]:
+    with _serving() as serving:
+        yield serving
+
+
+@pytest.fixture
+def two_served() -> Iterator[list[tuple[_Served, str]]]:
+    import dataclasses
+
+    with _serving() as (a, url_a, _), _serving() as (b, url_b, _):
+        b.info = dataclasses.replace(
+            b.info, openai_base_urls=("http://10.0.0.6:3000/v1",), world_size=2
+        )
+        yield [(a, url_a), (b, url_b)]
+
+
+def _generators_config(*urls: str) -> SimpleNamespace:
+    return _config(
+        generation={
+            "remote": {
+                "run_id": "run-1",
+                "generators": [{"endpoint": url} for url in urls],
+            }
+        }
+    )
 
 
 def _remote_config(endpoint: str) -> SimpleNamespace:
@@ -200,3 +230,69 @@ def test_shutting_the_backend_down_stops_its_host(served) -> None:
     client = connect_remote_generator(_remote_config(url))
     assert client.api.shutdown() is True
     assert stopped.wait(5)
+
+
+def test_several_generators_become_one_group(two_served) -> None:
+    (_, url_a), (_, url_b) = two_served
+    client = connect_remote_generator(_generators_config(url_a, url_b))
+    assert client.info.openai_base_urls == (
+        "http://10.0.0.5:3000/v1",
+        "http://10.0.0.6:3000/v1",
+    )
+    assert client.info.world_size == 3
+    assert client.api.prepare_for_generation() is True
+    client.close()
+
+
+def test_generators_must_serve_distinct_endpoints(two_served) -> None:
+    import dataclasses
+
+    (a, url_a), (b, url_b) = two_served
+    b.info = dataclasses.replace(b.info, openai_base_urls=a.info.openai_base_urls)
+    with pytest.raises(ValueError, match="share an OpenAI endpoint"):
+        connect_remote_generator(_generators_config(url_a, url_b))
+
+
+def test_generators_must_agree_on_what_they_serve(two_served) -> None:
+    import dataclasses
+
+    (_, url_a), (b, url_b) = two_served
+    b.info = dataclasses.replace(b.info, requires_kv_scale_sync=True)
+    with pytest.raises(ValueError, match="requires_kv_scale_sync"):
+        connect_remote_generator(_generators_config(url_a, url_b))
+
+
+def test_each_generator_may_override_the_shared_settings() -> None:
+    remote = {
+        "run_id": "run-1",
+        "timeout_s": 30.0,
+        "generators": [
+            {"endpoint": "http://a:1"},
+            {"endpoint": "http://b:1", "run_id": "run-2"},
+        ],
+    }
+    assert remote_generator_endpoints(remote) == [
+        {"run_id": "run-1", "timeout_s": 30.0, "endpoint": "http://a:1"},
+        {"run_id": "run-2", "timeout_s": 30.0, "endpoint": "http://b:1"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("remote", "problem"),
+    [
+        (
+            {"run_id": "r", "endpoint": "http://a:1", "generators": []},
+            "either endpoint or generators",
+        ),
+        ({"run_id": "r", "generators": []}, "empty"),
+        (
+            {"run_id": "r", "generators": [{"endpoint": "http://a:1"}] * 2},
+            "repeats an endpoint",
+        ),
+    ],
+)
+def test_a_malformed_generator_list_is_refused(
+    remote: dict[str, Any], problem: str
+) -> None:
+    with pytest.raises(ValueError, match=problem):
+        remote_generator_endpoints(remote)

@@ -17,7 +17,11 @@ Set ``policy.generation.remote`` (see ``RemoteGenerationConfig``) and start the
 generator with ``examples/run_component.py --role generator`` in its own job.
 The controller then reserves no inference GPUs and reaches the generator only
 through its ``GeneratorAPI`` client; rollouts reach it through NeMo-Gym, rollout
-data through the trainer-owned TQ and weights through NCCL.
+data through the trainer-owned TQ and weights through NCCL or a delta transport.
+
+``remote.generators`` lists several such generators, each in its own job; the
+controller then drives them through one group client
+(:mod:`nemo_rl.components.group`).
 """
 
 from __future__ import annotations
@@ -81,13 +85,65 @@ def validate_remote_generation(config: Any) -> None:
         )
 
 
-def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
-    """Open the client for the recipe's remote generator and check what it serves."""
-    from nemo_rl.components.http import HttpTransport
+def remote_generator_endpoints(remote: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each generator of a ``remote`` block, with the block's shared settings.
 
+    A block names either one ``endpoint`` or a ``generators`` list whose entries
+    may override ``run_id``, ``timeout_s`` and ``api_key_env``.
+    """
+    shared = {key: value for key, value in remote.items() if key != "generators"}
+    if "generators" not in remote:
+        return [shared]
+    if "endpoint" in remote:
+        raise ValueError(
+            "policy.generation.remote takes either endpoint or generators, not both"
+        )
+    generators = [{**shared, **entry} for entry in remote["generators"]]
+    if not generators:
+        raise ValueError("policy.generation.remote.generators is empty")
+    endpoints = [entry["endpoint"].rstrip("/") for entry in generators]
+    if len(set(endpoints)) != len(endpoints):
+        raise ValueError(
+            f"policy.generation.remote.generators repeats an endpoint: {endpoints}"
+        )
+    return generators
+
+
+def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
+    """Open the client for the recipe's remote generator(s) and check what they serve.
+
+    Several generators are checked one by one, then joined into one group
+    client; their OpenAI endpoints must all differ.
+    """
     remote = remote_generation_config(config)
     if remote is None:
         raise ValueError("The recipe has no policy.generation.remote block")
+    entries = remote_generator_endpoints(remote)
+    members: list[ComponentClient[GeneratorAPI]] = []
+    try:
+        for entry in entries:
+            members.append(_connect_one(config, entry))
+        if len(members) == 1:
+            return members[0]
+        from nemo_rl.components.group import generator_group
+
+        urls = [url for member in members for url in member.info.openai_base_urls]
+        if len(set(urls)) != len(urls):
+            raise ValueError(f"Generators share an OpenAI endpoint: {urls}")
+        group = generator_group(
+            members, labels=[f"generator at {entry['endpoint']}" for entry in entries]
+        )
+        group.info  # Shared facts must agree before anything starts.
+        return group
+    except BaseException:
+        for member in members:
+            member.close()
+        raise
+
+
+def _connect_one(config: Any, remote: dict[str, Any]) -> ComponentClient[GeneratorAPI]:
+    from nemo_rl.components.http import HttpTransport
+
     api_key_env = remote.get("api_key_env")
     transport = HttpTransport(
         remote["endpoint"],
