@@ -66,7 +66,7 @@ def _check_validation_sampling(
     # native singlecontroller validation supports validation sampling
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and backend == "vllm"
+        and backend in ("vllm", "sglang")
         and not generation["colocated"]["enabled"]
         and not generation.get("dynamo")
         and not enable_nemo_gym
@@ -236,13 +236,16 @@ def _check_fp32_lm_head(
     if policy is None or generation is None or generation.get("backend") != "vllm":
         return
 
+    vllm = cast("VllmConfig", generation).get("vllm_cfg")
+    if not (vllm and vllm.get("fp32_lm_head")):
+        return
+
     # resolve config
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
-    vllm = cast("VllmConfig", generation).get("vllm_cfg")
 
     # fp32 lm head
-    if automodel_enabled and vllm and vllm.get("fp32_lm_head"):
+    if automodel_enabled:
         raise_unsupported_feature(
             feature="policy.generation.vllm_cfg.fp32_lm_head=true",
             condition="training with Automodel",
@@ -261,13 +264,15 @@ def _check_nvfp4_rollout(
     ):
         return
 
+    if parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation)) is None:
+        return
+
     # resolve config
-    rollout = parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation))
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
 
     # training backend
-    if rollout is not None and not megatron_enabled:
+    if not megatron_enabled:
         raise_unsupported_feature(
             feature="policy.generation.nvfp4_pertoken_rollout",
             condition="training without Megatron",

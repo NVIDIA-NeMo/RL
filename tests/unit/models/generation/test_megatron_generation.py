@@ -53,23 +53,12 @@ from nemo_rl.weight_sync.membership import RefitMembership
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     check_generation,
+    check_single_controller_generation,
+    single_controller_config,
 )
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
-
-
-def _master_config_for_megatron_validation(
-    policy_config: PolicyConfig, data: dict
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        policy=policy_config,
-        data=data,
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
-        ),
-    )
 
 
 @pytest.mark.mcore
@@ -79,7 +68,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"model_token": "<video>"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {"video_sampling_style": "nemotron_vl"},
@@ -88,7 +77,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "model_token": "<video>",
@@ -101,11 +90,11 @@ def test_nemotron_video_style_accepts_explicit_megatron_prompt_contract() -> Non
     config["generation"]["mcore_generation_config"]["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config, {"default": {"video_sampling_style": "nemotron_vl"}}
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert config["generation"]["mcore_generation_config"]["multimodal_prompt_config"][
         "video_spec"
@@ -140,7 +129,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {},
@@ -149,7 +138,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "expansion_mode": "single"
@@ -218,13 +207,28 @@ def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
 
 
 @pytest.mark.mcore
+def test_megatron_eval_reports_unsupported_backend() -> None:
+    with pytest.raises(
+        ValueError, match=r"running evaluation.*generation\.backend=vllm"
+    ):
+        check_generation(
+            {"backend": "megatron", "mcore_generation_config": {}}, is_eval=True
+        )
+
+
+@pytest.mark.mcore
 def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["colocated"]["enabled"] = True
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    master = GenerationTestConfig(policy={"generation": config["generation"]})
+    master = GenerationTestConfig(
+        policy={
+            "generation": config["generation"],
+            "megatron_cfg": config["megatron_cfg"],
+        }
+    )
     incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
 
     with pytest.raises(
@@ -254,7 +258,7 @@ def test_native_refit_requires_explicit_backend() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
     with pytest.raises(ValueError, match="got None"):
-        check_generation(config["generation"])
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -265,7 +269,7 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl"
 
     with pytest.raises(ValueError, match="only read by the native MCore refit"):
-        check_generation(config["generation"])
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -345,6 +349,7 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
 
 def test_megatron_generation_inherits_tp_but_not_cp_or_etp():
     training = {
+        "enabled": True,
         "transformer_impl": "inference_optimized",
         "tensor_model_parallel_size": 2,
         "context_parallel_size": 2,
@@ -578,7 +583,8 @@ def test_native_refit_batch_bytes_use_collective_default(monkeypatch) -> None:
             {
                 "backend": "megatron",
                 "mcore_generation_config": {"refit_execution_batch_bytes": 0},
-            }
+            },
+            megatron_cfg={"enabled": True},
         )
 
 

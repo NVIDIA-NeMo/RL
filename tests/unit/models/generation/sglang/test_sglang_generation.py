@@ -34,6 +34,7 @@ import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 
 from .helpers import (
@@ -414,6 +415,64 @@ def test_generate_async_yields_single_sample(sglang_gen, tokenizer):
     assert idx == 0
     assert "output_ids" in batch
     assert batch["generation_lengths"][0].item() > 0
+
+
+@pytest.mark.parametrize("use_async", [True, False])
+def test_sampling_override_is_request_local(use_async: bool) -> None:
+    generation = _make_minimal_sglang_gen_for_clamp_test(
+        context_length=8, max_new_tokens=16
+    )
+    generation.sglang_cfg["top_p"] = 0.9
+    generation.sglang_cfg["top_k"] = 12
+    calls = []
+
+    async def record(
+        sampling_params: dict, input_ids: list[int], original_idx: int
+    ) -> tuple:
+        calls.append((original_idx, sampling_params))
+        return original_idx, [99], [-0.1], False
+
+    generation.generate_one_sample = record
+    data = BatchedDataDict(
+        {"input_ids": torch.tensor([[1, 2, 3]]), "input_lengths": torch.tensor([3])}
+    )
+
+    async def run(request: BatchedDataDict) -> None:
+        async for _ in generation.generate_async(request):
+            pass
+
+    profiles = [
+        GenerationSamplingParams(temperature=0.7, top_p=0.8, top_k=5),
+        GenerationSamplingParams(temperature=0.0, top_p=1.0, top_k=None),
+    ]
+    if use_async:
+        for profile in profiles:
+            request = BatchedDataDict(dict(data))
+            request["sampling_params"] = [profile]
+            asyncio.run(run(request))
+    else:
+        request = BatchedDataDict(
+            {
+                "input_ids": torch.tensor([[1, 2, 3], [4, 5, 6]]),
+                "input_lengths": torch.tensor([3, 3]),
+                "sampling_params": profiles,
+            }
+        )
+        generation.generate(request)
+        assert sorted(idx for idx, _ in calls) == [0, 1]
+
+    ordered = [p for _, p in sorted(calls, key=lambda call: call[0])]
+    calls.clear()
+    if use_async:
+        asyncio.run(run(data))
+    else:
+        generation.generate(data)
+    ordered.extend(p for _, p in calls)
+    assert [(p["temperature"], p["top_p"], p.get("top_k")) for p in ordered] == [
+        (0.7, 0.8, 5),
+        (0.0, 1.0, None),
+        (1.0, 0.9, 12),
+    ]
 
 
 def test_generate_async_leaves_one_token_for_sglang_context_validation():

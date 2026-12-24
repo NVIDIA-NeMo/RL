@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
-from pydantic import TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
@@ -548,10 +548,6 @@ class TestWarmupLookaheadWindow:
             WindowedSampler(FakeBuffer(), max_staleness_versions=1),
             "set_gate_window",
         )
-
-    def test_warmup_window_below_the_steady_window_is_rejected(self):
-        with pytest.raises(ValidationError):
-            InOrderSamplerConfig(max_lookahead_versions=2, warmup_lookahead_versions=1)
 
     def test_discriminated_union_parses_the_warmup_window(self):
         cfg = TypeAdapter(SamplerConfig).validate_python(

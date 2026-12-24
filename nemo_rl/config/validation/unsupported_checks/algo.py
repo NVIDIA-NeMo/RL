@@ -14,12 +14,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_draft_config,
     get_policy_config,
     is_async_grpo_enabled,
@@ -31,11 +32,11 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.experience.reward_penalties import effort_shaping_enabled
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
-    from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support across algorithms."""
     # resolve config
+    grpo = getattr(config, "grpo", None)
     ppo = getattr(config, "ppo", None)
     opd = getattr(config, "on_policy_distillation", None)
     opd_enabled = opd is not None and opd.enabled
@@ -80,7 +82,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         loss_fn = config.loss_fn
         path = entrypoint.value
-        algo = getattr(config, path)
+        algo = get_algo_config(config)
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
         async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
         async_rl_enabled = async_grpo_enabled or async_ppo_enabled
@@ -156,6 +158,57 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     feature="MTP, draft, positive-example NLL or distillation losses",
                     condition="using loss_fn.seq_logprob_error_in_loss",
                     suggestion="set loss_fn.seq_logprob_error_in_loss=false.",
+                )
+
+    # grpo (legacy and single controller)
+    if entrypoint == EntryPoint.GRPO or (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
+    ):
+        # resolve config
+        loss_fn = config.loss_fn
+
+        # gdpo uses per-objective rewards
+        if grpo.adv_estimator.name == "gdpo":
+            # reward-side kl
+            if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
+                raise_unsupported_feature(
+                    feature="reward-side KL",
+                    condition="using GDPO",
+                    suggestion="set loss_fn.use_kl_in_reward=false to apply the KL penalty in the loss.",
+                )
+
+            # reward shaping
+            if grpo.reward_shaping.enabled:
+                raise_unsupported_feature(
+                    feature="scalar reward shaping",
+                    condition="using GDPO",
+                    suggestion="set grpo.reward_shaping.enabled=false.",
+                )
+
+            # length penalty
+            if grpo.length_penalty is not None:
+                raise_unsupported_feature(
+                    feature="grpo.length_penalty",
+                    condition="using GDPO",
+                    suggestion="remove grpo.length_penalty.",
+                )
+
+            # reward penalties
+            if config.reward_penalties.any_enabled:
+                raise_unsupported_feature(
+                    feature="scalar reward penalties",
+                    condition="using GDPO",
+                    suggestion="disable every reward_penalties.penalize_* flag.",
+                )
+
+            # rollouts imports models.policy through algorithms.utils
+            from nemo_rl.experience.rollouts import get_effort_config
+
+            if effort_shaping_enabled(get_effort_config(config.env)):
+                raise_unsupported_feature(
+                    feature="effort shaping",
+                    condition="using GDPO",
+                    suggestion="remove env.nemo_gym.effort_levels.",
                 )
 
 
@@ -415,12 +468,23 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
-    """Reject unsupported configurations for SingleController."""
+    """Reject unsupported configurations for SingleController.
+
+    Keep only algorithm checks specific to SingleController here. Put checks
+    shared with legacy GRPO or PPO in check_common.
+
+    Once the legacy entrypoints are removed, keep checks shared by GRPO and
+    PPO here and dispatch to _check_grpo or _check_ppo for algorithm-specific
+    checks.
+    """
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
-    algo = ppo if ppo is not None else cast("GRPOConfig", grpo)
+    algo = get_algo_config(config)
+    loss_fn = config.loss_fn
+    section = "ppo" if ppo is not None else "grpo"
     token_capture = config.token_capture
+    forest = token_capture.forest
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
@@ -437,9 +501,18 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     packing = policy.get("sequence_packing")
     value_packing = value.get("sequence_packing") if value is not None else None
     async_rl = config.async_rl
+    sampler = async_rl.sampler
     failure = async_rl.rollout_failure
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
+
+    # dedicated critic
+    if value and value.get("dedicated") and not megatron_enabled:
+        raise_unsupported_feature(
+            feature="value.dedicated=true",
+            condition="using SingleController without a Megatron policy",
+            suggestion="set policy.megatron_cfg.enabled=true or value.dedicated=false.",
+        )
 
     # only the Megatron critic implements setup_data_plane via TQWorkerMixin
     if value_automodel_enabled:
@@ -500,7 +573,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             # algorithm and rollouts
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
-                config.loss_fn.positive_example_nll_weight != 0
+                loss_fn.positive_example_nll_weight != 0
             ),
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
@@ -511,7 +584,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
             "token_capture.enabled": token_capture.enabled,
-            "async_rl.sampler.name": async_rl.sampler.name != "in_order",
+            "async_rl.sampler.name": sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
                 failure.max_consecutive_dropped_prompts
@@ -529,6 +602,37 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     "AutoModel DAPO requires PP=1."
                 ),
             )
+
+    # non-colocated teachers
+    if on_policy_distillation is not None and on_policy_distillation.enabled:
+        teachers = on_policy_distillation.non_colocated_teachers
+        if teachers is None or not teachers.enabled:
+            raise_unsupported_feature(
+                feature="MOPD without non-colocated teachers",
+                condition="using SingleController",
+                suggestion="set on_policy_distillation.non_colocated_teachers.enabled=true.",
+            )
+
+    # ppo critic batch size
+    if (
+        ppo is not None
+        and not forest.enabled
+        and (failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts)
+    ):
+        raise_unsupported_feature(
+            feature="shortened PPO steps",
+            condition="using SingleController PPO without Forest training",
+            suggestion="set async_rl.rollout_failure.max_skipped_prompts=0 and max_consecutive_dropped_prompts=0 so each critic epoch receives a full batch.",
+        )
+
+    # ppo sampler
+    if ppo is not None and sampler.name not in ("in_order", "ready_first"):
+        raise_unsupported_feature(
+            feature=f"async_rl.sampler.name='{sampler.name}'",
+            condition="using SingleController PPO",
+            suggestion="use in_order or ready_first.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/2625",
+        )
 
     # streaming ppo
     if ppo is not None and streaming and megatron_enabled:
@@ -561,14 +665,15 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # validation
     if validation_enabled and (
         grpo is None
-        or backend != "vllm"
+        or backend not in ("vllm", "sglang")
+        or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
         or generation["colocated"]["enabled"]
         or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo or a non-vLLM backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or disable validation.",
+            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
+            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
         )
 
     # token capture
@@ -607,7 +712,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature="message-level advantage overrides",
                 condition="using token capture, which does not emit per-message masks",
-                suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
+                suggestion=f"set {section}.invalid_tool_call_advantage and {section}.malformed_thinking_advantage to null.",
             )
 
         # replacement of a dropped prompt
@@ -621,32 +726,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4073",
             )
 
-    # forest
-    if token_capture.forest.enabled:
-        # rewritten history invalidation
-        if token_capture.forest.invalidate_rewritten_history and backend != "vllm":
-            raise_unsupported_feature(
-                feature="token_capture.forest.invalidate_rewritten_history",
-                condition=f"using {backend} generation",
-                suggestion="use vLLM generation.",
-            )
-
-        # length_penalty
-        if grpo is not None and grpo.length_penalty is not None:
-            raise_unsupported_feature(
-                feature="grpo.length_penalty",
-                condition="using Forest training",
-                suggestion="set grpo.length_penalty=null.",
-            )
-
-        # on_policy_distillation
-        if on_policy_distillation is not None and on_policy_distillation.enabled:
-            raise_unsupported_feature(
-                feature="on-policy distillation",
-                condition="using Forest training",
-                suggestion="set on_policy_distillation.enabled=false.",
-            )
-
     # share prefixes on the value model
     if value_packing and value_packing.get("share_prefixes"):
         raise_unsupported_feature(
@@ -657,7 +736,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # share prefixes
     if packing and packing.get("share_prefixes"):
         # resolve config
-        loss_fn = config.loss_fn
         draft = get_draft_config(policy)
 
         # a setting without a comment has not run on a model with the option
@@ -715,6 +793,119 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature=", ".join(enabled),
                 condition="using policy.sequence_packing.share_prefixes",
                 suggestion="turn these settings off or set policy.sequence_packing.share_prefixes=false.",
+            )
+
+    # forest
+    if forest.enabled:
+        # rewritten history invalidation
+        if forest.invalidate_rewritten_history and backend != "vllm":
+            raise_unsupported_feature(
+                feature="token_capture.forest.invalidate_rewritten_history",
+                condition=f"using {backend} generation",
+                suggestion="use vLLM generation.",
+            )
+
+        # length_penalty
+        if grpo is not None and grpo.length_penalty is not None:
+            raise_unsupported_feature(
+                feature="grpo.length_penalty",
+                condition="using Forest training",
+                suggestion="set grpo.length_penalty=null.",
+            )
+
+        # on_policy_distillation
+        if on_policy_distillation is not None and on_policy_distillation.enabled:
+            raise_unsupported_feature(
+                feature="on-policy distillation",
+                condition="using Forest training",
+                suggestion="set on_policy_distillation.enabled=false.",
+            )
+
+        # direct route assembly
+        if token_capture.defer_routed_experts_to_policy:
+            raise_unsupported_feature(
+                feature="token_capture.defer_routed_experts_to_policy",
+                condition="using Forest training",
+                suggestion="set token_capture.defer_routed_experts_to_policy=false for direct routed-expert assembly.",
+            )
+
+        # critic training mode
+        if ppo is not None and ppo.value_training_mode != "whole_batch":
+            raise_unsupported_feature(
+                feature="split critic training",
+                condition="using Forest training",
+                suggestion="set ppo.value_training_mode=whole_batch.",
+            )
+
+        # policy and critic execution
+        for path, model in (("policy", policy), ("value", config.value)):
+            if model is None:
+                continue
+            megatron = model.get("megatron_cfg")
+            megatron_enabled = is_megatron_enabled(megatron)
+            dynamic_batching = model.get("dynamic_batching")
+            if (
+                not megatron_enabled
+                or (dynamic_batching and dynamic_batching["enabled"])
+                or megatron.get("virtual_pipeline_model_parallel_size") is not None
+            ):
+                raise_unsupported_feature(
+                    feature=f"Forest training with the configured {path} backend",
+                    condition="using Automodel, dynamic batching or interleaved pipeline parallelism",
+                    suggestion=f"use fixed or packed, non-interleaved Megatron for {path}.",
+                )
+
+        # forest objective
+        supported_estimators = (
+            ("gae",) if ppo is not None else ("grpo", "reinforce_plus_plus")
+        )
+        reinforce_pp = (
+            grpo is not None and grpo.adv_estimator.name == "reinforce_plus_plus"
+        )
+        seq_mask_tis = loss_fn.truncated_importance_sampling_type == "seq-mask-tis"
+        unsupported = {
+            f"{section}.adv_estimator.name": algo.adv_estimator.name
+            not in supported_estimators,
+            "loss_fn.normalization": loss_fn.resolved_normalization
+            != "global_token_mean",
+            "loss_fn.sequence_level_importance_ratios": loss_fn.sequence_level_importance_ratios,
+            "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
+            "loss_fn.use_kl_in_reward": loss_fn.use_kl_in_reward,
+            "loss_fn.positive_example_nll_weight": loss_fn.positive_example_nll_weight
+            != 0,
+            "loss_fn.seq_logprob_error_in_loss": loss_fn.seq_logprob_error_in_loss,
+            f"{section}.use_dynamic_sampling": algo.use_dynamic_sampling,
+            f"{section}.reward_shaping.enabled": algo.reward_shaping.enabled,
+        }
+        if grpo is not None:
+            unsupported["grpo.calculate_advantages_on_gpu"] = bool(
+                grpo.calculate_advantages_on_gpu
+            )
+
+        # reinforce++ objective
+        if grpo is not None and reinforce_pp:
+            ratio_min = loss_fn.truncated_importance_sampling_ratio_min
+            ratio_max = loss_fn.truncated_importance_sampling_ratio
+            unsupported |= {
+                "grpo.adv_estimator.minus_baseline": not grpo.adv_estimator.minus_baseline,
+                "grpo.masked_reward_policy": grpo.masked_reward_policy != "include",
+                "loss_fn.use_importance_sampling_correction": not loss_fn.use_importance_sampling_correction,
+                "loss_fn.truncated_importance_sampling_ratio_min/ratio": ratio_min
+                is None
+                or ratio_max is None
+                or not 0 < ratio_min <= ratio_max,
+                "loss_fn.force_on_policy_ratio": not loss_fn.force_on_policy_ratio,
+                "loss_fn.disable_ppo_ratio": loss_fn.disable_ppo_ratio,
+                "loss_fn.use_cispo": loss_fn.use_cispo,
+                "loss_fn.use_on_policy_kl_approximation": loss_fn.use_on_policy_kl_approximation,
+            }
+
+        enabled = [name for name, active in unsupported.items() if active]
+        if enabled:
+            raise_unsupported_feature(
+                feature=", ".join(enabled),
+                condition="using Forest training",
+                suggestion="use token-level GRPO, Reinforce++ with minus_baseline=true, token-level importance sampling and seq-mask-tis, or PPO with GAE.",
             )
 
     # ppo length penalty

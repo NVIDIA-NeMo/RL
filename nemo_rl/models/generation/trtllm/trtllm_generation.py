@@ -50,33 +50,11 @@ from nemo_rl.models.generation.trtllm.config import (
 )
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
 
 
 class TrtllmGeneration(GenerationInterface):
     """TRT-LLM generation backend (requires trtllm_cfg.async_engine=true)."""
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject conflicting TRT-LLM SingleController settings."""
-        generation = cast(TrtllmConfig, master_config.policy["generation"])
-        trtllm_cfg = generation["trtllm_cfg"]
-        if trtllm_cfg.get("in_flight_weight_updates"):
-            trtllm_recompute = bool(
-                trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
-            )
-            async_recompute = (
-                master_config.async_rl.recompute_kv_cache_after_weight_updates
-            )
-            if trtllm_recompute != async_recompute:
-                raise ValueError(
-                    "async_rl.recompute_kv_cache_after_weight_updates="
-                    f"{async_recompute} conflicts with "
-                    "policy.generation.trtllm_cfg."
-                    f"recompute_kv_cache_after_weight_updates={trtllm_recompute} "
-                    "when trtllm_cfg.in_flight_weight_updates=true: the two must agree."
-                )
 
     @staticmethod
     def init_cluster_placement_groups(

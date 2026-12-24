@@ -19,8 +19,12 @@ from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
     GRPOAdvantageEstimator,
 )
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 
 
 @pytest.mark.parametrize(
@@ -79,26 +83,38 @@ def test_grpo_full_group_outlier_advantage_and_legacy_default():
     ].item() == pytest.approx(0.1, abs=1e-6)
 
 
+def _check_estimator(**settings) -> None:
+    estimator = AdvEstimatorConfig(**settings)
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(adv_estimator=estimator),
+        on_policy_distillation=OnPolicyDistillationConfig(
+            enabled=estimator.name == "opd"
+        ),
+        loss_fn=ClippedPGLossConfig(),
+    )
+    check_common(config, entrypoint=EntryPoint.GRPO)
+
+
 @pytest.mark.parametrize("name", ["gdpo", "opd", "reinforce_plus_plus"])
 def test_full_group_std_rejects_non_grpo_estimators(name):
     with pytest.raises(ValueError, match="only supported for name='grpo'"):
-        AdvEstimatorConfig(name=name, full_group_std=True)
-    AdvEstimatorConfig(name=name)
+        _check_estimator(name=name, full_group_std=True)
+    _check_estimator(name=name)
 
 
 def test_full_group_std_requires_normalize_rewards():
     with pytest.raises(ValueError, match="requires normalize_rewards=true"):
-        AdvEstimatorConfig(full_group_std=True, normalize_rewards=False)
-    AdvEstimatorConfig(normalize_rewards=False)
+        _check_estimator(full_group_std=True, normalize_rewards=False)
+    _check_estimator(normalize_rewards=False)
 
 
 @pytest.mark.parametrize("full_group_std", [True, False])
 def test_full_group_std_requires_leave_one_out_baseline(full_group_std):
     with pytest.raises(ValueError, match="requires use_leave_one_out_baseline=true"):
-        AdvEstimatorConfig(
+        _check_estimator(
             full_group_std=full_group_std, use_leave_one_out_baseline=False
         )
-    AdvEstimatorConfig(use_leave_one_out_baseline=False)
+    _check_estimator(use_leave_one_out_baseline=False)
 
 
 @pytest.mark.parametrize("valid", [[1] * 64, [0] * 64, [1] + [0] * 63])

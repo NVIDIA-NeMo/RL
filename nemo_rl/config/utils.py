@@ -26,6 +26,9 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
     from nemo_rl.algorithms.ppo import PPOConfig
     from nemo_rl.data import DataConfig
+    from nemo_rl.environments.reward_model_environment import (
+        RewardModelEnvironmentConfig,
+    )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.policy import (
         AutomodelConfig,
@@ -119,6 +122,17 @@ def get_policy_configs(
             yield path, cast("PolicyConfig", block)
 
 
+def get_algo_config(config: BaseModel) -> GRPOConfig | PPOConfig:
+    """Return the active algorithm block for a GRPO or PPO run."""
+    return config.ppo if is_ppo_run(config) else config.grpo
+
+
+def get_reward_model_config(config: BaseModel) -> RewardModelEnvironmentConfig | None:
+    """Read the reward model settings from the environment section."""
+    env = get_env_config(config)
+    return env.get("reward_model") if env else None
+
+
 # =============================================================================
 # Derived config values
 # =============================================================================
@@ -137,13 +151,26 @@ def get_required_env_names(data: DataConfig) -> list[str]:
     return list(env_names)
 
 
-def get_inference_resources(
-    generation: GenerationConfig, policy_nodes: int
+def get_reward_model_reservation(
+    reward_model: RewardModelEnvironmentConfig | None, num_nodes: int
 ) -> tuple[int, int]:
+    """Return whole nodes and shared-node GPUs reserved for the reward model.
+
+    On a single node the reward model shares GPUs with the student. On a
+    multi-node cluster it occupies whole nodes.
+    """
+    if reward_model is None:
+        return 0, 0
+    resources = reward_model["resources"]
+    if num_nodes == 1:
+        return 0, resources["gpus_per_node"]
+    return resources["num_nodes"], 0
+
+
+def get_inference_resources(generation: GenerationConfig) -> tuple[int, int]:
     """Return the validated node and GPU counts for non-colocated generation."""
     resources = generation["colocated"]["resources"]
-    nodes = 1 if policy_nodes == 1 else resources["num_nodes"]
-    return cast(tuple[int, int], (nodes, resources["gpus_per_node"]))
+    return resources.get("num_nodes") or 1, cast(int, resources["gpus_per_node"])
 
 
 def get_grpo_batch_sizes(grpo: GRPOConfig, data: DataConfig) -> tuple[int, int]:
@@ -163,6 +190,18 @@ def get_grpo_batch_sizes(grpo: GRPOConfig, data: DataConfig) -> tuple[int, int]:
 # =============================================================================
 # Feature flags
 # =============================================================================
+
+
+def uses_reward_model(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
+    """Whether a dataset routes to a native reward model."""
+    if entrypoint == EntryPoint.DISTILLATION:
+        return False
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        env = get_env_config(config)
+        if env and env.get("should_use_nemo_gym"):
+            return False
+    data = get_data_config(config)
+    return data is not None and "reward_model" in get_required_env_names(data)
 
 
 def is_megatron_enabled(
@@ -186,12 +225,30 @@ def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
     )
 
 
-def skips_policy_logprob_pass(
-    loss_fn: ClippedPGLossConfig, seq_logprob_error_threshold: float | None
+def skip_policy_logprob(
+    loss_fn: ClippedPGLossConfig, algo: GRPOConfig | PPOConfig
 ) -> bool:
     """Return whether training can skip the separate policy logprob pass."""
     return loss_fn.force_on_policy_ratio and (
-        seq_logprob_error_threshold is None or loss_fn.seq_logprob_error_in_loss
+        algo.seq_logprob_error_threshold is None or loss_fn.seq_logprob_error_in_loss
+    )
+
+
+def skip_reference_logprob(
+    loss_fn: ClippedPGLossConfig, algo: GRPOConfig | PPOConfig
+) -> bool:
+    """Return whether training can skip the reference logprob pass."""
+    return (
+        not (loss_fn.reference_policy_kl_penalty > 0)
+        or algo.skip_reference_policy_logprobs_calculation
+    )
+
+
+def rollout_snapshots_enabled(config: BaseModel) -> bool:
+    """Return whether periodic snapshots or turn recovery require rollout snapshots."""
+    return (
+        config.rollout_checkpointing.snapshot_attempt_interval_s is not None
+        or config.rollout_recovery.turn_checkpointing_enabled
     )
 
 
@@ -273,3 +330,8 @@ def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
     return bool(
         fp8 and fp8.get("fp8_param", False) and fp8.get("fp8_recipe") == "blockwise"
     )
+
+
+def is_ppo_run(config: BaseModel) -> bool:
+    """Return whether the run has a PPO block."""
+    return getattr(config, "ppo", None) is not None
