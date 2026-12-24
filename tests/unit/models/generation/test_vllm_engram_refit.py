@@ -51,8 +51,12 @@ def model() -> torch.nn.Module:
 
 @pytest.mark.vllm
 @pytest.mark.parametrize("has_bias", [True, False])
+@pytest.mark.parametrize("reload_api", [True, False])
 def test_mixed_and_row_only_buckets(
-    model: torch.nn.Module, monkeypatch: pytest.MonkeyPatch, has_bias: bool
+    model: torch.nn.Module,
+    monkeypatch: pytest.MonkeyPatch,
+    has_bias: bool,
+    reload_api: bool,
 ) -> None:
     # Only the vLLM test environment supplies the backend and quantization kernel.
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
@@ -79,11 +83,6 @@ def test_mixed_and_row_only_buckets(
         ("norm.weight", torch.ones(2)),
     ]
     last = (f"{TABLE}.__nrl_rows_5_4", right)
-    manifest = ModelUpdateManifest.from_state_dict_info(
-        {key: (value.shape, value.dtype) for key, value in [miss, *mixed, last]},
-        target_owner_ranks=(0,),
-        draft_owner_ranks=(),
-    )
 
     def quantize(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         assert rows.is_contiguous() and rows.data_ptr() % 16 == 0
@@ -93,17 +92,27 @@ def test_mixed_and_row_only_buckets(
 
     kernel = Mock(side_effect=quantize)
     monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", kernel)
-    coverage = ModelUpdateCoverage(manifest, rank=0)
-    worker._load_weights([miss], coverage=coverage)
-    worker._load_weights(mixed, coverage=coverage)
-    worker._load_weights([last], coverage=coverage)
-    coverage.require_complete()
+    weights = [miss, *mixed, last]
+    expected_weights = mixed[1:] if has_bias else mixed[2:]
+    if reload_api:
+        remaining = worker._prepare_reload_weight_iterator(iter(weights))
+        kernel.assert_not_called()
+        assert list(remaining) == expected_weights
+    else:
+        manifest = ModelUpdateManifest.from_state_dict_info(
+            {key: (value.shape, value.dtype) for key, value in weights},
+            target_owner_ranks=(0,),
+            draft_owner_ranks=(),
+        )
+        coverage = ModelUpdateCoverage(manifest, rank=0)
+        worker._load_weights([miss], coverage=coverage)
+        worker._load_weights(mixed, coverage=coverage)
+        worker._load_weights([last], coverage=coverage)
+        coverage.require_complete()
+        model.load_weights.assert_called_once_with(weights=expected_weights)
 
     assert kernel.call_count == 2
     assert kernel.call_args.args[0].data_ptr() == right.data_ptr()
-    model.load_weights.assert_called_once_with(
-        weights=mixed[1:] if has_bias else mixed[2:]
-    )
     restored = mxfp8_utils.dequant_mxfp8_to_bf16(
         model.embed_tokens.weight, model.embed_tokens.weight_scale_inv
     )
