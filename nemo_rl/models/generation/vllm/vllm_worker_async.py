@@ -608,7 +608,10 @@ class VllmAsyncGenerationWorkerImpl(
         self._reserved_socket.listen(128)
         self._reserved_socket.setblocking(False)
         self._reserved_port = self._reserved_socket.getsockname()[1]
-        self._reserved_node_ip = _get_node_ip_local()
+        from nemo_rl.distributed.advertise import advertised_host
+
+        # Published to Gym and other jobs; the socket itself listens everywhere.
+        self._reserved_node_ip = advertised_host(_get_node_ip_local())
         print(
             f"Reserved port {self._reserved_port} on {self._reserved_node_ip} "
             f"for vLLM HTTP server"
@@ -1871,7 +1874,9 @@ class VllmAsyncGenerationWorkerImpl(
             reserved_sock = self._reserved_socket
             self._reserved_socket = None  # Transfer ownership to uvicorn
         else:
-            node_ip = _get_node_ip_local()
+            from nemo_rl.distributed.advertise import advertised_host
+
+            node_ip = advertised_host(_get_node_ip_local())
             port_range_low = self.cfg.get(
                 "port_range_low", DEFAULT_GENERATION_PORT_RANGE_LOW
             )

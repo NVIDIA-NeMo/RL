@@ -30,6 +30,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from nemo_rl.distributed.advertise import advertised_host
 from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_HIGH,
     DEFAULT_GENERATION_PORT_RANGE_LOW,
@@ -507,7 +508,7 @@ class VllmSparseRefitReceiver:
         ):
             _warn_unauthenticated_refit_server("ZeroMQ")
         server.start()
-        address = f"tcp://{_get_node_ip_local()}:{port}"
+        address = f"tcp://{advertised_host(_get_node_ip_local())}:{port}"
         self._zmq_refit_server = (server, address)
         print(f"Starting vLLM ZeroMQ refit relay on {address}", flush=True)
         return address
@@ -556,6 +557,6 @@ class VllmSparseRefitReceiver:
         )
         thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
-        base_url = f"http://{_get_node_ip_local()}:{port}"
+        base_url = f"http://{advertised_host(_get_node_ip_local())}:{port}"
         self._refit_http_server = (server, thread, base_url)
         print(f"Starting vLLM refit server on {base_url}", flush=True)
