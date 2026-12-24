@@ -29,7 +29,6 @@ import torch.distributed as dist
 import zmq
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
-from nemo_rl.config.utils import is_lora_enabled
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
@@ -83,21 +82,6 @@ def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
     return (
         lora_enabled and isinstance(item, torch.nn.Parameter) and not item.requires_grad
     )
-
-
-def configure_lora_refit(policy_config: "PolicyConfig") -> None:
-    """Materialize adapter settings for native vLLM refit."""
-    generation = policy_config.get("generation")
-    if (
-        generation is None
-        or not is_lora_enabled(policy_config)
-        or generation.get("lora_refit_mode") != "native"
-    ):
-        return
-
-    from nemo_rl.models.generation.vllm.lora_utils import configure_vllm_lora_refit
-
-    configure_vllm_lora_refit(policy_config)
 
 
 def validate_automodel_pipeline_config(

@@ -1657,6 +1657,9 @@ class TestSetup:
             }
         )
 
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         captured = {}
         original_build = patched_factories["_build_generation"].return_value
 

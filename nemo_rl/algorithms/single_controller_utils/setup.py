@@ -106,6 +106,7 @@ from nemo_rl.config.utils import (
     get_opd_teachers,
     get_reward_model_config,
     get_reward_model_reservation,
+    is_lora_enabled,
     is_ppo_run,
     rollout_snapshots_enabled,
     uses_reward_model,
@@ -190,7 +191,6 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
-from nemo_rl.models.policy.utils import configure_lora_refit, is_lora_enabled
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
@@ -1624,9 +1624,6 @@ def setup_single_controller(
     data_config = master_config.data
     use_multiple_dataloader = data_config.get("use_multiple_dataloader", False)
 
-    # Validate every LoRA rollout representation and materialize native vLLM
-    # settings before generation and trainer are constructed concurrently.
-    configure_lora_refit(policy_config)
     # Only GRPO has end-to-end coverage here; the other algorithms warn.
     if is_ppo_run(master_config):
         nvfp4_entry_point = "single_controller_ppo"

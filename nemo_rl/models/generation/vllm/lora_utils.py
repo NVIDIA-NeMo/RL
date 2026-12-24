@@ -18,14 +18,13 @@ from typing import Any, Literal
 
 import torch
 
-from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
+from nemo_rl.config.constants import NATIVE_LORA_CONFIG_KEY
 
 LoraRefitMode = Literal["native", "merged"]
 
 NATIVE_LORA_ADAPTER_ID = 1
 NATIVE_LORA_ADAPTER_NAME = "nemo-rl-online"
 NATIVE_LORA_ADAPTER_PATH = "/nemo-rl/in-memory-online-lora"
-NATIVE_LORA_CONFIG_KEY = "nemo_rl_native_lora"
 
 
 @dataclass(frozen=True)
@@ -48,31 +47,6 @@ def native_lora_refit_settings(vllm_config: Any) -> NativeLoraRefitSettings | No
         rank=int(raw_settings["rank"]),
         alpha=int(raw_settings["alpha"]),
     )
-
-
-def configure_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
-    """Materialize vLLM adapter settings after native-refit validation."""
-    generation_config = policy_config["generation"]
-    lora_config = policy_config["automodel_cfg"]["lora_cfg"]
-
-    rank = int(lora_config["dim"])
-    alpha = int(lora_config["alpha"])
-
-    lora_dtype = NATIVE_LORA_DTYPE_BY_PRECISION[policy_config["precision"]]
-
-    vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-    vllm_kwargs["enable_lora"] = True
-    vllm_kwargs.setdefault("max_lora_rank", rank)
-    max_loras = int(vllm_kwargs.setdefault("max_loras", 1))
-    vllm_kwargs.setdefault("max_cpu_loras", max_loras)
-    vllm_kwargs.setdefault("lora_dtype", lora_dtype)
-    # vLLM 0.35 skips embedding and lm_head LoRA unless asked; the trainer's
-    # adapter can carry those factors (match_all_linear covers lm_head).
-    vllm_kwargs.setdefault("enable_lora_embedding_modules", True)
-    additional_config = dict(vllm_kwargs.get("additional_config") or {})
-    additional_config[NATIVE_LORA_CONFIG_KEY] = {"rank": rank, "alpha": alpha}
-    vllm_kwargs["additional_config"] = additional_config
-    generation_config["vllm_cfg"]["load_format"] = "auto"
 
 
 def make_native_lora_request(config: Mapping[str, Any]) -> Any:

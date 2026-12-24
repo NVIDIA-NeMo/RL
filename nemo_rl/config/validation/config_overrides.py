@@ -17,6 +17,8 @@ from typing import Any, cast
 
 from nemo_rl.config.constants import (
     MEGATRON_ENGINE_ROLE_KEYS,
+    NATIVE_LORA_CONFIG_KEY,
+    NATIVE_LORA_DTYPE_BY_PRECISION,
     SFT_V2_WORKER,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
@@ -492,6 +494,59 @@ def apply_grpo_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
         generation["_debug_payload_metrics"] = grpo["debug_payload_metrics"]
 
 
+def apply_lora_refit_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint
+) -> None:
+    """Pass the training adapter settings to vLLM for native LoRA refit."""
+    if entrypoint not in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        return
+    policy = config.get("policy") or {}
+    generation = policy.get("generation")
+    if (
+        not generation
+        or generation.get("backend") != "vllm"
+        or generation.get("lora_refit_mode") != "native"
+        or generation.get("vllm_cfg") is None
+    ):
+        return
+    automodel = policy.get("automodel_cfg") or {}
+    lora = automodel.get("lora_cfg") or {}
+    if (
+        not automodel.get("enabled")
+        or not lora.get("enabled")
+        or "dim" not in lora
+        or "alpha" not in lora
+    ):
+        return
+
+    # preserve explicit settings for compatibility checks
+    rank = int(lora["dim"])
+    vllm_kwargs = generation.setdefault("vllm_kwargs", {})
+    vllm_kwargs.setdefault("enable_lora", True)
+    vllm_kwargs.setdefault("max_lora_rank", rank)
+    max_loras = int(vllm_kwargs.setdefault("max_loras", 1))
+    vllm_kwargs.setdefault("max_cpu_loras", max_loras)
+    precision = policy.get("precision")
+    if precision in NATIVE_LORA_DTYPE_BY_PRECISION:
+        vllm_kwargs.setdefault("lora_dtype", NATIVE_LORA_DTYPE_BY_PRECISION[precision])
+
+    # vLLM skips embedding and LM head adapters unless requested. The trainer
+    # can include both when match_all_linear is enabled.
+    vllm_kwargs.setdefault("enable_lora_embedding_modules", True)
+    additional = dict(vllm_kwargs.get("additional_config") or {})
+    additional[NATIVE_LORA_CONFIG_KEY] = {
+        "rank": rank,
+        "alpha": int(lora["alpha"]),
+    }
+    vllm_kwargs["additional_config"] = additional
+    generation["vllm_cfg"]["load_format"] = "auto"
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -505,6 +560,7 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     apply_trtllm_overrides(config, entrypoint=entrypoint)
     apply_megatron_generation_overrides(config)
     # need run after apply_vllm_overrides
+    apply_lora_refit_overrides(config, entrypoint=entrypoint)
     apply_data_overrides(config)
     apply_nemo_gym_actor_overrides(config, entrypoint=entrypoint)
 

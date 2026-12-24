@@ -31,6 +31,7 @@ NATIVE_MXFP8_LINEAR_KERNELS = {
 }
 
 # Native vLLM LoRA refit
+NATIVE_LORA_CONFIG_KEY = "nemo_rl_native_lora"
 NATIVE_LORA_DTYPE_BY_PRECISION = {
     "bfloat16": "bfloat16",
     "bf16": "bfloat16",
