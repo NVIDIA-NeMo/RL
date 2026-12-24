@@ -48,12 +48,8 @@ Example:
   # Minimize with explicit base (rebase to a different parent)
   tools/config_cli.py minimize examples/configs/recipes/llama/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --base examples/configs/dpo.yaml --in-place
 
-  # Minimize all configs:
-  for recipe in examples/configs/recipes/{llm,vlm}/*.yaml; do
-    if ! tools/config_cli.py minimize-check $recipe 2>/dev/null; then
-      tools/config_cli.py minimize $recipe --in-place
-    fi
-  done
+  # Minimize non-performance recipes:
+  find examples/configs/recipes -type f -name '*.yaml' ! -path '*/performance/*' -exec tools/config_cli.py minimize --in-place {} +
 
   # Compare two configs
   tools/config_cli.py compare examples/configs/grpo_math_1B.yaml examples/configs/grpo_math_8B.yaml

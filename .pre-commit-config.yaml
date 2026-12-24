@@ -123,7 +123,7 @@ repos:
   - repo: local
     hooks:
       - id: configs-minimize-check
-        name: minimize-check llm recipes
+        name: minimize-check recipes
         language: system
         pass_filenames: false
         entry: bash
@@ -131,4 +131,17 @@ repos:
           - -lc
           - |
             set -euo pipefail
-            ./tools/config_cli.py minimize-check examples/configs/recipes/{llm,vlm}/*.yaml
+            # Recipes can live under <family>/ or <family>/<series>/.
+            # Exclude performance/ because those recipes are hand-tuned for peak
+            # throughput and are deliberately not minimized.
+            shopt -s globstar nullglob
+            recipes=()
+            for f in examples/configs/recipes/**/*.yaml; do
+              [[ "$f" == */performance/* ]] || recipes+=("$f")
+            done
+            # Fail if a directory move leaves the hook with nothing to check.
+            if [[ ${#recipes[@]} -eq 0 ]]; then
+              echo "no recipe configs matched -- has examples/configs/recipes moved?" >&2
+              exit 1
+            fi
+            ./tools/config_cli.py minimize-check "${recipes[@]}"
