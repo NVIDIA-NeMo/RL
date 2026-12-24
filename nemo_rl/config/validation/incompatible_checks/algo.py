@@ -473,8 +473,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         if (
             megatron_enabled
             and ppo.policy_training_start_step > 0
-            and config.checkpointing.enabled
-            and config.checkpointing.save_optimizer
+            and config.checkpointing.save.enabled
+            and config.checkpointing.save.save_optimizer
             and "checkpoint" in megatron
             and megatron["checkpoint"].get("ckpt_assume_constant_structure")
         ):
@@ -482,7 +482,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
                 "is incompatible with PPO critic warmup when optimizer checkpointing "
                 "is enabled. Set ckpt_assume_constant_structure=false, "
-                "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
+                "ppo.policy_training_start_step=0, or checkpointing.save.save_optimizer=false."
             )
 
         # async generation lead
