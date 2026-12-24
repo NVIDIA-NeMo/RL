@@ -936,6 +936,86 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
         return aggregated_results
 
+    def begin_train_step(
+        self,
+        loss_fn: LossFunction,
+        gbs: Optional[int] = None,
+        mbs: Optional[int] = None,
+    ) -> None:
+        """Open a streaming train step on every worker without committing the optimizer."""
+        batch_size = self.cfg["train_global_batch_size"] if gbs is None else gbs
+        micro_batch_size = self.cfg["train_micro_batch_size"] if mbs is None else mbs
+        futures = self.worker_group.run_all_workers_single_data(
+            "begin_train_step",
+            loss_fn=loss_fn,
+            gbs=batch_size,
+            mbs=micro_batch_size,
+        )
+        ray.get(futures)
+
+    def train_microbatch(
+        self,
+        data: BatchedDataDict[Any],
+    ) -> list[dict[str, Any]]:
+        """Shard ``data`` across DP ranks and accumulate gradients for one streaming dispatch."""
+        sharded_data = self._shard_for_train(data, len(data))
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "train_microbatch",
+            data=sharded_data,
+            in_sharded_axes=["data_parallel"],
+            replicate_on_axes=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+        )
+        return self.worker_group.get_all_worker_results(futures)
+
+    def finish_train_step(self) -> dict[str, Any]:
+        """Finalize gradient reduction, commit one optimizer/scheduler step, and aggregate metrics."""
+        futures = self.worker_group.run_all_workers_sharded_data(
+            "finish_train_step",
+            in_sharded_axes=[],
+            replicate_on_axes=[
+                "data_parallel",
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+            output_is_replicated=[
+                "context_parallel",
+                "tensor_parallel",
+                "pipeline_parallel",
+            ],
+        )
+        results = self.worker_group.get_all_worker_results(futures)
+        aggregated_results: dict[str, Any] = {
+            "loss": results[0]["global_loss"],
+            "grad_norm": results[0]["grad_norm"],
+        }
+        if "moe_metrics" in results[0]:
+            aggregated_results["moe_metrics"] = results[0]["moe_metrics"]
+        if "mtp_metrics" in results[0]:
+            aggregated_results["mtp_metrics"] = results[0]["mtp_metrics"]
+        if "draft_grad_norm" in results[0]:
+            aggregated_results["draft_grad_norm"] = results[0]["draft_grad_norm"]
+        all_mb_metrics = defaultdict(list)
+        for r in results:
+            for k, v in r.get("all_mb_metrics", {}).items():
+                all_mb_metrics[k].extend(v)
+        aggregated_results["all_mb_metrics"] = dict(all_mb_metrics)
+        return aggregated_results
+
+    def abort_train_step(self) -> None:
+        """Discard accumulated gradients and close the open streaming train step on every worker."""
+        futures = self.worker_group.run_all_workers_single_data("abort_train_step")
+        ray.get(futures)
+
     def generate(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
