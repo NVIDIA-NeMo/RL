@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""DeepSeek V4.1 checkpoint precision and owner-sharded Engram export."""
+"""DeepSeek V4.1 owner-sharded Engram export."""
 
 import torch
 from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
@@ -25,21 +25,6 @@ from nemo_rl.config.constants import ENGRAM_ROW_SLICE_MARKER
 
 # Bound staging on non-owner ranks independently of the embedding table size.
 _REFIT_ROW_CHUNK_BYTES = 64 * 1024**2
-
-
-def refit_fp32_keys(
-    model: nn.Module, state_dict: dict[str, torch.Tensor]
-) -> frozenset[str]:
-    """Keep V4.1 mHC, sinks, router and head in the adapter's export precision."""
-    # Native HF modules have no AutoModel adapter.
-    adapter = getattr(model, "state_dict_adapter", None)
-    if not isinstance(adapter, DeepseekV41StateDictAdapter):
-        return frozenset()
-    return frozenset(
-        key
-        for key, dtype in adapter.forced_hf_dtype_mapping(state_dict).items()
-        if dtype == "float32"
-    )
 
 
 def engram_row_slices(

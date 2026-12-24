@@ -252,10 +252,7 @@ class _TrainStepState:
 
 
 def _refit_tensor_dtype(
-    fqn: str,
-    tensor: torch.Tensor,
-    default_dtype: torch.dtype,
-    fp32_keys: frozenset[str] = frozenset(),
+    fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
 ) -> torch.dtype:
     """Preserve non-floating buffers and inference-critical FP32 state.
 
@@ -285,7 +282,7 @@ def _refit_tensor_dtype(
         "hc_ffn_base",
         "hc_ffn_scale",
     }
-    if (preserve_fp32 or fqn in fp32_keys) and tensor.dtype == torch.float32:
+    if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype
     return default_dtype
 
@@ -414,7 +411,6 @@ def _module_params_generator(
     }
     state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    fp32_keys = deepseek_v41_refit.refit_fp32_keys(model, state_dict)
     for name, tensor, owner_group in _refit_state_items(state_dict):
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
@@ -446,9 +442,7 @@ def _module_params_generator(
         merged_tensor = _maybe_merge_lora_weight(module_map, name, tensor)
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
-            refit_dtype = _refit_tensor_dtype(
-                adapted_fqn, adapted_tensor, target_dtype, fp32_keys
-            )
+            refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
             yield (
                 adapted_fqn,
                 adapted_tensor.to(refit_dtype, non_blocking=True).contiguous(),
@@ -2104,7 +2098,6 @@ class AutomodelPolicyWorkerImpl(
             }
         state_dict_info = {}
         state_dict = self.model.state_dict(keep_vars=True)
-        fp32_keys = deepseek_v41_refit.refit_fp32_keys(self.model, state_dict)
         for name, tensor, owner_group in _refit_state_items(state_dict):
             if owner_group is not None:
                 _, ordered_specs = _gather_model_owned_views(
@@ -2126,7 +2119,7 @@ class AutomodelPolicyWorkerImpl(
             )
             for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
                 refit_dtype = _refit_tensor_dtype(
-                    adapted_fqn, adapted_tensor, self.dtype, fp32_keys
+                    adapted_fqn, adapted_tensor, self.dtype
                 )
                 state_dict_info[adapted_fqn] = (adapted_tensor.shape, refit_dtype)
 

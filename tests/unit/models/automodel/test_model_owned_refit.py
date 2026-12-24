@@ -72,8 +72,6 @@ def _check_deepseek_refit(rank: int) -> None:
     )
     table = layer.engram.embed
     table.parallelize_weight(init_device_mesh("cpu", (2,)))
-    layer.attn_hc = nn.Module()
-    layer.attn_hc.fn = nn.Parameter(torch.tensor([1.001], dtype=torch.float32))
     model = nn.Module()
     model.model = nn.Module()
     model.model.layers = nn.ModuleList([nn.Identity(), checkpoint_wrapper(layer)])
@@ -108,7 +106,6 @@ def _check_deepseek_refit(rank: int) -> None:
             stream = dict(automodel_params_generator(model, worker.dtype))
             assert list(stream) == list(info)
             assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
-            torch.testing.assert_close(stream["layers.1.hc_attn_fn"], layer.attn_hc.fn)
             prefix = "layers.1.engram.embed.weight.__nrl_rows_"
             keys = [key for key in stream if key.startswith(prefix)]
             assert keys == [prefix + suffix for suffix in ("0_2", "2_2", "4_2", "6_1")]
