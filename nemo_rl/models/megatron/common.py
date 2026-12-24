@@ -50,6 +50,14 @@ def model_slices_context_parallel_inputs(model: Any) -> bool:
     )
 
 
+def model_keeps_shared_prefix_on_cp_layouts(model: Any) -> bool:
+    """Whether every CP-slicing chunk keeps shared-prefix fields on each layout pack."""
+    return all(
+        bool(getattr(chunk, "keeps_shared_prefix_on_cp_layouts", False))
+        for chunk in _unwrapped_chunks(model)
+    )
+
+
 def model_media_placeholder_token_id(model: Any) -> Optional[int]:
     """Return the media token only when the model explicitly accepts its mask."""
     chunks = _unwrapped_chunks(model)

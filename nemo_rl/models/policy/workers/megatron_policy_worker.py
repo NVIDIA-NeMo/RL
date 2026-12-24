@@ -29,6 +29,7 @@ log = logging.getLogger(__name__)
 import ray
 import torch
 from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+from megatron.bridge.models.hybrid.hybrid_provider import HybridModelProvider
 from megatron.bridge.training.checkpointing import (
     is_empty_async_queue,
     maybe_finalize_async_save,
@@ -106,6 +107,7 @@ from nemo_rl.models.megatron.common import (
     get_aux_loss_track_names,
     get_moe_metrics,
     model_has_chunkwise_cp,
+    model_keeps_shared_prefix_on_cp_layouts,
     model_media_placeholder_token_id,
     model_needs_router_padding_mask,
     model_self_packs_for_cp,
@@ -164,6 +166,7 @@ from nemo_rl.models.policy.interfaces import (
     ReferenceLogprobOutputSpec,
     TeacherFullPayloadOutputSpec,
 )
+from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_model
 from nemo_rl.models.policy.trainer_warmup import (
     build_warmup_batch,
     may_draw_token_id,
@@ -1140,6 +1143,18 @@ class MegatronPolicyWorkerImpl(
         )
         mtp_num_layers = self._get_model_config().mtp_num_layers
         self.mtp_enabled = mtp_num_layers is not None and mtp_num_layers > 0
+        if (self.cfg.get("sequence_packing") or {}).get("share_prefixes"):
+            validate_shared_prefix_model(
+                self.cfg,
+                model_mtp_num_layers=mtp_num_layers,
+                model_slices_inputs=self.model_slices_context_parallel_inputs,
+                model_is_hybrid=isinstance(
+                    self.megatron_cfg.model, HybridModelProvider
+                ),
+                model_keeps_prefix_on_cp_layouts=model_keeps_shared_prefix_on_cp_layouts(
+                    self.model
+                ),
+            )
         # A media placeholder is an ordinary vocabulary entry, so text that
         # legitimately contains it must not be read as an anchor demanding a
         # projected feature. Only models that accept the mask are sent one.

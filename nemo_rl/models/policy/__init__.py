@@ -265,6 +265,14 @@ class SequencePackingConfig(TypedDict):
     fuse_loss: NotRequired[bool]
     pair_grouping_key: NotRequired[Literal["pair_index"]]
     max_sequences_per_bin: NotRequired[int]
+    # Megatron only (requires token_capture): deduplicate shared prefixes per microbatch.
+    share_prefixes: NotRequired[bool]
+    # Minimum saved token fraction to keep prefix sharing in a microbatch (default 0.25).
+    share_prefixes_min_saving: NotRequired[float]
+    # Per-microbatch cap on total unshared (read) tokens; required when max_depth > 1.
+    share_prefixes_max_reads: NotRequired[int]
+    # Max prefix-trie parent chain depth (default 1; >1 requires SHARED_PREFIX_MULTI_LEVEL).
+    share_prefixes_max_depth: NotRequired[int]
 
 
 class RewardModelConfig(TypedDict):

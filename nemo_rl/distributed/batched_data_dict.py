@@ -39,7 +39,15 @@ from nemo_rl.data.multimodal_utils import (
     PackedTensor,
 )
 from nemo_rl.data.packing import get_packer
-from nemo_rl.data_plane.schema import OPD_FULL_FIELDS
+from nemo_rl.data_plane.schema import (
+    OPD_FULL_FIELDS,
+    PREFIX_BLOCK,
+    PREFIX_BLOCKS_TAG,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
+    SHARED_PREFIX,
+    SHARED_PREFIX_PARENT,
+)
 from nemo_rl.distributed.collectives import (
     gather_jagged_object_lists,
     rebalance_nd_tensor,
@@ -115,6 +123,11 @@ class SequencePackingArgs(TypedDict):
     )
     pair_grouping_key: NotRequired[str]
     max_sequences_per_bin: NotRequired[int]
+    # Shared-prefix packing options (set when policy.sequence_packing.share_prefixes=true).
+    shared_prefix_halo: NotRequired[int]
+    shared_prefix_min_saving: NotRequired[float]
+    shared_prefix_max_reads: NotRequired[int]
+    shared_prefix_max_depth: NotRequired[int]
 
 
 class DynamicBatchingArgs(TypedDict):
@@ -691,6 +704,13 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 if not isinstance(grouping_values, torch.Tensor):
                     grouping_values = torch.as_tensor(grouping_values)
 
+            shared_prefix_halo = sequence_packing_args.get("shared_prefix_halo")
+            shared_prefix_max_depth = sequence_packing_args.get(
+                "shared_prefix_max_depth", 1
+            )
+            shared_prefix: list[int] = []
+            shared_prefix_parent: list[int] = []
+
             # Store bin assignments for each chunk to reuse later
             all_chunk_bin_assignments = []
             all_chunk_padded_seqlens = []
@@ -706,7 +726,65 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     _get_padded_seqlen(seq_len.item()) for seq_len in chunk_seqlens
                 ]
 
-                if grouping_values is None:
+                if shared_prefix_halo and PREFIX_BLOCKS_TAG in self.data:
+                    chunk = slice(chunk_start, chunk_end)
+                    common_prefix_args: dict[str, Any] = dict(
+                        sequence_lengths=chunk_seqlens.tolist(),
+                        prompt_lengths=self.data[PROMPT_LENGTH_TAG][chunk].tolist(),
+                        prefix_blocks=list(self.data[PREFIX_BLOCKS_TAG][chunk]),
+                        block=PREFIX_BLOCK,
+                        halo=shared_prefix_halo,
+                        pad_multiple=pad_multiple,
+                        min_saving=sequence_packing_args.get(
+                            "shared_prefix_min_saving", 0.0
+                        ),
+                        max_reads=sequence_packing_args.get("shared_prefix_max_reads"),
+                    )
+                    if shared_prefix_max_depth > 1:
+                        chunk_bin_assignments, held, parent = (
+                            bin_packer.pack_prefix_trie(
+                                **common_prefix_args, max_depth=shared_prefix_max_depth
+                            )
+                        )
+                        # The worker finds a parent by its position in the microbatch,
+                        # the bin's rows in order.
+                        position = {
+                            row: index
+                            for bin_indices in chunk_bin_assignments
+                            for index, row in enumerate(bin_indices)
+                        }
+                        shared_prefix_parent.extend(
+                            position[row] if row >= 0 else -1 for row in parent
+                        )
+                    else:
+                        chunk_bin_assignments, held = bin_packer.pack_common_prefixes(
+                            **common_prefix_args
+                        )
+                    chunk_padded_seqlens_list = [
+                        _get_padded_seqlen(length - left)
+                        for length, left in zip(chunk_seqlens.tolist(), held)
+                    ]
+                    shared_prefix.extend(held)
+                elif shared_prefix_halo and PROMPT_DIGEST_TAG in self.data:
+                    chunk = slice(chunk_start, chunk_end)
+                    chunk_bin_assignments, held = bin_packer.pack_shared_prefixes(
+                        sequence_lengths=chunk_seqlens.tolist(),
+                        prompts=list(
+                            zip(
+                                self.data[PROMPT_LENGTH_TAG][chunk].tolist(),
+                                self.data[PROMPT_DIGEST_TAG][chunk].tolist(),
+                            )
+                        ),
+                        halo=shared_prefix_halo,
+                        pad_multiple=pad_multiple,
+                        max_reads=sequence_packing_args.get("shared_prefix_max_reads"),
+                    )
+                    chunk_padded_seqlens_list = [
+                        _get_padded_seqlen(length - left)
+                        for length, left in zip(chunk_seqlens.tolist(), held)
+                    ]
+                    shared_prefix.extend(held)
+                elif grouping_values is None:
                     chunk_bin_assignments = bin_packer.pack(
                         sequence_lengths=chunk_padded_seqlens_list,
                     )
@@ -747,69 +825,96 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     ]
                 all_chunk_bin_assignments.append(chunk_bin_assignments)
                 all_chunk_padded_seqlens.append(chunk_padded_seqlens_list)
-
-            # create shards with the packed bins
-            sharded_data: list[list[dict]] = [[] for _ in range(shards)]
-            sharded_micro_indices: list = [[] for _ in range(shards)]
-            sharded_micro_lengths: list = [[] for _ in range(shards)]
-            sharded_elem_counts_per_gb: list = [[] for _ in range(shards)]
-            global_indices_per_shard: list[list[int]] = [[] for _ in range(shards)]
-            for chunk_idx in range(num_chunks):
-                chunk_sharded_micro_indices: list[list[list[int]]] = [
-                    [] for _ in range(shards)
-                ]
-                chunk_sharded_micro_lengths: list[list[int]] = [
-                    [] for _ in range(shards)
-                ]
-
-                chunk_start = chunk_idx * batch_size
-                chunk_padded_seqlens = all_chunk_padded_seqlens[chunk_idx]
-                for shard_idx in range(shards):
-                    # Keep the packer's round-robin bin-to-rank assignment.
-                    # Only execution order within each rank is configurable.
-                    shard_bin_assignments = all_chunk_bin_assignments[chunk_idx][
-                        shard_idx::shards
+            saved_shared_prefix = self.data.get(SHARED_PREFIX)
+            saved_shared_prefix_parent = self.data.get(SHARED_PREFIX_PARENT)
+            if shared_prefix:
+                self.data[SHARED_PREFIX] = torch.tensor(shared_prefix)
+            if shared_prefix_parent:
+                self.data[SHARED_PREFIX_PARENT] = torch.tensor(shared_prefix_parent)
+            # Exclude ragged block digests from shards without leaving self.data mutated.
+            saved_prefix_blocks = self.data.pop(PREFIX_BLOCKS_TAG, None)
+            try:
+                # create shards with the packed bins
+                sharded_data: list[list[dict]] = [[] for _ in range(shards)]
+                sharded_micro_indices: list = [[] for _ in range(shards)]
+                sharded_micro_lengths: list = [[] for _ in range(shards)]
+                sharded_elem_counts_per_gb: list = [[] for _ in range(shards)]
+                global_indices_per_shard: list[list[int]] = [[] for _ in range(shards)]
+                for chunk_idx in range(num_chunks):
+                    chunk_sharded_micro_indices: list[list[list[int]]] = [
+                        [] for _ in range(shards)
                     ]
-                    if microbatch_order == "largest_first":
-                        # Establish the largest token-scaled allocations first so
-                        # smaller microbatches can reuse their cached segments.
-                        shard_bin_assignments = sorted(
-                            shard_bin_assignments,
-                            key=lambda bin_indices: sum(
+                    chunk_sharded_micro_lengths: list[list[int]] = [
+                        [] for _ in range(shards)
+                    ]
+
+                    chunk_start = chunk_idx * batch_size
+                    chunk_padded_seqlens = all_chunk_padded_seqlens[chunk_idx]
+                    for shard_idx in range(shards):
+                        # Keep the packer's round-robin bin-to-rank assignment.
+                        # Only execution order within each rank is configurable.
+                        shard_bin_assignments = all_chunk_bin_assignments[chunk_idx][
+                            shard_idx::shards
+                        ]
+                        if microbatch_order == "largest_first":
+                            # Establish the largest token-scaled allocations first so
+                            # smaller microbatches can reuse their cached segments.
+                            shard_bin_assignments = sorted(
+                                shard_bin_assignments,
+                                key=lambda bin_indices: sum(
+                                    chunk_padded_seqlens[i] for i in bin_indices
+                                ),
+                                reverse=True,
+                            )
+
+                        for bin_indices in shard_bin_assignments:
+                            global_bin_indices = [i + chunk_start for i in bin_indices]
+                            sharded_data[shard_idx].append(
+                                self.select_indices(global_bin_indices)
+                            )
+                            global_indices_per_shard[shard_idx].extend(
+                                global_bin_indices
+                            )
+                            bin_seqlen = sum(
                                 chunk_padded_seqlens[i] for i in bin_indices
-                            ),
-                            reverse=True,
-                        )
-
-                    for bin_indices in shard_bin_assignments:
-                        global_bin_indices = [i + chunk_start for i in bin_indices]
-                        sharded_data[shard_idx].append(
-                            self.select_indices(global_bin_indices)
-                        )
-                        global_indices_per_shard[shard_idx].extend(global_bin_indices)
-                        bin_seqlen = sum(chunk_padded_seqlens[i] for i in bin_indices)
-
-                        if chunk_sharded_micro_indices[shard_idx] == []:
-                            chunk_sharded_micro_indices[shard_idx].append(
-                                [0, len(bin_indices)]
                             )
-                        else:
-                            prev_bin_end = chunk_sharded_micro_indices[shard_idx][-1][1]
-                            chunk_sharded_micro_indices[shard_idx].append(
-                                [prev_bin_end, prev_bin_end + len(bin_indices)]
-                            )
-                        chunk_sharded_micro_lengths[shard_idx].append(bin_seqlen)
 
-                for shard_idx in range(shards):
-                    sharded_micro_indices[shard_idx].append(
-                        chunk_sharded_micro_indices[shard_idx]
-                    )
-                    sharded_micro_lengths[shard_idx].append(
-                        chunk_sharded_micro_lengths[shard_idx]
-                    )
-                    sharded_elem_counts_per_gb[shard_idx].append(
-                        chunk_sharded_micro_indices[shard_idx][-1][1]
-                    )
+                            if chunk_sharded_micro_indices[shard_idx] == []:
+                                chunk_sharded_micro_indices[shard_idx].append(
+                                    [0, len(bin_indices)]
+                                )
+                            else:
+                                prev_bin_end = chunk_sharded_micro_indices[shard_idx][
+                                    -1
+                                ][1]
+                                chunk_sharded_micro_indices[shard_idx].append(
+                                    [prev_bin_end, prev_bin_end + len(bin_indices)]
+                                )
+                            chunk_sharded_micro_lengths[shard_idx].append(bin_seqlen)
+
+                    for shard_idx in range(shards):
+                        sharded_micro_indices[shard_idx].append(
+                            chunk_sharded_micro_indices[shard_idx]
+                        )
+                        sharded_micro_lengths[shard_idx].append(
+                            chunk_sharded_micro_lengths[shard_idx]
+                        )
+                        sharded_elem_counts_per_gb[shard_idx].append(
+                            chunk_sharded_micro_indices[shard_idx][-1][1]
+                        )
+            finally:
+                if saved_prefix_blocks is not None:
+                    self.data[PREFIX_BLOCKS_TAG] = saved_prefix_blocks
+                if shared_prefix:
+                    if saved_shared_prefix is None:
+                        self.data.pop(SHARED_PREFIX, None)
+                    else:
+                        self.data[SHARED_PREFIX] = saved_shared_prefix
+                if shared_prefix_parent:
+                    if saved_shared_prefix_parent is None:
+                        self.data.pop(SHARED_PREFIX_PARENT, None)
+                    else:
+                        self.data[SHARED_PREFIX_PARENT] = saved_shared_prefix_parent
 
             # flatten global_indices_per_shard
             batch_sorted_indices = []

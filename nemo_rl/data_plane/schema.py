@@ -47,6 +47,14 @@ PROMPT_IDX_TAG = "prompt_idx"
 PRIVILEGE_KEY_TAG = "privilege_key"
 PRIVILEGE_PREFIX_LEN_TAG = "privilege_prefix_len"
 
+# Shared-prefix packing tags and per-row microbatch metadata.
+PROMPT_LENGTH_TAG = "prompt_length"
+PROMPT_DIGEST_TAG = "prompt_digest"
+SHARED_PREFIX = "shared_prefix"
+SHARED_PREFIX_PARENT = "shared_prefix_parent"
+PREFIX_BLOCKS_TAG = "prefix_blocks"
+PREFIX_BLOCK = 64
+
 # Per-response inverse valid-token mass for equal prompt-group loss reduction.
 GROUP_TOKEN_MEAN_WEIGHT = "group_token_mean_inverse_tokens"
 
