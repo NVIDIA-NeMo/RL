@@ -27,6 +27,7 @@ controller then drives them through one group client
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 from nemo_rl.components.api import GeneratorAPI
@@ -141,17 +142,49 @@ def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
         raise
 
 
-def _connect_one(config: Any, remote: dict[str, Any]) -> ComponentClient[GeneratorAPI]:
+def _open_transport(
+    remote: dict[str, Any], *, sleep: Any = time.sleep, clock: Any = time.monotonic
+) -> Any:
+    """Bind to the generator host, waiting up to ``wait_for_ready_s`` for it to answer.
+
+    A host still starting refuses connections (or answers 5xx); those are retried.
+    A host that answers but serves something else, or refuses the token, is not.
+    """
+    import httpx
+
     from nemo_rl.components.http import HttpTransport
 
     api_key_env = remote.get("api_key_env")
-    transport = HttpTransport(
-        remote["endpoint"],
-        role="generator",
-        run_id=remote["run_id"],
-        timeout_s=float(remote.get("timeout_s", DEFAULT_TIMEOUT_S)),
-        api_key=os.environ[api_key_env] if api_key_env else None,
-    )
+    wait_s = float(remote.get("wait_for_ready_s", 0.0))
+    deadline = clock() + wait_s
+    announced = None
+    while True:
+        try:
+            return HttpTransport(
+                remote["endpoint"],
+                role="generator",
+                run_id=remote["run_id"],
+                timeout_s=float(remote.get("timeout_s", DEFAULT_TIMEOUT_S)),
+                api_key=os.environ[api_key_env] if api_key_env else None,
+            )
+        except (httpx.TransportError, httpx.HTTPStatusError) as error:
+            retryable = not isinstance(error, httpx.HTTPStatusError) or (
+                error.response.status_code >= 500
+            )
+            if not retryable or clock() >= deadline:
+                raise
+            if announced is None or clock() - announced >= 30:
+                announced = clock()
+                print(
+                    f"Waiting for the generator at {remote['endpoint']} "
+                    f"({type(error).__name__}); up to {wait_s:.0f}s in total",
+                    flush=True,
+                )
+            sleep(2.0)
+
+
+def _connect_one(config: Any, remote: dict[str, Any]) -> ComponentClient[GeneratorAPI]:
+    transport = _open_transport(remote)
     client: ComponentClient[GeneratorAPI] = ComponentClient(GeneratorAPI, transport)
     info = client.info
     generation = config.policy["generation"]

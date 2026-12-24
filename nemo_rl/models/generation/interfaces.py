@@ -257,6 +257,7 @@ class RemoteGeneratorEndpoint(TypedDict):
     run_id: NotRequired[str]
     timeout_s: NotRequired[float]
     api_key_env: NotRequired[str | None]
+    wait_for_ready_s: NotRequired[float]
 
 
 class RemoteGenerationConfig(TypedDict):
@@ -277,6 +278,8 @@ class RemoteGenerationConfig(TypedDict):
     timeout_s: NotRequired[float]
     # Environment variable holding the host's bearer token, if it requires one.
     api_key_env: NotRequired[str | None]
+    # How long to wait for a generator host that is still starting (0: fail at once).
+    wait_for_ready_s: NotRequired[float]
 
 
 class GenerationConfig(TypedDict):
