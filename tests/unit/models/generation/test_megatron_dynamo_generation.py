@@ -29,6 +29,7 @@ import torch
 from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
 from nemo_rl.models.generation.megatron import megatron_generation_cls
@@ -36,7 +37,6 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     role_overrides,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoEngineHandle,
     MegatronDynamoGeneration,

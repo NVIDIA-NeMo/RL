@@ -644,8 +644,10 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             # data plane storage placement
             data_plane = getattr(config, "data_plane", None)
             placement = storage_unit_placement(data_plane) if data_plane else None
-            if placement is not None and (
-                placement == "all" or "inference" in placement
+            if (
+                data_plane
+                and placement is not None
+                and (placement == "all" or "inference" in placement)
             ):
                 raise_unsupported_feature(
                     feature=f"data_plane.{data_plane['backend']}.storage_unit_placement={placement!r}",
