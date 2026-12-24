@@ -40,7 +40,7 @@ When adding support for a new model, add a corresponding nightly test consisting
 
 ### 1. Recipe YAML under `examples/configs/recipes/`
 
-Group recipes by model family. Add a series directory for families with multiple series (e.g. `qwen/qwen3/`). Keep smaller families flat (e.g. `minimax/`). Put performance recipes in a `performance/` subdirectory and reproduction runs in `reproduce/`. Follow the naming rules below.
+Group recipes by model family. Add a series directory for families with multiple series (e.g. `qwen/qwen3/`). Keep smaller families flat (e.g. `minimax/`). Put performance recipes in a `performance/` subdirectory of the family or series. Put reproduction runs in `reproduce/` at the root of each tree. Follow the naming rules below.
 
 ### 2. Driver script under `tests/test_suites/`
 
@@ -86,11 +86,13 @@ examples/configs/recipes/
   minimax/<name>.yaml
   qwen/qwen3/<name>.yaml
   qwen/qwen3/performance/<name>.yaml
+  reproduce/<name>.yaml
 
 tests/test_suites/
   minimax/<name>.sh
   qwen/qwen3/<name>.sh
   qwen/qwen3/performance/<name>.sh
+  reproduce/<name>.sh
   nightly.txt
 ```
 
