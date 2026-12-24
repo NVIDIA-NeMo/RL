@@ -30,11 +30,7 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.utils import shutdown_environments
-from nemo_rl.models.generation import (
-    configure_generation_config,
-    draft_full_refit_enabled,
-)
-from nemo_rl.models.policy.draft_config import draft_refit_enabled
+from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -122,17 +118,8 @@ def main() -> None:
             # setup tokenizer
             with rl_init_timer.time("tokenizer"), setup_span("tokenizer"):
                 tokenizer = get_tokenizer(config.policy["tokenizer"])
-                has_refit_draft_weights = draft_refit_enabled(
-                    config.policy.get("draft")
-                )
-                megatron_cfg = config.policy.get("megatron_cfg") or {}
-                trains_mtp = bool(megatron_cfg.get("mtp_num_layers"))
                 config.policy["generation"] = configure_generation_config(
-                    config.policy["generation"],
-                    tokenizer,
-                    has_refit_draft_weights=has_refit_draft_weights,
-                    trains_mtp=trains_mtp,
-                    draft_full_refit=draft_full_refit_enabled(config.policy),
+                    config.policy["generation"], tokenizer
                 )
 
             # setup data

@@ -72,7 +72,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
         grpo=GRPOConfig(async_grpo=None),
     )
-    configured_generation = {"backend": "vllm", "_mtp_weights_from_refit": True}
+    configured_generation = {"backend": "vllm"}
     configure_generation = MagicMock(return_value=configured_generation)
     actor = SimpleNamespace(run=SimpleNamespace(remote=MagicMock(return_value="run")))
     actor_args = SimpleNamespace(
@@ -326,17 +326,13 @@ def test_a_controller_that_answered_once_is_reported_as_stalled(
         )
 
 
-def test_main_configures_generation_for_trained_mtp(
+def test_main_configures_generation_with_tokenizer(
     main_context: SimpleNamespace,
 ) -> None:
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=True,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer"
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation
@@ -351,11 +347,7 @@ def test_main_accepts_policy_without_draft_config(
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=True,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer"
     )
 
 
@@ -409,7 +401,10 @@ def test_main_validates_single_controller_config(
     entrypoint.main()
 
     main_context.validate.assert_called_once_with(
-        {}, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+        {},
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        config_type=MasterConfig,
+        is_simulator=entrypoint is run_single_controller_simulator,
     )
 
 
@@ -481,10 +476,9 @@ def test_simulator_node_count_reaches_keys_derived_from_cluster_nodes(
     assert colocated["resources"]["num_nodes"] == 4
 
 
-def test_simulator_main_configures_generation_as_training_without_refit_weights(
+def test_simulator_main_checks_checkpoint_and_configures_generation(
     main_context: SimpleNamespace,
 ) -> None:
-    """Same generation setup as training; no refit follows to deliver MTP weights."""
     run_single_controller_simulator.main()
 
     main_context.reject_online_quantization.assert_called_once_with(
@@ -494,11 +488,7 @@ def test_simulator_main_configures_generation_as_training_without_refit_weights(
         "test-model"
     )
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=False,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer"
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation

@@ -49,10 +49,8 @@ from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import (
     configure_generation_config,
-    draft_full_refit_enabled,
     maybe_configure_engine_reaping_env,
 )
-from nemo_rl.models.policy.draft_config import draft_refit_enabled
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -144,7 +142,10 @@ def _load_config(
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
     master_config = validate_config(
-        raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+        raw_config,
+        entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        config_type=MasterConfig,
+        is_simulator=simulator is not None,
     )
     print("Applied CLI overrides")
 
@@ -157,32 +158,12 @@ def _configure_generation(
     *,
     simulator: Optional[SimulatorConfig],
 ) -> None:
-    """Normalize ``config.policy["generation"]`` in place for the engines setup builds.
-
-    Args:
-        config: The validated recipe.
-        tokenizer: Tokenizer used by the policy.
-        simulator: The simulator config, or None on a training run.
-    """
-    if simulator is None:
-        has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
-        megatron_cfg = config.policy.get("megatron_cfg") or {}
-        trains_mtp = bool(megatron_cfg.get("mtp_num_layers"))
-        # Only used by Automodel draft co-training; AutoModel SC rejects
-        # draft training at validation, so this is always False here.
-        draft_full_refit = draft_full_refit_enabled(cast(dict[str, Any], config.policy))
-    else:
-        # First: configure_generation_config's nvfp4 check rejects such a recipe without saying why.
+    """Prepare generation with the tokenizer and check simulator prerequisites."""
+    if simulator is not None:
         reject_online_quantization(config.policy["generation"])
         reject_dummy_weights_only_checkpoint(config.policy["model_name"])
-        # No refit follows, so the engine expects no draft or MTP weights from one.
-        has_refit_draft_weights = trains_mtp = draft_full_refit = False
     config.policy["generation"] = configure_generation_config(
-        config.policy["generation"],
-        tokenizer,
-        has_refit_draft_weights=has_refit_draft_weights,
-        trains_mtp=trains_mtp,
-        draft_full_refit=draft_full_refit,
+        config.policy["generation"], tokenizer
     )
 
 

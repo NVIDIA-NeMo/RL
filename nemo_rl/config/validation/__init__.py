@@ -27,10 +27,14 @@ ConfigT = TypeVar("ConfigT", bound=BaseModel)
 
 
 def validate_config(
-    config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
+    config: dict[str, Any],
+    *,
+    entrypoint: EntryPoint,
+    config_type: type[ConfigT],
+    is_simulator: bool = False,
 ) -> ConfigT:
     """Apply overrides in place and return the validated model for the entrypoint."""
-    apply_config_overrides(config, entrypoint=entrypoint)
+    apply_config_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
     # Outdated config checks apply only to training YAML files.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)

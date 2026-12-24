@@ -20,6 +20,7 @@ from nemo_rl.models.generation.vllm.config import (
     parse_nvfp4_pertoken_rollout,
     resolve_vllm_video_config,
 )
+from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
 
 def apply_data_overrides(config: dict[str, Any]) -> None:
@@ -149,8 +150,10 @@ def apply_dynamo_overrides(config: dict[str, Any]) -> None:
         vllm["async_engine"] = True
 
 
-def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
-    """Resolve vLLM video sampling, tokenizer initialization and turn priority."""
+def apply_vllm_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool
+) -> None:
+    """Resolve vLLM video sampling, tokenizer initialization, turn priority and refit."""
     policy = config.get("policy") or {}
     generation = (policy or config).get("generation")
     if not generation or generation.get("backend") != "vllm":
@@ -227,8 +230,33 @@ def apply_vllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> N
         # Each Gym actor applies turn_priority to its own composed policy model config.
         env.setdefault("nemo_gym", {})["turn_priority"] = True
 
+    # draft and mtp weight sources
+    # The simulator runs the same recipe without sending weights to the engine.
+    refit = not is_simulator and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.SINGLE_CONTROLLER,
+    )
+    megatron = policy.get("megatron_cfg") or {}
+    automodel = policy.get("automodel_cfg") or {}
+    generation["_draft_weights_from_refit"] = refit and draft_refit_enabled(
+        policy.get("draft")
+    )
 
-def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
+    # Untrained MTP layers load their weights from the checkpoint.
+    generation["_mtp_weights_from_refit"] = refit and bool(
+        megatron.get("enabled") and int(megatron.get("mtp_num_layers") or 0)
+    )
+
+    # Automodel sends the entire drafter, including embeddings and the LM head.
+    # Megatron Eagle3 sends a partial set and relies on module sharing.
+    generation["_draft_full_refit"] = generation["_draft_weights_from_refit"] and bool(
+        automodel.get("enabled")
+    )
+
+
+def apply_config_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool = False
+) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
     Group overrides by feature or backend in one apply_<feature>_overrides
@@ -237,6 +265,6 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     """
     apply_nemo_gym_overrides(config)
     apply_dynamo_overrides(config)
-    apply_vllm_overrides(config, entrypoint=entrypoint)
+    apply_vllm_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
     apply_data_overrides(config)
     apply_opd_teacher_overrides(config)

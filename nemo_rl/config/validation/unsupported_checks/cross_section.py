@@ -97,25 +97,62 @@ def _check_validation_sampling(
 
 
 def _check_draft_refit(config: BaseModel) -> None:
-    """Reject transports that cannot stream draft weights during refit."""
+    """Check whether refit can deliver the trainer's draft and MTP weights."""
     for path, policy in get_policy_configs(config):
-        draft = get_draft_config(policy)
-        if draft is None or not draft.enabled:
+        generation = policy.get("generation")
+        if generation is None:
             continue
 
         # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
         # weights, leaving the serving draft stale
-        generation = policy.get("generation")
-        refit_transport = generation.get("refit_transport") if generation else None
+        draft = get_draft_config(policy)
+        refit_transport = generation.get("refit_transport")
         if (
-            refit_transport == "nccl_reshard"
-            or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+            draft is not None
+            and draft.enabled
+            and (
+                refit_transport == "nccl_reshard"
+                or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+            )
         ):
             raise_unsupported_feature(
                 feature=f"{path}.generation.refit_transport={refit_transport}",
                 condition="co-training a draft model",
                 suggestion=f"set {path}.generation.refit_transport=null to refit all draft weights.",
             )
+
+        # vllm reload refit
+        vllm_generation = cast("VllmConfig", generation)
+        vllm = vllm_generation.get("vllm_cfg")
+        if (
+            generation.get("backend") == "vllm"
+            and vllm
+            and vllm.get("refit_with_reload_api")
+        ):
+            feature = f"{path}.generation.vllm_cfg.refit_with_reload_api=true"
+
+            # draft weights
+            if generation.get("_draft_weights_from_refit"):
+                raise_unsupported_feature(
+                    feature=feature,
+                    condition=f"using {path}.draft.enabled=true",
+                    suggestion=f"set {path}.draft.enabled=false or refit_with_reload_api=false.",
+                )
+
+            # mtp weights
+            vllm_kwargs = vllm_generation.get("vllm_kwargs") or {}
+            speculative = vllm_kwargs.get("speculative_config")
+            if (
+                generation.get("_mtp_weights_from_refit")
+                and isinstance(speculative, dict)
+                and speculative.get("num_speculative_tokens") != 0
+                and speculative.get("method") in ("deepseek_mtp", "mtp")
+            ):
+                raise_unsupported_feature(
+                    feature=feature,
+                    condition="refitting MTP draft weights",
+                    suggestion="set refit_with_reload_api=false.",
+                )
 
 
 def _check_lora_refit(

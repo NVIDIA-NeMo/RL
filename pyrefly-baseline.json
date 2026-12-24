@@ -93,13 +93,6 @@
       "severity": "error"
     },
     {
-      "column": 55,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_cfg` with type `dict[Unknown, Unknown]` in function `nemo_rl.models.generation.draft_full_refit_enabled`",
-      "severity": "error"
-    },
-    {
       "column": 24,
       "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
       "name": "bad-index",
@@ -195,13 +188,6 @@
       "path": "examples/run_distillation.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset]` is not assignable to parameter `train_dataset` with type `AllTaskProcessedDataset` in function `nemo_rl.algorithms.distillation.setup`",
-      "severity": "error"
-    },
-    {
-      "column": 63,
-      "path": "examples/run_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `PolicyConfig` is not assignable to parameter `policy_cfg` with type `dict[Unknown, Unknown]` in function `nemo_rl.models.generation.draft_full_refit_enabled`",
       "severity": "error"
     },
     {

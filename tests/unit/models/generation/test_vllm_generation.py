@@ -3371,13 +3371,9 @@ def test_configure_generation_config_uses_real_startup_weights_without_draft_ref
     }
     tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
 
+    vllm_config["_draft_weights_from_refit"] = False
     with pytest.warns(UserWarning, match="Speculative decoding is enabled"):
-        configured = configure_generation_config(
-            vllm_config,
-            tokenizer,
-            is_eval=False,
-            has_refit_draft_weights=False,
-        )
+        configured = configure_generation_config(vllm_config, tokenizer)
 
     assert configured["vllm_cfg"]["load_format"] == "auto"
     assert configured["_draft_weights_from_refit"] is False
@@ -3848,12 +3844,8 @@ def test_configure_generation_config_keeps_dummy_startup_weights_with_draft_refi
     }
     tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
 
-    configured = configure_generation_config(
-        vllm_config,
-        tokenizer,
-        is_eval=False,
-        has_refit_draft_weights=True,
-    )
+    vllm_config["_draft_weights_from_refit"] = True
+    configured = configure_generation_config(vllm_config, tokenizer)
 
     assert configured["vllm_cfg"]["load_format"] == "dummy"
     assert configured["_draft_weights_from_refit"] is True
@@ -3949,12 +3941,8 @@ def test_configure_generation_config_keeps_dummy_startup_weights_for_mtp(method)
     }
     tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
 
-    configured = configure_generation_config(
-        vllm_config,
-        tokenizer,
-        is_eval=False,
-        has_refit_draft_weights=False,
-    )
+    vllm_config["_draft_weights_from_refit"] = False
+    configured = configure_generation_config(vllm_config, tokenizer)
 
     assert configured["vllm_cfg"]["load_format"] == "dummy"
 
@@ -4251,48 +4239,6 @@ def test_generation_rejects_unsupported_reload_refit(config_updates, error_match
     config.update(config_updates)
     with pytest.raises(ValueError, match=error_match):
         check_generation(config)
-
-
-@pytest.mark.parametrize(
-    ("config_updates", "error_match"),
-    [
-        ({"_draft_weights_from_refit": True}, "policy.draft.enabled=true"),
-        (
-            {
-                "vllm_kwargs": {
-                    "speculative_config": {
-                        "method": "mtp",
-                        "num_speculative_tokens": 1,
-                    }
-                },
-                "_mtp_weights_from_refit": True,
-            },
-            "not supported yet.*MTP draft weights",
-        ),
-    ],
-)
-def test_vllm_generation_rejects_unsupported_reload_refit_config(
-    config_updates, error_match
-):
-    class DummyCluster:
-        num_gpus_per_node = 1
-
-        def world_size(self):
-            return 1
-
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["colocated"]["enabled"] = False
-    vllm_config["refit_transport"] = None
-    vllm_config["vllm_cfg"]["refit_with_reload_api"] = True
-    for path, value in config_updates.items():
-        target = vllm_config
-        parts = path.split(".")
-        for part in parts[:-1]:
-            target = target[part]
-        target[parts[-1]] = value
-
-    with pytest.raises(AssertionError, match=error_match):
-        VllmGeneration(DummyCluster(), vllm_config)
 
 
 def test_vllm_accepts_default_non_colocated_reload_refit():

@@ -69,7 +69,6 @@ from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
 from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
 from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
-    assert_reload_refit_config_supported,
     compute_engine_step_metrics,
     compute_spec_decode_metrics,
     resolve_generation_worker_cls,
@@ -303,8 +302,6 @@ class VllmGeneration(GenerationInterface):
                     "with this speculative decoding method and policy refit "
                     "configuration. Disable discard for this configuration. See #2646."
                 )
-
-        assert_reload_refit_config_supported(self.cfg)
 
         if self.cfg["vllm_cfg"]["async_engine"]:
             worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"

@@ -21,6 +21,9 @@ from pydantic import BaseModel, ValidationError
 from nemo_rl.config import EntryPoint, validate_config, validation
 from nemo_rl.config.validation import config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     single_controller_config,
@@ -101,7 +104,7 @@ def test_validation_order(monkeypatch):
     entrypoint = EntryPoint.GRPO
     model = validate_config(raw, entrypoint=entrypoint, config_type=Config)
     assert stages.mock_calls == [
-        call.overrides(raw, entrypoint=entrypoint),
+        call.overrides(raw, entrypoint=entrypoint, is_simulator=False),
         call.outdated(raw),
         call.schema(3),
         call.incompatible(model, entrypoint=entrypoint),
@@ -163,7 +166,7 @@ def test_nemo_gym_vllm_data_override_order(monkeypatch):
 
     assert stages.mock_calls == [
         call.gym(config),
-        call.vllm(config, entrypoint=EntryPoint.GRPO),
+        call.vllm(config, entrypoint=EntryPoint.GRPO, is_simulator=False),
         call.data(config),
     ]
 
@@ -365,3 +368,68 @@ def test_vllm_turn_priority_overrides(dynamo, vllm_kwargs):
     assert raw["env"]["nemo_gym"]["turn_priority"] is True
     config = GenerationTestConfig(policy=raw["policy"], env=raw["env"])
     check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("is_simulator", [False, True])
+@pytest.mark.parametrize(
+    "method, num_tokens, error",
+    [
+        ("eagle3", 1, "policy.draft.enabled=true"),
+        ("mtp", 1, "MTP draft weights"),
+        ("deepseek_mtp", 1, "MTP draft weights"),
+        ("mtp", 0, None),
+    ],
+)
+def test_vllm_reload_refit_weight_sources(is_simulator, method, num_tokens, error):
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"refit_with_reload_api": True},
+        "vllm_kwargs": {
+            "speculative_config": {
+                "method": method,
+                "num_speculative_tokens": num_tokens,
+            }
+        },
+    }
+    policy = {
+        "generation": generation,
+        "megatron_cfg": {"enabled": True, "mtp_num_layers": 1},
+    }
+    if method == "eagle3":
+        policy["draft"] = {"enabled": True}
+        policy["megatron_cfg"]["mtp_num_layers"] = 0
+
+    entrypoint = EntryPoint.SINGLE_CONTROLLER
+    validation.apply_config_overrides(
+        {"policy": policy}, entrypoint=entrypoint, is_simulator=is_simulator
+    )
+
+    assert generation["_draft_weights_from_refit"] is (
+        not is_simulator and method == "eagle3"
+    )
+    assert generation["_mtp_weights_from_refit"] is (
+        not is_simulator and method != "eagle3"
+    )
+    assert generation["_draft_full_refit"] is False
+    config = GenerationTestConfig(policy=policy)
+    if error and not is_simulator:
+        with pytest.raises(ValueError, match=error):
+            check_cross_section(config, entrypoint=entrypoint)
+    else:
+        check_cross_section(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("draft_enabled", [False, True])
+def test_vllm_automodel_full_draft_refit(draft_enabled):
+    generation = {"backend": "vllm", "vllm_cfg": {}}
+    policy = {
+        "generation": generation,
+        "automodel_cfg": {"enabled": True},
+        "draft": {"enabled": draft_enabled},
+    }
+
+    validation.apply_config_overrides({"policy": policy}, entrypoint=EntryPoint.GRPO)
+
+    assert generation["_draft_weights_from_refit"] is draft_enabled
+    assert generation["_draft_full_refit"] is draft_enabled
+    assert generation["_mtp_weights_from_refit"] is False
