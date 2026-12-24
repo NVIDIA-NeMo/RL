@@ -17,13 +17,17 @@ Set ``policy.generation.remote`` (see ``RemoteGenerationConfig``) and start the
 generator with ``examples/run_component.py --role generator`` in its own job.
 The controller then reserves no inference GPUs and reaches the generator only
 through its ``GeneratorAPI`` client; rollouts reach it through NeMo-Gym, rollout
-data through the trainer-owned TQ and weights through NCCL.
+data through the trainer-owned TQ and weights through NCCL or a delta transport.
+
+``remote.generators`` lists several such generators, each in its own job; the
+controller then drives them through one group client
+(:mod:`nemo_rl.components.group`).
 """
 
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from nemo_rl.components.api import GeneratorAPI
 from nemo_rl.components.client import ComponentClient
@@ -47,14 +51,45 @@ def remote_generation_config(config: Any) -> RemoteGenerationConfig | None:
 
 
 def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
-    """Open the client for the recipe's remote generator and check what it serves."""
-    from nemo_rl.components.http import HttpTransport
+    """Open the client for the recipe's remote generator(s) and check what they serve.
 
+    Several generators are checked one by one, then joined into one group
+    client; their OpenAI endpoints must all differ.
+    """
     remote = remote_generation_config(config)
     if remote is None:
         raise ValueError("The recipe has no policy.generation.remote block")
+    entries = remote.targets()
+    members: list[ComponentClient[GeneratorAPI]] = []
+    try:
+        for entry in entries:
+            members.append(_connect_one(config, entry))
+        if len(members) == 1:
+            return members[0]
+        from nemo_rl.components.group import generator_group
+
+        urls = [url for member in members for url in member.info.openai_base_urls]
+        if len(set(urls)) != len(urls):
+            raise ValueError(f"Generators share an OpenAI endpoint: {urls}")
+        group = generator_group(
+            members, labels=[f"generator at {entry.endpoint}" for entry in entries]
+        )
+        group.info  # Shared facts must agree before anything starts.
+        return group
+    except BaseException:
+        for member in members:
+            member.close()
+        raise
+
+
+def _connect_one(
+    config: Any, remote: RemoteGenerationConfig
+) -> ComponentClient[GeneratorAPI]:
+    from nemo_rl.components.http import HttpTransport
+
     transport = HttpTransport(
-        remote.endpoint,
+        # One generator's block (RemoteGenerationConfig.targets), so it names one.
+        cast(str, remote.endpoint),
         role="generator",
         run_id=remote.run_id,
         timeout_s=remote.timeout_s,

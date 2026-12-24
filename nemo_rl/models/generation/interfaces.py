@@ -26,7 +26,7 @@ from typing import (
 
 import ray
 import torch
-from pydantic import BaseModel, Field, PositiveFloat
+from pydantic import BaseModel, Field, PositiveFloat, model_validator
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
@@ -256,28 +256,82 @@ class SamplerReplayConfig(BaseModel, extra="allow"):
     enabled: bool = False
 
 
+class RemoteGeneratorEndpoint(BaseModel, extra="forbid"):
+    """One generator of ``RemoteGenerationConfig.generators``.
+
+    Its other settings override the block's; None keeps the block's value.
+    """
+
+    endpoint: str
+    run_id: str | None = None
+    timeout_s: PositiveFloat | None = None
+    api_key_env: str | None = None
+
+
 class RemoteGenerationConfig(BaseModel, extra="forbid"):
-    """A generator served by another job (``examples/run_component.py``).
+    """Generators served by other jobs (``examples/run_component.py``).
 
     With this block the SingleController reserves no inference GPUs and reaches
-    the generator over HTTP; ``backend`` must name the backend it serves.
+    the generators over HTTP; ``backend`` must name the backend they serve.
+    Name one generator with ``endpoint``, or several with ``generators``.
     """
 
     # Base URL the generator host advertised, e.g. "http://10.0.0.5:8000".
-    endpoint: str
-    # Logical run the host was started with (its --run-id).
+    endpoint: str | None = None
+    # Several generators, each in its own job, serving the same model.
+    generators: list[RemoteGeneratorEndpoint] | None = None
+    # Logical run the hosts were started with (their --run-id).
     run_id: str
     # Per-call timeout; weight updates block for their full duration.
     timeout_s: PositiveFloat = 600.0
-    # Environment variable holding the host's bearer token, if it requires one.
+    # Environment variable holding the hosts' bearer token, if they require one.
     api_key_env: str | None = None
+
+    @model_validator(mode="after")
+    def _one_target(self) -> "RemoteGenerationConfig":
+        if (self.endpoint is None) == (self.generators is None):
+            raise ValueError(
+                "policy.generation.remote takes exactly one of endpoint or generators"
+            )
+        urls = [entry.endpoint for entry in self.generators or []]
+        if self.endpoint is not None:
+            urls.append(self.endpoint)
+        if bad := [url for url in urls if not url.startswith(("http://", "https://"))]:
+            raise ValueError(
+                "policy.generation.remote endpoints need http:// or https://, e.g. "
+                f"http://10.0.0.5:8000; got {bad}"
+            )
+        if self.generators is not None:
+            if not self.generators:
+                raise ValueError("policy.generation.remote.generators is empty")
+            endpoints = [entry.endpoint.rstrip("/") for entry in self.generators]
+            if len(set(endpoints)) != len(endpoints):
+                raise ValueError(
+                    "policy.generation.remote.generators repeats an endpoint: "
+                    f"{endpoints}"
+                )
+        return self
+
+    def targets(self) -> list["RemoteGenerationConfig"]:
+        """One single-endpoint block per generator, with its overrides applied."""
+        if self.generators is None:
+            return [self]
+        return [
+            self.model_copy(
+                update={
+                    **entry.model_dump(exclude_none=True),
+                    "generators": None,
+                }
+            )
+            for entry in self.generators
+        ]
 
 
 class GenerationConfig(TypedDict):
     """Configuration for generation."""
 
     backend: str
-    # A generator served by another job; see RemoteGenerationConfig. None (or absent):
+    # Generators served by other jobs; see RemoteGenerationConfig. None (or absent):
     # generation runs in this job.
     remote: NotRequired[RemoteGenerationConfig | None]
     max_new_tokens: int

@@ -34,6 +34,7 @@ from nemo_rl.components.client import (  # noqa: E402
     UnsupportedCapabilityError,
     UnsupportedOperationError,
 )
+from nemo_rl.components.group import generator_group  # noqa: E402
 from nemo_rl.components.http import (  # noqa: E402
     CLIENT_KEEP_ALIVE_S,
     SERVER_KEEP_ALIVE_S,
@@ -167,6 +168,16 @@ def test_logger_metrics_keep_their_worker_indices(served) -> None:
     client = _client(url)
     assert client.api.get_metrics("logger") == {"generation_tokens": {0: [10], 1: [20]}}
     client.close()
+
+
+def test_a_group_of_remote_generators_numbers_their_workers_apart() -> None:
+    """The group's per-worker merge runs on what actually crossed HTTP."""
+    with _serve() as (url_a, _, _), _serve() as (url_b, _, _):
+        group = generator_group([_client(url_a), _client(url_b)])
+        assert group.api.get_metrics("logger") == {
+            "generation_tokens": {0: [10], 1: [20], 2: [10], 3: [20]}
+        }
+        group.close()
 
 
 def test_remote_exceptions_reach_the_caller(served) -> None:
