@@ -1,0 +1,11 @@
+defaults: ../../vlm_grpo_3B_automodel_single_controller.yaml
+checkpointing:
+  checkpoint_dir: results/qwen2.5-vl-3b-clevr-automodel-sc
+policy:
+  max_total_sequence_length: 3072
+  generation:
+    colocated:
+      resources:
+        gpus_per_node: 4
+cluster:
+  gpus_per_node: 8

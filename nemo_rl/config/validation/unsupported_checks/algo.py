@@ -486,6 +486,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
 
+    # multimodal deduplication
+    if grpo is not None and grpo.deduplicate_multimodal_data:
+        raise_unsupported_feature(
+            feature="grpo.deduplicate_multimodal_data",
+            condition="using SingleController, which stores media per completion",
+            suggestion="set grpo.deduplicate_multimodal_data=false.",
+        )
+
     # dedicated critic
     if value and value.get("dedicated") and not megatron_enabled:
         raise_unsupported_feature(
@@ -512,9 +520,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         lora = automodel.get("lora_cfg")
         lora_enabled = bool(lora and lora["enabled"])
         draft = get_draft_config(policy)
+        is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
 
         # streaming training
+        if grpo is not None and streaming and is_vlm:
+            raise_unsupported_feature(
+                feature="policy.is_vlm with streaming",
+                condition="using SingleController with Automodel",
+                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step.",
+            )
+
         if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
@@ -545,8 +561,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 and "expert_weight_format" in lora
                 and lora.get("expert_weight_format") != "unquantized"
             ),
-            "policy.is_vlm": policy.get("is_vlm"),
-            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.is_vlm with LoRA": is_vlm and lora_enabled,
+            "policy.is_vlm with non-vLLM generation": is_vlm and backend != "vllm",
+            "policy.is_vlm with context_parallel_size > 1": (
+                is_vlm and automodel["context_parallel_size"] > 1
+            ),
+            "policy.tokenizer.use_processor": (
+                policy["tokenizer"].get("use_processor") and not is_vlm
+            ),
             "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
             "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
@@ -578,6 +600,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion=(
                     "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
                     "in_order sampling and no prompt drops, or switch to Megatron. "
+                    "For VLM, use full-batch, full-parameter GRPO with CP=1 and vLLM. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),

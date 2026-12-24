@@ -1,0 +1,78 @@
+defaults: ../../vlm_grpo_3B_automodel_single_controller.yaml
+grpo:
+  max_num_steps: 100
+checkpointing:
+  checkpoint_dir: results/nemotron-omni-clevr-automodel-sc
+  keep_top_k: 1
+policy:
+  model_name: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
+  logprob_batch_size: 1
+  max_total_sequence_length: 8192
+  automodel_cfg:
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.utils.BackendConfig
+        attn: sdpa
+        linear: torch
+        rms_norm: torch_fp32
+        dispatcher: deepep
+        experts: torch_mm
+        fake_balanced_gate: false
+        rope_fusion: false
+        enable_hf_state_dict_adapter: true
+      freeze_config:
+        freeze_vision_tower: true
+        freeze_audio_tower: true
+        freeze_language_model: false
+    expert_parallel_size: 8
+    moe_parallelizer:
+      ignore_router_for_ac: true
+      reshard_after_forward: true
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  optimizer:
+    kwargs:
+      foreach: false
+  generation:
+    max_new_tokens: 4096
+    vllm_cfg:
+      logprobs_mode: raw_logprobs
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.5
+      max_model_len: 8192
+      cap_max_tokens_to_context: true
+      enable_prefix_caching: false
+    vllm_kwargs:
+      compilation_config:
+        pass_config:
+          fuse_allreduce_rms: false
+      limit_mm_per_prompt:
+        image: 2
+      max_num_batched_tokens: 16384
+      mamba_ssm_cache_dtype: float32
+      skip_mm_profiling: true
+      kernel_config:
+        enable_flashinfer_autotune: false
+        moe_backend: triton
+    colocated:
+      resources:
+        gpus_per_node: 8
+    bad_words:
+    - <image>
+    - <img>
+    - </img>
+    - <so_embedding>
+    - <so_start>
+    - <so_end>
+data:
+  default:
+    prompt_file: examples/prompts/clevr_cogent_cot_nemotron_omni.txt
+logger:
+  wandb_enabled: true
+  wandb:
+    project: grpo-vlm
+    name: nemotron-omni-clevr-automodel-sc-ep8-tp4
+cluster:
+  gpus_per_node: 8
+  num_nodes: 2

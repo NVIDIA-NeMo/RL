@@ -121,8 +121,8 @@ def test_rejects_unsupported_lora_refit(
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
+        ("grpo.deduplicate_multimodal_data", True),
         ("policy.draft.enabled", True),
         ("policy.quant_cfg", "fp8"),
         ("policy.precision", "float16"),
@@ -140,6 +140,45 @@ def test_invalid_streaming_minimum(config):
     config["async_rl"]["min_groups_for_streaming_train"] = 0
     with pytest.raises(ValueError, match="async_rl.min_groups_for_streaming_train"):
         check_single_controller(MasterConfig(**config))
+
+
+def test_rejects_vlm_with_lora(config: dict[str, Any]) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    config["policy"]["generation"]["lora_refit_mode"] = "merged"
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
+    with pytest.raises(ValueError, match=r"policy\.is_vlm with LoRA"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_vlm_full_batch_with_processor(config):
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="policy.is_vlm with context_parallel_size"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 1
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.is_vlm with streaming.*set async_rl\.min_groups_for_streaming_train to grpo\.num_prompts_per_step",
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 def test_ppo_unsupported(config):
@@ -172,6 +211,20 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
 
     generation["colocated"]["enabled"] = True
     with pytest.raises(ValueError, match=r"policy\.generation\.colocated\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_vlm_requires_vllm(config: dict[str, Any]) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    generation = config["policy"]["generation"]
+    generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
+    del generation["vllm_cfg"]
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
+    with pytest.raises(ValueError, match=r"policy\.is_vlm with non-vLLM generation"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )

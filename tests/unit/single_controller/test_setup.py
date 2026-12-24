@@ -7297,50 +7297,21 @@ def _make_gym_megatron_capture_config() -> MasterConfig:
     return mc
 
 
-@pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
-def test_token_capture_media_dedup_guard_reads_only_the_grpo_config(
-    patched_factories, algorithm
-):
-    """Capture rows carry their own media, so dedup has nothing to share: a GRPO
-    run asking for it is rejected. A PPO run has no ``grpo`` block; the guard
-    must not read it. Reaching seed initialization after the token-capture
-    block proves that the PPO config passed the guard.
-    """
-
-    class _PassedTokenCaptureBlock(Exception):
-        pass
-
+@pytest.mark.parametrize("token_capture", [False, True])
+def test_grpo_rejects_multimodal_deduplication(token_capture: bool) -> None:
     mc = _make_gym_megatron_capture_config()
-    if algorithm == "grpo":
-        mc.grpo.deduplicate_multimodal_data = True
-        expectation = pytest.raises(ValueError, match="deduplicate_multimodal_data")
-    else:
-        mc.ppo = PPOConfig.model_construct(**dict(mc.grpo))
-        mc.grpo = None
-        mc.value = {"megatron_cfg": {"enabled": True}, "train_global_batch_size": 8}
-        mc.value_loss_fn = MseValueLossConfig()
-        expectation = pytest.raises(_PassedTokenCaptureBlock)
-
-    with (
-        patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
-        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
-        patch.object(
-            sc_setup_mod,
-            "set_seed",
-            side_effect=_PassedTokenCaptureBlock,
-        ) as mock_gate,
-        expectation,
+    mc.token_capture.enabled = token_capture
+    mc.grpo.deduplicate_multimodal_data = True
+    with pytest.raises(
+        ValueError, match=r"set grpo\.deduplicate_multimodal_data=false"
     ):
-        setup_single_controller(
-            mc, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
-        )
+        check_single_controller(mc)
 
-    if algorithm == "grpo":
-        mock_gate.assert_not_called()
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-    else:
-        mock_gate.assert_called_once()
+
+def test_ppo_token_capture_does_not_require_grpo_config() -> None:
+    mc = _ppo_master_config(megatron_enabled=True)
+    mc.token_capture.enabled = True
+    check_single_controller(mc)
 
 
 @pytest.mark.parametrize("mode", ["single", "multi", "mixed"])
