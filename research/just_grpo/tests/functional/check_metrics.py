@@ -13,62 +13,81 @@
 # limitations under the License.
 """Verify native GRPO TensorBoard metrics from a three-step Sudoku smoke."""
 
+import json
 import math
 import sys
 from pathlib import Path
 
+import yaml
 from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 
 def check(path: Path) -> None:
     events = EventAccumulator(str(path), size_guidance={"scalars": 0}).Reload()
 
-    def values(tag):
+    def values(tag: str) -> dict[int, float]:
         return {point.step: point.value for point in events.Scalars(tag)}
 
-    rewards = values("train/reward")
-    assert len(rewards) >= 3, "Require at least three train steps"
-    for tag in (
-        "train/reward",
-        "train/grad_norm",
-        "train/gen_kl_error",
-        "train/kl_penalty",
-        "train/loss",
-        "train/lr",
-        "train/global_valid_toks",
-    ):
+    def train_values(tag: str) -> dict[int, float]:
         metric = values(tag)
-        assert set(rewards) <= set(metric), tag
-        assert all(math.isfinite(metric[step]) for step in rewards), tag
-    assert all(0 <= value <= 1 for value in rewards.values())
+        assert set(metric) == {1, 2, 3}, (
+            f"{tag} expected steps 1, 2, 3, got {sorted(metric)}"
+        )
+        assert all(math.isfinite(value) for value in metric.values()), (tag, metric)
+        return metric
+
+    rewards = train_values("train/reward")
+    gradients = train_values("train/grad_norm")
+    gen_kl = train_values("train/gen_kl_error")
+    step_times = train_values("timing/train/total_step_time")
+    train_values("train/kl_penalty")
+    train_values("train/loss")
+    assert all(0 <= value <= 1 for value in rewards.values()), rewards
     # The k3 estimate can round just below zero for identical distributions.
-    assert all(-1e-7 <= value < 0.05 for value in values("train/gen_kl_error").values())
+    assert all(-1e-7 <= value < 0.05 for value in gen_kl.values()), gen_kl
     # Equal rewards produce zero advantages and can legitimately give no update.
-    gradients = values("train/grad_norm")
-    assert all(value >= 0 for value in gradients.values())
+    assert all(value >= 0 for value in gradients.values()), gradients
     assert any(value > 0 for value in gradients.values()), (
         "No nonzero training gradient"
     )
-    for tag in (
-        "train/lr",
-        "train/global_valid_toks",
-        "timing/train/total_step_time",
-        "timing/train/policy_training",
-    ):
-        assert all(value > 0 for value in values(tag).values()), tag
+    assert all(value > 0 for value in step_times.values()), step_times
+    for tag in ("train/lr", "train/global_valid_toks", "timing/train/policy_training"):
+        assert all(value > 0 for value in train_values(tag).values()), tag
     validation = values("validation/accuracy")
     assert 0 in validation and max(rewards) in validation
     assert all(0 <= value <= 1 for value in validation.values())
+
+    config = yaml.safe_load((path.parent / "config.yaml").read_text())
+    block_size = config["just_grpo"]["schedule"]["block_size"]
+    padding_lengths = set()
+    for step in rewards:
+        with (path.parent / f"train_data_step{step}.jsonl").open() as samples:
+            for line in samples:
+                row = json.loads(line)
+                for mask, included in zip(
+                    row["token_loss_mask"], row["sample_loss_mask"], strict=True
+                ):
+                    if included and any(mask):
+                        # The first response token marks the end of the unpadded prompt.
+                        padding_lengths.add((-mask.index(1)) % block_size)
+    assert any(padding_lengths), "No training sample required left padding"
+    print(f"Required left padding (tokens): {sorted(padding_lengths)}")
+
+    checkpoints = path.parent / "checkpoints"
+    status = json.loads((checkpoints / "latest_checkpoint_status.json").read_text())
+    assert status["last_checkpoint_step"] == 3, status
+    info = json.loads((checkpoints / "step_3" / "training_info.json").read_text())
+    assert info["current_step"] == 3, info
+
+    for step in sorted(rewards):
+        print(
+            f"Step {step}: reward={rewards[step]:.4f} grad_norm={gradients[step]:.4g} "
+            f"gen_kl_error={gen_kl[step]:.4g} "
+            f"time={step_times[step]:.1f}s"
+        )
+    print(f"Validation accuracy: {validation}")
     print(
-        {
-            "reward": rewards,
-            "gen_kl_error": values("train/gen_kl_error"),
-            "kl_penalty": values("train/kl_penalty"),
-            "validation": validation,
-        }
-    )
-    print(
-        "PASS: upstream GRPO metrics, three updates, finite gradients, matched distributions, Sudoku validation"
+        "PASS: three Sudoku training steps, generation/replay KL, validation and final checkpoint"
     )
 
 

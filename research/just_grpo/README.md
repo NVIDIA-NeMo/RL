@@ -74,7 +74,15 @@ The vLLM recipe inherits the standard training settings and switches generation 
 
 For vLLM, `--generation-python` selects the native Ray generation worker interpreter; it must include the NeMo-RL worker dependencies as well as the reference fork. If omitted, the upstream vLLM actor environment is used. For Megatron generation, select its recipe and omit `--generation-python`. `tools/dfw_distributed.sbatch` handles both smoke and long runs; choose the allocation with `sbatch --nodes` and `--gpus-per-node`, matching the YAML cluster settings. Set `REPO_DIR`, `POLICY_PYTHON`, `MODEL`, `OUTPUT_DIR`, `CONFIG`, `CONTAINER_IMAGE`, and `CUDA_COMPAT_DIR`. `GENERATION_PYTHON` is optional. `POLICY_EXTRA_PYTHONPATH` supports a provisioned dependency overlay. The driver starts or connects to Ray; multi-node jobs use upstream `ray.sub`. Compilation caches use node-local storage. Native vLLM workers own port isolation. Megatron decoding executes inside the training workers.
 
-`tests/functional/sudoku.sh` launches a two-GPU Ray smoke and checks native TensorBoard metrics for three updates, finite gradients, generation/training KL, timing metrics, and initial/final validation.
+### Two-GPU functional test
+
+From the repository root, run three training steps with Megatron generation and a fresh output directory.
+
+```bash
+MODEL=/path/to/Nemotron-Labs-Diffusion-3B OUTPUT_DIR=/path/to/fresh/run bash research/just_grpo/tests/functional/sudoku.sh
+```
+
+The test verifies that at least one training prompt needs left padding. It checks for finite metrics and generation/replay KL below 0.05 at every step, at least one nonzero gradient, validation before and after training, and a completed step 3 checkpoint. It does not require rewards to increase in three steps. Set `POLICY_PYTHON` to use a preconfigured interpreter with the Megatron dependencies.
 
 ## Fast JustGRPO
 
