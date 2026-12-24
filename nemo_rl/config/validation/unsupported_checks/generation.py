@@ -190,7 +190,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # fp8 kv cache
     if (
-        entrypoint == EntryPoint.GRPO
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
     ) or (entrypoint == EntryPoint.PPO and kv_cache_dtype.startswith("fp8")):
         # automodel
@@ -201,15 +201,23 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="use Megatron or set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
             )
 
-        # async rollouts
-        if uses_async_rollouts(config, generation):
+        # Retained blocks were encoded with the previous refit's scales.
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            sc = cast("SingleControllerMasterConfig", config)
+            if not sc.async_rl.recompute_kv_cache_after_weight_updates:
+                raise_unsupported_feature(
+                    feature="retaining KV blocks across weight updates",
+                    condition="recalibrating per-tensor FP8 KV scales",
+                    suggestion="set async_rl.recompute_kv_cache_after_weight_updates=true.",
+                )
+        elif uses_async_rollouts(config, generation):
             raise_unsupported_feature(
                 feature="async rollouts",
                 condition="using FP8 KV cache",
                 suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
             )
 
-        # pipeline parallelism
+        # Calibration hooks use stage-local names, but Bridge exports global names.
         if megatron_enabled and megatron["pipeline_model_parallel_size"] != 1:
             raise_unsupported_feature(
                 feature="pipeline parallelism",
