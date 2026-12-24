@@ -2158,6 +2158,26 @@ class AutomodelPolicyWorkerImpl(
         yield from self._iter_refit_params(include_draft=True)
 
     @torch.no_grad()
+    @wrap_with_nvtx_name("automodel_policy_worker/export_weights")
+    def export_weights(
+        self,
+        exporter_fqn: str,
+        exporter_kwargs: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """Stream gathered HF-layout weights into ``exporter_fqn``."""
+        from nemo_rl.models.policy.utils import run_weight_exporter
+
+        if self.cpu_offload:
+            self.model = self.move_to_cuda(self.model)
+
+        return run_weight_exporter(
+            exporter_fqn=exporter_fqn,
+            raw_param_info=self.prepare_refit_info() or {},
+            raw_param_iter=self._refit_params_generator(),
+            exporter_kwargs=exporter_kwargs,
+        )
+
+    @torch.no_grad()
     def calibrate_qkv_fp8_scales(
         self,
         data: BatchedDataDict[Any],

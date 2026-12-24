@@ -1335,6 +1335,20 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         )
         ray.get(futures)
 
+    def export_weights(
+        self,
+        exporter_fqn: str,
+        exporter_kwargs: Optional[dict[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        """Stream gathered HF-layout policy weights into a user-supplied exporter."""
+        self.sync_params_before_refit()
+        futures = self.worker_group.run_all_workers_single_data(
+            "export_weights",
+            exporter_fqn=exporter_fqn,
+            exporter_kwargs=exporter_kwargs or {},
+        )
+        return ray.get(futures)
+
     def offload_before_refit(self) -> None:
         """Offload the optimizer and buffers to the CPU."""
         futures = self.worker_group.run_all_workers_single_data("offload_before_refit")
