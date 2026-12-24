@@ -795,7 +795,7 @@ def test_nccl_reshard_trtllm_refit_rejects_fp8_kv_cache(monkeypatch):
     )
     ext.model_runner = SimpleNamespace(model=object())
     ext._uses_unquantized_flashinfer_trtllm = lambda: True
-    ext._uses_fp8_kv_cache = lambda: True
+    ext._requires_kv_scale_refit = lambda: True
     monkeypatch.setattr(
         vllm_backend,
         "_unquantized_flashinfer_trtllm_modules",

@@ -26,6 +26,7 @@ from transformers import AutoConfig, AutoModel, DeepseekV3Config, PretrainedConf
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.linear import LinearBase
+from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
 from vllm.model_executor.utils import replace_parameter
 from vllm.triton_utils import tl, triton
 from vllm.v1.engine.core import EngineCoreProc
@@ -35,6 +36,7 @@ from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
 )
+from nemo_rl.models.generation.vllm.config import calibrates_fp8_kv_cache_scales
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     MXFP8_SCALE_SUFFIX,
     canonicalize_mxfp8_refit_output,
@@ -77,6 +79,7 @@ class FP8Config:
     num_last_layers_in_bf16: int = 0
     model_parallel_size: int = None
     kv_cache_dtype: str = "auto"
+    calibrate_kv_cache_scales: bool = False
     use_fp8_weights: bool = True  # Whether model weights are quantized to FP8
     is_mx: bool = False
     # Weights arrive from the trainer already MXFP8-quantized (E4M3 data plus
@@ -228,15 +231,17 @@ def apply_fp8_patches(self, fp8_config):
                     )
                 )
 
-            # Static scales mode: patch process_weights_after_loading to preserve
-            # k_scale/v_scale for manual updates.
-            if global_fp8_config.kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
-                func5_path = (
-                    "vllm.model_executor.layers.quantization.kv_cache."
-                    "BaseKVCacheMethod.process_weights_after_loading"
+        # KV scales also need post-load processing on the native reload path.
+        if global_fp8_config.kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
+            fp8_state.vllm_patches.append(
+                patch(
+                    "vllm.model_executor.layers.quantization.kv_cache.BaseKVCacheMethod.process_weights_after_loading",
+                    kv_cache_post_load(
+                        BaseKVCacheMethod.process_weights_after_loading,
+                        calibrate=global_fp8_config.calibrate_kv_cache_scales,
+                    ),
                 )
-                patcher5 = patch(func5_path, process_weights_after_loading_kv)
-                fp8_state.vllm_patches.append(patcher5)
+            )
 
         # These patches add support for pow2, e8 dynamic activation scalings factors which are believed to have higher
         # SNR compared to plain fp32 scaling factors. This feature is still under active research.
@@ -337,6 +342,7 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
         "num_last_layers_in_bf16": num_last_layers_in_bf16,
         "model_parallel_size": model_parallel_size,
         "kv_cache_dtype": kv_cache_dtype,
+        "calibrate_kv_cache_scales": calibrates_fp8_kv_cache_scales(vllm_cfg),
         "use_fp8_weights": use_fp8_weights,
         "is_deepseek_v4": getattr(config, "model_type", None) == "deepseek_v4",
         "refit_with_reload_api": bool(vllm_cfg.get("refit_with_reload_api")),
@@ -1833,114 +1839,26 @@ def apply_monolithic_mxfp8_moe(
     return output[..., :unpadded_hidden_size].contiguous()
 
 
-def process_weights_after_loading_kv(self, layer) -> None:
-    """Modified version of BaseKVCacheMethod.process_weights_after_loading.
+def kv_cache_post_load(
+    original: Callable[[BaseKVCacheMethod, torch.nn.Module], None], *, calibrate: bool
+) -> Callable[[BaseKVCacheMethod, torch.nn.Module], None]:
+    """Let vLLM refresh scale buffers and host copies on every load."""
 
-    Doesn't delete k_scale, v_scale, q_scale, and prob_scale parameters to allow
-    for dynamic updates during refit.
+    def process_weights_after_loading(
+        method: BaseKVCacheMethod, layer: torch.nn.Module
+    ) -> None:
+        if not calibrate:
+            # Dummy loading can overwrite vLLM's missing-scale sentinel with positive values.
+            for name in ("q_scale", "k_scale", "v_scale", "prob_scale"):
+                layer.get_parameter(name).fill_(-1.0)
+        elif layer.attn_backend.get_name() == "FLASHINFER":
+            # FlashInfer caches scale-dependent coefficients across refits.
+            raise ValueError(
+                "FlashInfer requires calibrate_kv_cache_scales=false for FP8 KV cache."
+            )
+        original(method, layer)
 
-    Ported to vLLM 0.28: the attention layer no longer carries
-    ``calculate_kv_scales`` (dynamic per-token-head scales are a KV-cache dtype
-    now, see ``kv_cache_uses_per_token_head_scales``), and the fp8 branch keys off
-    ``is_quantized_kv_cache`` instead of ``!= "auto"``. Mirrors
-    ``BaseKVCacheMethod.process_weights_after_loading`` in
-    ``vllm/model_executor/layers/quantization/kv_cache.py`` minus the parameter
-    deletion.
-    """
-    from vllm.platforms import current_platform
-    from vllm.v1.kv_cache_interface import (
-        is_quantized_kv_cache,
-        kv_cache_uses_per_token_head_scales,
-    )
-
-    # Per-token-head quantized KV cache: scales are computed dynamically per
-    # (token, head) in the kernel at cache-write time. Nothing to refit here.
-    if kv_cache_uses_per_token_head_scales(layer.kv_cache_dtype):
-        layer._k_scale.copy_(1.0)
-        layer._v_scale.copy_(1.0)
-        layer._k_scale_float = 1.0
-        layer._v_scale_float = 1.0
-        return
-
-    # If the kv-cache is not quantized, we enforce the k/v_scale to be 1.0
-    # regardless whether the kv-scale is available in the checkpoint.
-    if is_quantized_kv_cache(layer.kv_cache_dtype):
-        if layer.k_scale > 0.0 and layer.v_scale > 0.0:
-            # We prefer to use separate k_scale and v_scale if present
-            k_scale = layer.k_scale.to("cpu").tolist()
-            v_scale = layer.v_scale.to("cpu").tolist()
-            if current_platform.is_fp8_fnuz():
-                k_scale *= 2
-                v_scale *= 2
-        elif layer.k_scale < 0.0 and layer.v_scale < 0.0:
-            # If no scales were loaded (both scales are invalid negative
-            # values), use the default value of 1.0
-            k_scale = 1.0
-            v_scale = 1.0
-        else:
-            # If we find a single kv_scale in the checkpoint, we remap
-            # kv_scale to k_scale during weight loading, and duplicate
-            # k_scale to v_scale here
-            assert layer.k_scale > 0.0
-            scale_to_duplicate = max(layer.k_scale, layer.v_scale)
-            k_scale = scale_to_duplicate.to("cpu").tolist()
-            v_scale = scale_to_duplicate.to("cpu").tolist()
-            if current_platform.is_fp8_fnuz():
-                k_scale *= 2
-                v_scale *= 2
-
-        if not isinstance(k_scale, float) or not isinstance(v_scale, float):
-            raise ValueError("Only support per-tensor scaling factor for fp8 KV cache")
-
-        if layer.q_scale < 0.0:
-            layer._q_scale.copy_(k_scale)
-            layer._q_scale_float = k_scale
-
-        # These are used in the final Attention.forward()
-        layer._k_scale.copy_(k_scale)
-        layer._v_scale.copy_(v_scale)
-        layer._k_scale_float = k_scale
-        layer._v_scale_float = v_scale
-        # vLLM 0.28 also keeps host copies for the AITER fused kernels; the
-        # buffers exist on every platform, so keep them in sync on refit too.
-        if hasattr(layer, "_k_scale_cpu"):
-            layer._k_scale_cpu.fill_(k_scale)
-            layer._v_scale_cpu.fill_(v_scale)
-
-    if layer.q_scale > 0.0:
-        q_scale = layer.q_scale
-        if current_platform.is_fp8_fnuz():
-            q_scale *= 2
-    else:
-        q_scale = 1.0
-    if layer.prob_scale > 0.0:
-        prob_scale = layer.prob_scale
-        if current_platform.is_fp8_fnuz():
-            prob_scale *= 2
-    else:
-        prob_scale = 1.0
-
-    is_singleton_float = lambda x: (
-        isinstance(x, float)
-        or isinstance(x, torch.Tensor)
-        and x.numel() == 1
-        and x.is_floating_point()
-    )
-    if not is_singleton_float(q_scale) or not is_singleton_float(prob_scale):
-        raise ValueError(
-            "Only support per-tensor scaling factorfor fp8-quantized Q/prob"
-        )
-
-    # These are used in the final Attention.forward()
-    layer._q_scale.copy_(q_scale)
-    layer._q_scale_float = (
-        q_scale.item() if isinstance(q_scale, torch.Tensor) else q_scale
-    )
-
-    layer._prob_scale.copy_(prob_scale)
-
-    # IMPORTANT: We DON'T delete the parameters here to allow for dynamic updates
-    # Original code deleted: layer.k_scale, layer.v_scale, layer.q_scale, layer.prob_scale
+    return process_weights_after_loading
 
 
 @triton.jit

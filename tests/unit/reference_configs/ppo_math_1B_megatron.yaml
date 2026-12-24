@@ -321,6 +321,7 @@ policy:
       discard_weights_on_sleep: false
       precision: ${policy.precision}
       kv_cache_dtype: "auto"
+      calibrate_kv_cache_scales: true
       logprobs_mode: processed_logprobs
       fp32_lm_head: ${policy.megatron_cfg.fp32_lm_head}
       # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.

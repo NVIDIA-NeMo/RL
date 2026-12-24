@@ -21,7 +21,6 @@ from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
 from nemo_rl.config.interfaces import EntryPoint
@@ -39,7 +38,10 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.models.generation.vllm.config import (
+    calibrates_fp8_kv_cache_scales,
+    parse_nvfp4_pertoken_rollout,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -178,27 +180,30 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # fp8 kv-scale synchronization
-    if (
-        async_ppo_enabled
-        and vllm.get("kv_cache_dtype") in REFITTABLE_FP8_KV_CACHE_DTYPES
-    ):
-        raise_unsupported_feature(
-            feature="FP8 KV-scale synchronization",
-            condition="using async PPO",
-            suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
-        )
+    if calibrates_fp8_kv_cache_scales(vllm):
+        disable_calibration = f"set {path}.vllm_cfg.calibrate_kv_cache_scales=false."
+        attention = vllm_kwargs.get("attention_config") or {}
+        backend = vllm_kwargs.get("attention_backend") or attention.get("backend")
+        if backend and backend.upper() == "FLASHINFER":
+            raise_unsupported_feature(
+                feature="FlashInfer",
+                condition="using FP8 KV cache calibration",
+                suggestion=disable_calibration,
+            )
 
-    # fp8 kv cache
-    if (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
-    ) or (entrypoint == EntryPoint.PPO and kv_cache_dtype.startswith("fp8")):
+        if async_ppo_enabled:
+            raise_unsupported_feature(
+                feature="FP8 KV-scale synchronization",
+                condition="using async PPO",
+                suggestion=disable_calibration,
+            )
+
         # automodel
         if automodel_enabled:
             raise_unsupported_feature(
                 feature="the Automodel backend",
-                condition="using FP8 KV cache",
-                suggestion="use Megatron or set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+                condition="using FP8 KV cache calibration",
+                suggestion=disable_calibration,
             )
 
         # Retained blocks were encoded with the previous refit's scales.
@@ -210,19 +215,21 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     condition="recalibrating per-tensor FP8 KV scales",
                     suggestion="set async_rl.recompute_kv_cache_after_weight_updates=true.",
                 )
-        elif uses_async_rollouts(config, generation):
+        elif entrypoint in (EntryPoint.GRPO, EntryPoint.PPO) and uses_async_rollouts(
+            config, generation
+        ):
             raise_unsupported_feature(
                 feature="async rollouts",
-                condition="using FP8 KV cache",
-                suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+                condition="using FP8 KV cache calibration",
+                suggestion=disable_calibration,
             )
 
         # Calibration hooks use stage-local names, but Bridge exports global names.
         if megatron_enabled and megatron["pipeline_model_parallel_size"] != 1:
             raise_unsupported_feature(
                 feature="pipeline parallelism",
-                condition="using FP8 KV cache",
-                suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
+                condition="using FP8 KV cache calibration",
+                suggestion=f"set policy.megatron_cfg.pipeline_model_parallel_size=1 or {path}.vllm_cfg.calibrate_kv_cache_scales=false.",
             )
 
     # prequantized refit

@@ -76,7 +76,6 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
-from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
@@ -96,6 +95,7 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
 )
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    calibrates_fp8_kv_cache_scales,
     parse_nvfp4_pertoken_rollout,
 )
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
@@ -3891,7 +3891,7 @@ class MegatronPolicyWorkerImpl(
         if not prefixes:
             raise ValueError(
                 "FP8 KV calibration found no language-model linear_qkv weights. "
-                "For MLA, use kv_cache_dtype='auto'."
+                "For MLA, set calibrate_kv_cache_scales=false."
             )
         return prefixes
 
@@ -3958,9 +3958,7 @@ class MegatronPolicyWorkerImpl(
             generation_cfg = cast(VllmConfig, self.cfg["generation"])
             use_fp8_kv_cache = (
                 "vllm_cfg" in generation_cfg
-                and "kv_cache_dtype" in generation_cfg["vllm_cfg"]
-                and generation_cfg["vllm_cfg"]["kv_cache_dtype"]
-                in REFITTABLE_FP8_KV_CACHE_DTYPES
+                and calibrates_fp8_kv_cache_scales(generation_cfg["vllm_cfg"])
             )
 
         if not use_fp8_kv_cache:

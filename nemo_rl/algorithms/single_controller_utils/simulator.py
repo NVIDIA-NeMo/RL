@@ -274,8 +274,8 @@ def validate_simulator_config(
     kv_cache_dtype = generation_config["vllm_cfg"].get("kv_cache_dtype")
     if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
         raise NotImplementedError(
-            f"vllm_cfg.kv_cache_dtype={kv_cache_dtype!r} calibrates its KV scales "
-            "on the trainer at every refit, which rollout_only has no trainer for."
+            f"vllm_cfg.kv_cache_dtype={kv_cache_dtype!r} requires precision=fp8, "
+            "which rollout_only cannot use without trainer refits."
         )
     megatron = master_config.policy.get("megatron_cfg")
     automodel = master_config.policy.get("automodel_cfg")

@@ -144,7 +144,7 @@ def test_native_refit_validation_accepts_dense_draft(monkeypatch, transport):
     ext._model_update_manifest = _draft_manifest()
     ext._draft_runtime_adapter = _draft_adapter(model=torch.nn.Linear(2, 2))
     monkeypatch.setattr(ext, "_uses_unquantized_flashinfer_trtllm", lambda: True)
-    monkeypatch.setattr(ext, "_uses_fp8_kv_cache", lambda: False)
+    monkeypatch.setattr(ext, "_requires_kv_scale_refit", lambda: False)
     monkeypatch.setattr(ext, "_mtp_drafter_refit_enabled", lambda: False)
 
     ext._validate_native_layerwise_refit(transport)
@@ -640,20 +640,30 @@ def test_postprocess_failure_is_recovered_by_next_refit(monkeypatch):
 
 @pytest.mark.vllm
 @pytest.mark.parametrize(
-    ("cache_dtype", "expected"),
+    ("cache_dtype", "calibrate", "expected"),
     [
-        ("fp8", True),
-        ("fp8_e4m3", True),
-        ("fp8_ds_mla", False),
-        ("fp8_per_token_head", False),
-        ("auto", False),
+        ("fp8", True, True),
+        ("fp8_e4m3", True, True),
+        ("fp8_e4m3", False, False),
+        ("fp8_ds_mla", True, False),
+        ("fp8_per_token_head", True, False),
+        ("auto", True, False),
     ],
 )
-def test_uses_fp8_kv_cache_excludes_deepseek_mla(cache_dtype, expected):
+def test_fp8_kv_scale_sync_matches_worker(
+    monkeypatch: pytest.MonkeyPatch, cache_dtype: str, calibrate: bool, expected: bool
+) -> None:
+    from nemo_rl.models.generation.vllm.quantization import fp8
     from nemo_rl.models.generation.vllm.vllm_backend import (
         VllmInternalWorkerExtension,
     )
+    from nemo_rl.models.generation.vllm.vllm_generation import VllmGeneration
 
+    monkeypatch.setattr(
+        fp8,
+        "global_fp8_config",
+        fp8.FP8Config(kv_cache_dtype=cache_dtype, calibrate_kv_cache_scales=calibrate),
+    )
     ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
     ext.model_runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
@@ -661,27 +671,13 @@ def test_uses_fp8_kv_cache_excludes_deepseek_mla(cache_dtype, expected):
         )
     )
 
-    assert ext._uses_fp8_kv_cache() is expected
-
-
-@pytest.mark.vllm
-@pytest.mark.parametrize(
-    ("cache_dtype", "expected"),
-    [
-        ("fp8", True),
-        ("fp8_e4m3", True),
-        ("fp8_ds_mla", False),
-        ("fp8_per_token_head", False),
-        ("auto", False),
-    ],
-)
-def test_generation_kv_scale_sync_excludes_dynamic_cache(cache_dtype, expected):
-    from nemo_rl.models.generation.vllm.vllm_generation import VllmGeneration
+    assert ext._requires_kv_scale_refit() is expected
 
     generation = VllmGeneration.__new__(VllmGeneration)
     generation.cfg = {
         "vllm_cfg": {
             "kv_cache_dtype": cache_dtype,
+            "calibrate_kv_cache_scales": calibrate,
         }
     }
     generation.weight_synchronizer = None
@@ -1574,7 +1570,7 @@ def test_mixed_native_refit_rejects_fp8_kv_cache(transport):
     ext.model_runner = SimpleNamespace(
         model=_make_unquantized_moe_model("FlashInfer TRTLLM")
     )
-    ext._uses_fp8_kv_cache = lambda: True
+    ext._requires_kv_scale_refit = lambda: True
     ext._mtp_drafter_refit_enabled = lambda: False
 
     with pytest.raises(RuntimeError, match="FP8 KV cache"):
@@ -1597,7 +1593,7 @@ def test_native_mxfp8_linear_refit_rejects_fp8_kv_cache(monkeypatch, transport):
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(model=model)
-    ext._uses_fp8_kv_cache = lambda: True
+    ext._requires_kv_scale_refit = lambda: True
     ext._mtp_drafter_refit_enabled = lambda: False
 
     with pytest.raises(RuntimeError, match="FP8 KV cache"):
@@ -1621,7 +1617,7 @@ def test_native_mxfp8_linear_refit_rejects_nccl_reshard_without_component_adapte
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(model=model)
-    ext._uses_fp8_kv_cache = lambda: False
+    ext._requires_kv_scale_refit = lambda: False
 
     with pytest.raises(RuntimeError, match="component-aware NCCL Reshard"):
         ext._validate_native_layerwise_refit("nccl_reshard")
@@ -1748,7 +1744,7 @@ def test_native_mxfp8_linear_refit_rejects_cotrained_mtp(monkeypatch):
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(model=model)
-    ext._uses_fp8_kv_cache = lambda: False
+    ext._requires_kv_scale_refit = lambda: False
     ext._mtp_drafter_refit_enabled = lambda: True
 
     with pytest.raises(RuntimeError, match="co-trained MTP drafter"):

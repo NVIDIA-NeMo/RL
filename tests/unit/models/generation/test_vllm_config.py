@@ -39,7 +39,51 @@ from tests.unit.models.generation.config_validation import (
     "cache_dtype", ["auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
 )
 def test_supported_kv_cache_dtype_is_accepted(cache_dtype: str) -> None:
-    check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
+    cfg = {"precision": "fp8", "kv_cache_dtype": cache_dtype}
+    if cache_dtype in ("fp8", "fp8_e4m3"):
+        cfg["calibrate_kv_cache_scales"] = False
+    check_vllm({"vllm_cfg": cfg})
+
+
+@pytest.mark.parametrize(
+    ("cache_dtype", "settings"),
+    [
+        ("fp8", {}),
+        ("fp8_e4m3", {}),
+        ("fp8", {"calibrate_kv_cache_scales": None}),
+        ("fp8", {"calibrate_kv_cache_scales": "false"}),
+        ("fp8", {"calibrate_kv_cache_scales": 1}),
+    ],
+)
+def test_fp8_kv_cache_requires_explicit_calibration_mode(
+    cache_dtype: str, settings: dict
+) -> None:
+    cfg = {"precision": "fp8", "kv_cache_dtype": cache_dtype, **settings}
+    with pytest.raises(
+        ValueError,
+        match="requires policy.generation.vllm_cfg.calibrate_kv_cache_scales",
+    ):
+        check_vllm({"vllm_cfg": cfg})
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"attention_backend": "FLASHINFER"},
+        {"attention_config": {"backend": "flashinfer"}},
+    ],
+)
+def test_fp8_kv_cache_flashinfer_requires_fixed_scales(kwargs: dict) -> None:
+    cfg = {
+        "precision": "fp8",
+        "kv_cache_dtype": "fp8_e4m3",
+        "calibrate_kv_cache_scales": True,
+    }
+    with pytest.raises(ValueError, match="FlashInfer.*calibrate_kv_cache_scales=false"):
+        check_vllm({"vllm_cfg": cfg, "vllm_kwargs": kwargs})
+
+    cfg["calibrate_kv_cache_scales"] = False
+    check_vllm({"vllm_cfg": cfg, "vllm_kwargs": kwargs})
 
 
 @pytest.mark.parametrize(
