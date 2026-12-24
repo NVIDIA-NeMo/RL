@@ -486,8 +486,8 @@ def setup(
         inference_node_resource_constraints = None
         inference_segment_size = None
         if segment_size is not None:
-            topology = get_ray_cluster_topology()
-            num_alive_nodes = len(topology)
+            initial_topology = get_ray_cluster_topology()
+            num_alive_nodes = len(initial_topology)
             required_nodes = (
                 train_nodes if shared_node_inference else train_nodes + inference_nodes
             )
@@ -498,12 +498,17 @@ def setup(
                 f"shared_node={shared_node_inference}), "
                 f"but only {num_alive_nodes} alive nodes found"
             )
+            min_train_node_gpus = (
+                train_gpus_per_node + inference_gpus_per_node
+                if shared_node_inference
+                else train_gpus_per_node
+            )
             node_resource_constraints, remaining_node_ids, topology = (
                 prepare_segment_topology(
                     segment_size,
                     train_nodes,
-                    topology=topology,
                     role="training",
+                    min_free_gpus=float(min_train_node_gpus),
                 )
             )
             if node_resource_constraints is not None:
