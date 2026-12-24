@@ -4316,17 +4316,13 @@ def test_vllm_rejects_missing_vllm_cfg_on_single_controller():
         check_single_controller_generation(master_config)
 
 
-def _dynamo_master_config(
-    *, router=False, fleet_health=False, gym=False, skip_tokenizer_init=False
-):
+def _dynamo_master_config(*, router=False, fleet_health=False):
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["dynamo"] = True
     vllm_config["vllm_cfg"]["async_engine"] = True
     vllm_config["vllm_cfg"]["expose_http_server"] = True
-    vllm_config["vllm_cfg"]["skip_tokenizer_init"] = skip_tokenizer_init
     vllm_config["colocated"]["enabled"] = False
     config = single_controller_config({"generation": vllm_config})
-    config.env["should_use_nemo_gym"] = gym
     config.async_rl.generation_router.enabled = router
     config.async_rl.generation_fleet_health.enabled = fleet_health
     return config
@@ -4347,24 +4343,6 @@ def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
         return
     with pytest.raises(ValueError, match=error):
         check_single_controller_generation(master_config)
-
-
-@pytest.mark.parametrize(
-    ("settings", "error"),
-    [
-        ({"gym": True, "skip_tokenizer_init": False}, None),
-        # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
-        ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
-        ({"skip_tokenizer_init": True}, None),
-    ],
-)
-def test_vllm_validate_settings_rejects_what_dynamo_cannot_serve(settings, error):
-    master_config = _dynamo_master_config(**settings)
-    if error is None:
-        VllmGeneration.validate_settings(master_config)
-        return
-    with pytest.raises(ValueError, match=error):
-        VllmGeneration.validate_settings(master_config)
 
 
 @pytest.mark.parametrize("announced", [True, False])

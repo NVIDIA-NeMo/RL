@@ -188,6 +188,7 @@ from nemo_rl.models.generation.vllm.config import (
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
 )
+from nemo_rl.models.generation.vllm.utils import assert_reload_refit_config_supported
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
@@ -2039,9 +2040,10 @@ def setup_single_controller(
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    # tokenizer and refit settings are derived after config validation
+
+    # Draft weight sources are resolved after startup validation.
     if generation_config["backend"] == "vllm":
-        VllmGeneration.validate_settings(master_config)
+        assert_reload_refit_config_supported(cast(VllmConfig, generation_config))
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end

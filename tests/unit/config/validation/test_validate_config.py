@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from nemo_rl.config import EntryPoint, validate_config, validation
 from nemo_rl.config.validation import config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from tests.unit.models.generation.config_validation import single_controller_config
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -247,10 +248,9 @@ def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
 
     validation.apply_config_overrides(config, entrypoint=EntryPoint.GRPO)
 
-    assert generation["vllm_cfg"] == {
-        "async_engine": backend == "vllm",
-        "expose_http_server": backend == "vllm",
-    }
+    vllm = generation["vllm_cfg"]
+    assert vllm["async_engine"] is (backend == "vllm")
+    assert vllm["expose_http_server"] is (backend == "vllm")
     assert generation["mcore_generation_config"] == {
         "expose_http_server": backend == "megatron"
     }
@@ -260,7 +260,9 @@ def test_gym_overrides_enable_only_the_selected_backend(backend: str) -> None:
     }
 
 
-@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL])
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL, EntryPoint.SINGLE_CONTROLLER]
+)
 def test_dynamo_enables_async_vllm_without_exposing_http(entrypoint):
     vllm = {"async_engine": False, "expose_http_server": False}
     generation = {"backend": "vllm", "dynamo": True, "vllm_cfg": vllm}
@@ -271,4 +273,59 @@ def test_dynamo_enables_async_vllm_without_exposing_http(entrypoint):
 
     validation.apply_config_overrides(config, entrypoint=entrypoint)
 
-    assert vllm == {"async_engine": True, "expose_http_server": False}
+    assert vllm["async_engine"] is True
+    assert vllm["expose_http_server"] is False
+    assert vllm["skip_tokenizer_init"] is (entrypoint != EntryPoint.EVAL)
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        check_generation(
+            single_controller_config(config["policy"]), entrypoint=entrypoint
+        )
+
+
+@pytest.mark.parametrize(
+    "stop_strings, settings, expected",
+    [
+        (None, {}, True),
+        ([], {}, False),
+        (["stop"], {}, False),
+        (None, {"expose_http_server": True}, False),
+        (None, {"skip_tokenizer_init": False}, False),
+        (["stop"], {"skip_tokenizer_init": True}, True),
+    ],
+)
+def test_vllm_tokenizer_overrides(stop_strings, settings, expected):
+    generation = {"backend": "vllm", "stop_strings": stop_strings, "vllm_cfg": settings}
+    validation.apply_config_overrides(
+        {"policy": {"generation": generation}}, entrypoint=EntryPoint.GRPO
+    )
+    assert settings["skip_tokenizer_init"] is expected
+
+
+@pytest.mark.parametrize("expose_http_server", [None, False, True])
+@pytest.mark.parametrize("skip_tokenizer_init", [None, False, True])
+def test_dynamo_gym_requires_tokenizer(expose_http_server, skip_tokenizer_init):
+    vllm = {}
+    if expose_http_server is not None:
+        vllm["expose_http_server"] = expose_http_server
+    if skip_tokenizer_init is not None:
+        vllm["skip_tokenizer_init"] = skip_tokenizer_init
+    generation = {
+        "backend": "vllm",
+        "dynamo": True,
+        "stop_strings": None,
+        "colocated": {"enabled": False},
+        "vllm_cfg": vllm,
+    }
+    raw = {"policy": {"generation": generation}, "env": {"should_use_nemo_gym": True}}
+
+    validation.apply_config_overrides(raw, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    assert vllm["expose_http_server"] is True
+    assert vllm["skip_tokenizer_init"] is bool(skip_tokenizer_init)
+
+    config = single_controller_config(raw["policy"])
+    config.env = raw["env"]
+    if skip_tokenizer_init:
+        with pytest.raises(ValueError, match="skip_tokenizer_init=false"):
+            check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

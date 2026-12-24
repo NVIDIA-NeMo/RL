@@ -836,6 +836,18 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                         "NeMo-Gym calls the Dynamo frontends, each of which routes to the whole fleet."
                     )
 
+                # gym chat replies
+                env = get_env_config(config)
+                if (
+                    env
+                    and env.get("should_use_nemo_gym")
+                    and vllm.get("skip_tokenizer_init")
+                ):
+                    raise ValueError(
+                        "NeMo-Gym with Dynamo requires policy.generation.vllm_cfg.skip_tokenizer_init=false "
+                        "so the engine can detokenize chat replies."
+                    )
+
 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check generation settings and backend prerequisites."""

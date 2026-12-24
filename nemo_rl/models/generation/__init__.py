@@ -151,18 +151,6 @@ def configure_generation_config(
         # relies on drafter module sharing instead.
         config["_draft_full_refit"] = draft_full_refit
 
-        # Respect the skip_tokenizer_init setting from the config. VLMs for example, require this to be False.
-        if "skip_tokenizer_init" not in config["vllm_cfg"]:
-            # set skip_tokenizer_init
-            if (
-                is_eval
-                or config["stop_strings"] is not None
-                or config["vllm_cfg"].get("expose_http_server", None)
-            ):
-                config["vllm_cfg"]["skip_tokenizer_init"] = False
-            else:
-                config["vllm_cfg"]["skip_tokenizer_init"] = True
-
     elif config["backend"] == "trtllm":
         # Resolve loading before the role engines copy the shared config.
         trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]

@@ -18,7 +18,8 @@ import typing
 
 import pytest
 
-from nemo_rl.config.validation.config_overrides import apply_dynamo_overrides
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.dynamo.config import (
     DynamoCfg,
@@ -60,7 +61,9 @@ def _vllm_config(**overrides) -> dict:
 @pytest.mark.parametrize("dynamo", [False, True])
 def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
     generation = _vllm_config(dynamo=dynamo)
-    apply_dynamo_overrides({"policy": {"generation": generation}})
+    apply_config_overrides(
+        {"policy": {"generation": generation}}, entrypoint=EntryPoint.GRPO
+    )
     check_generation(generation)
     config = configure_generation_config(generation, _Tokenizer())
 

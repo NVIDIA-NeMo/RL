@@ -1294,6 +1294,7 @@ base_vllm_test_config: VllmConfig = {
         "disable_log_requests": True,
         "gpu_memory_utilization": 0.6,
         "enforce_eager": "False",
+        "skip_tokenizer_init": False,
     },
     "colocated": {
         "enabled": True,

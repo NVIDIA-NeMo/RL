@@ -206,6 +206,29 @@ def apply_dynamo_overrides(config: dict[str, Any]) -> None:
         vllm["async_engine"] = True
 
 
+def apply_vllm_tokenizer_overrides(
+    config: dict[str, Any], *, entrypoint: EntryPoint
+) -> None:
+    """Set skip_tokenizer_init only when the user omits it.
+
+    Evaluation, stop strings and HTTP requests require the tokenizer. Preserve
+    explicit settings such as skip_tokenizer_init=false for VLMs.
+    """
+    generation = (config.get("policy") or config).get("generation")
+    if not generation or generation.get("backend") != "vllm":
+        return
+
+    vllm = generation.get("vllm_cfg")
+    if vllm is None or "skip_tokenizer_init" in vllm:
+        return
+
+    vllm["skip_tokenizer_init"] = (
+        entrypoint != EntryPoint.EVAL
+        and generation.get("stop_strings") is None
+        and not vllm.get("expose_http_server")
+    )
+
+
 def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
     """Apply overrides in place so all checks see the same effective settings.
 
@@ -218,3 +241,4 @@ def apply_config_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) ->
     apply_opd_teacher_overrides(config)
     apply_nemo_gym_overrides(config)
     apply_dynamo_overrides(config)
+    apply_vllm_tokenizer_overrides(config, entrypoint=entrypoint)
