@@ -20,6 +20,8 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_trtllm_overrides
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
 from nemo_rl.models.generation.interfaces import DisaggConfig
@@ -718,6 +720,7 @@ def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location)
             in_flight_weight_updates=True, **{location: {"trtllm_kwargs": kv_cfg}}
         )
 
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
         check_generation(cfg)
 
@@ -734,6 +737,7 @@ def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location)
             in_flight_weight_updates=True, **{location: {"trtllm_kwargs": tx_cfg}}
         )
 
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
     with pytest.raises(ValueError, match="transceiver_runtime"):
         check_generation(cfg)
 
@@ -742,13 +746,12 @@ def test_aggregated_in_flight_rejects_explicit_kv_cache_manager_v2():
     cfg = _config(in_flight_weight_updates=True)
     cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
 
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
         check_generation(cfg)
 
 
 def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver():
-    from nemo_rl.models.generation import configure_generation_config
-
     cfg = _disagg_config(
         in_flight_weight_updates=False,
         recompute_kv_cache_after_weight_updates=True,
@@ -761,11 +764,11 @@ def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver
         },
     }
 
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
     check_generation(cfg)
-    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
 
     for role in ("prefill", "decode"):
-        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
+        role_kwargs = role_engine_config(cfg, role)["trtllm_kwargs"]
         assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is True
         assert (
             role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "PYTHON"
@@ -773,50 +776,39 @@ def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver
 
 
 def test_disagg_in_flight_allows_explicit_kv_cache_manager_v2_false():
-    from nemo_rl.models.generation import configure_generation_config
-
     cfg = _disagg_config(in_flight_weight_updates=True)
     cfg["trtllm_kwargs"] = {
         "kv_cache_config": {"use_kv_cache_manager_v2": False},
         "cache_transceiver_config": {"transceiver_runtime": "CPP"},
     }
 
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
     check_generation(cfg)
-    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
 
     for role in ("prefill", "decode"):
-        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
+        role_kwargs = role_engine_config(cfg, role)["trtllm_kwargs"]
         assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is False
         assert role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "CPP"
 
 
-class _LoadFormatTokenizer:
-    pad_token_id = 0
-    eos_token_id = 1
+@pytest.mark.parametrize(
+    ("entrypoint", "precision", "expected"),
+    [
+        (EntryPoint.GRPO, "bf16", "dummy"),
+        (EntryPoint.EVAL, "bf16", "auto"),
+        (EntryPoint.GRPO, "fp8", "dummy"),
+        (EntryPoint.EVAL, "fp8", "dummy"),
+    ],
+)
+def test_trtllm_load_format(entrypoint, precision, expected):
+    cfg = _config(precision=precision)
+    raw = {"generation": cfg}
+    if entrypoint != EntryPoint.EVAL:
+        raw = {"policy": raw}
 
+    apply_trtllm_overrides(raw, entrypoint=entrypoint)
 
-def test_configure_generation_config_selects_trtllm_load_format() -> None:
-    """Training starts on dummy weights; the initial refit supplies the real ones."""
-    from nemo_rl.models.generation import configure_generation_config
-
-    training = configure_generation_config(_config(), _LoadFormatTokenizer())
-    assert training["trtllm_cfg"]["load_format"] == "dummy"
-
-    evaluation = configure_generation_config(
-        _config(), _LoadFormatTokenizer(), is_eval=True
-    )
-    assert evaluation["trtllm_cfg"]["load_format"] == "auto"
-
-
-def test_configure_generation_config_forces_dummy_for_fp8() -> None:
-    """An FP8 engine has no loadable checkpoint: the BF16 refit builds its weights."""
-    from nemo_rl.models.generation import configure_generation_config
-
-    for is_eval in (False, True):
-        configured = configure_generation_config(
-            _config(precision="fp8"), _LoadFormatTokenizer(), is_eval=is_eval
-        )
-        assert configured["trtllm_cfg"]["load_format"] == "dummy"
+    assert cfg["trtllm_cfg"]["load_format"] == expected
 
 
 @pytest.mark.parametrize(
@@ -896,17 +888,12 @@ def test_set_rollout_weight_version_fans_out_to_disagg_actors(monkeypatch) -> No
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
-def test_configure_generation_config_load_format_reaches_both_disagg_engines(
-    precision,
-) -> None:
-    """Both role blocks are copied from the shared block, so they must inherit it."""
-    from nemo_rl.models.generation import configure_generation_config
+def test_trtllm_load_format_reaches_both_disagg_engines(precision):
+    cfg = _disagg_config(precision=precision)
+    apply_trtllm_overrides({"policy": {"generation": cfg}}, entrypoint=EntryPoint.GRPO)
 
-    configured = configure_generation_config(
-        _disagg_config(precision=precision), _LoadFormatTokenizer()
-    )
     for role in ("prefill", "decode"):
-        assert role_engine_config(configured, role)["load_format"] == "dummy"
+        assert role_engine_config(cfg, role)["load_format"] == "dummy"
 
 
 @pytest.mark.parametrize("filters", [{"top_p": 0.9, "top_k": 20}, {"top_k": 20}])

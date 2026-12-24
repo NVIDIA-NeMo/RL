@@ -776,7 +776,6 @@ class BaseVllmGenerationWorker:
             model=self.model_name,
             served_model_name=self.model_name,
             load_format=load_format,
-            # Set in nemo_rl.models.generation.configure_generation_config
             skip_tokenizer_init=self.cfg["vllm_cfg"]["skip_tokenizer_init"],
             tensor_parallel_size=self.tensor_parallel_size,
             pipeline_parallel_size=self.pipeline_parallel_size,

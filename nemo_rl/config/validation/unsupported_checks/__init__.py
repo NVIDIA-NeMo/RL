@@ -39,7 +39,9 @@ if TYPE_CHECKING:
     )
 
 
-def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def check_unsupported_feature(
+    config: BaseModel, *, entrypoint: EntryPoint, is_simulator: bool = False
+) -> None:
     """Reject unsupported features and configuration combinations at startup.
 
     validate_config runs this after schema and compatibility validation.
@@ -48,9 +50,10 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
     Args:
         config: The validated MasterConfig.
         entrypoint: The execution entrypoint, or EntryPoint.NONE for common checks only.
+        is_simulator: Whether SingleController runs without a trainer.
     """
     # dispatch common checks
-    check_generation(config, entrypoint=entrypoint)
+    check_generation(config, entrypoint=entrypoint, is_simulator=is_simulator)
     check_policy(config, entrypoint=entrypoint)
     check_cross_section(config, entrypoint=entrypoint)
     check_other(config, entrypoint=entrypoint)

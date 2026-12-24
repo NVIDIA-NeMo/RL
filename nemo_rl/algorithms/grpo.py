@@ -3408,10 +3408,8 @@ def _grpo_train_impl(
                         policy_generation.clear_logger_metrics()
                     # Use NeMo-Gym rollouts if enabled. We cascade NeMo-Gym first since NeMo-Gym requires async rollouts.
                     if should_use_nemo_gym(master_config):
-                        # configure_generation_config auto-fills stop_token_ids from the EOS
-                        # token, but run_async_nemo_gym_rollout asserts these are unset because
-                        # NeMo-Gym manages its own stop criteria. Clear them here so the
-                        # assertion reflects user intent (null in YAML) rather than the auto-fill.
+                        # NeMo-Gym manages stopping. Clear any EOS fallback that
+                        # configure_generation_token_ids added for native rollouts.
                         generation_config: GenerationConfig = {
                             **master_config.policy["generation"],
                             "stop_token_ids": None,

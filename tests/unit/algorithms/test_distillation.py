@@ -1711,7 +1711,7 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
             runner,
-            "configure_generation_config",
+            "configure_generation_token_ids",
             side_effect=lambda cfg, _, **kwargs: cfg,
         ),
         patch.object(runner, "should_use_nemo_gym", return_value=True),

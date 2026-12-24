@@ -13,14 +13,10 @@
 # limitations under the License.
 import os
 import warnings
-from typing import cast
 
 from transformers import PreTrainedTokenizerBase
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
-from nemo_rl.models.generation.vllm import VllmConfig
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -74,15 +70,13 @@ def maybe_configure_engine_reaping_env(enabled: bool) -> None:
     os.environ.setdefault("RAY_process_group_cleanup_enabled", "1")
 
 
-def configure_generation_config(
+def configure_generation_token_ids(
     config: GenerationConfig,
     tokenizer: TokenizerType,
-    is_eval: bool = False,
     *,
     use_nemo_gym: bool = False,
 ) -> GenerationConfig:
-    """Apply specific configurations to generation config."""
-    # tokenizer setting
+    """Set the padding token ID and use EOS for native rollouts without stop IDs."""
     if "_pad_token_id" in config:
         warnings.warn(
             "'_pad_token_id' found in generation config and will be overridden with tokenizer.pad_token_id. "
@@ -92,42 +86,5 @@ def configure_generation_config(
     config["_pad_token_id"] = tokenizer.pad_token_id
     if not use_nemo_gym and config["stop_token_ids"] is None:
         config["stop_token_ids"] = [tokenizer.eos_token_id]
-
-    if config["backend"] == "vllm":
-        config = cast(VllmConfig, config)
-        # Respect explicit checkpoint-loading overrides. Dummy loading relies
-        # on startup refit to initialize all generator weights, including frozen
-        # vision parameters; freezing alone does not exclude them from refit.
-        config["vllm_cfg"].setdefault("load_format", "auto" if is_eval else "dummy")
-
-        # set load_format
-        if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
-            config["vllm_cfg"]["load_format"] = "auto"
-        speculative_config = config.get("vllm_kwargs", {}).get("speculative_config")
-        if (
-            speculative_config
-            and not is_eval
-            and not config.get("_draft_weights_from_refit")
-        ):
-            # Speculative decoding needs real draft weights at startup, since the
-            # draft is not covered by the initial refit.
-            if speculative_config.get("method") not in ("deepseek_mtp", "mtp"):
-                # Non-MTP methods (e.g. Eagle) must read the drafter's real
-                # weights from the checkpoint, so load everything.
-                warnings.warn(
-                    "Speculative decoding is enabled without draft refit sync. "
-                    "Setting vllm_cfg['load_format'] to 'auto' so the drafter does "
-                    "not start from dummy weights."
-                )
-                config["vllm_cfg"]["load_format"] = "auto"
-
-    elif config["backend"] == "trtllm":
-        # Resolve loading before the role engines copy the shared config.
-        trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]
-        trtllm_cfg.setdefault(
-            "load_format",
-            "dummy" if trtllm_cfg.get("precision") == "fp8" or not is_eval else "auto",
-        )
-        config = resolve_role_overrides(cast(TrtllmConfig, config))
 
     return config

@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import warnings
 from typing import Any, cast
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
@@ -153,7 +156,7 @@ def apply_dynamo_overrides(config: dict[str, Any]) -> None:
 def apply_vllm_overrides(
     config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool
 ) -> None:
-    """Resolve vLLM video sampling, tokenizer initialization, turn priority and refit."""
+    """Resolve vLLM sampling, tokenizer, turn priority, refit and weight loading."""
     policy = config.get("policy") or {}
     generation = (policy or config).get("generation")
     if not generation or generation.get("backend") != "vllm":
@@ -253,6 +256,33 @@ def apply_vllm_overrides(
         automodel.get("enabled")
     )
 
+    # checkpoint loading
+    # Training relies on the first refit to supply all weights, including
+    # frozen vision parameters. Evaluation and simulation have no refit.
+    is_eval = entrypoint == EntryPoint.EVAL
+    vllm.setdefault("load_format", "auto" if is_eval or is_simulator else "dummy")
+
+    # sparse refits need a complete baseline
+    if generation.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
+        vllm["load_format"] = "auto"
+
+    # speculative decoding
+    # MTP can load its own layers. Other drafters need checkpoint weights
+    # at startup unless the trainer sends them during refit.
+    speculative = (generation.get("vllm_kwargs") or {}).get("speculative_config")
+    if (
+        speculative
+        and not is_eval
+        and not generation["_draft_weights_from_refit"]
+        and speculative.get("method") not in ("deepseek_mtp", "mtp")
+    ):
+        warnings.warn(
+            "Speculative decoding is enabled without draft refit sync. "
+            "Setting vllm_cfg.load_format to 'auto' so the drafter does not start from dummy weights.",
+            stacklevel=2,
+        )
+        vllm["load_format"] = "auto"
+
 
 def apply_nemo_gym_actor_overrides(
     config: dict[str, Any], *, entrypoint: EntryPoint
@@ -287,6 +317,24 @@ def apply_nemo_gym_actor_overrides(
         env.setdefault("nemo_gym", {}).setdefault("tokenizer_config", dict(tokenizer))
 
 
+def apply_trtllm_overrides(config: dict[str, Any], *, entrypoint: EntryPoint) -> None:
+    """Resolve shared weight loading before copying settings to each engine role."""
+    generation = (config.get("policy") or config).get("generation")
+    if not generation or generation.get("backend") != "trtllm":
+        return
+    trtllm = generation.get("trtllm_cfg")
+    if trtllm is None:
+        return
+
+    # fp8 engines build weights and scales from the first bf16 refit
+    load_checkpoint = entrypoint == EntryPoint.EVAL and trtllm.get("precision") != "fp8"
+    trtllm.setdefault("load_format", "auto" if load_checkpoint else "dummy")
+
+    # prefill and decode engines
+    resolved = resolve_role_overrides(cast(TrtllmConfig, generation))
+    generation["trtllm_cfg"] = resolved["trtllm_cfg"]
+
+
 def apply_config_overrides(
     config: dict[str, Any], *, entrypoint: EntryPoint, is_simulator: bool = False
 ) -> None:
@@ -297,8 +345,13 @@ def apply_config_overrides(
     after any overrides it depends on.
     """
     apply_nemo_gym_overrides(config)
-    apply_dynamo_overrides(config)
+    # need run after apply_nemo_gym_overrides
     apply_vllm_overrides(config, entrypoint=entrypoint, is_simulator=is_simulator)
+    apply_trtllm_overrides(config, entrypoint=entrypoint)
+    # need run after apply_vllm_overrides
     apply_data_overrides(config)
-    apply_opd_teacher_overrides(config)
     apply_nemo_gym_actor_overrides(config, entrypoint=entrypoint)
+
+    # independent overrides
+    apply_dynamo_overrides(config)
+    apply_opd_teacher_overrides(config)

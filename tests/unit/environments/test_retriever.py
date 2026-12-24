@@ -20,7 +20,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.environments.tools.retriever import RAGEnvConfig, RAGEnvironment
 from nemo_rl.experience.rollouts import run_multi_turn_rollout
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 MODEL_NAME = "meta-llama/Llama-3.2-1B"
@@ -62,6 +62,7 @@ basic_vllm_test_config: VllmConfig = {
         "gpu_memory_utilization": 0.6,
         "enforce_eager": "False",
         "skip_tokenizer_init": False,
+        "load_format": "auto",
     },
     "colocated": {
         "enabled": True,
@@ -155,7 +156,7 @@ def test_vllm_retrieve(cluster, tokenizer, rag_env):
 
     # Create vLLM generation
     vllm_config = basic_vllm_test_config.copy()
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=True)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_generation = VllmGeneration(cluster, vllm_config)
 
     # Create RAG environment

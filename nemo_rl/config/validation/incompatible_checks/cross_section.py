@@ -38,10 +38,7 @@ from nemo_rl.config.utils import (
 )
 from nemo_rl.models import policy as policy_schema
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
-from nemo_rl.models.generation.trtllm.config import (
-    resolve_role_overrides,
-    role_engine_config,
-)
+from nemo_rl.models.generation.trtllm.config import role_engine_config
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
@@ -678,10 +675,8 @@ def _check_nccl_reshard_refit(
     if backend == "trtllm":
         trtllm_generation = cast("TrtllmConfig", generation)
         if resolve_disagg_layout(trtllm_generation).enabled:
-            # resolve per-role engine settings
-            resolved = resolve_role_overrides(trtllm_generation)
             roles = {
-                f"trtllm_cfg.{role}_engine": role_engine_config(resolved, role)
+                f"trtllm_cfg.{role}_engine": role_engine_config(trtllm_generation, role)
                 for role in ("prefill", "decode")
             }
         else:

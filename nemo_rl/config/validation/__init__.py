@@ -40,5 +40,7 @@ def validate_config(
         check_outdated_config(config)
     validated = config_type.model_validate(config)
     check_incompatible_config(validated, entrypoint=entrypoint)
-    check_unsupported_feature(validated, entrypoint=entrypoint)
+    check_unsupported_feature(
+        validated, entrypoint=entrypoint, is_simulator=is_simulator
+    )
     return validated

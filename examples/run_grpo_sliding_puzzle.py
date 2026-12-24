@@ -35,7 +35,7 @@ from nemo_rl.environments.games.sliding_puzzle import (
     SlidingPuzzleGameLogic,
     SlidingPuzzleMetadata,
 )
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -240,7 +240,7 @@ def main():
 
     with rl_init_timer.time("tokenizer"):
         tokenizer = get_tokenizer(config.policy["tokenizer"])
-    config.policy["generation"] = configure_generation_config(
+    config.policy["generation"] = configure_generation_token_ids(
         config.policy["generation"], tokenizer
     )
 

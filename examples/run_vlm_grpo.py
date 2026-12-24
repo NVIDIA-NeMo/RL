@@ -30,7 +30,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -101,7 +101,7 @@ def main() -> None:
         processor = get_tokenizer(config.policy["tokenizer"], get_processor=True)
     tokenizer = processor.tokenizer
 
-    config.policy["generation"] = configure_generation_config(
+    config.policy["generation"] = configure_generation_token_ids(
         config.policy["generation"], processor.tokenizer
     )
     if "vllm_cfg" in config.policy["generation"]:

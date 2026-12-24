@@ -7948,7 +7948,7 @@ def _trtllm_sc_config():
                 "expose_http_server": True,
                 "max_model_len": 65536,
                 "tensor_parallel_size": 4,
-                # Role-resolved, as configure_generation_config leaves it.
+                # startup resolves both engine roles
                 "prefill_engine": {"tensor_parallel_size": 2},
                 "decode_engine": {"tensor_parallel_size": 4},
             },

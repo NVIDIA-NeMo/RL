@@ -25,7 +25,6 @@ from typing import Any, Optional, cast
 
 import ray
 from omegaconf import OmegaConf
-from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -35,7 +34,6 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     apply_simulator_node_count,
     apply_simulator_overrides,
     reject_dummy_weights_only_checkpoint,
-    reject_online_quantization,
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
@@ -47,7 +45,7 @@ from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import (
-    configure_generation_config,
+    configure_generation_token_ids,
     maybe_configure_engine_reaping_env,
 )
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
@@ -151,23 +149,6 @@ def _load_config(
     return master_config
 
 
-def _configure_generation(
-    config: MasterConfig,
-    tokenizer: PreTrainedTokenizerBase,
-    *,
-    simulator: Optional[SimulatorConfig],
-) -> None:
-    """Prepare generation with the tokenizer and check simulator prerequisites."""
-    if simulator is not None:
-        reject_online_quantization(config.policy["generation"])
-        reject_dummy_weights_only_checkpoint(config.policy["model_name"])
-    config.policy["generation"] = configure_generation_config(
-        config.policy["generation"],
-        tokenizer,
-        use_nemo_gym=bool(config.env.get("should_use_nemo_gym")),
-    )
-
-
 def run_single_controller(
     config_path: str,
     overrides: list[str],
@@ -233,7 +214,13 @@ def run_single_controller(
                     tokenizer = processor.tokenizer
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
-                _configure_generation(config, tokenizer, simulator=simulator)
+                if simulator is not None:
+                    reject_dummy_weights_only_checkpoint(config.policy["model_name"])
+                config.policy["generation"] = configure_generation_token_ids(
+                    config.policy["generation"],
+                    tokenizer,
+                    use_nemo_gym=bool(config.env.get("should_use_nemo_gym")),
+                )
 
             # No child spans here: parallel init runs in threads, which do not
             # carry the OTel context. The breakdown comes from the

@@ -136,7 +136,7 @@ from nemo_rl.experience.interfaces import (
     TRAINED_TASK_INDICES_KEY,
 )
 from nemo_rl.experience.rollouts import calculate_rewards
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.interfaces import (
     DisaggConfig,
     SamplerReplayConfig,
@@ -4550,7 +4550,9 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     tokenizer = MagicMock()
     tokenizer.pad_token_id = 0
     tokenizer.eos_token_id = 1
-    config["policy"]["generation"] = configure_generation_config(generation, tokenizer)
+    config["policy"]["generation"] = configure_generation_token_ids(
+        generation, tokenizer
+    )
     master_config = MasterConfig.model_validate(config)
 
     class DummyCluster:

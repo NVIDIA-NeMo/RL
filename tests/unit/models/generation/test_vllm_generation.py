@@ -56,7 +56,7 @@ from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_LOW,
     RayVirtualCluster,
 )
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     SamplerReplayConfig,
@@ -942,7 +942,7 @@ def test_generation_config_allows_vllm_worker_extension() -> None:
     config["worker_extension_cls_fqn"] = extension_fqn
 
     check_generation(config)
-    configured = configure_generation_config(config, MagicMock())
+    configured = configure_generation_token_ids(config, MagicMock())
 
     assert configured["worker_extension_cls_fqn"] == extension_fqn
 
@@ -3359,61 +3359,6 @@ def test_generation_checks_sampler_support_replay(overrides: dict, match: str) -
     check_generation(config)
 
 
-def test_configure_generation_config_uses_real_startup_weights_without_draft_refit():
-    """Speculative training should not start the drafter from dummy weights without refit."""
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["vllm_kwargs"] = {
-        "speculative_config": {
-            "method": "eagle3",
-            "model": "/tmp/draft-model",
-            "num_speculative_tokens": 3,
-        }
-    }
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
-
-    vllm_config["_draft_weights_from_refit"] = False
-    with pytest.warns(UserWarning, match="Speculative decoding is enabled"):
-        configured = configure_generation_config(vllm_config, tokenizer)
-
-    assert configured["vllm_cfg"]["load_format"] == "auto"
-    assert configured["_draft_weights_from_refit"] is False
-
-
-@pytest.mark.parametrize("transport", ["vllm_s3_sparse", "vllm_zmq_sparse"])
-def test_configure_generation_config_uses_real_delta_baseline(transport: str):
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["refit_transport"] = transport
-
-    configured = configure_generation_config(
-        vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-    )
-
-    assert configured["vllm_cfg"]["load_format"] == "auto"
-
-
-def test_configure_generation_config_keeps_dummy_startup_weights_for_nixl():
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["refit_transport"] = "nixl"
-    del vllm_config["vllm_cfg"]["load_format"]
-
-    configured = configure_generation_config(
-        vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-    )
-
-    assert configured["vllm_cfg"]["load_format"] == "dummy"
-
-
-def test_configure_generation_config_respects_explicit_training_load_format():
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["vllm_cfg"]["load_format"] = "auto"
-
-    configured = configure_generation_config(
-        vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-    )
-
-    assert configured["vllm_cfg"]["load_format"] == "auto"
-
-
 @pytest.mark.vllm
 @pytest.mark.parametrize(
     ("real_quant", "family_matches", "requested", "expected"),
@@ -3567,9 +3512,7 @@ def test_disabled_nvfp4_preserves_async_pipeline_parallelism(
         config["nvfp4_pertoken_rollout"] = rollout
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=True)
     check_generation_without_policy(config)
-    configure_generation_config(
-        config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-    )
+    configure_generation_token_ids(config, MagicMock(pad_token_id=0, eos_token_id=1))
 
 
 @pytest.mark.parametrize("architecture", ["LlamaForCausalLM", "Qwen3_8ForCausalLM"])
@@ -3831,32 +3774,12 @@ def test_vllm_rejects_custom_worker_extension():
         )
 
 
-def test_configure_generation_config_keeps_dummy_startup_weights_with_draft_refit():
-    """Speculative training can keep dummy startup weights when draft refit is available."""
-    vllm_config = deepcopy(basic_vllm_test_config)
-    del vllm_config["vllm_cfg"]["load_format"]
-    vllm_config["vllm_kwargs"] = {
-        "speculative_config": {
-            "method": "eagle3",
-            "model": "/tmp/draft-model",
-            "num_speculative_tokens": 3,
-        }
-    }
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
-
-    vllm_config["_draft_weights_from_refit"] = True
-    configured = configure_generation_config(vllm_config, tokenizer)
-
-    assert configured["vllm_cfg"]["load_format"] == "dummy"
-    assert configured["_draft_weights_from_refit"] is True
-
-
-def test_configure_generation_config_keeps_real_quant_export_on_cpu() -> None:
+def test_configure_generation_token_ids_keeps_real_quant_export_on_cpu() -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = True
 
-    configured = configure_generation_config(
+    configured = configure_generation_token_ids(
         vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
     )
 
@@ -3864,7 +3787,7 @@ def test_configure_generation_config_keeps_real_quant_export_on_cpu() -> None:
 
 
 @pytest.mark.parametrize("colocated", [True, False])
-def test_configure_generation_config_keeps_real_quant_export_on_gpu(
+def test_configure_generation_token_ids_keeps_real_quant_export_on_gpu(
     colocated: bool,
 ) -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
@@ -3872,7 +3795,7 @@ def test_configure_generation_config_keeps_real_quant_export_on_gpu(
     vllm_config["real_quant_export_cpu_offload"] = False
     vllm_config["colocated"]["enabled"] = colocated
 
-    configured = configure_generation_config(
+    configured = configure_generation_token_ids(
         vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
     )
 
@@ -3921,30 +3844,6 @@ def test_generation_rejects_gpu_export_for_explicit_refit_transport(
 
     with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
         check_generation(vllm_config)
-
-
-@pytest.mark.parametrize("method", ["deepseek_mtp", "mtp"])
-def test_configure_generation_config_keeps_dummy_startup_weights_for_mtp(method):
-    """MTP keeps dummy startup weights even without draft refit.
-
-    The policy weights arrive via refit and only the MTP draft layer is loaded
-    from disk on the worker, so we must not force load_format="auto" (which would
-    read the full base-model checkpoint).
-    """
-    vllm_config = deepcopy(basic_vllm_test_config)
-    del vllm_config["vllm_cfg"]["load_format"]
-    vllm_config["vllm_kwargs"] = {
-        "speculative_config": {
-            "method": method,
-            "num_speculative_tokens": 1,
-        }
-    }
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
-
-    vllm_config["_draft_weights_from_refit"] = False
-    configured = configure_generation_config(vllm_config, tokenizer)
-
-    assert configured["vllm_cfg"]["load_format"] == "dummy"
 
 
 def get_basic_megatron_test_config(
@@ -4092,7 +3991,7 @@ def policy(cluster, tokenizer):
     vllm_config = deepcopy(basic_vllm_test_config)
     # Ensure async_engine is False for the standard policy fixture
     vllm_config["vllm_cfg"]["async_engine"] = False
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     p = VllmGeneration(cluster, vllm_config)
     yield p
     try:
@@ -4579,7 +4478,7 @@ def test_vllm_policy_generation_with_fastokens_enabled(
     monkeypatch.setenv("VLLM_USE_FASTOKENS", "1")
 
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_policy = VllmGeneration(cluster, vllm_config)
 
     try:
@@ -4638,7 +4537,7 @@ async def test_vllm_policy_generation_async(
     async_policy = None
     try:
         vllm_config = deepcopy(basic_vllm_test_config)
-        vllm_config = configure_generation_config(vllm_config, tokenizer)
+        vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
         vllm_config["vllm_cfg"]["async_engine"] = True
         vllm_config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
         vllm_config["vllm_cfg"]["pipeline_parallel_size"] = pipeline_parallel_size
@@ -4745,7 +4644,7 @@ def test_vllm_worker_seed_behavior(cluster, tokenizer):
     # Part 1: Test that different workers generate different outputs due to different seeds
     print("Creating vLLM policy with default seed behavior...")
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     policy = VllmGeneration(cluster, vllm_config)
     policy.finish_generation()
 
@@ -5068,7 +4967,7 @@ async def test_vllm_generation_with_hf_training_colocated(
         # engines, so keep it on the refit representation supported by both.
         vllm_config["lora_refit_mode"] = "merged"
 
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_policy = VllmGeneration(cluster, vllm_config)
     vllm_policy.finish_generation()
 
@@ -5144,7 +5043,7 @@ async def test_vllm_generation_with_hf_training_non_colocated(
     vllm_config["colocated"]["enabled"] = False
     if vllm_precision == "fp8":
         vllm_config["vllm_cfg"]["kv_cache_dtype"] = "fp8"
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_policy = VllmGeneration(generation_cluster_separate, vllm_config)
     vllm_policy.finish_generation()
 
@@ -5197,7 +5096,7 @@ def test_vllm_policy_tensor_parallel(cluster, tokenizer):
     """Test vLLM policy with tensor parallelism > 1."""
     # Configure with tensor_parallel_size=2
     tp_config = deepcopy(basic_vllm_test_config)
-    tp_config = configure_generation_config(tp_config, tokenizer)
+    tp_config = configure_generation_token_ids(tp_config, tokenizer)
     tp_config["vllm_cfg"]["tensor_parallel_size"] = 2
 
     # Ensure we specify the distributed executor backend
@@ -5261,7 +5160,7 @@ def test_vllm_generate_text(cluster, tokenizer):
 
     # Create separate configs for each policy
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=True)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
 
     # Ensure we can get same output
     assert vllm_config["model_name"] == "Qwen/Qwen3-0.6B", (
@@ -5288,9 +5187,7 @@ def test_vllm_generate_text(cluster, tokenizer):
 def configure_http_server_config(tokenizer) -> VllmConfig:
     # Create separate configs for each policy
     generation_config = deepcopy(basic_vllm_test_config)
-    generation_config = configure_generation_config(
-        generation_config, tokenizer, is_eval=True
-    )
+    generation_config = configure_generation_token_ids(generation_config, tokenizer)
 
     # Enable the http server. Requires both async engine and the expose_http_server flag
     generation_config["vllm_cfg"]["async_engine"] = True
@@ -5830,7 +5727,7 @@ def test_vllm_weight_update_and_prefix_cache_reset(
 
     # Create configs
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=True)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
     vllm_config["vllm_cfg"]["precision"] = vllm_precision
 
@@ -5941,7 +5838,7 @@ def test_vllm_weight_update_memory(cluster, tokenizer, train_backend):
 
     # Create separate configs for each policy
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=False)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
 
     # Ensure we can get same peak memory
     assert vllm_config["model_name"] == "Qwen/Qwen3-0.6B", (
@@ -6013,7 +5910,7 @@ def test_vllm_generation_with_stop(cluster, test_input_data, tokenizer, is_eval)
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["stop_token_ids"] = [6722]  # 'Ġcapital'
     vllm_config["stop_strings"] = ["I'm"]
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=is_eval)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
 
     # Ensure we can get same output
     assert vllm_config["model_name"] == "Qwen/Qwen3-0.6B", (
@@ -6236,7 +6133,7 @@ async def test_vllm_refit_non_colocated_update_weights(
 
     # Get vllm config
     vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=True)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
     vllm_config["vllm_cfg"]["async_engine"] = async_engine
     vllm_config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
     vllm_config["colocated"]["enabled"] = False
@@ -6355,7 +6252,7 @@ def test_vllm_generation_with_megatron_training(
             max_num_seqs=4,
             kv_cache_memory_bytes=64 * 1024 * 1024,
         )
-    vllm_config = configure_generation_config(vllm_config, test_tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, test_tokenizer)
 
     # Megatron config with same model
     megatron_config = get_basic_megatron_test_config(
@@ -6530,7 +6427,7 @@ def test_vllm_generation_with_megatron_training_moe_model(
     vllm_config["tokenizer"]["name"] = model_name
     vllm_config["vllm_cfg"]["precision"] = vllm_precision
     vllm_config["vllm_cfg"]["expert_parallel_size"] = expert_parallel_size
-    vllm_config = configure_generation_config(vllm_config, test_tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, test_tokenizer)
 
     # Megatron config with same model
     megatron_config = get_basic_megatron_test_config(tp=1, pp=1, precision="bfloat16")
@@ -6682,9 +6579,7 @@ def test_vllm_megatron_weight_update_memory(cluster, tokenizer):
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["model_name"] = model_name
     vllm_config["tokenizer"]["name"] = model_name
-    vllm_config = configure_generation_config(
-        vllm_config, test_tokenizer, is_eval=False
-    )
+    vllm_config = configure_generation_token_ids(vllm_config, test_tokenizer)
 
     # Megatron config with same model
     megatron_config = get_basic_megatron_test_config(
@@ -6787,7 +6682,7 @@ def test_vllm_megatron_pipeline_parallel(cluster, tokenizer):
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["model_name"] = model_name
     vllm_config["tokenizer"]["name"] = model_name
-    vllm_config = configure_generation_config(vllm_config, test_tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, test_tokenizer)
     vllm_config["vllm_cfg"]["max_model_len"] = 128
 
     megatron_config = get_basic_megatron_test_config(
@@ -6887,7 +6782,7 @@ def test_vllm_megatron_weight_update_with_packing(cluster, test_input_data):
 
         # Create VllmGeneration
         vllm_config = deepcopy(basic_vllm_test_config)
-        vllm_config = configure_generation_config(vllm_config, tokenizer, is_eval=True)
+        vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
         vllm_config["model_name"] = model_name
         vllm_config["tokenizer"]["name"] = model_name
         vllm_generation = VllmGeneration(cluster, vllm_config)
@@ -6985,5 +6880,5 @@ def test_tokenizer_adds_eos_only_for_native_rollouts(use_nemo_gym):
     config = deepcopy(basic_vllm_test_config)
     config["stop_token_ids"] = None
     tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
-    configure_generation_config(config, tokenizer, use_nemo_gym=use_nemo_gym)
+    configure_generation_token_ids(config, tokenizer, use_nemo_gym=use_nemo_gym)
     assert config["stop_token_ids"] == (None if use_nemo_gym else [1])

@@ -30,7 +30,7 @@ import torch.nn as nn
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.models.policy.test_megatron_worker import create_megatron_test_config
 from tests.unit.test_utils import SimpleLossFn
@@ -913,7 +913,9 @@ def _make_cluster(name):
 def _prepare_config(model_name, precision="float32"):
     config = create_quant_megatron_test_config(model_name, precision=precision)
     tokenizer = get_tokenizer(config["tokenizer"])
-    config["generation"] = configure_generation_config(config["generation"], tokenizer)
+    config["generation"] = configure_generation_token_ids(
+        config["generation"], tokenizer
+    )
     return config, tokenizer
 
 

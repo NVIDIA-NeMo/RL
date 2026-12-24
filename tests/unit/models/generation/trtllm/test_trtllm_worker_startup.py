@@ -32,9 +32,11 @@ import torch
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_trtllm_overrides
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.trtllm.trtllm_generation import TrtllmGeneration
 from nemo_rl.utils.config import load_config
 
@@ -79,7 +81,8 @@ def _generation_config(tokenizer):
     config["trtllm_cfg"]["gpu_memory_utilization"] = 0.3
     config["trtllm_cfg"]["max_batch_size"] = 8
     config["trtllm_cfg"]["max_num_tokens"] = 256
-    return configure_generation_config(config, tokenizer, is_eval=True)
+    apply_trtllm_overrides({"generation": config}, entrypoint=EntryPoint.EVAL)
+    return configure_generation_token_ids(config, tokenizer)
 
 
 @pytest.mark.skipif(

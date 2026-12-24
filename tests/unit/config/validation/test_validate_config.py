@@ -91,7 +91,11 @@ def test_every_entrypoint_validates_config(entrypoint):
         }, f"{path} must not call {name} directly"
 
 
-def test_validation_order(monkeypatch):
+@pytest.mark.parametrize(
+    ("entrypoint", "is_simulator"),
+    [(EntryPoint.GRPO, False), (EntryPoint.SINGLE_CONTROLLER, True)],
+)
+def test_validation_order(monkeypatch, entrypoint, is_simulator):
     stages = Mock()
     monkeypatch.setattr(validation, "apply_config_overrides", stages.overrides)
     monkeypatch.setattr(validation, "check_outdated_config", stages.outdated)
@@ -105,14 +109,15 @@ def test_validation_order(monkeypatch):
             stages.schema(self.steps)
 
     raw = {"steps": "3"}
-    entrypoint = EntryPoint.GRPO
-    model = validate_config(raw, entrypoint=entrypoint, config_type=Config)
+    model = validate_config(
+        raw, entrypoint=entrypoint, config_type=Config, is_simulator=is_simulator
+    )
     assert stages.mock_calls == [
-        call.overrides(raw, entrypoint=entrypoint, is_simulator=False),
+        call.overrides(raw, entrypoint=entrypoint, is_simulator=is_simulator),
         call.outdated(raw),
         call.schema(3),
         call.incompatible(model, entrypoint=entrypoint),
-        call.unsupported(model, entrypoint=entrypoint),
+        call.unsupported(model, entrypoint=entrypoint, is_simulator=is_simulator),
     ]
 
 
@@ -539,3 +544,91 @@ def test_gym_allows_unset_image_tile_cap(tile_option: dict) -> None:
         data={"default": tile_option, "train": [tile_option], "validation": None},
     )
     check_other(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "is_simulator", "transport", "explicit", "expected"),
+    [
+        (EntryPoint.GRPO, False, "nixl", None, "dummy"),
+        (EntryPoint.GRPO, False, None, "auto", "auto"),
+        (EntryPoint.GRPO, False, "vllm_s3_sparse", "dummy", "auto"),
+        (EntryPoint.GRPO, False, "vllm_zmq_sparse", "dummy", "auto"),
+        (EntryPoint.EVAL, False, None, None, "auto"),
+        (EntryPoint.SINGLE_CONTROLLER, True, None, None, "auto"),
+        (EntryPoint.SINGLE_CONTROLLER, True, None, "safetensors", "safetensors"),
+    ],
+)
+def test_vllm_load_format(entrypoint, is_simulator, transport, explicit, expected):
+    vllm = {"load_format": explicit} if explicit else {}
+    generation = {"backend": "vllm", "vllm_cfg": vllm, "refit_transport": transport}
+    raw = {"generation": generation}
+    if entrypoint != EntryPoint.EVAL:
+        raw = {"policy": raw}
+
+    validation.apply_config_overrides(
+        raw, entrypoint=entrypoint, is_simulator=is_simulator
+    )
+
+    assert vllm["load_format"] == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "draft_refit"),
+    [("eagle3", False), ("eagle3", True), ("deepseek_mtp", False), ("mtp", False)],
+)
+def test_vllm_speculative_load_format(method, draft_refit):
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {},
+        "vllm_kwargs": {
+            "speculative_config": {"method": method, "num_speculative_tokens": 1}
+        },
+    }
+    raw = {"policy": {"generation": generation, "draft": {"enabled": draft_refit}}}
+
+    if method == "eagle3" and not draft_refit:
+        with pytest.warns(UserWarning, match="Speculative decoding is enabled"):
+            validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+        assert generation["vllm_cfg"]["load_format"] == "auto"
+    else:
+        # MTP loads only the draft layer from disk when refit supplies the base model.
+        validation.apply_config_overrides(raw, entrypoint=EntryPoint.GRPO)
+        assert generation["vllm_cfg"]["load_format"] == "dummy"
+    assert generation["_draft_weights_from_refit"] is draft_refit
+
+
+@pytest.mark.parametrize(
+    ("generation", "name"),
+    [
+        ({"backend": "vllm", "vllm_cfg": {"precision": "fp8"}}, "precision=fp8"),
+        ({"backend": "trtllm", "trtllm_cfg": {"precision": "FP8"}}, "precision=fp8"),
+        ({"backend": "vllm", "vllm_cfg": {}, "quant_cfg": {"x": 1}}, "quant_cfg"),
+        ({"backend": "vllm", "vllm_cfg": {}, "real_quant": True}, "real_quant"),
+        (
+            {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "nvfp4_pertoken_rollout": {"enabled": True},
+            },
+            "nvfp4_pertoken_rollout",
+        ),
+    ],
+)
+def test_simulator_rejects_online_quantization(generation, name):
+    config = single_controller_config({"generation": generation})
+    config.async_rl.generation_fleet_health.refit_timeout_s = None
+    with pytest.raises(ValueError, match=name):
+        check_generation_support(
+            config, entrypoint=EntryPoint.SINGLE_CONTROLLER, is_simulator=True
+        )
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [{"backend": "vllm", "vllm_cfg": {"precision": "bf16"}}, {"backend": "megatron"}],
+)
+def test_simulator_allows_unquantized_generation(generation):
+    config = single_controller_config({"generation": generation})
+    check_generation_support(
+        config, entrypoint=EntryPoint.SINGLE_CONTROLLER, is_simulator=True
+    )

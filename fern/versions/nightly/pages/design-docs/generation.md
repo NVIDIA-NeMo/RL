@@ -377,7 +377,7 @@ To use the VLLM generation backend:
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.generation.interfaces import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmGeneration, VllmConfig
 
 # Set up the configuration
@@ -388,16 +388,19 @@ config = VllmConfig(
     top_p=1,
     top_k=None,
     backend="vllm",
+    stop_token_ids=None,
     vllm_cfg={
         "tensor_parallel_size": 1,
         "gpu_memory_utilization": 0.8,
         "max_model_len": 2048,
+        "load_format": "auto",
+        "skip_tokenizer_init": False,
     }
 )
 
-# Configure config with tokenizer
+# Set padding and stop token IDs from the tokenizer
 tokenizer = get_tokenizer(config["model_name"])
-config = configure_generation_config(config, tokenizer)
+config = configure_generation_token_ids(config, tokenizer)
 
 # Initialize the cluster and generation backend
 cluster = RayVirtualCluster(...)

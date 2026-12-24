@@ -45,7 +45,7 @@ from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.rollouts import run_nemo_gym_rollout_sync
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -166,7 +166,7 @@ def main() -> None:
         assert config.policy["generation"] is not None, (
             "A generation config is required for GRPO"
         )
-        config.policy["generation"] = configure_generation_config(
+        config.policy["generation"] = configure_generation_token_ids(
             config.policy["generation"], tokenizer, use_nemo_gym=True
         )
         if is_vlm and "vllm_cfg" in config.policy["generation"]:

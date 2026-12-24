@@ -20,7 +20,7 @@ import torch
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 # Large model configuration
@@ -147,7 +147,7 @@ async def test_vllm_large_model(
         vllm_config["vllm_cfg"]["async_engine"] = True
         vllm_config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
         vllm_config["vllm_cfg"]["pipeline_parallel_size"] = pipeline_parallel_size
-        vllm_config = configure_generation_config(vllm_config, tokenizer)
+        vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
 
         print(
             f"Creating vLLM policy with TP={tensor_parallel_size}, PP={pipeline_parallel_size}"

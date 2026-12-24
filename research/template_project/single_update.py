@@ -49,7 +49,7 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
     init_ray,
 )
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.utils.config import (
@@ -68,7 +68,7 @@ def main(config: MasterConfig) -> None:
     # 0) Config
     policy_config = config.policy
     tokenizer = get_tokenizer(policy_config["tokenizer"])
-    policy_config["generation"] = configure_generation_config(
+    policy_config["generation"] = configure_generation_token_ids(
         policy_config["generation"], tokenizer
     )
 

@@ -43,7 +43,6 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     apply_simulator_node_count,
     apply_simulator_overrides,
     reject_dummy_weights_only_checkpoint,
-    reject_online_quantization,
     simulate_train_step,
     validate_simulator_config,
 )
@@ -146,21 +145,6 @@ def test_node_count_reaches_keys_derived_from_cluster_nodes() -> None:
     config = OmegaConf.create(raw)
     apply_simulator_node_count(config, SimulatorConfig(num_nodes=4))
     assert OmegaConf.to_container(config, resolve=True)["derived"] == 4
-
-
-def test_apply_overrides_defaults_load_format_to_auto() -> None:
-    raw = _raw_config()
-    raw["policy"]["generation"]["vllm_cfg"] = {}
-    apply_simulator_overrides(raw, SimulatorConfig())
-    # No refit follows to fill dummy weights in, so the engine loads the checkpoint.
-    assert raw["policy"]["generation"]["vllm_cfg"]["load_format"] == "auto"
-
-
-def test_apply_overrides_keeps_explicit_load_format() -> None:
-    raw = _raw_config()
-    raw["policy"]["generation"]["vllm_cfg"] = {"load_format": "safetensors"}
-    apply_simulator_overrides(raw, SimulatorConfig())
-    assert raw["policy"]["generation"]["vllm_cfg"]["load_format"] == "safetensors"
 
 
 # ── validation ──────────────────────────────────────────────────────────────
@@ -371,30 +355,6 @@ def test_validate_rejects_refit_hold_at_or_over_the_refit_timeout() -> None:
 
 
 @pytest.mark.parametrize(
-    ("generation", "name"),
-    [
-        ({"backend": "vllm", "vllm_cfg": {"precision": "fp8"}}, "precision=fp8"),
-        ({"backend": "trtllm", "trtllm_cfg": {"precision": "FP8"}}, "precision=fp8"),
-        ({"backend": "vllm", "vllm_cfg": {}, "quant_cfg": {"x": 1}}, "quant_cfg"),
-        ({"backend": "vllm", "vllm_cfg": {}, "real_quant": True}, "real_quant"),
-        (
-            {
-                "backend": "vllm",
-                "vllm_cfg": {},
-                "nvfp4_pertoken_rollout": {"enabled": True},
-            },
-            "nvfp4_pertoken_rollout",
-        ),
-    ],
-)
-def test_reject_online_quantization_names_the_offending_setting(
-    generation: dict[str, Any], name: str
-) -> None:
-    with pytest.raises(ValueError, match=name):
-        reject_online_quantization(generation)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
     ("kind", "rejected"), [("quantized GPT-OSS", True), (None, False)]
 )
 def test_reject_dummy_weights_only_checkpoint(
@@ -419,11 +379,6 @@ def test_reject_dummy_weights_only_checkpoint(
     else:
         reject_dummy_weights_only_checkpoint("org/model")
     assert loaded == [("org/model", True)]
-
-
-def test_reject_online_quantization_passes_unquantized_and_other_backends() -> None:
-    reject_online_quantization({"backend": "vllm", "vllm_cfg": {"precision": "bf16"}})  # type: ignore[arg-type]
-    reject_online_quantization({"backend": "megatron"})  # type: ignore[arg-type]
 
 
 # ── NoOpWeightSynchronizer ──────────────────────────────────────────────────

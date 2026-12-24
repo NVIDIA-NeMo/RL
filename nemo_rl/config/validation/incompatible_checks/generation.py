@@ -42,7 +42,6 @@ from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.interfaces import DisaggConfig
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
-    resolve_role_overrides,
     role_engine_config,
 )
 from nemo_rl.models.generation.trtllm.quantization.fp8 import (
@@ -592,8 +591,7 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     trtllm = generation["trtllm_cfg"]
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     in_flight_weight_updates = bool(trtllm.get("in_flight_weight_updates"))
-    resolved = resolve_role_overrides(generation)
-    disagg_enabled = resolve_disagg_layout(resolved).enabled
+    disagg_enabled = resolve_disagg_layout(generation).enabled
 
     # logprobs mode
     logprobs_mode = trtllm.get("logprobs_mode")
@@ -660,16 +658,16 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # each role can override parallelism and cache settings
     if disagg_enabled:
         engines = [
-            (f"trtllm_cfg.{role}_engine", role_engine_config(resolved, role))
+            (f"trtllm_cfg.{role}_engine", role_engine_config(generation, role))
             for role in ("prefill", "decode")
         ]
     else:
-        engines = [("trtllm_cfg", cast(dict[str, Any], resolved["trtllm_cfg"]))]
+        engines = [("trtllm_cfg", cast(dict[str, Any], trtllm))]
     for label, engine in engines:
         kwargs = (
             engine.get("trtllm_kwargs")
             if disagg_enabled
-            else resolved.get("trtllm_kwargs")
+            else generation.get("trtllm_kwargs")
         ) or {}
 
         # mxfp8 precision

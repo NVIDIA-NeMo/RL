@@ -48,11 +48,6 @@ from nemo_rl.data_plane.factory import build_data_plane_client
 from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
 from nemo_rl.data_plane.observability import reduce_step_snapshots
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
-from nemo_rl.models.generation.interfaces import GenerationConfig
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-    parse_nvfp4_pertoken_rollout,
-)
 from nemo_rl.models.generation.vllm.worker_utils import (
     find_dummy_weights_only_checkpoint,
 )
@@ -138,10 +133,6 @@ def apply_simulator_overrides(
       - ``max_num_steps`` (and ``max_num_epochs``, so the step count is not
         clamped by a short dataset) when ``num_steps`` is set.
       - ``data.validation``: there is no validation pass without a trainer.
-      - ``policy.generation.vllm_cfg.load_format`` defaults to ``auto``: the
-        engine serves the checkpoint, since no refit follows to replace the
-        ``dummy`` weights a training run starts from. An explicit ``dummy`` is
-        rejected by :func:`validate_simulator_config`.
       - ``env.nemo_gym.is_trajectory_collection``: a NeMo-RL control-flow knob
         that run_grpo_nemo_gym.py pops before setup so it never reaches Gym's
         global config.
@@ -165,11 +156,6 @@ def apply_simulator_overrides(
                 stop_at_validation_metric=None, stop_at_validation_threshold=None
             )
     raw_config["data"]["validation"] = None
-    generation = raw_config["policy"]["generation"]
-    if generation["backend"] == "vllm" and "vllm_cfg" in generation:
-        # Where configure_generation_config would default a training run to
-        # "dummy" (the first refit fills the weights in), there is no refit here.
-        generation["vllm_cfg"].setdefault("load_format", "auto")
     nemo_gym = raw_config["env"].get("nemo_gym")
     if isinstance(nemo_gym, dict):
         nemo_gym.pop("is_trajectory_collection", None)
@@ -189,40 +175,6 @@ def reject_dummy_weights_only_checkpoint(model_name: str) -> None:
             f"rollout_only cannot serve policy.model_name={model_name!r}: a {kind} "
             "checkpoint only starts from dummy weights that a refit fills in, "
             "and this run has no refit. Use a bf16 export."
-        )
-
-
-def reject_online_quantization(generation_config: GenerationConfig) -> None:
-    """Refuse engines that quantize from the weights a refit sends.
-
-    fp8 precision, vLLM NVFP4 per-token rollout and ModelOpt quant_cfg /
-    real_quant all quantize at refit time. A simulator run has no refit, so
-    such an engine would serve whatever the checkpoint holds, which is not what
-    the recipe trains with. Point a quantized recipe at a pre-quantized
-    checkpoint instead.
-    """
-    config = cast(dict[str, Any], generation_config)
-    backend = config["backend"]
-    if backend not in ("vllm", "trtllm"):
-        return
-    name = f"{backend}_cfg"
-    backend_cfg = config.get(name)
-    precision = backend_cfg.get("precision") if backend_cfg is not None else None
-    online: list[str] = []
-    if precision is not None and str(precision).lower() == "fp8":
-        online.append(f"{name}.precision=fp8")
-    if backend == "vllm":
-        if parse_nvfp4_pertoken_rollout(cast(VllmConfig, config)) is not None:
-            online.append("generation.nvfp4_pertoken_rollout")
-        if config.get("quant_cfg") is not None:
-            online.append("generation.quant_cfg")
-        if config.get("real_quant"):
-            online.append("generation.real_quant")
-    if online:
-        raise ValueError(
-            f"{', '.join(online)} quantizes the engine online from the weights a "
-            "trainer refit sends; a simulator run has no refit. Use an "
-            "unquantized engine, or point the model at a pre-quantized checkpoint."
         )
 
 
@@ -258,7 +210,6 @@ def validate_simulator_config(
             "Dynamo serving has not been validated under the refit lifecycle "
             "this run drives. Set policy.generation.dynamo=false."
         )
-    reject_online_quantization(master_config.policy["generation"])
     if generation_config["vllm_cfg"].get("load_format") == "dummy":
         raise ValueError(
             "rollout_only cannot run with vllm_cfg.load_format='dummy': no refit "

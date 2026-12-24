@@ -30,7 +30,7 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.utils import shutdown_environments
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -117,7 +117,7 @@ def main() -> None:
             # setup tokenizer
             with rl_init_timer.time("tokenizer"), setup_span("tokenizer"):
                 tokenizer = get_tokenizer(config.policy["tokenizer"])
-                config.policy["generation"] = configure_generation_config(
+                config.policy["generation"] = configure_generation_token_ids(
                     config.policy["generation"], tokenizer
                 )
 

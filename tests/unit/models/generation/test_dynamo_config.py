@@ -20,7 +20,7 @@ import pytest
 
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.config_overrides import apply_config_overrides
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.dynamo.config import (
     DynamoCfg,
     DynamoFrontendArgs,
@@ -65,7 +65,7 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
         {"policy": {"generation": generation}}, entrypoint=EntryPoint.GRPO
     )
     check_generation(generation)
-    config = configure_generation_config(generation, _Tokenizer())
+    config = configure_generation_token_ids(generation, _Tokenizer())
 
     # Native rollouts only need token IDs, even with Dynamo.
     assert config["vllm_cfg"]["async_engine"] is dynamo

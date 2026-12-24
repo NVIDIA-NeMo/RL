@@ -7926,10 +7926,10 @@
       "severity": "error"
     },
     {
-      "column": 47,
+      "column": 50,
       "path": "tools/refit_verifier.py",
       "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, dict[Unknown, Unknown] | float | str | dict[str, bool | dict[str, Unknown | None]] | dict[str, Unknown] | dict[str, bool | float | str | Unknown] | Unknown | None]` is not assignable to parameter `config` with type `GenerationConfig` in function `nemo_rl.models.generation.configure_generation_config`",
+      "concise_description": "Argument `dict[str, dict[Unknown, Unknown] | float | str | dict[str, bool | dict[str, Unknown | None]] | dict[str, Unknown] | dict[str, bool | float | str | Unknown] | Unknown | None]` is not assignable to parameter `config` with type `GenerationConfig` in function `nemo_rl.models.generation.configure_generation_token_ids`",
       "severity": "error"
     },
     {

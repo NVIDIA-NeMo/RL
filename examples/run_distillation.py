@@ -23,7 +23,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
     load_config,
@@ -83,7 +83,7 @@ def main() -> None:
         tokenizer = get_tokenizer(config.policy["tokenizer"])
 
         if config.policy["generation"] is not None:
-            config.policy["generation"] = configure_generation_config(
+            config.policy["generation"] = configure_generation_token_ids(
                 config.policy["generation"], tokenizer
             )
         else:

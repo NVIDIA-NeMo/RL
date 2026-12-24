@@ -20,7 +20,7 @@ import pytest
 
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationInterface
@@ -177,7 +177,7 @@ def test_dynamo_switch_passes_generation_config_validation_for_megatron() -> Non
     tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
     generation = _megatron_config(stop_token_ids=None)
     check_generation_settings(generation, megatron_cfg=MEGATRON_POLICY["megatron_cfg"])
-    config = configure_generation_config(generation, tokenizer)
+    config = configure_generation_token_ids(generation, tokenizer)
     assert config["stop_token_ids"] == [1]
 
 

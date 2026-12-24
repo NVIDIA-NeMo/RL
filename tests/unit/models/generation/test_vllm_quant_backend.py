@@ -23,7 +23,7 @@ import torch
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.models.generation.test_vllm_generation import (
@@ -50,9 +50,7 @@ requires_quant = pytest.mark.skipif(
 )
 
 
-def _make_vllm_config(
-    tokenizer, *, quant_cfg=_QUANT_CFG, async_engine=False, is_eval=True
-):
+def _make_vllm_config(tokenizer, *, quant_cfg=_QUANT_CFG, async_engine=False):
     cfg = {
         "backend": "vllm",
         "model_name": _MODEL_NAME,
@@ -86,7 +84,7 @@ def _make_vllm_config(
         },
         "vllm_kwargs": {},
     }
-    return configure_generation_config(copy.deepcopy(cfg), tokenizer, is_eval=is_eval)
+    return configure_generation_token_ids(copy.deepcopy(cfg), tokenizer)
 
 
 def _make_megatron_config(vllm_config, *, quant_cfg=_QUANT_CFG):
@@ -128,12 +126,10 @@ def cluster():
 @requires_quant
 @pytest.mark.parametrize("async_engine", [False, True], ids=["sync", "async"])
 def test_vllm_quant_refit(cluster, async_engine):
-    """Integration test: quantized Megatron -> vLLM refit should transfer pre-folded weights.
+    """Compare the refitted weights with the original Hugging Face checkpoint.
 
-    Uses is_eval=True so vLLM loads real HF weights at init, allowing us
-    to verify that pre-folded weights (with FP8 quantization applied on
-    the Megatron side) differ from the original HF weights by a small
-    quantization error.
+    Megatron folds FP8 quantization into the weights before refit, so the
+    difference should be limited to quantization error.
     """
     tokenizer = get_tokenizer({"name": _MODEL_NAME})
     vllm_config = _make_vllm_config(tokenizer, async_engine=async_engine)
@@ -154,7 +150,7 @@ def test_vllm_quant_refit(cluster, async_engine):
                 f"vLLM rank {rank}: expected 0 positive amax before refit, got {stats['positive_amax']}"
             )
 
-        # Snapshot weight before refit (original HF weights, loaded via is_eval=True)
+        # original checkpoint weights
         futures = vllm_policy.worker_group.run_all_workers_single_data(
             "get_weight_snapshot", name=_PROBE_WEIGHT
         )
