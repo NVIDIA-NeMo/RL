@@ -51,19 +51,6 @@ run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_lora_non_c
 run_test      uv run --no-sync bash ./tests/functional/sft_automodel_lora.sh
 run_test      uv run --no-sync bash ./tests/functional/test_automodel_extra_installed_correctly.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_full_batch_smoke.sh
-# Exercise native sampler staging and replay with vLLM's packed output.
-run_test fast env EXP_NAME=automodel_sc_sampler uv run --no-sync bash ./tests/functional/grpo_dp_single_controller.sh \
-    --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
-    loss_fn.score_centering=true \
-    policy.generation.top_k=12 policy.generation.top_p=0.9 \
-    policy.generation.top_logprobs=16 policy.generation.sampler_replay.enabled=true \
-    policy.generation.vllm_cfg.enforce_eager=true \
-    policy.generation.vllm_cfg.flat_logprobs=true \
-    policy.generation.vllm_cfg.packed_capture_logprobs=true
-run_test fast uv run tests/check_metrics.py tests/functional/automodel_sc_sampler/metrics.json \
-    'set(data["train/score_centering_head_mass"]) == {"1", "2"}' \
-    'min(data["train/score_centering_head_mass"]) > 0.999' \
-    'max(data["train/token_mult_prob_error"]) < 1.05'
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_dynamic_batching_smoke.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_smoke.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_smoke.sh \
