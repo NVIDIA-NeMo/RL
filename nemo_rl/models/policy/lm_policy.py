@@ -625,6 +625,8 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         self,
         data: BatchedDataDict[GenerationDatumSpec],
         timer: Optional[Timer] = None,
+        *,
+        apply_sampling_filter: Optional[bool] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a data dict.
 
@@ -642,6 +644,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             if timer
             else nullcontext()
         ):
+            common_kwargs = (
+                {"apply_sampling_filter": apply_sampling_filter}
+                if apply_sampling_filter is not None
+                else None
+            )
             futures = self.worker_group.run_all_workers_sharded_data(
                 "get_logprobs",
                 data=sharded_data,
@@ -656,6 +663,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                     "tensor_parallel",
                     "pipeline_parallel",
                 ],
+                common_kwargs=common_kwargs,
             )
         logprobs: BatchedDataDict[LogprobOutputSpec] = BatchedDataDict.from_batches(
             self.worker_group.get_all_worker_results(futures)
