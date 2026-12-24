@@ -57,6 +57,8 @@ from tests.check_checkpoint_freshness import hash_checkpoint_tensors
 from tests.unit.test_utils import SimpleLossFn
 
 if TYPE_CHECKING:
+    from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
+
     # Worker imports require the optional Megatron stack.
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
@@ -296,20 +298,25 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     assert not isinstance(megatron_forwarded, list)
 
 
-def _fp8_kv_worker() -> "MegatronPolicyWorkerImpl":
-    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+def _nemotron_h_bridge_with_mtp() -> "NemotronHBridge":
     from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
-
-    from nemo_rl.models.policy.workers.megatron_policy_worker import (
-        MegatronPolicyWorkerImpl,
-    )
 
     bridge = NemotronHBridge()
     # One MTP block of an attention layer and an MoE layer.
     bridge.hf_config = SimpleNamespace(
         num_nextn_predict_layers=1, mtp_hybrid_override_pattern="*E"
     )
-    registry = bridge.mapping_registry()
+    return bridge
+
+
+def _fp8_kv_worker() -> "MegatronPolicyWorkerImpl":
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    registry = _nemotron_h_bridge_with_mtp().mapping_registry()
     worker = object.__new__(MegatronPolicyWorkerImpl)
     worker.model = MagicMock(spec=torch.nn.Module)
     worker.draft_model = None
@@ -374,9 +381,79 @@ def test_hybrid_fp8_kv_calibration_and_refit(include_q: bool) -> None:
     assert emitted == pytest.approx(expected)
 
 
-def test_fp8_kv_attention_prefixes_exclude_vision_and_scale_tasks() -> None:
+def test_fp8_kv_attention_prefixes_match_bridge_registries() -> None:
+    from megatron.bridge.models.conversion.model_bridge import (
+        MegatronModelBridge,
+        WeightConversionTask,
+    )
+    from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+    from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+    from megatron.bridge.models.qwen.qwen3_next_bridge import Qwen3NextBridge
+    from megatron.bridge.models.qwen_vl.qwen3_vl_bridge import Qwen3VLBridge
+
+    def check(
+        bridge: MegatronModelBridge,
+        qkv_modules: dict[str, str | None],
+        *other_weights: str,
+    ) -> None:
+        registry = bridge.mapping_registry()
+        suffix = ".linear_qkv.weight"
+        patterns = {
+            mapping.megatron_param
+            for mapping in registry.mappings
+            if mapping.megatron_param.endswith(suffix)
+        }
+        assert patterns == {module + suffix for module in qkv_modules}, type(bridge)
+
+        # Resolve every registered QKV pattern, including vision and both MTP aliases.
+        names = [pattern.replace("*", "0") for pattern in patterns]
+        tasks = []
+        for name in [*names, *other_weights]:
+            mapping = registry.megatron_to_hf_lookup(name)
+            assert mapping is not None, name
+            tasks.append(WeightConversionTask(name, name, mapping))
+        assert get_hf_attention_prefixes(tasks) == {
+            module.replace("*", "0"): prefix
+            for module, prefix in qkv_modules.items()
+            if prefix is not None
+        }, type(bridge)
+
+    decoder = "decoder.layers.*.self_attention"
+    check(LlamaBridge(), {decoder: "model.layers.0.self_attn"})
+    check(
+        _nemotron_h_bridge_with_mtp(),
+        {
+            decoder: "backbone.layers.0.mixer",
+            "mtp.layers.*.mtp_model_layer.layers.*.self_attention": "mtp.layers.0.mixer",
+        },
+        "decoder.layers.1.mixer.in_proj.weight",
+    )
+    check(
+        Qwen3NextBridge(),
+        {
+            decoder: "model.layers.0.self_attn",
+            "mtp.layers.*.mtp_model_layer.self_attention": "mtp.layers.0.self_attn",
+            "mtp.layers.*.transformer_layer.self_attention": "mtp.layers.0.self_attn",
+        },
+        "decoder.layers.1.self_attention.in_proj.weight",
+    )
+    check(
+        Qwen3VLBridge(),
+        {
+            f"language_model.{decoder}": "model.language_model.layers.0.self_attn",
+            f"vision_model.{decoder}": None,
+        },
+    )
+    check(
+        DeepSeekV3Bridge(),
+        {},
+        "decoder.layers.0.self_attention.linear_q_down_proj.weight",
+        "decoder.layers.0.self_attention.linear_kv_down_proj.weight",
+    )
+
+
+def test_fp8_kv_attention_prefixes_use_unwrapped_weights_and_skip_scales() -> None:
     name = "language_model.decoder.layers.1.self_attention"
-    vision = "vision_model.decoder.layers.0.self_attention.linear_qkv.weight"
     tasks = [
         SimpleNamespace(
             global_param_name=f"{name}.linear_qkv.to_wrap.weight",
@@ -386,9 +463,6 @@ def test_fp8_kv_attention_prefixes_exclude_vision_and_scale_tasks() -> None:
             ),
         ),
         SimpleNamespace(global_param_name=f"{name}.linear_qkv.weight_scale_inv"),
-        SimpleNamespace(
-            global_param_name=vision, mapping=SimpleNamespace(megatron_param=vision)
-        ),
         None,
     ]
     assert get_hf_attention_prefixes(tasks) == {
