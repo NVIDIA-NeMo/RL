@@ -110,6 +110,10 @@ from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
     rollout_result,
 )
+from nemo_rl.models.generation.vllm.spec_decode_cudagraphs import (
+    log_spec_decode_cudagraph_modes,
+    speculative_decoding_configured,
+)
 from nemo_rl.models.generation.vllm.utils import (
     format_prompt_for_vllm_generation,
     take_reasoning_ended,
@@ -844,6 +848,12 @@ class VllmAsyncGenerationWorkerImpl(
                         "generation.nvfp4_pertoken_rollout selected no "
                         "RoutedExperts targets across the vLLM model"
                     )
+            if speculative_decoding_configured(self.cfg.get("vllm_kwargs")):
+                log_spec_decode_cudagraph_modes(
+                    await resolve_collective_rpc_result(
+                        self.llm.collective_rpc("report_cudagraph_modes", args=tuple())
+                    )
+                )
         self.vllm_device_ids = await self.report_device_id_async()
         if self._mtp_speculative_enabled:
             await self.llm.collective_rpc(
