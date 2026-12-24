@@ -7,14 +7,14 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, colocation, and streaming dispatches are outside the supported scope.
+Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint
@@ -76,7 +76,7 @@ Training still accumulates the complete batch before one optimizer step.
 The Gemma4 E2B recipe above was also run for 50 steps at `max_lookahead_versions: 4` with both capacities at `5 × num_prompts_per_step`.
 The lag climbed one version per step and held at four from step five onward; mean `gen_kl_error` was 4.6e-4 and the median token-multiplier error 1.009, matching the lookahead-one nightly.
 This is a functional check, not a convergence study.
-Sampler warmup overrides and partial streaming dispatch remain unsupported for AutoModel SC.
+Sampler warmup overrides remain unsupported for AutoModel SC. For partial streaming dispatch, see the [AutoModel streaming guide](../guides/single-controller.md#automodel-streaming).
 
 ## Interfaces and ownership
 
@@ -109,7 +109,7 @@ At most one logical optimizer step can be open; the one-dispatch restriction is 
 | Operation | Preconditions | Work and ownership |
 | --- | --- | --- |
 | Begin | Idle, valid batch configuration | Snapshot router load counters; clear gradients; open state. |
-| Dispatch | Open, no attempted dispatch | Check every DP rank has GBS/DP rows; compute all backend microbatches; retain gradients and metrics. |
+| Dispatch | Open | Validate the local row count on every DP rank. Compute backend microbatches and retain gradients and metrics across dispatches. |
 | Finish | Dispatch completed | Clip, optimizer step, existing MoE gate-bias hook, scheduler step; return metrics; release step. |
 | Abort | Open or idle | Restore pre-step router load counters and discard gradients; no optimizer/scheduler update; idempotent. |
 
@@ -117,10 +117,9 @@ The MoE gate-bias update at finish and the router-load restore at abort are cove
 The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so they do not exercise these paths.
 
 Mark dispatch attempted before execution.
-A failure requires abort before a new step; a second dispatch cannot double-count gradients.
+A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives.
-It rejects short and oversized batches.
+DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive MBS-aligned rows on every DP rank without exceeding the remaining local step batch. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
@@ -175,9 +174,10 @@ target_length = round_up(longest_sequence, alignment)
 Driver reads and worker fetches use that target; valid sequence lengths are preserved and added token-mask positions are zero.
 Dispatch metadata is isolated per consuming model so one model's alignment or an inherited stale target does not dictate another model's shape.
 
-The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64`.
-This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the configured per-rank token capacity to be a multiple of the chunk size.
-For a longest sequence of 2336, the padded target is 2368.
+The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64` for `CP=1`.
+This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the per-rank token capacity to be a multiple of the chunk size.
+With microbatch size 1 and default chunks, global alignment must therefore be divisible by `64 * context_parallel_size` so each rank's post-split capacity stays a multiple of 64 (for `CP=2`, see `examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml`, which sets `make_sequence_length_divisible_by: 128`).
+For a longest sequence of 2336 at `CP=1`, the padded target is 2368.
 TQ honors the configured alignment; it does not infer the dispatcher's requirements or change its chunk size.
 The generic TQ calculation also handles dynamic-rounding constraints, although AutoModel SC currently rejects dynamic batching.
 
@@ -193,8 +193,7 @@ See [Checkpointing and Replay Recovery](../guides/single-controller.md#checkpoin
 
 ## Extension boundaries
 
-Later streaming work replaces the one-dispatch guard with accumulation accounting and defines cross-chunk normalization/FSDP synchronization.
-It retains the four public lifecycle methods and existing numerical primitives.
+Streaming accumulates partial dispatches and normalizes across the complete step before clipping and committing. Full-batch execution retains its one-dispatch constraint. Both modes use the same four lifecycle methods and existing numerical primitives.
 Lookahead and sampler selection remain controller concerns.
 Packing/dynamic batching need a distinct row-count/participation contract.
 Broader parallelism and model features receive capability-specific tests rather than dense-versus-MoE implementations.
@@ -324,3 +323,28 @@ The single-seed training curves provide behavioral evidence, with held-out evalu
 ### Gemma4 E2B IT and Qwen3-8B
 
 ![Full-batch LA0 versus LA1 for Gemma4 E2B IT at batch 512 over 900 updates and Qwen3-8B at batch 32 over 600 updates. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/la0-vs-la1-gemma4-qwen3.png)
+
+## Context parallelism (CP=1 vs CP=2) training behavior
+
+Context parallelism shards sequence length across the CP group during AutoModel forward, backward, and logprob computation while keeping the single-controller dispatch, microbatch accumulation, and global normalization contracts unchanged for both full-batch and streaming modes.
+
+The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/step) and streaming (4+4, 2 dispatches/step) on `DAPOMath17K` using the same seed (42), global batch 32 (8 prompts × 4 responses), microbatch size 1, `lr=1e-6`, `max_total_sequence_length=4096`, and `max_new_tokens=2048`. `CP=2` runs set `make_sequence_length_divisible_by=128` so per-rank lengths remain 64-aligned after splitting. All 16 runs completed with zero skipped steps and zero nonfinite metrics.
+
+| Model (layout) | Mode / LA | Updates (CP=1 / CP=2) | Reward, last 20 (CP=1 / CP=2) | Mean `gen_kl_error` (CP=1 / CP=2) | Mean step time (s): CP=1 / CP=2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Full-batch, LA0 | 200 / 200 | 0.523 / 0.528 | 9.2e-4 / 8.7e-4 | 133.6 / 136.8 |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Streaming 4+4, LA0 | 200 / 200 | 0.497 / 0.539 | 9.6e-4 / 1.0e-3 | 137.8 / 139.8 |
+| Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Full-batch, LA0 | 100 / 100 | 0.402 / 0.350 | 9.5e-4 / 9.4e-4 | 87.0 / 90.3 |
+| Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Streaming 4+4, LA0 | 100 / 100 | 0.356 / 0.350 | 9.4e-4 / 9.4e-4 | 93.4 / 96.1 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA0 | 100 / 100 | 0.039 / 0.019 | 8.1e-4 / 8.4e-4 | 42.1 / 44.5 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA0 | 100 / 100 | 0.033 / 0.027 | 8.3e-4 / 8.4e-4 | 43.9 / 46.9 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA1 | 100 / 100 | 0.023 / 0.025 | 8.5e-4 / 8.2e-4 | 20.9 / 22.0 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA1 | 100 / 100 | 0.031 / 0.023 | 8.2e-4 / 8.2e-4 | 21.4 / 23.3 |
+
+### Qwen3.5 and Nemotron 3.5 Lightning (CP=1 vs CP=2)
+
+![CP=1 versus CP=2 for Qwen3.5-35B-A3B Base and Nemotron 3.5 Lightning-30B-A3B across full-batch and streaming modes. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen35-nemotron35.png)
+
+### Qwen3-8B LA0 and LA1 (CP=1 vs CP=2)
+
+![CP=1 versus CP=2 for Qwen3-8B across full-batch and streaming modes under LA0 and LA1. Each panel group shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen3-8b-la0-la1.png)

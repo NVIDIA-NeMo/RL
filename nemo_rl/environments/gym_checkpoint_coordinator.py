@@ -39,8 +39,8 @@ from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import FailureClass, classify_rollout_failure
 
 GYM_CHECKPOINT_MANIFEST_FILENAME = "gym_checkpoint.json"
-# 2: records the participants that committed each instance.
-GYM_CHECKPOINT_SCHEMA_VERSION = 2
+# Capture lineage must include the configured model identity to preserve token masks.
+GYM_CHECKPOINT_SCHEMA_VERSION = 3
 # Upper bound on how long past a call's deadline RL waits for Gym's reply. Gym
 # answers by the deadline once it runs the call, so this only covers the reply
 # crossing Ray; a call still unanswered after it was never run.
@@ -210,7 +210,7 @@ class GymCheckpointManifest:
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> GymCheckpointManifest:
         """Parse a manifest RL wrote; __post_init__ checks what it means."""
-        # Before any field: an older manifest lacks fields this version requires.
+        # Validate compatibility before loading any participant's capture state.
         _require_schema_version(raw.get("schema_version"))
         return cls(
             schema_version=raw["schema_version"],
@@ -232,8 +232,11 @@ def _require_schema_version(version: Any) -> None:
     if version != GYM_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             f"unsupported Gym checkpoint schema version {version!r}: this NeMo RL "
-            f"reads version {GYM_CHECKPOINT_SCHEMA_VERSION}. Resume with the NeMo RL "
-            "that wrote the checkpoint, or start without the Gym checkpoint."
+            f"reads version {GYM_CHECKPOINT_SCHEMA_VERSION}. Resume with the NeMo RL/Gym "
+            "versions that wrote the checkpoint, or set "
+            "rollout_checkpointing.restore_mode=trainer_checkpoint to restart unfinished "
+            "episodes from the last trainer checkpoint (with no trainer checkpoint yet, "
+            "use a new checkpointing.checkpoint_dir)."
         )
 
 
@@ -320,6 +323,9 @@ class GymCheckpointCoordinator:
             raise ValueError("Gym checkpoint coordinator requires at least one actor")
         self._control_timeout_s = control_timeout_s
         self._prepare_timeout_s = prepare_timeout_s
+        # The latest checkpoint or restore RL started; Gym requires a release
+        # to name it.
+        self._latest_checkpoint_id: str | None = None
 
     @property
     def instance_ids(self) -> frozenset[str]:
@@ -329,6 +335,11 @@ class GymCheckpointCoordinator:
     def control_timeout_s(self) -> float:
         """Maximum wall-clock budget for one coordinated control call but prepare."""
         return self._control_timeout_s
+
+    @property
+    def latest_checkpoint_id(self) -> str | None:
+        """The latest checkpoint or restore RL started, which a release must name."""
+        return self._latest_checkpoint_id
 
     def _deadline(self) -> float:
         return time.time() + self._control_timeout_s
@@ -382,6 +393,7 @@ class GymCheckpointCoordinator:
         self,
         checkpoint_id: str,
     ) -> dict[str, GymCheckpointPrepareSummary]:
+        self._latest_checkpoint_id = checkpoint_id
         # Parking waits for in-flight agent and environment steps to reach a
         # boundary, which can take far longer than one control call.
         deadline_ts = time.time() + self._prepare_timeout_s
@@ -561,6 +573,41 @@ class GymCheckpointCoordinator:
             deadline_ts=deadline_ts,
         )
 
+    async def release(
+        self, checkpoint_id: str, kept: Iterable[str]
+    ) -> dict[str, dict[str, str]]:
+        """Tell every deployment which Gym checkpoints RL may still restore.
+
+        Each deployment deletes external state, such as sandbox snapshots, that
+        only other checkpoints use. ``checkpoint_id`` is the
+        ``latest_checkpoint_id`` read when ``kept`` was decided: a deployment
+        refuses the release as stale once it committed a later checkpoint,
+        which ``kept`` cannot name.
+
+        Returns:
+            Gym's failure message by participant, for each deployment where a
+            participant's release failed.
+        """
+        kept_ids = tuple(sorted(set(kept)))
+        deadline_ts = self._deadline()
+        results = await self._collect(
+            "release",
+            {
+                instance_id: handle.checkpoint_release.remote(
+                    checkpoint_id,
+                    kept_ids,
+                    deadline_ts=deadline_ts,
+                )
+                for instance_id, handle in self._handles.items()
+            },
+            deadline_ts=deadline_ts,
+        )
+        return {
+            instance_id: failures
+            for instance_id, failures in results.items()
+            if failures
+        }
+
     async def retire_restored(
         self,
         restore_id: str,
@@ -582,6 +629,7 @@ class GymCheckpointCoordinator:
         manifest: GymCheckpointManifest,
     ) -> None:
         inventory = self._validate_inventory(manifest.instances)
+        self._latest_checkpoint_id = restore_id
         deadline_ts = self._deadline()
         try:
             await self._collect(

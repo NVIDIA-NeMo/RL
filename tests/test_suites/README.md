@@ -60,13 +60,13 @@ Directory placement and naming parity:
 Each recipe can be run on the head node:
 
 ```sh
-uv run ./llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
+uv run ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 ```
 
 and the result directory can be found at the same level of the script (w/o `.sh` prefix):
 
 ```sh
-ls -lh llm/sft-llama3.2-1b-1n8g-automodel.v3/
+ls -lh llm/sft-llama3.1-8b-1n8g-automodel-tp2/
 # drwxr-xr-x 2 terryk dip 4.0K Apr 23 18:07 ckpts
 # drwxr-xr-x 3 terryk dip 4.0K Apr 23 18:07 logs
 # -rw-r--r-- 1 terryk dip 142K Apr 23 18:23 metrics.json
@@ -108,29 +108,33 @@ EXTERNAL_VLLM_SEGMENT_SIZE=2     # optional --segment for hetgroup 1
 
 `tools/launch` sources `tools/external_gym_vllm/pool_config.sh` and then the `.pools` file, and submits the job through `tools/external_gym_vllm/run_in_allocation.sh`. The `.pools` file calls `register_external_vllm_pool` once per pool (see `tools/external_gym_vllm/README.md`) and puts the Hydra overrides that carry each pool's URL placeholder in `EXTERNAL_VLLM_SCRIPT_ARGS`. The wrapper replaces the placeholders with the load balancers' addresses. Model paths must be under `EXTERNAL_VLLM_SHARED_ROOT` (default `/lustre`). Example: `llm/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.pools`.
 
+## Setup command
+
+A test can set `SETUP_COMMAND="<command>"` in its CONFIG section. `tools/launch` passes it to `ray.sub`, which runs it in the container on every node before Ray starts, for example to install a package the image does not ship. It replaces a `SETUP_COMMAND` exported by the caller; tests that do not set it keep the caller's value.
+
 ## Launching with code snapshots
 
 We provide a convenience script that will create a code snapshot and launch `NUM_RUNS` number of slurm jobs (`NUM_RUNS` is defined in the script itself). We create a code snapshot to ensure that even as the master repo changes its code, you can always run your experiment with the snapshot of the code at the time the experiment was initially launched.
 
 ```sh
 # Launch
-CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
+CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Prints Estimated GPUhrs and then exits
-DRYRUN=1 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
+DRYRUN=1 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Prints Estimated GPUhrs, creates code snapshot, then exits
-DRYRUN=2 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
+DRYRUN=2 CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 
 # Launch but set extra env vars
 EXTRA_ENV="NRL_FORCE_REBUILD_VENVS=true NRL_DEEPSCALER_8K_CKPT=/8k-ckpt NRL_DEEPSCALER_16K_CKPT=/16k-ckpt" \
-CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
+CONTAINER=... ACCOUNT=... PARTITION=... ../tools/launch ./llm/sft-llama3.1-8b-1n8g-automodel-tp2.sh
 ```
 
 After this completes, you can find the result under
 
 ```sh
-ls -lh ../code_snapshots/sft-llama3.2-1b-1n8g-automodel.v3/recipes/llm/sft-llama3.2-1b-1n8g-automodel.v3/
+ls -lh ../code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/recipes/llm/sft-llama3.1-8b-1n8g-automodel-tp2/
 # drwxr-xr-x 2 terryk dip 4.0K Apr 23 18:07 ckpts
 # drwxr-xr-x 3 terryk dip 4.0K Apr 23 18:07 logs
 # -rw-r--r-- 1 terryk dip 142K Apr 23 18:23 metrics.json
@@ -141,5 +145,5 @@ As a convenience, there's also a `continue.sh` script under that will launch ano
 
 ```sh
 # This launches one more run of the same experiment
-../code_snapshots/sft-llama3.2-1b-1n8g-automodel.v3/continue.sh
+../code_snapshots/sft-llama3.1-8b-1n8g-automodel-tp2/continue.sh
 ```

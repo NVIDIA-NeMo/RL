@@ -14,9 +14,11 @@
 
 import multiprocessing
 import os
+import subprocess
 import sys
 import time
 import traceback
+import types
 import unittest.mock
 import warnings
 import weakref
@@ -33,6 +35,7 @@ from nemo_rl.models.policy.utils import (
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     make_empty_cache_best_effort_under_expandable_segments,
     rebuild_cuda_tensor_from_ipc,
     stream_weights_via_ipc_zmq_impl,
@@ -127,6 +130,83 @@ class TestGetMegatronCheckpointDir:
             assert result == expected_dir
 
 
+def _git(*args, cwd):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _git_repo_with_commit(path):
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", cwd=path)
+    (path / "README").write_text("x\n")
+    _git("add", "README", cwd=path)
+    _git("commit", "-q", "-m", "init", cwd=path)
+    return _git("rev-parse", "HEAD", cwd=path)[:7]
+
+
+def _fake_bridge(monkeypatch, repo, version="0.9.0+outer12"):
+    """Lay out <repo>/src/megatron/bridge and point find_spec at it.
+
+    Importing the package fails, so the tag must read package_info.py on its own.
+    The version carries a commit suffix, as Bridge's own package_info adds one from
+    whatever repo encloses it.
+    """
+    bridge_dir = repo / "src" / "megatron" / "bridge"
+    bridge_dir.mkdir(parents=True)
+    (bridge_dir / "__init__.py").write_text("raise ImportError('must not import')\n")
+    (bridge_dir / "package_info.py").write_text(f"__version__ = {version!r}\n")
+    monkeypatch.delitem(sys.modules, "megatron.bridge", raising=False)
+    monkeypatch.delenv("NO_VCS_VERSION", raising=False)
+    monkeypatch.setattr(
+        "importlib.util.find_spec",
+        lambda name: types.SimpleNamespace(submodule_search_locations=[str(bridge_dir)])
+        if name == "megatron.bridge"
+        else None,
+    )
+
+
+def test_megatron_conversion_cache_tag_uses_bridge_commit_in_bridge_checkout(
+    monkeypatch, tmp_path
+):
+    """A Bridge checkout with its own .git is keyed by Bridge's commit."""
+    repo = tmp_path / "Megatron-Bridge"
+    sha = _git_repo_with_commit(repo)
+    _fake_bridge(monkeypatch, repo)
+
+    assert get_megatron_conversion_cache_tag() == f"mbridge_0.9.0_{sha}"
+
+
+def test_megatron_conversion_cache_tag_ignores_enclosing_repo_commit(
+    monkeypatch, tmp_path
+):
+    """Without Bridge's own .git (a code snapshot), the tag is the release alone."""
+    outer = tmp_path / "nemo-rl"
+    _git_repo_with_commit(outer)
+    _fake_bridge(monkeypatch, outer / "code_snapshots" / "exp" / "Megatron-Bridge")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0"
+
+
+def test_megatron_conversion_cache_tag_honors_no_vcs_version(monkeypatch, tmp_path):
+    repo = tmp_path / "Megatron-Bridge"
+    _git_repo_with_commit(repo)
+    _fake_bridge(monkeypatch, repo)
+    monkeypatch.setenv("NO_VCS_VERSION", "1")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0"
+
+
+def test_megatron_conversion_cache_tag_keeps_pre_release(monkeypatch, tmp_path):
+    _fake_bridge(monkeypatch, tmp_path / "Megatron-Bridge", version="0.9.0rc1")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0rc1"
+
+
 class _FakeIpcSocket:
     def __init__(self):
         self.sent = []
@@ -139,6 +219,111 @@ class _FakeIpcSocket:
 
     def getsockopt(self, _option):
         return 0
+
+
+@pytest.mark.parametrize("empty_first_tensor", [False, True])
+def test_stream_weights_drains_group_before_requesting_next(
+    monkeypatch, empty_first_tensor
+):
+    events = []
+    allocations = []
+    buffer_refs = []
+    original_empty = torch.empty
+
+    def tracking_empty(size, **kwargs):
+        if len(allocations) == 2:
+            assert events[-1] == "group_1"
+            assert all(ref() is None for ref in buffer_refs)
+        buffer = original_empty(size, **kwargs)
+        allocations.append(size)
+        buffer_refs.append(weakref.ref(buffer))
+        return buffer
+
+    class OrderingSocket(_FakeIpcSocket):
+        def send_pyobj(self, payload):
+            if payload == IPCProtocol.COMPLETE:
+                events.append("complete")
+            else:
+                events.append(("send", payload[1]))
+            super().send_pyobj(payload)
+
+        def recv(self):
+            events.append("ack")
+            return super().recv()
+
+    def param_groups():
+        events.append("leading_empty_group")
+        yield ()
+        events.append("group_0")
+        tensor = torch.ones(0 if empty_first_tensor else 1)
+        tensor_ref = weakref.ref(tensor)
+        group = (("weight_0", tensor),)
+        yield group
+        del group, tensor
+        assert tensor_ref() is None
+        events.append("group_0_released")
+
+        events.append("group_1")
+        yield ((f"weight_{index}", torch.ones(1)) for index in range(1, 4))
+
+        events.append("group_2")
+        yield (
+            ("oversized_weight", torch.ones(300)),
+            ("weight_4", torch.ones(1)),
+        )
+
+        events.append("small_group")
+        yield (("weight_5", torch.ones(1)),)
+
+        events.append("empty_group")
+        yield ()
+
+    monkeypatch.setattr(torch, "empty", tracking_empty)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "current_stream",
+        lambda: unittest.mock.Mock(synchronize=lambda: None),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.policy.utils.get_handle_from_tensor",
+        lambda _buffer: ("ipc-handle",),
+    )
+
+    stream_weights_via_ipc_zmq_impl(
+        params_generator=param_groups(),
+        buffer_size_bytes=2048,
+        zmq_socket=OrderingSocket(),
+        rank=0,
+        worker_name="test_worker",
+        drain_between_groups=True,
+    )
+
+    assert events == [
+        "leading_empty_group",
+        "group_0",
+        ("send", ["weight_0"]),
+        "ack",
+        "group_0_released",
+        "group_1",
+        ("send", ["weight_1", "weight_2"]),
+        "ack",
+        ("send", ["weight_3"]),
+        "ack",
+        "group_2",
+        ("send", ["oversized_weight"]),
+        "ack",
+        ("send", ["weight_4"]),
+        "ack",
+        "small_group",
+        ("send", ["weight_5"]),
+        "ack",
+        "empty_group",
+        "complete",
+        "ack",
+    ]
+    assert allocations == [512, 512, 1024, 1024, 1536, 1024, 1024]
+    assert all(ref() is None for ref in buffer_refs)
 
 
 def test_stream_weights_releases_buffers_before_complete_without_full_gc(

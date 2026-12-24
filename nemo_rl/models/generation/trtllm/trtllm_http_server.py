@@ -41,10 +41,15 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
 from nemo_rl.models.generation.openai_server_utils import (
+    ThinkTagIds,
     replace_prefix_tokens,
+    thinking_marker_ids,
 )
+from nemo_rl.models.generation.trtllm.config import to_trtllm_sampling_logprobs_mode
 
 logger = logging.getLogger(__name__)
+
+CONTEXT_LENGTH_EXCEEDED_PREFIX = "context length exceeded"
 
 
 @functools.cache
@@ -119,11 +124,19 @@ async def build_spliced_prompt_ids(
     template_kwargs: dict[str, Any],
     eos_token_ids: Collection[int] | None = None,
     chat_template: str | None = None,
+    required_prefix_ids: list[int] | None = None,
+    *,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Render the chat template and splice in the on-policy prefix.
 
     ``eos_token_ids`` is every token that can end a turn (see
     :func:`resolve_eos_token_ids`); ``None`` means only ``tokenizer.eos_token_id``.
+
+    ``required_prefix_ids`` is the exact prefix the prompt must start with.
+    ``None`` takes it from the last assistant message's ``prompt_token_ids`` +
+    ``generation_token_ids``; token capture passes the prefix it resolved from
+    the staged chain instead, and ``[]`` for a text root (no splice).
 
     The single source of truth for turning a conversation into engine prompt
     ids -- shared by the engine adapter's route and the disagg frontend's
@@ -155,7 +168,7 @@ async def build_spliced_prompt_ids(
             chat_template=chat_template,
         )
         # Empty required_prefix_ids on turn one returns the template unchanged.
-        required_prefix_ids, template_prefix_ids = _compute_splice_inputs(
+        message_prefix_ids, template_prefix_ids = _compute_splice_inputs(
             messages,
             conversation,
             tokenizer,
@@ -165,10 +178,15 @@ async def build_spliced_prompt_ids(
         )
         return replace_prefix_tokens(
             tokenizer=tokenizer,
-            model_prefix_token_ids=required_prefix_ids,
+            model_prefix_token_ids=(
+                message_prefix_ids
+                if required_prefix_ids is None
+                else required_prefix_ids
+            ),
             template_prefix_token_ids=template_prefix_ids,
             template_token_ids=prompt_token_ids,
             eos_token_id=eos_token_ids or tokenizer.eos_token_id,
+            thinking_markers=thinking_markers,
         )
 
     return await asyncio.to_thread(_sync)
@@ -181,6 +199,15 @@ async def build_spliced_prompt_ids(
 _TOKENIZE_SHADOW_RATE = float(
     os.environ.get("NRL_TRTLLM_TOKENIZE_SHADOW_RATE", "0") or 0
 )
+
+
+def decode_prompt_token_ids_b64(encoded: str) -> list[int]:
+    """Decode ``prompt_token_ids_b64``: an int32 buffer, as openai_server.py encodes it."""
+    import base64
+
+    import numpy as np
+
+    return np.frombuffer(base64.b64decode(encoded), dtype=np.int32).tolist()
 
 
 def _parse_disaggregated_params(raw: Optional[dict[str, Any]]) -> tuple[Any, bool]:
@@ -349,6 +376,7 @@ def _build_sampling_params(
     sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None,
     max_tokens: int,
+    logprobs_mode: str | None = None,
 ) -> Any:
     """Build the TRT-LLM sampling params for one HTTP rollout request.
 
@@ -362,22 +390,31 @@ def _build_sampling_params(
         sampling_config: NeMo-RL generation config (temperature / top_p / top_k).
         stop_token_ids: Extra stop tokens from the generation config, if any.
         max_tokens: Output cap for this request, already clamped to the context window.
+        logprobs_mode: Configured ``trtllm_cfg.logprobs_mode``
+            (``"processed_logprobs"`` / ``"raw_logprobs"`` / ``None``).
 
     Returns:
         A ``SamplingParams`` instance to hand to ``llm.generate_async``.
     """
     # TRT-LLM spells "no top-k restriction" as 0, the generation config as null.
     top_k_cfg = sampling_config["top_k"]
+    temperature = float(sampling_config["temperature"])
+    top_p = float(sampling_config["top_p"])
+    top_k = int(top_k_cfg) if top_k_cfg is not None else 0
     stop_ids = list(stop_token_ids or [])
     return sampling_params_cls(
-        temperature=float(sampling_config["temperature"]),
-        top_p=float(sampling_config["top_p"]),
-        top_k=int(top_k_cfg) if top_k_cfg is not None else 0,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
         max_tokens=int(max_tokens),
         stop_token_ids=stop_ids or None,
         # Include generated stop tokens so generation_token_ids stays contiguous with the next turn's prompt.
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode=to_trtllm_sampling_logprobs_mode(
+            logprobs_mode,
+            greedy=temperature <= 0.0 or top_k == 1,
+        ),
         logprobs_simple_format=True,
     )
 
@@ -391,6 +428,7 @@ def create_app(
     sampling_config: dict[str, Any],
     val_sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None = None,
+    logprobs_mode: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
@@ -447,6 +485,7 @@ def create_app(
         else getattr(generation_config, "eos_token_id", None),
     )
 
+    thinking_markers = thinking_marker_ids(tokenizer)
     app = FastAPI()
 
     @app.get("/health")
@@ -498,14 +537,7 @@ def create_app(
         # b64 when gen_tokids_ctxbytes is set, an int array otherwise.
         supplied = body.get("prompt_token_ids") or body.get("prompt_token_ids_b64")
         if isinstance(supplied, str):
-            # Same int32 buffer encoding openai_server.py uses on this hop.
-            import base64
-
-            import numpy as np
-
-            supplied = np.frombuffer(
-                base64.b64decode(supplied), dtype=np.int32
-            ).tolist()
+            supplied = decode_prompt_token_ids_b64(supplied)
 
         if supplied:
             adj_prompt = list(supplied)
@@ -526,6 +558,7 @@ def create_app(
                         effective_template_kwargs,
                         _eos_token_ids,
                         chat_template=chat_template,
+                        thinking_markers=thinking_markers,
                     )
                     if recomputed != adj_prompt:
                         diff = next(
@@ -566,6 +599,7 @@ def create_app(
                     effective_template_kwargs,
                     _eos_token_ids,
                     chat_template=chat_template,
+                    thinking_markers=thinking_markers,
                 )
             except ValueError as e:
                 return JSONResponse(status_code=400, content={"error": str(e)})
@@ -591,7 +625,7 @@ def create_app(
             return JSONResponse(
                 status_code=400,
                 content={
-                    "error": f"context length exceeded: prompt ({len(adj_prompt)} tokens) exhausted context window ({max_seq_len})"
+                    "error": f"{CONTEXT_LENGTH_EXCEEDED_PREFIX}: prompt ({len(adj_prompt)} tokens) exhausted context window ({max_seq_len})"
                 },
             )
 
@@ -606,6 +640,7 @@ def create_app(
             sampling_config=active_sampling_config,
             stop_token_ids=stop_token_ids,
             max_tokens=max_tokens,
+            logprobs_mode=logprobs_mode,
         )
         try:
             _conv_params = None
@@ -624,7 +659,7 @@ def create_app(
             if "max_seq_len" in err or "max_num_tokens" in err:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": f"context length exceeded: {err}"},
+                    content={"error": f"{CONTEXT_LENGTH_EXCEEDED_PREFIX}: {err}"},
                 )
             raise
 
@@ -962,6 +997,7 @@ def start_server(
     sampling_config: dict[str, Any],
     val_sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None = None,
+    logprobs_mode: str | None = None,
     host: str = "0.0.0.0",
     port: int = 0,
     default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -1009,6 +1045,7 @@ def start_server(
         sampling_config=sampling_config,
         val_sampling_config=val_sampling_config,
         stop_token_ids=stop_token_ids,
+        logprobs_mode=logprobs_mode,
         default_chat_template_kwargs=default_chat_template_kwargs,
         tool_parser=tool_parser,
         reasoning_parser=reasoning_parser,

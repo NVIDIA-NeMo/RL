@@ -21,7 +21,7 @@ from nemo_rl.models.generation.disagg_layout import (
     replica_width_from,
     resolve_disagg_layout,
 )
-from nemo_rl.models.generation.interfaces import DisaggConfig, GenerationConfig
+from nemo_rl.models.generation.interfaces import GenerationConfig
 
 
 class TrtllmDisaggServerConfig(BaseModel, extra="forbid"):
@@ -87,12 +87,18 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     """``trtllm_cfg``: the per-engine knobs plus what every engine shares."""
 
     model_name: NotRequired[str]
+    pipeline_parallel_size: NotRequired[int]
     max_model_len: int
     precision: str
     # "auto" | "dummy", mirroring vllm_cfg.load_format. Defaults to "dummy" for
     # training and "auto" for evaluation; an explicit value is kept. Shared by
     # both engine roles, so it is not a per-role override.
     load_format: NotRequired[str]
+    # Logprobs mode: "processed_logprobs" (post temperature/top-k/top-p) or
+    # "raw_logprobs" (pre-processing). Unset falls back to raw logprobs,
+    # matching vllm_cfg.logprobs_mode. Training with top-k/top-p filtering
+    # requires "processed_logprobs".
+    logprobs_mode: NotRequired[Literal["processed_logprobs", "raw_logprobs"]]
     # With precision="fp8", use MXFP8 (UE8M0 1x32 scales) instead of 128x128 block-FP8.
     is_mx: NotRequired[bool]
     expose_http_server: NotRequired[bool]
@@ -147,6 +153,18 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         else:
             merged[key] = value
     return merged
+
+
+def requires_kv_cache_manager_v1(engine_cfg: dict[str, Any]) -> bool:
+    """Whether TRT-LLM's KV cache manager V1 is required to avoid KVCM2 refit crashes.
+
+    TRT-LLM v1.4.0rc6 defaults ``KvCacheConfig.use_kv_cache_manager_v2=True``,
+    whose ``clear_reusable_blocks()`` asserts zero open KV caches. During
+    in-flight weight updates (both aggregated and PD-disaggregated),
+    ``reset_prefix_cache()`` is called while KV caches remain open, tripping
+    that assertion until upstream TRT-LLM PR #20095 lands in a release.
+    """
+    return bool(engine_cfg.get("in_flight_weight_updates", False))
 
 
 def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:
@@ -250,12 +268,20 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
     ``DisaggServerConfig``.
     """
     raw = as_dict(config["trtllm_cfg"].get("disagg_server"))
-    # Caught ahead of extra="forbid" only to point at where the key belongs.
-    misplaced = sorted(set(raw) & set(DisaggConfig.model_fields))
-    if misplaced:
-        raise ValueError(
-            f"{misplaced} set in trtllm_cfg.disagg_server, which only carries "
-            f"this backend's OpenAIDisaggServer settings. The disaggregation "
-            f"layout belongs in generation.disaggregation."
-        )
     return TrtllmDisaggServerConfig.model_validate(raw)
+
+
+def to_trtllm_sampling_logprobs_mode(
+    logprobs_mode: str | None,
+    *,
+    greedy: bool = False,
+) -> Literal["processed", "raw"]:
+    """Map NeMo-RL's ``logprobs_mode`` to TRT-LLM's ``SamplingParams.logprobs_mode``.
+
+    Greedy decoding always uses ``"raw"``; otherwise ``"processed_logprobs"``
+    maps to ``"processed"`` and ``"raw_logprobs"`` or ``None`` (unset) maps to
+    ``"raw"``.
+    """
+    if greedy or logprobs_mode != "processed_logprobs":
+        return "raw"
+    return "processed"

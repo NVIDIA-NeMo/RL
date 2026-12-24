@@ -13,14 +13,33 @@
 # limitations under the License.
 
 # Sets the CI:* label from the changed files; only maintainers can override it.
-# pull_request_target runs the default branch's copy of this file, and the checkout below
-# takes the script from that same commit, so a PR cannot change its own rules. It never
-# checks out or runs the PR's code.
+# An organization automation dispatches this workflow on the default branch for pull request
+# events: opened, reopened and synchronize, and labeled or unlabeled for a CI:* or Skip CICD
+# label. The checkout below takes the script from the same commit as this file, so a PR cannot
+# change its own rules. It never checks out or runs the PR's code. The inputs are only hints:
+# the script reads the PR itself from the API.
 name: Set CI label
+run-name: "Set CI label #${{ inputs.pr_number }} ${{ inputs.action }}"
 
 on:
-  pull_request_target:
-    types: [opened, reopened, synchronize, labeled, unlabeled]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      action:
+        description: Pull request event action, such as synchronize or labeled
+        required: true
+        type: string
+      before_sha:
+        description: Head SHA before the push (synchronize only)
+        required: false
+        type: string
+      pushed_at:
+        description: Time of the push, ISO 8601 (synchronize only)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -28,27 +47,25 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: ci-label-${{ github.event.pull_request.number }}
+  group: ci-label-${{ inputs.pr_number }}
   cancel-in-progress: false
 
 jobs:
   ci-label:
     runs-on: ubuntu-latest
-    # Only label events for CI:* or Skip CICD matter; other labels are left alone.
-    if: >-
-      ${{
-        !contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) ||
-        startsWith(github.event.label.name, 'CI:') ||
-        github.event.label.name == 'Skip CICD'
-      }}
     steps:
       - name: Checkout the script (same commit as this workflow, never the PR's code)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           sparse-checkout: .github/scripts
+          persist-credentials: false
 
       - name: Set CI label
         env:
           GITHUB_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          ACTION: ${{ inputs.action }}
+          BEFORE_SHA: ${{ inputs.before_sha }}
+          PUSHED_AT: ${{ inputs.pushed_at }}
         run: python3 .github/scripts/ci_label.py

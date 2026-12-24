@@ -1,5 +1,5 @@
 #!/bin/bash
-# SC training smoke with SGLang generation: examples/run_grpo_single_controller.py on
+# SC training smoke with SGLang generation: examples/run_single_controller.py on
 # examples/configs/grpo_math_1B_sglang_single_controller.yaml (Megatron trainer on one
 # GPU, one SGLang engine on the other). Same shape and metric gates as
 # grpo_dp_single_controller.sh, plus the logprob gate of the legacy
@@ -18,7 +18,7 @@ EXP_DIR=$SCRIPT_DIR/$EXP_NAME
 LOG_DIR=$EXP_DIR/logs
 JSON_METRICS=$EXP_DIR/metrics.json
 RUN_LOG=$EXP_DIR/run.log
-SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-$PROJECT_ROOT/examples/run_grpo_single_controller.py}
+SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-$PROJECT_ROOT/examples/run_single_controller.py}
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 
 rm -rf $EXP_DIR $LOG_DIR
@@ -36,6 +36,13 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     policy.train_micro_batch_size=1 \
     cluster.gpus_per_node=2 \
     grpo.max_num_steps=2 \
+    grpo.val_at_start=true \
+    grpo.val_period=0 \
+    grpo.val_at_end=true \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    grpo.val_num_generations_per_prompt=1 \
+    policy.generation.val_temperature=0.0 \
     logger.tensorboard_enabled=true \
     logger.log_dir=$LOG_DIR \
     logger.wandb_enabled=false \
@@ -56,6 +63,7 @@ if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
     uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
     uv run tests/check_metrics.py $JSON_METRICS \
+        'set(data["validation/accuracy"]) == {"0", "2"} and all_finite(data["validation/accuracy"])' \
         'max(data["train/token_mult_prob_error"]) < 1.05' \
         'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
         'max(data["train/max_seq_mult_prob_error"]) < 1000' \
