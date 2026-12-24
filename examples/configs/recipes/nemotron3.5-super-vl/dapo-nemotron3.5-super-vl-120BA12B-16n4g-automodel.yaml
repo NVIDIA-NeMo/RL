@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 # Nemotron 3.5 Super VL (NemotronH_Omni_Reasoning_V3: "Nemotron Super" hybrid
 # Mamba+Attention MoE backbone, 512 routed / 22 active experts, + RADIO vision
 # tower) DAPO-512 on the Automodel backend, text-only math task.

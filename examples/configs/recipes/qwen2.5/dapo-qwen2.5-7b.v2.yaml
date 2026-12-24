@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 grpo:
   num_prompts_per_step: 512
   batch_multiplier: 3 # Multiplier for dataloader batch size calculation (batch_multiplier × num_prompts_per_step). Following DAPO dynamic sampling, the actual training batch size equals num_prompts_per_step × num_generations_per_prompt.

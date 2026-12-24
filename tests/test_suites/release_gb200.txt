@@ -3,39 +3,39 @@
 ########
 
 # Long 8b run
-tests/test_suites/llama/llama3.1/grpo-llama3.1-8b-instruct-4n4g-automodel-long.v3.sh
+tests/test_suites/llama3.1/grpo-llama3.1-8b-instruct-4n4g-automodel-long.v3.sh
 
 # Long Megatron Qwen3 30B-A3B run
-tests/test_suites/qwen/qwen3/grpo-qwen3-30ba3b-8n4g-megatron.sh
+tests/test_suites/qwen3/grpo-qwen3-30ba3b-8n4g-megatron.sh
 
 # Nemotron-3 Nano 30B-A3B DAPO, Megatron + TRT-LLM generation (colocated)
-tests/test_suites/nemotron/nemotron3-nano/grpo-dapomath17k-nanov3-30BA3B-8n4g-megatron-trtllm.sh
+tests/test_suites/nemotron3-nano/grpo-dapomath17k-nanov3-30BA3B-8n4g-megatron-trtllm.sh
 
 # DAPO 4h run
-tests/test_suites/qwen/qwen2.5/dapo-qwen2.5-7b-16n4g-automodel-cp2.v2.sh
+tests/test_suites/qwen2.5/dapo-qwen2.5-7b-16n4g-automodel-cp2.v2.sh
 
 # Deepseek-V3 on DAPO dataset
 tests/test_suites/deepseek/grpo-dapomath17k-dsv3-32n4g-megatron.sh
 
 # Nemotron-3 Super 120B-A12B BF16 / real-quant comparison smokes
-tests/test_suites/nemotron/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-bf16-300step.sh
-tests/test_suites/nemotron/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-nvfp4-w4a16-real-300step.sh
-tests/test_suites/nemotron/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-nvfp4-w4a4-real-300step.sh
+tests/test_suites/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-bf16-300step.sh
+tests/test_suites/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-nvfp4-w4a16-real-300step.sh
+tests/test_suites/nemotron3-super/grpo-nemotron3-super-120BA12B-16n4g-megatron-qa-nvfp4-w4a4-real-300step.sh
 
 # Nemotron 3.5 Super VL 120B-A12B (text DAPO, AutoModel): 16 x 4 GPUs, 192 GPU-hours
-tests/test_suites/nemotron/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.sh
+tests/test_suites/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.sh
 
 # Nemotron 3.5 Super VL 120B-A12B (image GRPO on CLEVR-CoGenT, AutoModel): 16 x 4 GPUs, 192 GPU-hours
-tests/test_suites/nemotron/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.sh
+tests/test_suites/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.sh
 
 # Nemotron 3.5 Super VL 120B-A12B (NeMo Gym workplace_assistant, async non-colocated, AutoModel): 8 + 8 x 4 GPUs, 128 GPU-hours
-tests/test_suites/nemotron/nemotron3.5-super-vl/grpo-nemotron3.5-super-vl-120BA12B-16n4g-automodel-noncolocated-async-gym.sh
+tests/test_suites/nemotron3.5-super-vl/grpo-nemotron3.5-super-vl-120BA12B-16n4g-automodel-noncolocated-async-gym.sh
 
 # Nemotron 3.5 Super VL PPO (NeMo Gym workplace_assistant, async SingleController, Megatron): 12 + 8 x 4 GPUs, 320 GPU-hours
-tests/test_suites/nemotron/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.sh
+tests/test_suites/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.sh
 
 # Qwen3.8-Flash-Next 180B (text DAPO GRPO, AutoModel EP32 + vLLM TEP4 SingleController): 8 + 1 x 4 GPUs, 72 GPU-hours
-tests/test_suites/qwen/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.sh
+tests/test_suites/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.sh
 
 # Flint (text DAPO GRPO, AutoModel EP2 + vLLM TP1 SingleController): 2 + 1 x 4 GPUs, 24 GPU-hours
 tests/test_suites/flint/grpo-flint-3n4g-automodel-ep2-single-controller.sh
@@ -45,11 +45,11 @@ tests/test_suites/flint/grpo-flint-3n4g-automodel-ep2-single-controller.sh
 #######
 
 # Long 8b convergence
-tests/test_suites/llama/llama3.1/sft-llama3.1-8b-1n4g-automodel-long.sh
+tests/test_suites/llama3.1/sft-llama3.1-8b-1n4g-automodel-long.sh
 
 ################
 # Distillation #
 ################
 
 # Long 4b convergence
-tests/test_suites/qwen/qwen3/distillation-qwen3-32b-to-4b-base-2n4g-automodel-tp2cp2-long.v1.sh
+tests/test_suites/qwen3/distillation-qwen3-32b-to-4b-base-2n4g-automodel-tp2cp2-long.v1.sh

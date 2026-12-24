@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/nemotron-3-super/stage3_rlhf.yaml
+defaults: ../../../nemo_gym/nemotron-3-super/stage3_rlhf.yaml
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-1.7b-2n8g-megatron-super-rlhf
 grpo:

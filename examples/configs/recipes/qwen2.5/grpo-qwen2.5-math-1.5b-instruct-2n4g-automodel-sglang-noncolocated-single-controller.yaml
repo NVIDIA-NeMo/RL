@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B_automodel_sglang_single_controller.yaml
+defaults: ../../grpo_math_1B_automodel_sglang_single_controller.yaml
 grpo:
   max_num_steps: 450
 loss_fn:

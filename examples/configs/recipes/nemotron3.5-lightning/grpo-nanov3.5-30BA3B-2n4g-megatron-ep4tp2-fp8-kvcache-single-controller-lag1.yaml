@@ -1,7 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-defaults: ../../../grpo_math_1B_megatron_single_controller.yaml
+defaults: ../../grpo_math_1B_megatron_single_controller.yaml
 # Calibrate decoder and MTP attention on hybrid Nano. Only routed experts use MXFP8.
 # Router replay limits MoE routing noise in the FP8 KV mismatch metrics.
 grpo:

@@ -1,4 +1,4 @@
-defaults: ../../../../modelopt/qa_grpo_nano3_megatron.yaml
+defaults: ../../../modelopt/qa_grpo_nano3_megatron.yaml
 grpo:
   max_num_steps: 1
   val_period: 0

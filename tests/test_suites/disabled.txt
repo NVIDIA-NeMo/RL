@@ -2,15 +2,15 @@
 # The full 8-node per-token NVFP4 recipe is too expensive for nightly. Its
 # 4-node quick variant provides nightly coverage; run these drivers manually when
 # validating the production topology.
-tests/test_suites/qwen/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.sh
-tests/test_suites/qwen/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.sh
+tests/test_suites/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.sh
+tests/test_suites/qwen3/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.sh
 
 # Still hangs in sample_tokens on vLLM 0.25.1, unlike the AutoModel variants of
 # https://github.com/vllm-project/vllm/issues/36237, which the bump does fix.
 # Not specific to this vLLM version: the enabled
 # grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2 run hangs the same way on main,
 # so this is the pre-existing Qwen3.5 + Megatron + EP hang.
-tests/test_suites/qwen/qwen3.5/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.sh
+tests/test_suites/qwen3.5/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.sh
 
 # Long-context-capable GLM validation is manual-only because it exceeds the recurring-suite GPU-hour budget.
 tests/test_suites/glm/grpo-glm5.2-72n8g-megatron-noncolocated.sh
@@ -18,88 +18,88 @@ tests/test_suites/glm/grpo-glm5.2-72n8g-megatron-noncolocated.sh
 # Gemma 4 keeps one CP configuration and one non-CP configuration in release.
 # These additional validated layouts remain available for manual testing without
 # adding their allocations to the recurring nightly or release GPU-hour budget.
-tests/test_suites/gemma/gemma4/dapo-gemma4-e2b-it-1n8g-automodel-cp2.sh
-tests/test_suites/gemma/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.sh
-tests/test_suites/gemma/gemma4/dapo-gemma4-31b-it-4n8g-automodel-cp2.sh
+tests/test_suites/gemma4/dapo-gemma4-e2b-it-1n8g-automodel-cp2.sh
+tests/test_suites/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.sh
+tests/test_suites/gemma4/dapo-gemma4-31b-it-4n8g-automodel-cp2.sh
 
 # Reference runs for draft co-training, kept for manual comparison without adding
 # to the recurring nightly budget: the 8B no-draft control for the
 # grpo-qwen3-8b-4n8g-automodel-{dspark,dflash,eagle3}.sh nightlies, and the
 # Qwen3-30B-A3B no-draft control and eagle3 draft run.
-tests/test_suites/qwen/qwen3/grpo-qwen3-8b-4n8g-automodel.sh
-tests/test_suites/qwen/qwen3/grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel.sh
-tests/test_suites/qwen/qwen3/grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel-eagle3.sh
+tests/test_suites/qwen3/grpo-qwen3-8b-4n8g-automodel.sh
+tests/test_suites/qwen3/grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel.sh
+tests/test_suites/qwen3/grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel-eagle3.sh
 
 # The async video GRPO regression is self-contained, but its 16-node topology
 # is too large for nightly. Run it manually before changes to the async video
 # rollout/training path are merged.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.sh
 
 # The synchronous video GRPO smoke test is self-contained, but its 2x8-GPU,
 # 240-minute allocation adds 64 GPU-hours and exceeds the nightly budget.
 # Run it manually until the nightly suite has room.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-2n8g-megatron-tp4ep4-gym-video.v1.sh
 
 # First multimodal NeMo-Gym recipe (circle_click at the pinned Gym). Disabled on
 # landing for two reasons: the recipe has not been run end to end yet, so its
 # reward threshold is an unvalidated smoke bound; and nightly.txt had no room
 # for its 32 GPU-hours. Move to nightly.txt once a real run confirms it
 # converges and the budget has room.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-circle-click-2n8g-megatron-tp2ep8.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-circle-click-2n8g-megatron-tp2ep8.v1.sh
 
 # TODO(@cspades): Run and validate this multimodal Megatron generation
 # functional test before moving it to a recurring suite.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-circle-count-1n4g-megatron_generation.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-circle-count-1n4g-megatron_generation.v1.sh
 
 # Nemotron Super Omni: 16-node topology, and the checkpoint and multimodal Gym
 # blend are too large to ship with the repo, so these are invoked manually via
 # examples/nemo_gym/nemotron-3-super-omni/super_omni_launch.sh rather than run
 # in a nightly suite.
-tests/test_suites/nemotron/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-32n4g-megatron-tp2ep16cp1-async-gym.v1.sh
-tests/test_suites/nemotron/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym.v1.sh
-tests/test_suites/nemotron/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym-mtp.v1.sh
-tests/test_suites/nemotron/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym-mtp-specdec.v1.sh
-tests/test_suites/nemotron/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-10n8g-megatron-tp8ep16cp2-async-gym.v1.sh
-tests/test_suites/nemotron/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-4n8g-smoke.v1.sh
+tests/test_suites/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-32n4g-megatron-tp2ep16cp1-async-gym.v1.sh
+tests/test_suites/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym.v1.sh
+tests/test_suites/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym-mtp.v1.sh
+tests/test_suites/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym-mtp-specdec.v1.sh
+tests/test_suites/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-10n8g-megatron-tp8ep16cp2-async-gym.v1.sh
+tests/test_suites/nemotron3-super-omni/mopd-nemotron-super-omni-120ba12b-4n8g-smoke.v1.sh
 
 # ready_first SC sampler recipe (10-step smoke, same shape as the streaming2
 # base). Verified e2e manually; kept out of nightly.txt only because the lane
 # had no room for its ~27 GPU-hours. Move to nightly.txt when the budget has
 # room.
-tests/test_suites/llama/llama3.1/grpo-llama3.1-8b-instruct-2n8g-ready-first-single-controller.sh
+tests/test_suites/llama3.1/grpo-llama3.1-8b-instruct-2n8g-ready-first-single-controller.sh
 
 # The Energon SFTv2 smoke test is a 1n2g recipe, but the nightly tiers pin GPUs
 # per node: nightly.txt requires 8 and nightly_gb200.txt requires 4, so there is
 # no tier it can join (test_nightly_suites_match_gpus_per_node enforces this).
 # Covered by tests/functional/sft_v2_energon.sh in the L1 SFT suite.
-tests/test_suites/qwen/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.sh
+tests/test_suites/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.sh
 # The packing variant has no functional twin; run it manually.
-tests/test_suites/qwen/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.packing.sh
+tests/test_suites/qwen2.5/vlm_sft-qwen2.5-vl-3b-instruct-clevr-1n2g-megatrontp1-energon.v1.packing.sh
 
 # The Nemotron-Omni 30B-A3B Energon SFTv2 runs are self-contained, but each
 # 1x8-GPU 90-minute allocation adds 12 GPU-hours and the nightly lane had no
 # room. Run them manually.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp8ep8-energon.v1.sh
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp8ep8-energon.v1.packing.sh
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp4ep8cp2-energon.v1.packing.sh
+tests/test_suites/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp8ep8-energon.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp8ep8-energon.v1.packing.sh
+tests/test_suites/nemotron3-nano-omni/vlm_sft-nemotron-omni-30ba3b-clevr-1n8g-megatron-tp4ep8cp2-energon.v1.packing.sh
 # OOMs on H100 2n8g during the colocated reshard: the colocated training state
 # offload is currently too slow to use; tracked by issue #3976.
-tests/test_suites/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-colocated-reshard-async-gym.sh
+tests/test_suites/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-colocated-reshard-async-gym.sh
 
 # Megatron-Core/Bridge bump-lane smoke legs. Not disabled: they run in the
 # bump-validation lanes via nightly_mcore{,_gb200}.txt rather than in the
 # recurring suites above, and are listed here to keep the accounting 1:1.
-tests/test_suites/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-noncolocated-async-gym-quick.sh
-tests/test_suites/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-colocated-reshard-async-gym-quick.sh
-tests/test_suites/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-4n4g-megatron_generation-noncolocated-async-gym-quick.sh
-tests/test_suites/nemotron/nemotron3-nano/grpo-nanov3-30BA3B-4n4g-megatron_generation-colocated-reshard-async-gym-quick.sh
+tests/test_suites/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-noncolocated-async-gym-quick.sh
+tests/test_suites/nemotron3-nano/grpo-nanov3-30BA3B-2n8g-megatron_generation-colocated-reshard-async-gym-quick.sh
+tests/test_suites/nemotron3-nano/grpo-nanov3-30BA3B-4n4g-megatron_generation-noncolocated-async-gym-quick.sh
+tests/test_suites/nemotron3-nano/grpo-nanov3-30BA3B-4n4g-megatron_generation-colocated-reshard-async-gym-quick.sh
 
 # Gym-bump lane legs. Not disabled: they run in the Gym-bump validation lane via
 # nightly_gym_gb200.txt, and are listed here to keep the accounting 1:1.
-tests/test_suites/nemotron/nemotron3.5-super/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.sh
+tests/test_suites/nemotron3.5-super/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.sh
 
 # Enable after the first Nano MMPR MPO CP=1 functional qualification.
-tests/test_suites/nemotron/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.sh
+tests/test_suites/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.sh
 
 # Research template: example only; not scheduled for convergence.
 research/template_project/tests/test_suites/llm/single_update_1n8g.sh
@@ -108,17 +108,17 @@ research/template_project/tests/test_suites/llm/single_update_1n8g.sh
 research/flow_grpo/tests/test_suites/flow_grpo_qwen_image_ocr.sh
 
 # Manual two-step full-size Lightning check; long runs require separate review.
-tests/test_suites/nemotron/nemotron3.5-lightning/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken.sh
+tests/test_suites/nemotron3.5-lightning/grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken.sh
 
 # Mixed MXFP8-attention / NVFP4-MLP real-quant comparison against the W4A16
 # control. A manual qualification run, not worth nightly budget.
-tests/test_suites/qwen/qwen3/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.sh
+tests/test_suites/qwen3/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.sh
 
 # On-demand AutoModel SC streaming comparison. The nightly GPU-hour budget is full.
-tests/test_suites/qwen/qwen3.5/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming.sh
+tests/test_suites/qwen3.5/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming.sh
 
 # AutoModel SC DAPO: pending GPU qualification and nightly budget allocation.
-tests/test_suites/qwen/qwen2.5/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.sh
+tests/test_suites/qwen2.5/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.sh
 
 # Run Muse Spark 816B only on demand. It requires 44 H100 nodes, and the GPUs
 # on the 36 training nodes sit idle for most of each step while the other
@@ -127,12 +127,12 @@ tests/test_suites/muse/grpo-muse-spark-816b-44n8g-automodel-ep32pp9-single-contr
 
 # Keep one example per model for schema and path validation without scheduling it.
 tests/test_suites/minimax/grpo-minimax-m27-dapo-8n8g-automodel-ep64.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-32b-32n8g-automodel-tp8-actckpt-long.v3.sh
-tests/test_suites/gemma/gemma3/grpo-gemma3-27b-it-8n8g-automodel-tp8-actckpt-long.sh
-tests/test_suites/llama/llama3.1/sft-llama3.1-70b-8n8g-tp4pp2-long-megatron.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-32b-32n8g-automodel-tp8-actckpt-long.v3.sh
+tests/test_suites/gemma3/grpo-gemma3-27b-it-8n8g-automodel-tp8-actckpt-long.sh
+tests/test_suites/llama3.1/sft-llama3.1-70b-8n8g-tp4pp2-long-megatron.sh
 tests/test_suites/mistral/dapo-mistral-medium-3.5-128b-16n8g-automodel.sh
 tests/test_suites/mistral/dpo-mistral-nemo-instruct-2407-1n8g-automodel-tp8-actckpt-long.sh
-tests/test_suites/nemotron/nemotron-nano-v2/grpo-nano-v2-12b-1n8g-megatron.sh
+tests/test_suites/nemotron-nano-v2/grpo-nano-v2-12b-1n8g-megatron.sh
 tests/test_suites/gpt-oss/grpo-gptoss-20b-8n8g-megatron.sh
 
 ##############################################################################
@@ -140,34 +140,34 @@ tests/test_suites/gpt-oss/grpo-gptoss-20b-8n8g-megatron.sh
 ##############################################################################
 
 # GB200 mirrors of a retired H100 recipe
-tests/test_suites/llama/llama3.2/dpo-llama3.2-1b-instruct-1n4g-automodel.v2.sh
-tests/test_suites/gemma/gemma3/grpo-gemma3-27b-it-8n4g-automodel-tp4-actckpt-long.sh
+tests/test_suites/llama3.2/dpo-llama3.2-1b-instruct-1n4g-automodel.v2.sh
+tests/test_suites/gemma3/grpo-gemma3-27b-it-8n4g-automodel-tp4-actckpt-long.sh
 tests/test_suites/gpt-oss/grpo-gptoss-20b-8n4g-megatron.sh
-tests/test_suites/llama/llama3.2/grpo-llama3.2-1b-instruct-1n4g-automodel.v3.sh
-tests/test_suites/llama/llama3.2/grpo-llama3.2-1b-instruct-1n4g-megatron_generation.sh
-tests/test_suites/nemotron/nemotron-nano-v2/grpo-nano-v2-12b-1n4g-megatron.sh
-tests/test_suites/nemotron/nemotron-nano-v2/grpo-nano-v2-12b-2n4g-automodel.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-32b-32n4g-automodel-tp4-actckpt-long.v3.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-7b-instruct-4n4g-megatron.sh
+tests/test_suites/llama3.2/grpo-llama3.2-1b-instruct-1n4g-automodel.v3.sh
+tests/test_suites/llama3.2/grpo-llama3.2-1b-instruct-1n4g-megatron_generation.sh
+tests/test_suites/nemotron-nano-v2/grpo-nano-v2-12b-1n4g-megatron.sh
+tests/test_suites/nemotron-nano-v2/grpo-nano-v2-12b-2n4g-automodel.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-32b-32n4g-automodel-tp4-actckpt-long.v3.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-7b-instruct-4n4g-megatron.sh
 tests/test_suites/gpt-oss/sft-gpt-oss-20b-1n4g-automodel-ep4.sh
-tests/test_suites/llama/llama3.1/sft-llama3.1-70b-8n4g-tp2pp2-long-megatron.sh
-tests/test_suites/llama/llama3.2/sft-llama3.2-1b-1n4g-automodel.v3.sh
+tests/test_suites/llama3.1/sft-llama3.1-70b-8n4g-tp2pp2-long-megatron.sh
+tests/test_suites/llama3.2/sft-llama3.2-1b-1n4g-automodel.v3.sh
 
 # GB200 mirror retired on its own; the H100 primary still runs
-tests/test_suites/gemma/gemma3/grpo-gemma3-1b-it-1n4g-automodel.sh
+tests/test_suites/gemma3/grpo-gemma3-1b-it-1n4g-automodel.sh
 
 # Model retired by the inventory; the model or its family is covered elsewhere
-tests/test_suites/nemotron/nemotron-nano-v2/grpo-nano-v2-12b-2n8g-automodel.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-32b-32n8g-automodel-tp8-actckpt.v3.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-7b-instruct-4n4g-automodel-tp2.v3.sh
-tests/test_suites/qwen/qwen2.5/grpo-qwen2.5-7b-instruct-4n8g-megatron.sh
+tests/test_suites/nemotron-nano-v2/grpo-nano-v2-12b-2n8g-automodel.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-32b-32n8g-automodel-tp8-actckpt.v3.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-7b-instruct-4n4g-automodel-tp2.v3.sh
+tests/test_suites/qwen2.5/grpo-qwen2.5-7b-instruct-4n8g-megatron.sh
 tests/test_suites/gpt-oss/sft-gpt-oss-20b-1n8g-automodel-ep8.sh
-tests/test_suites/qwen/qwen2.5/sft-qwen2.5-32b-4n8g-automodel-tp8sp-actckpt.v3.sh
-tests/test_suites/qwen/qwen2.5/vlm_grpo-qwen2.5-omni-3b-avqa-1n8g-megatron.v1.sh
+tests/test_suites/qwen2.5/sft-qwen2.5-32b-4n8g-automodel-tp8sp-actckpt.v3.sh
+tests/test_suites/qwen2.5/vlm_grpo-qwen2.5-omni-3b-avqa-1n8g-megatron.v1.sh
 
 # Superseded by a surviving recipe
-tests/test_suites/llama/llama3.2/dpo-llama3.2-1b-instruct-1n8g-automodel.v2.sh
-tests/test_suites/llama/llama3.2/grpo-llama3.2-1b-instruct-1n8g-automodel.v3.sh
-tests/test_suites/llama/llama3.2/grpo-llama3.2-1b-instruct-1n8g-megatron_generation.sh
+tests/test_suites/llama3.2/dpo-llama3.2-1b-instruct-1n8g-automodel.v2.sh
+tests/test_suites/llama3.2/grpo-llama3.2-1b-instruct-1n8g-automodel.v3.sh
+tests/test_suites/llama3.2/grpo-llama3.2-1b-instruct-1n8g-megatron_generation.sh
 tests/test_suites/deepseek/ppo-dsr1-7b-math-8n8g-megatron.sh
-tests/test_suites/llama/llama3.2/sft-llama3.2-1b-1n8g-automodel.v3.sh
+tests/test_suites/llama3.2/sft-llama3.2-1b-1n8g-automodel.v3.sh

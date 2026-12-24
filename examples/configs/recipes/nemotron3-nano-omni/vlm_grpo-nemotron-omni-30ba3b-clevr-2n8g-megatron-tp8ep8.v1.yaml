@@ -1,6 +1,6 @@
 # tp8 x ep8 needs two nodes: on one node dp=1, the distributed optimizer cannot shard,
 # and the fp32 master weights + Adam moments alone fill 80 GB GPUs before any activation.
-defaults: ../../../vlm_grpo_3B_megatron.yaml
+defaults: ../../vlm_grpo_3B_megatron.yaml
 grpo:
   deduplicate_multimodal_data: true
 loss_fn:

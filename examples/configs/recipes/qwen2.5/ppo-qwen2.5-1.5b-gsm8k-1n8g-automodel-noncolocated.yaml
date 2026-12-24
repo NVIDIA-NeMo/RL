@@ -1,4 +1,4 @@
-defaults: ../../../ppo_math_1B.yaml
+defaults: ../../ppo_math_1B.yaml
 ppo:
   num_prompts_per_step: 1024
   num_generations_per_prompt: 1

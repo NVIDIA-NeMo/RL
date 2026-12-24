@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 grpo:
   val_period: 20
 checkpointing:

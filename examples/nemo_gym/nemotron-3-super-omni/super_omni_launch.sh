@@ -32,7 +32,7 @@ while [[ "${MODEL_PATH}" == */ && "${MODEL_PATH}" != "/" ]]; do
     MODEL_PATH="${MODEL_PATH%/}"
 done
 
-CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/nemotron/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym.v1.yaml}"
+CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/nemotron3-super-omni/vlm_grpo-nemotron-super-omni-120ba12b-16n8g-megatron-tp8ep16cp2-async-gym.v1.yaml}"
 ENTRYPOINT="${ENTRYPOINT:-examples/nemo_gym/run_grpo_nemo_gym.py}"
 SLURM_TIME_LIMIT="${SLURM_TIME_LIMIT:-4:0:0}"
 # Read the cluster block from the *resolved* recipe. Scraping the raw file

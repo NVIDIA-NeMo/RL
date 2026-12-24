@@ -1,4 +1,4 @@
-defaults: ../../../dpo.yaml
+defaults: ../../dpo.yaml
 dpo:
   val_period: 50
   val_batches: 16

@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 grpo:
   batch_multiplier: 3
   use_leave_one_out_baseline: false

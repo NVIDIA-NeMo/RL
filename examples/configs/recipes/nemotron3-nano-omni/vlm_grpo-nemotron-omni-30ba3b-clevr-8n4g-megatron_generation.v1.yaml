@@ -1,4 +1,4 @@
-defaults: ../../../vlm_grpo_3B_megatron.yaml
+defaults: ../../vlm_grpo_3B_megatron.yaml
 grpo:
   num_prompts_per_step: 12
   num_generations_per_prompt: 8

@@ -92,7 +92,7 @@ PY
 # For now, just use this as a partially-trainable functional test
 # (frozen decoder trunk) for inference and multimodal RL.
 uv run --no-sync python examples/run_vlm_grpo.py \
-    --config examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron_generation.v1.yaml \
+    --config examples/configs/recipes/nemotron3-nano-omni/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron_generation.v1.yaml \
     cluster.num_nodes=1 \
     cluster.gpus_per_node=2 \
     policy.megatron_cfg.env_vars.TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \

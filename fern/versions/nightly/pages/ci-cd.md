@@ -46,7 +46,7 @@ Tests are organized into levels of increasing scope and cost:
 Members of the `automation` or `rl_autobot_approvers` GitHub teams can comment `/nightly-ci test-case=<test name>` on a PR to run NVIDIA's nightly CI on the PR head. The pipeline builds the RL image from the PR head. For example:
 
 ```text
-/nightly-ci test-case=llama_llama3_2_grpo_llama3_2_1b_instruct_1n8g_megatron
+/nightly-ci test-case=llama3_2_grpo_llama3_2_1b_instruct_1n8g_megatron
 ```
 
 - **Enroll once (NVIDIA employees only):** `run_as: requester` runs the pipeline as the commenter. Enroll once as described in the internal Autobot `/nightly-ci` docs. Without enrollment, Autobot refuses the command with a neutral check explaining what to do.

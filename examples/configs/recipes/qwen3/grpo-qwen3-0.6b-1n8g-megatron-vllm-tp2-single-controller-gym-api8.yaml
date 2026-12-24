@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/grpo_qwen3_30ba3b_instruct.yaml
+defaults: ../../../nemo_gym/grpo_qwen3_30ba3b_instruct.yaml
 grpo:
   num_prompts_per_step: 256
   num_generations_per_prompt: 4

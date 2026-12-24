@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B_automodel_single_controller.yaml
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
 grpo:
   max_num_steps: 10000
   num_generations_per_prompt: 8

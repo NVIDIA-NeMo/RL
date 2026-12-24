@@ -1,4 +1,4 @@
-defaults: ../../../../modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml
+defaults: ../../../modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml
 grpo:
   max_num_steps: 300
   val_at_end: true

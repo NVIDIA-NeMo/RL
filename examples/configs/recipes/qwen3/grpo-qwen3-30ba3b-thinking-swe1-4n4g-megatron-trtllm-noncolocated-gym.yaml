@@ -5,7 +5,7 @@
 # at the backend rather than at the workload. Scaled from 16n8g to 4n4g: the layer
 # parallelism (TP2, PP2) and the rollout TP are kept, context parallel drops 4 -> 2
 # and the batch shrinks with the node count.
-defaults: ../../../../nemo_gym/grpo_qwen3_30ba3b_thinking_swe1.yaml
+defaults: ../../../nemo_gym/grpo_qwen3_30ba3b_thinking_swe1.yaml
 grpo:
   num_prompts_per_step: 4
 checkpointing:

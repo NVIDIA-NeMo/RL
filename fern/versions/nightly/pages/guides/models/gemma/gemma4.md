@@ -22,14 +22,14 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth.
 
 | Model | Layout | Nodes and GPUs | Recipe |
 | --- | --- | --- | --- |
-| E2B | FSDP2, CP1 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-e2b-it-1n8g-automodel.yaml) |
-| E2B | FSDP2, CP2 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml) |
-| E4B | VLM FSDP2, CP1 | 1n8g | [`vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml) |
-| 12B | FSDP2, CP1 | 2n8g | [`dapo-gemma4-12b-it-2n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-12b-it-2n8g-automodel.yaml) |
-| 26B-A4B | FSDP2, EP32, CP1 | 4n8g | [`dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.yaml) |
-| 26B-A4B | FSDP2, EP16, CP2 | 4n8g | [`dapo-gemma4-26ba4b-it-4n8g-automodel-ep16cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep16cp2.yaml) |
-| 31B | FSDP2, CP1 | 4n8g | [`dapo-gemma4-31b-it-4n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-31b-it-4n8g-automodel.yaml) |
-| 31B | FSDP2, CP2 | 4n8g | [`dapo-gemma4-31b-it-4n8g-automodel-cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma/gemma4/dapo-gemma4-31b-it-4n8g-automodel-cp2.yaml) |
+| E2B | FSDP2, CP1 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-e2b-it-1n8g-automodel.yaml) |
+| E2B | FSDP2, CP2 | 1n8g | [`dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-e2b-it-1n8g-automodel-cp2.yaml) |
+| E4B | VLM FSDP2, CP1 | 1n8g | [`vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/vlm_grpo-gemma4-e4b-geo3k-1n8g-automodel.yaml) |
+| 12B | FSDP2, CP1 | 2n8g | [`dapo-gemma4-12b-it-2n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-12b-it-2n8g-automodel.yaml) |
+| 26B-A4B | FSDP2, EP32, CP1 | 4n8g | [`dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep32.yaml) |
+| 26B-A4B | FSDP2, EP16, CP2 | 4n8g | [`dapo-gemma4-26ba4b-it-4n8g-automodel-ep16cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-26ba4b-it-4n8g-automodel-ep16cp2.yaml) |
+| 31B | FSDP2, CP1 | 4n8g | [`dapo-gemma4-31b-it-4n8g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-31b-it-4n8g-automodel.yaml) |
+| 31B | FSDP2, CP2 | 4n8g | [`dapo-gemma4-31b-it-4n8g-automodel-cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/gemma4/dapo-gemma4-31b-it-4n8g-automodel-cp2.yaml) |
 
 ## Run a Recipe
 
@@ -38,7 +38,7 @@ For example, run the 12B configuration with:
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/gemma/gemma4/dapo-gemma4-12b-it-2n8g-automodel.yaml
+  --config examples/configs/recipes/gemma4/dapo-gemma4-12b-it-2n8g-automodel.yaml
 ```
 
 See the [GRPO guide](/guides/grpo) for algorithm and launch details.

@@ -1,4 +1,4 @@
-defaults: ../../../ppo_math_1B_megatron_single_controller.yaml
+defaults: ../../ppo_math_1B_megatron_single_controller.yaml
 
 cluster:
   num_nodes: 3

@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 grpo:
   use_leave_one_out_baseline: false
   reward_scaling:

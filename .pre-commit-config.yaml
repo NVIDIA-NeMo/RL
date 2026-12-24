@@ -131,7 +131,7 @@ repos:
           - -lc
           - |
             set -euo pipefail
-            # Recipes can live under <family>/ or <family>/<series>/.
+            # Scan all model series and the top-level reproduce/ directory.
             # Exclude performance/ because those recipes are hand-tuned for peak
             # throughput and are deliberately not minimized.
             shopt -s globstar nullglob

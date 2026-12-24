@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B_sglang.yaml
+defaults: ../../grpo_math_1B_sglang.yaml
 grpo:
   max_num_steps: 450
 checkpointing:

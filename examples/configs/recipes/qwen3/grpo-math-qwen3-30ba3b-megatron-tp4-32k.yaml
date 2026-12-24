@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 checkpointing:
   checkpoint_dir: results/grpo-math-qwen3-30ba3b-megatron-tp4-32k
   save_period: 3

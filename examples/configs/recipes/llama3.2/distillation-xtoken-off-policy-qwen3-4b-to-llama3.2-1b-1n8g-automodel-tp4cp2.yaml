@@ -1,4 +1,4 @@
-defaults: ../../../xtoken_off_policy_distillation.yaml
+defaults: ../../xtoken_off_policy_distillation.yaml
 distillation:
   num_prompts_per_step: 8
   max_num_steps: 20

@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/grpo_nanov3.yaml
+defaults: ../../../nemo_gym/grpo_nanov3.yaml
 cluster:
   num_nodes: 3
   segment_size: 1

@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/nemotron-3.5-super/rlvr_v43.yaml
+defaults: ../../../nemo_gym/nemotron-3.5-super/rlvr_v43.yaml
 # Gym-bump lane smoke of the Nemotron 3.5 Super text RLVR v43 recipe on the SingleController: 64 prompts x 16
 # generations, 16 training + 32 generation nodes, 3 steps. The GenRM, NL2Bash and safety judges run as external
 # vLLM pools in a second hetgroup (see the .pools file next to the test script).

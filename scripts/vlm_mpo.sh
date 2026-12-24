@@ -13,7 +13,7 @@ if [[ -f "${NEMORL}/.env" ]]; then
   set +a
 fi
 
-CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/nemotron/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml}"
+CONFIG_PATH="${CONFIG_PATH:-examples/configs/recipes/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml}"
 NUM_NODES="${NUM_NODES:-1}"
 GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
 RUN_ID="${RUN_ID:-$(date +%Y%m%d-%H%M%S)}"

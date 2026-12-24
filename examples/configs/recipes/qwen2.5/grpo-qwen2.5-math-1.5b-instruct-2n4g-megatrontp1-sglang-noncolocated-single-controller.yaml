@@ -1,7 +1,7 @@
 # SingleController counterpart of grpo-qwen2.5-math-1.5b-instruct-2n4g-megatrontp1-sglang-noncolocated.yaml:
 # 4 trainer GPUs on one node, and two tp_size 2 SGLang engines on the other node's 4. Unlike that
 # synchronous recipe, generation runs one version ahead (max_lookahead_versions: 1 from the SC exemplar).
-defaults: ../../../grpo_math_1B_sglang_single_controller.yaml
+defaults: ../../grpo_math_1B_sglang_single_controller.yaml
 grpo:
   max_num_steps: 450
 checkpointing:

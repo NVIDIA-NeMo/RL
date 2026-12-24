@@ -45,7 +45,7 @@ Multimodal PPO requires `examples/run_single_controller.py`; the legacy `example
 
 The Single-Controller path supports multimodal PPO with vLLM generation and Megatron policy/value workers. The critic must use a compatible VLM architecture and tokenizer so both workers consume the same packed media representation; its checkpoint path may differ from the policy's. Using `value.model_name: ${policy.model_name}` is the simplest compatible configuration.
 
-The validated configuration uses a Qwen2.5-VL-style wrapper with TP=2, PP=1, CP=1, and sequence packing disabled. Wrappers that self-pack inputs or slice context-parallel inputs, such as Qwen3-VL, are not yet supported by this value-worker path. See the [Qwen2.5-VL-3B Geometry3K recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen2.5/vlm_ppo-qwen2.5-vl-3b-geometry3k-1n8g-megatron-single-controller.v1.yaml) for a complete configuration.
+The validated configuration uses a Qwen2.5-VL-style wrapper with TP=2, PP=1, CP=1, and sequence packing disabled. Wrappers that self-pack inputs or slice context-parallel inputs, such as Qwen3-VL, are not yet supported by this value-worker path. See the [Qwen2.5-VL-3B Geometry3K recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen2.5/vlm_ppo-qwen2.5-vl-3b-geometry3k-1n8g-megatron-single-controller.v1.yaml) for a complete configuration.
 
 ![CLEVR-CoGenT 100-step and MMPR-Tiny 300-step PPO versus GRPO fixed-set accuracy](../assets/vlm-ppo-vs-grpo-fixed-accuracy.png)
 
@@ -55,7 +55,7 @@ By default, PPO uses a colocated architecture where the **policy**, **value mode
 
 PPO also supports non-colocated vLLM generation. In this mode, the policy and value model continue to time-share one training `RayVirtualCluster`, while vLLM runs on a separate inference `RayVirtualCluster` in the same Ray cluster. Updated policy weights are transferred to vLLM through the cross-cluster collective refit path.
 
-SingleController PPO can instead keep the value model on separate, resident GPUs by setting `value.dedicated: true` and `value.resources.num_nodes` to the number of full value nodes. The default is shared placement (`dedicated: false`, `num_nodes: null`). This mode requires a Megatron policy, non-colocated generation occupying full nodes, and at least one full policy node after reserving generation and value nodes. The legacy `run_ppo.py` entrypoint does not support dedicated value placement. See the [dedicated value recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen2.5/ppo-qwen2.5-1.5b-math-3n8g-megatron-dedicated-value.yaml).
+SingleController PPO can instead keep the value model on separate, resident GPUs by setting `value.dedicated: true` and `value.resources.num_nodes` to the number of full value nodes. The default is shared placement (`dedicated: false`, `num_nodes: null`). This mode requires a Megatron policy, non-colocated generation occupying full nodes, and at least one full policy node after reserving generation and value nodes. The legacy `run_ppo.py` entrypoint does not support dedicated value placement. See the [dedicated value recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen2.5/ppo-qwen2.5-1.5b-math-3n8g-megatron-dedicated-value.yaml).
 
 ```yaml
 policy:
@@ -115,7 +115,7 @@ value:
       data_parallel_sharding_strategy: "optim_grads_params"
 ```
 
-For an Automodel PPO recipe, see [ppo-qwen2.5-1.5b-gsm8k-1n8g-automodel-valuetp2sp-dynbatch.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen/qwen2.5/ppo-qwen2.5-1.5b-gsm8k-1n8g-automodel-valuetp2sp-dynbatch.yaml).
+For an Automodel PPO recipe, see [ppo-qwen2.5-1.5b-gsm8k-1n8g-automodel-valuetp2sp-dynbatch.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen2.5/ppo-qwen2.5-1.5b-gsm8k-1n8g-automodel-valuetp2sp-dynbatch.yaml).
 
 ## Generalized Advantage Estimation (GAE)
 

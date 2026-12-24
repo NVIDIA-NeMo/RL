@@ -260,7 +260,7 @@ def _mm_coding_recipe_env() -> Iterator[None]:
     values = {
         "MM_CODING_BASE_CONFIG": os.path.join(
             repo_root,
-            "examples/configs/recipes/nemotron/nemotron3-nano-omni",
+            "examples/configs/recipes/nemotron3-nano-omni",
             "vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml",
         ),
         "MM_CODING_TRAIN_DATA": "/path/to/mm-coding-train.jsonl",

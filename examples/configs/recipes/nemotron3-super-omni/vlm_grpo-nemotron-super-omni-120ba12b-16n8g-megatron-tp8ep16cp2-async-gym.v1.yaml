@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/grpo_nanov3.yaml
+defaults: ../../../nemo_gym/grpo_nanov3.yaml
 grpo:
   num_prompts_per_step: 256
   max_num_steps: 1000

@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B_automodel_single_controller.yaml
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
 grpo:
   max_num_steps: 20
   val_period: 15

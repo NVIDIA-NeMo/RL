@@ -16,5 +16,5 @@ DRYRUN=1 IS_RELEASE=1 CONTAINER=... ACCOUNT=... PARTITION=... ./launch <script_p
 DRYRUN=2 IS_RELEASE=1 CONTAINER=... ACCOUNT=... PARTITION=... ./launch <script_path> <another_script_path> ...
 
 # Run one entry from tests/test_suites/release.txt
-IS_RELEASE=1 CONTAINER=... ACCOUNT=... PARTITION=... ./launch ../tests/test_suites/llama/llama3.1/grpo-llama3.1-8b-instruct-4n8g-automodel-long.v3.sh
+IS_RELEASE=1 CONTAINER=... ACCOUNT=... PARTITION=... ./launch ../tests/test_suites/llama3.1/grpo-llama3.1-8b-instruct-4n8g-automodel-long.v3.sh
 ```

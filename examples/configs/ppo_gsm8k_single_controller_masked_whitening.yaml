@@ -1,4 +1,4 @@
-defaults: ./recipes/qwen/qwen2.5/ppo-qwen2.5-1.5b-gsm8k-2n8g-megatron-valuetp2sp-dynbatch-noncolocated-async-single-controller.yaml
+defaults: ./recipes/qwen2.5/ppo-qwen2.5-1.5b-gsm8k-2n8g-megatron-valuetp2sp-dynbatch-noncolocated-async-single-controller.yaml
 ppo:
   max_num_steps: 40
   masked_reward_policy: include

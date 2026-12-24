@@ -1,4 +1,4 @@
-defaults: ../../../../nemo_gym/grpo_qwen3_30ba3b_thinking_swe1.yaml
+defaults: ../../../nemo_gym/grpo_qwen3_30ba3b_thinking_swe1.yaml
 grpo:
   num_prompts_per_step: 16
 checkpointing:

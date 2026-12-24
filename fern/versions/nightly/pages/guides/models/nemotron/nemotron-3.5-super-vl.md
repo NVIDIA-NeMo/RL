@@ -39,10 +39,10 @@ All recipes use vLLM generation. The text and image recipes colocate generation 
 
 | Algo | Data | Seq | Train EP / CP | vLLM TP/EP | `max_new_tokens` | Nodes | Recipe |
 |---|---|---|---|---|---|---|---|
-| DAPO (text) | DAPO-Math-17K / AIME-2024 | 9216 | 4 / 1 | 4 / 4 | 8192 | 16 x 4 GPUs (colocated) | [`dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml) |
-| GRPO (image) | CLEVR-CoGenT | 8192 | 4 / 1 | 4 / 4 | 4096 | 16 x 4 GPUs (colocated) | [`vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml) |
+| DAPO (text) | DAPO-Math-17K / AIME-2024 | 9216 | 4 / 1 | 4 / 4 | 8192 | 16 x 4 GPUs (colocated) | [`dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml) |
+| GRPO (image) | CLEVR-CoGenT | 8192 | 4 / 1 | 4 / 4 | 4096 | 16 x 4 GPUs (colocated) | [`vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml) |
 | Async GRPO (agentic, NeMo Gym) | `workplace_assistant` | 16384 | 4 / 2 | 4 / 4 | 8192 | 8 train + 8 gen x 4 GPUs | [`workplace_assistant_automodel.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/nemo_gym/nemotron-3.5-super-vl/workplace_assistant_automodel.yaml) |
-| Async PPO (agentic, NeMo Gym, batch 360) | `workplace_assistant` | 16384 | 16 / 1 (TP4) | 4 / 4 | 8192 | 12 shared policy/critic + 8 gen x 4 GPUs | [`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) |
+| Async PPO (agentic, NeMo Gym, batch 360) | `workplace_assistant` | 16384 | 16 / 1 (TP4) | 4 / 4 | 8192 | 12 shared policy/critic + 8 gen x 4 GPUs | [`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) |
 
 The three Automodel recipes use 16 x 4-GPU GB200 nodes and training EP4. PPO uses 20 x 4-GPU GB200 nodes and Megatron EP16. All use vLLM TP4/EP4 (one engine per generation node). See [Parallelism](#parallelism) for the backend-specific EP constraints.
 
@@ -103,7 +103,7 @@ Settings specific to this recipe, on top of the model-specific settings above:
 
 #### Megatron PPO, batch 360
 
-[`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) uses the same text-only Gym task with PPO and a learned critic. It runs through `examples/run_single_controller.py`, which selects PPO when the config contains a `ppo` block. Gym handles the multi-step tool loop within each outer rollout.
+[`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) uses the same text-only Gym task with PPO and a learned critic. It runs through `examples/run_single_controller.py`, which selects PPO when the config contains a `ppo` block. Gym handles the multi-step tool loop within each outer rollout.
 
 | Setting | PPO batch 360 | Published GRPO reference |
 | --- | --- | --- |
@@ -155,11 +155,11 @@ The text and image recipes default to 16 nodes x 4 GPUs; agentic GRPO uses 8 tra
 ```bash
 # Text DAPO (DAPO-Math-17K / AIME-2024)
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/nemotron/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml
+  --config examples/configs/recipes/nemotron3.5-super-vl/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml
 
 # Image GRPO (CLEVR-CoGenT)
 uv run examples/run_vlm_grpo.py \
-  --config examples/configs/recipes/nemotron/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml
+  --config examples/configs/recipes/nemotron3.5-super-vl/vlm_grpo-nemotron3.5-super-vl-120BA12B-clevr-16n4g-automodel.yaml
 
 # Agentic GRPO (NeMo Gym workplace_assistant)
 uv run examples/nemo_gym/run_grpo_nemo_gym.py \
@@ -183,7 +183,7 @@ export CHECKPOINT_DIR=/path/to/shared/ppo-super-vl-b360
 export NRL_MEGATRON_CHECKPOINT_DIR=/path/to/shared/megatron-initial-super-vl
 
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/nemotron/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml \
+  --config examples/configs/recipes/nemotron3.5-super-vl/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml \
   policy.model_name="$MODEL_DIR" \
   checkpointing.checkpoint_dir="$CHECKPOINT_DIR" \
   +policy.megatron_cfg.env_vars.NRL_MEGATRON_CHECKPOINT_DIR="$NRL_MEGATRON_CHECKPOINT_DIR" \

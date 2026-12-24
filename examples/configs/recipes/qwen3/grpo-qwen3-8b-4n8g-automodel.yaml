@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 # GRPO Math baseline (NO speculative decoding): Qwen3-8B (thinking ON),
 # Automodel backend, 4 nodes x 8 GPUs. Control arm for the
 # draft co-training siblings (grpo-qwen3-8b-4n8g-automodel-{dspark,

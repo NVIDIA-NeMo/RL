@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B_megatron.yaml
+defaults: ../../grpo_math_1B_megatron.yaml
 grpo:
   num_generations_per_prompt: 8
   max_num_steps: 1000

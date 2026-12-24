@@ -1,4 +1,4 @@
-defaults: ../../../ppo_math_1B_megatron_single_controller.yaml
+defaults: ../../ppo_math_1B_megatron_single_controller.yaml
 ppo:
   num_prompts_per_step: 64
   num_generations_per_prompt: 1

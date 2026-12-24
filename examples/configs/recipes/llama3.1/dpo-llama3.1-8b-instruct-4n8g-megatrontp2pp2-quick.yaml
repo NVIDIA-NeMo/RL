@@ -1,4 +1,4 @@
-defaults: ../../../dpo.yaml
+defaults: ../../dpo.yaml
 dpo:
   max_num_steps: 20
   val_period: 50

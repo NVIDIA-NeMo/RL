@@ -1,4 +1,4 @@
-defaults: ../../../dpo.yaml
+defaults: ../../dpo.yaml
 dpo:
   val_global_batch_size: 32
   val_at_start: false

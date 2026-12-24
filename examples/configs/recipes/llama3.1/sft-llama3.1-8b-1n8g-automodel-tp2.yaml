@@ -1,4 +1,4 @@
-defaults: ../../../sft.yaml
+defaults: ../../sft.yaml
 sft:
   max_num_steps: 350
   val_period: 500

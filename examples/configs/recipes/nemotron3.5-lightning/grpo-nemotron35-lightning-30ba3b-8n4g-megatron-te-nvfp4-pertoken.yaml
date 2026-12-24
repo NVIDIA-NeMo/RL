@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 # Candidate Lightning recipe: 32 prompts x 16 responses, 20k response budget.
 # Routed ReLU2 experts use TE NVFP4 and per-token vLLM NVFP4 refits; the BF16
 # catch-all keeps Mamba, attention and shared experts unquantized.

@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_qwen30ba3b_megatron.yaml
+defaults: ../../grpo_math_qwen30ba3b_megatron.yaml
 grpo:
   num_prompts_per_step: 16
   num_generations_per_prompt: 8

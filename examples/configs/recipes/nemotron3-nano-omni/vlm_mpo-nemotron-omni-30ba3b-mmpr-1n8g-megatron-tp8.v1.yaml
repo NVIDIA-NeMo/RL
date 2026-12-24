@@ -1,4 +1,4 @@
-defaults: ../../../vlm_mpo.yaml
+defaults: ../../vlm_mpo.yaml
 mpo:
   max_num_steps: 7000
   val_period: 100

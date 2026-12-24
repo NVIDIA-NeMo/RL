@@ -1,4 +1,4 @@
-defaults: ../../../sft_vlm_3B.yaml
+defaults: ../../sft_vlm_3B.yaml
 sft:
   max_num_steps: 1000
   val_period: 0

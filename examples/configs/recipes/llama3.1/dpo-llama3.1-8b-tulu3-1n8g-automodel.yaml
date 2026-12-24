@@ -1,4 +1,4 @@
-defaults: ../../../dpo.yaml
+defaults: ../../dpo.yaml
 cluster:
   gpus_per_node: 8
 policy:

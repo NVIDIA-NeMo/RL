@@ -1,4 +1,4 @@
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 # Validated end-to-end W4A4 per-token NVFP4 recipe for Qwen3-30B-A3B-Base on
 # 8 nodes with 4 NVIDIA Blackwell GPUs per node. Policy training uses TE NVFP4;
 # colocated vLLM rollout quantizes updated BF16 expert weights during refit.

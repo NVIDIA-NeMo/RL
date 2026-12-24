@@ -1,4 +1,4 @@
-defaults: ../../../distillation_math.yaml
+defaults: ../../distillation_math.yaml
 distillation:
   num_prompts_per_step: 64
   max_num_steps: 20

@@ -12,7 +12,7 @@
 #
 # Per ms-swift's CISPO recipe and ScaleRL (arXiv:2510.13786), we use a
 # very loose lower clip and a much wider upper clip (eps_high = 5.0).
-defaults: ../../../grpo_math_qwen30ba3b_megatron.yaml
+defaults: ../../grpo_math_qwen30ba3b_megatron.yaml
 grpo:
   num_prompts_per_step: 32
   num_generations_per_prompt: 16

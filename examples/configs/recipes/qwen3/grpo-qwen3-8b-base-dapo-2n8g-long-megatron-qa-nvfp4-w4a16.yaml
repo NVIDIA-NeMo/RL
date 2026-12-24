@@ -1,5 +1,5 @@
 # DAPO + Qwen3-8B-Base + NVFP4 W4A16 + Megatron, 2 nodes x 8 GPUs.
-defaults: ../../../grpo_math_1B.yaml
+defaults: ../../grpo_math_1B.yaml
 
 grpo:
   batch_multiplier: 2
