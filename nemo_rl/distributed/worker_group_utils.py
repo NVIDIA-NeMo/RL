@@ -21,6 +21,7 @@ from nemo_rl.utils.nsys import (
     NRL_NSYS_EXTRA_OPTIONS,
     NRL_NSYS_PROFILE_STEP_RANGE,
     NRL_NSYS_WORKER_PATTERNS,
+    apply_nsys_extra_options,
 )
 
 
@@ -33,7 +34,8 @@ def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
     Returns:
         Dictionary containing {"nsight": config} if pattern matches, empty dict otherwise.
         When NRL_NSYS_EXTRA_OPTIONS is set, its key/value pairs are merged into the
-        nsight config (user-supplied keys override the built-in defaults).
+        nsight config (user-supplied keys override the built-in defaults; a null value
+        removes that default).
     """
     assert not (bool(NRL_NSYS_WORKER_PATTERNS) ^ bool(NRL_NSYS_PROFILE_STEP_RANGE)), (
         "Either both NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE must be set, or neither. See https://github.com/NVIDIA/NeMo-RL/tree/main/docs/nsys-profiling.md for more details."
@@ -73,7 +75,7 @@ def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
                     f"Merging NRL_NSYS_EXTRA_OPTIONS into nsight config for worker "
                     f"'{worker_name}': {NRL_NSYS_EXTRA_OPTIONS}"
                 )
-                nsight_config.update(NRL_NSYS_EXTRA_OPTIONS)
+                apply_nsys_extra_options(nsight_config, NRL_NSYS_EXTRA_OPTIONS)
             return {"nsight": nsight_config}
 
     return {}

@@ -36,6 +36,7 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
@@ -60,12 +61,7 @@ from nemo_rl.models.generation.interfaces import (
     verify_right_padding,
 )
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
-from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
-    VllmConfig,
-    validate_vllm_async_actor_settings,
-    validate_vllm_quantization_config,
-)
+from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
     draft_module_sharing_disable_required,
@@ -128,35 +124,20 @@ def http_server_api_key_and_worker_config(
 ) -> tuple[Optional[str], VllmConfig]:
     """Generate the exposed HTTP server's bearer token and the worker config carrying it.
 
-    Reads ``vllm_cfg.http_server_api_key_required`` and ``vllm_cfg.expose_http_server``
+    Reads ``vllm_cfg.http_server_api_key_required``
     from ``config``. When the flag is off, no key exists and ``config`` is returned as
     the worker config. When it is on, a random URL-safe key is generated and placed as
     ``vllm_cfg.http_server_api_key`` in a shallow copy of ``config``; the workers
     receive that copy and refuse OpenAI-route requests without the key. ``config``
     itself is never modified, so the job's saved and logged configuration does not
-    carry the key. The flag without an exposed server is a configuration error:
-    there would be no server to protect and no key to hand to Gym.
+    carry the key.
 
     Returns:
         ``(api_key, worker_config)``; ``api_key`` is None when no key is required.
     """
     vllm_cfg = config["vllm_cfg"]
-    if "http_server_api_key" in vllm_cfg:
-        # A key set in the YAML would be enforced by the workers but never
-        # handed to Gym (every call a 401), and would land in the saved and
-        # logged configuration.
-        raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key is filled by "
-            "VllmGeneration and must not be set in the configuration; set "
-            "vllm_cfg.http_server_api_key_required: true instead."
-        )
     if not vllm_cfg.get("http_server_api_key_required"):
         return None, config
-    if not vllm_cfg.get("expose_http_server"):
-        raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key_required requires "
-            "vllm_cfg.expose_http_server: true"
-        )
     api_key = secrets.token_urlsafe(32)
     worker_config = {**config, "vllm_cfg": {**vllm_cfg, "http_server_api_key": api_key}}
     return api_key, worker_config
@@ -218,7 +199,9 @@ class _TokenCaptureSetup:
     generation_cut_control_timeout_s: float | None
     prefix_write_max_rows: int
     prefix_write_max_tokens: int
+    prefix_writers: int
     prefix_read_max_rows: int
+    invalidate_rewritten_history: bool
 
 
 class VllmGeneration(GenerationInterface):
@@ -308,9 +291,6 @@ class VllmGeneration(GenerationInterface):
             workers_per_node: Workers per node override
             defer_model_load: If True, defer model loading for overlapped init
         """
-        validate_vllm_quantization_config(config)
-        validate_vllm_async_actor_settings(config)
-
         # Store config
         self.cfg = config
         self._defer_model_load = defer_model_load
@@ -326,40 +306,10 @@ class VllmGeneration(GenerationInterface):
         )
         self.dp_size = cluster.world_size() // self.model_parallel_size
 
-        if self.pp_size > 1:
-            assert self.cfg["vllm_cfg"]["async_engine"], (
-                "When pipeline_parallel_size > 1, async_engine must be set to True in the vLLM configuration. "
-                "You can enable it by adding `policy.generation.vllm_cfg.async_engine=true` to your command."
-            )
-
-        if self.ep_size > 1:
-            assert self.ep_size % self.tp_size == 0, (
-                "When EP > 1, EP must be a multiple of TP since vLLM's EP = DP * TP. "
-                "Please update your configuration to set expert_parallel_size to a multiple of tensor_parallel_size."
-            )
         self.vllm_dp_size = resolve_vllm_dp_size(self.tp_size, self.ep_size)
         assert self.dp_size % self.vllm_dp_size == 0, (
             f"Data parallel size ({self.dp_size}) must be a multiple of vLLM data parallel size ({self.vllm_dp_size})."
         )
-
-        if dynamo_enabled(self.cfg) and not self.cfg["vllm_cfg"]["async_engine"]:
-            raise ValueError(
-                "policy.generation.dynamo=true serves the async vLLM engine; set "
-                "vllm_cfg.async_engine=true (configure_generation_config does)."
-            )
-
-        # Validate sampling parameters early to avoid resource allocation with unsupported configs.
-        top_k: int | None = self.cfg["top_k"]
-        if top_k is not None and top_k != -1 and top_k < 1:
-            raise ValueError(
-                f"top_k valid values: i) None or -1: no filtering. ii) >= 1: top-k filtering. Got top_k={top_k}."
-            )
-
-        top_p: float = self.cfg["top_p"]
-        if top_p <= 0 or top_p > 1.0:
-            raise ValueError(
-                f"top_p valid values: i) 1.0: no filtering. ii) (0, 1]: top-p filtering. Got top_p={top_p}."
-            )
 
         # Ensure all required VllmConfig fields are present
         missing_keys = [
@@ -376,18 +326,26 @@ class VllmGeneration(GenerationInterface):
             f"Please update your configuration to include all required VLLM parameters."
         )
 
+        discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
+        if discard_weights_on_sleep is True:
+            if self._speculation_blocks_weight_discard():
+                raise ValueError(
+                    "generation.vllm_cfg.discard_weights_on_sleep is not supported "
+                    "with this speculative decoding method and policy refit "
+                    "configuration. Disable discard for this configuration. See #2646."
+                )
+
         assert_reload_refit_config_supported(self.cfg)
 
-        extension_fqn = self.cfg.get("worker_extension_cls_fqn")
-        if extension_fqn is not None and self.cfg.get("quant_cfg") is not None:
-            raise ValueError(
-                "worker_extension_cls_fqn and quant_cfg are mutually exclusive: "
-                "a custom generation worker cannot be combined with ModelOpt "
-                "quantization"
+        if self.cfg["vllm_cfg"]["async_engine"]:
+            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
+        else:
+            worker_cls = (
+                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
             )
-        if extension_fqn is not None:
-            # Validate registration before allocating workers or placement groups.
-            get_actor_python_env(extension_fqn)
+        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
+        # Validate registration before allocating workers or placement groups.
+        get_actor_python_env(worker_cls)
 
         self.sharding_annotations = NamedSharding(
             layout=np.arange(cluster.world_size()).reshape(
@@ -412,16 +370,6 @@ class VllmGeneration(GenerationInterface):
             use_unified_pg=needs_cross_node_parallelism,
         )
 
-        # Create worker builder for VllmGenerationWorker
-        if self.cfg["vllm_cfg"]["async_engine"]:
-            worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
-        else:
-            worker_cls = (
-                "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
-            )
-        worker_cls = resolve_generation_worker_cls(worker_cls, self.cfg)
-        if extension_fqn is not None:
-            worker_cls = extension_fqn
         # The exposed HTTP server's per-job bearer token. Generated once here so
         # every worker checks the same key, and kept on the instance so setup can
         # hand it to the NeMo-Gym model server as policy_api_key. Only the copy of
@@ -442,12 +390,16 @@ class VllmGeneration(GenerationInterface):
         env_vars = {}
         # User-supplied per-recipe env vars (e.g. vllm_cfg.env_vars in the yaml).
         # Scoped to this generation config so it does not impact other test cases.
-        for k, v in self.cfg["vllm_cfg"].get("env_vars", {}).items():
+        for k, v in (self.cfg["vllm_cfg"].get("env_vars") or {}).items():
             env_vars[str(k)] = str(v)
         # Explicitly set NCCL_CUMEM_ENABLE to 1 to avoid the P2P initialization error for PyNCCLCommunicator.
         # See https://github.com/NVIDIA-NeMo/RL/issues/564 for more details.
         if not self.cfg["colocated"]["enabled"]:
             env_vars["NCCL_CUMEM_ENABLE"] = "1"
+
+        # torch 2.15 made the eager NCCL backend the default. It picks its GPU from LOCAL_RANK,
+        # which every worker of one engine inherits from the actor, so they all pick the same GPU.
+        env_vars.setdefault("TORCH_DIST_USE_NCCL2", "0")
 
         if needs_cross_node_parallelism:
             # When using cross-node model parallelism with non-colocated inference,
@@ -485,6 +437,7 @@ class VllmGeneration(GenerationInterface):
                 bundle_indices_list=node_bundle_indices,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             # Use standard worker group creation for non-parallel case
@@ -495,6 +448,7 @@ class VllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # Number of data parallel groups is the number of tied worker groups
@@ -923,7 +877,9 @@ class VllmGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install ledger-authoritative token capture in every DP-leader worker.
 
@@ -949,7 +905,9 @@ class VllmGeneration(GenerationInterface):
             generation_cut_control_timeout_s,
             prefix_write_max_rows,
             prefix_write_max_tokens,
+            prefix_writers,
             prefix_read_max_rows,
+            invalidate_rewritten_history,
         )
         futures = self.worker_group.run_all_workers_single_data(
             "setup_token_capture",
@@ -1700,6 +1658,10 @@ class VllmGeneration(GenerationInterface):
             return True
 
         if self._dynamo_serves(data):
+            if "sampling_params" in data:
+                raise ValueError(
+                    "Per-request sampling is unavailable with Dynamo generation"
+                )
             if validate_generate_data(data):
                 yield await self._generate_through_dynamo(data, greedy)
             return
@@ -1722,7 +1684,10 @@ class VllmGeneration(GenerationInterface):
         """One rollout through the frontend, sampled by the engine as natively."""
         # Local import: nemo_rl.experience pulls the rollout stack, which must not
         # become a load-time dependency of the generation backend.
-        from nemo_rl.experience.failures import GenerationUnavailable
+        from nemo_rl.experience.failures import (
+            GenerationUnavailable,
+            UnsupportedOutputCap,
+        )
         from nemo_rl.models.generation.dynamo.rollout_client import (
             post_rollout,
             rollout_payload,
@@ -1733,6 +1698,12 @@ class VllmGeneration(GenerationInterface):
             f"but received batch_size={data.size}. Please handle batching "
             "outside this method."
         )
+        if (data.get("max_new_tokens_for_sample") or [None])[0] is not None:
+            raise UnsupportedOutputCap(
+                "Per-sample max_new_tokens_for_sample caps are not supported "
+                "through the Dynamo frontend; set policy.generation.dynamo=false "
+                "to use them."
+            )
         verify_right_padding(data, pad_value=self.cfg["_pad_token_id"])
         input_length = int(data["input_lengths"][0].item())
         input_ids = data["input_ids"][0]
@@ -1783,8 +1754,19 @@ class VllmGeneration(GenerationInterface):
             print(f"Error during policy preparation: {e}")
             return False
 
-    def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
-        """Sleep workers and reset prefix cache."""
+    def finish_generation(
+        self,
+        *args: Any,
+        discard_weights: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        """Sleep workers and reset prefix cache.
+
+        Args:
+            discard_weights: Use vLLM sleep level 2 to release weight storage.
+                Set this only when a full refit is guaranteed before the next
+                generation.
+        """
         try:
             # Choose the appropriate method based on setting
             # non-colocated only needs reset prefix cache, no need to sleep.
@@ -1798,10 +1780,15 @@ class VllmGeneration(GenerationInterface):
                     if self.cfg["vllm_cfg"]["async_engine"]
                     else "reset_prefix_cache"
                 )
+            worker_kwargs = {"sleep_level": 2 if discard_weights else 1}
+            if not self.cfg["colocated"]["enabled"]:
+                worker_kwargs = {}
+
             # Use run_all_workers_single_data for methods that don't need data
             futures = self.worker_group.run_all_workers_single_data(
                 method_name,
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+                **worker_kwargs,
             )
             # Wait for all futures to complete
             results = ray.get(futures)
@@ -1809,6 +1796,29 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error during policy preparation: {e}")
             return False
+
+    def _speculation_blocks_weight_discard(self) -> bool:
+        """Return whether the speculative decoding and refit setup blocks discard."""
+        vllm_kwargs = self.cfg.get("vllm_kwargs")
+        if not vllm_kwargs:
+            return False
+
+        speculative_config = vllm_kwargs.get("speculative_config")
+        if (
+            not speculative_config
+            or speculative_config.get("num_speculative_tokens") == 0
+        ):
+            return False
+
+        method = speculative_config.get("method")
+        if method in ("deepseek_mtp", "mtp"):
+            return self.cfg.get("_mtp_weights_from_refit") is not True
+
+        # Partial streams can omit draft-private parameters such as embeddings.
+        return (
+            self.cfg.get("_draft_weights_from_refit") is not True
+            or self.cfg.get("_draft_full_refit") is not True
+        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""
@@ -2144,9 +2154,13 @@ class VllmGeneration(GenerationInterface):
     def drain_latest_logger_metrics(self) -> dict[str, Any]:
         """Consume latest values without transferring full worker histories."""
         metrics = self.drain_latest_vllm_logger_metrics()
-        if metrics and self._dynamo_runtime is not None:
+        # From the URLs: the controller's pickled copy has no runtime object.
+        if metrics and self.dynamo_frontend_urls:
+            # Deferred: only a Dynamo run loads the managed runtime.
+            from nemo_rl.models.generation.dynamo.managed_runtime import frontend_load
+
             # A call waiting in a frontend is in no engine's counts.
-            metrics.update(self._dynamo_runtime.frontend_load())
+            metrics.update(frontend_load(self.dynamo_frontend_urls))
         return metrics
 
     def __del__(self) -> None:

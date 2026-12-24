@@ -259,9 +259,8 @@ def test_episode_reply_identity_must_match_request(key):
         (False, GymTransportError, FailureClass.INFRA),
     ],
 )
-@pytest.mark.parametrize("compatibility_response", [False, True])
 def test_handled_episode_failure_is_never_a_scored_result(
-    terminal, error_type, failure_class, compatibility_response
+    terminal, error_type, failure_class
 ):
     row = _row()
     _prepare([row])
@@ -273,13 +272,6 @@ def test_handled_episode_failure_is_never_a_scored_result(
         "stage": "verification",
         "partial_response": {"id": "partial"},
     }
-    if compatibility_response:
-        reply = {
-            "_ng_failure_class": "environment_server_failed",
-            "_ng_failure_terminal": terminal,
-            "_ng_failure_message": "verification failed",
-            "_ng_failure_stage": "verification",
-        }
     with pytest.raises(
         error_type, match="verification failed.*stage=verification"
     ) as error:
@@ -317,6 +309,47 @@ def test_response_free_result_requires_token_capture(compatibility_response):
         ]
         == 0.75
     )
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("compatibility_response", [False, True])
+def test_taskset_validation_retains_rewards_without_response(
+    capture: bool, compatibility_response: bool
+) -> None:
+    class Collector:
+        def run_examples(
+            self, *, examples, head_server_config, route_failures_to_sidecar
+        ):
+            async def score(row):
+                reply = _reply(row)
+                del reply["result"]["response"]
+                return row, reply["result"] if compatibility_response else reply
+
+            return [score(row) for row in examples]
+
+    cls = NemoGym.__ray_metadata__.modified_class
+    env = cls.__new__(cls)
+    env.__init__({})
+    env.rh = object()
+    env.rch = Collector()
+    env.head_server_config = object()
+    env._tokenizer = object()
+    env._token_capture_enabled = capture
+    env._environment_server_routes = {"weather:train": "weather_environment"}
+
+    async def collect():
+        return [
+            item
+            async for item in env._stream_rollouts(
+                [_row()], "validation", skip_postprocess=True
+            )
+        ]
+
+    [(row_index, agent_ref, result, _)] = asyncio.run(collect())
+    assert row_index == 0
+    assert agent_ref is None
+    assert result["full_result"]["reward"] == 0.75
+    assert result["receipt"] is None
 
 
 @pytest.mark.parametrize("attempt,capture_key", [(0, "17-0"), (2, "17-0-a2")])

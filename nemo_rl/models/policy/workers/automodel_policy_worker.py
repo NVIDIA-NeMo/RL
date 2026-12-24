@@ -16,7 +16,7 @@ import gc
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Generator, Iterable, Optional, Tuple, cast
 
 import ray
@@ -26,16 +26,26 @@ from nemo_automodel.components.distributed.tensor_utils import (
     get_cpu_state_dict,
     to_local_if_dtensor,
 )
+from nemo_automodel.components.distributed.tp_replicas import (
+    synchronize_tp_replica_gradients,
+)
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.tied_weights import is_tied_word_embeddings
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import (
+    LossFunction,
+    MetricNormalizer,
+    get_objective_reduction,
+)
+from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_row_outputs
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -81,7 +91,10 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
-from nemo_rl.models.automodel.utils import release_moe_dispatcher_state
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    release_moe_dispatcher_state,
+)
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -91,9 +104,13 @@ from nemo_rl.models.policy.interfaces import (
 )
 from nemo_rl.models.policy.utils import (
     LoraRefitMode,
+    broadcast_hf_buckets_via_distributed_impl,
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_runtime_env_for_policy_worker,
+    iter_named_tensor_buckets,
+    materialize_refit_tensor,
+    send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 from nemo_rl.models.policy.workers.checkpoint_engine import (
@@ -114,6 +131,104 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
+_MODEL_OWNED_GRAD_DIVISOR_ATTR = "_nemo_model_owned_grad_divisor"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ModelOwnedRefitSpec:
+    """One HF view and its source rank within the owner group."""
+
+    source_rank: int
+    name: str
+    shape: torch.Size
+    dtype: torch.dtype
+
+
+def _refit_state_items(
+    state_dict: Mapping[str, torch.Tensor],
+) -> Iterator[tuple[str, torch.Tensor, torch.distributed.ProcessGroup | None]]:
+    """Read ownership before detaching entries from state_dict(keep_vars=True)."""
+    for name, value in state_dict.items():
+        # Module extra state (e.g. Transformer Engine metadata) is not an HF weight.
+        if name.rpartition(".")[2] == "_extra_state" or _is_lora_adapter_tensor(name):
+            continue
+        # AutoModel exposes ownership only through this optional parameter marker.
+        if getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None:
+            owner_group = None
+        elif not isinstance(value, DTensor):
+            raise TypeError(f"Model-owned parameter {name!r} must be a DTensor")
+        elif value.device_mesh.ndim != 1:
+            raise ValueError(
+                f"Model-owned DTensor {name!r} requires a 1D owner mesh, "
+                f"got ndim={value.device_mesh.ndim}"
+            )
+        else:
+            owner_group = value.device_mesh.get_group()
+        tensor = value.detach() if isinstance(value, torch.Tensor) else value
+        yield name, tensor, owner_group
+
+
+def _gather_model_owned_views(
+    model: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    process_group: torch.distributed.ProcessGroup,
+    target_dtype: torch.dtype,
+) -> tuple[dict[str, torch.Tensor], list[_ModelOwnedRefitSpec]]:
+    """Gather HF metadata in owner order while keeping the views rank-local."""
+    adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+    if any(isinstance(view, DTensor) for _, view in adapted_views):
+        raise TypeError(
+            f"State-dict adapter must export model-owned parameter {name!r} as "
+            "rank-local tensors"
+        )
+
+    source_rank = torch.distributed.get_rank(process_group)
+    local_specs = [
+        _ModelOwnedRefitSpec(
+            source_rank=source_rank,
+            name=fqn,
+            shape=view.shape,
+            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
+        )
+        for fqn, view in adapted_views
+    ]
+    owner_world_size = torch.distributed.get_world_size(process_group)
+    gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
+    torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
+
+    seen_names: set[str] = set()
+    ordered_specs: list[_ModelOwnedRefitSpec] = []
+    for source_specs in gathered:
+        assert source_specs is not None
+        for spec in source_specs:
+            if spec.name in seen_names:
+                raise ValueError(
+                    f"Duplicate model-owned HF refit key {spec.name!r} across owner ranks"
+                )
+            seen_names.add(spec.name)
+            ordered_specs.append(spec)
+    return dict(adapted_views), ordered_specs
+
+
+def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
+    for gate in gates:
+        if gate.aux_loss_coeff != 0:
+            raise ValueError(
+                "AutoModel streaming, DAPO or dynamic batching requires MoE auxiliary loss "
+                f"coefficient=0, got gate.aux_loss_coeff={gate.aux_loss_coeff}. "
+                "For Qwen3.5, set "
+                "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
+            )
+        if dynamic and gate.bias_update_factor > 0:
+            raise ValueError(
+                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0, "
+                f"got gate.bias_update_factor={gate.bias_update_factor}. "
+                "Padding tokens can affect expert loads with both fixed and dynamic "
+                "batching. Use a model with router bias updates disabled."
+            )
+
 
 @dataclass
 class _TrainStepState:
@@ -122,27 +237,51 @@ class _TrainStepState:
     loss_fn: LossFunction
     gbs: int
     mbs: int
-    router_loads: list[tuple[Gate, Optional[torch.Tensor]]]
+    gates: list[tuple[Gate, Optional[torch.Tensor]]]
+    local_valid_seqs: torch.Tensor
+    local_valid_toks: torch.Tensor
+    metric_normalizations: dict[str, MetricNormalizer]
     dispatched: bool = False
+    deferred_normalization: bool = False
+    failed: bool = False
+    local_rows: int = 0
+    num_chunks: int = 0
+    all_mb_metrics: list[dict[str, Any]] = field(default_factory=list)
     metrics: Optional[dict[str, Any]] = None
 
 
 def _refit_tensor_dtype(
     fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
 ) -> torch.dtype:
-    """Preserve the dtype of non-floating-point buffers and FP32 MoE router state.
+    """Preserve non-floating buffers and inference-critical FP32 state.
 
     Integer/bool buffers (e.g. the reduced-vocab draft's d2t index map) must
     keep their dtype — token ids are not representable in bf16. FP32
     ``e_score_correction_bias`` tensors are inference-critical MoE router
-    state and must also stay FP32.
+    state and must also stay FP32. SSM ``A_log`` and mHC hyper-connection
+    ``hc_{attn,ffn}_{base,scale}`` parameters also remain FP32 in the
+    inference model; downcasting their refit payload loses precision before
+    the inference loader copies them into FP32 storage.
+
+    Without optimizer-owned FP32 master weights, Automodel loads the model
+    in FP32. With optimizer-owned masters, it loads the model in the runtime
+    dtype, while individual parameters such as ``dt_bias`` may still be FP32.
+    In either case, the inference engine's storage dtype determines which
+    source FP32 tensors need to retain their precision. Add a leaf to the
+    allowlist only if the pinned inference engines store it in FP32 and
+    Automodel exports it in FP32 for every architecture in scope.
     """
     if not tensor.is_floating_point():
         return tensor.dtype
-    is_router_correction_bias = fqn.rsplit(".", maxsplit=1)[-1] == (
-        "e_score_correction_bias"
-    )
-    if is_router_correction_bias and tensor.dtype == torch.float32:
+    preserve_fp32 = fqn.rsplit(".", maxsplit=1)[-1] in {
+        "e_score_correction_bias",
+        "A_log",
+        "hc_attn_base",
+        "hc_attn_scale",
+        "hc_ffn_base",
+        "hc_ffn_scale",
+    }
+    if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype
     return default_dtype
 
@@ -251,7 +390,8 @@ def _module_params_generator(
     Args:
         model: The model whose parameters to generate.
         target_dtype: The default dtype for refit tensors. Source-FP32
-            ``e_score_correction_bias`` tensors retain FP32.
+            ``e_score_correction_bias``, ``A_log``, and
+            ``hc_{attn,ffn}_{base,scale}`` tensors retain FP32.
 
     Yields:
         Tuples of (fully_qualified_name, tensor) where tensors are converted to
@@ -268,14 +408,37 @@ def _module_params_generator(
     module_map = {
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
-    state_dict = model.state_dict()
+    state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    for name, tensor in state_dict.items():
-        if _is_lora_adapter_tensor(name):
+    for name, tensor, owner_group in _refit_state_items(state_dict):
+        if owner_group is not None:
+            local_by_name, ordered_specs = _gather_model_owned_views(
+                model,
+                name,
+                tensor,
+                process_group=owner_group,
+                target_dtype=target_dtype,
+            )
+            for spec in ordered_specs:
+                if spec.name in local_by_name:
+                    view = (
+                        local_by_name[spec.name]
+                        .to(spec.dtype, non_blocking=True)
+                        .contiguous()
+                    )
+                else:
+                    view = torch.empty(
+                        spec.shape, dtype=spec.dtype, device=tensor.device
+                    )
+                torch.distributed.broadcast(
+                    view, group=owner_group, group_src=spec.source_rank
+                )
+                yield spec.name, view
+                del view
+            del local_by_name
             continue
-        full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
-        merged_tensor = _maybe_merge_lora_weight(module_map, name, full_tensor)
 
+        merged_tensor = _maybe_merge_lora_weight(module_map, name, tensor)
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
             refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
@@ -286,7 +449,6 @@ def _module_params_generator(
             del adapted_tensor
         del adapted_fqn_tensors
         del merged_tensor
-        del full_tensor
 
 
 def automodel_params_generator(
@@ -374,22 +536,38 @@ def _grouped_expert_lora_adapters(
     return module, (module.lora_down_A, module.lora_down_B)
 
 
+def _full_tensor_if_dtensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+
 @torch.no_grad()
 def _maybe_merge_lora_weight(
     module_map: dict[str, nn.Module],
     fqn: str,
     tensor: torch.Tensor,
 ) -> torch.Tensor:
+    """Return the full refit weight with any LoRA update merged in FP32."""
     expert_module, expert_adapters = _grouped_expert_lora_adapters(module_map, fqn)
     if expert_module is not None and expert_adapters is not None:
-        # GroupedExperts(DeepEP)LoRA computes `x @ W + (x @ A @ B) * scale` per expert, so
-        # the merge is a per-expert batched matmul in the same orientation as W -- no
-        # transpose. A/B are sharded over the expert dimension exactly as W is under expert
-        # parallelism, so full_tensor() gathers them in the same expert order.
-        lora_a, lora_b = (
-            adapter.full_tensor() if isinstance(adapter, DTensor) else adapter
-            for adapter in expert_adapters
+        # DTensor bmm preserves the expert batch shard. An additional FSDP
+        # shard can split the contraction dimension, so gather those inputs first.
+        can_merge_locally = (
+            isinstance(tensor, DTensor)
+            and tensor.placements == (Shard(0),)
+            and all(
+                isinstance(adapter, DTensor)
+                and adapter.device_mesh == tensor.device_mesh
+                and adapter.placements == tensor.placements
+                for adapter in expert_adapters
+            )
         )
+        if can_merge_locally:
+            lora_a, lora_b = expert_adapters
+        else:
+            tensor = _full_tensor_if_dtensor(tensor)
+            lora_a, lora_b = map(_full_tensor_if_dtensor, expert_adapters)
+
+        # Grouped experts use x @ W + (x @ A @ B) * scale, without a transpose.
         delta = torch.bmm(
             lora_a.to(device=tensor.device, dtype=torch.float32),
             lora_b.to(device=tensor.device, dtype=torch.float32),
@@ -397,8 +575,10 @@ def _maybe_merge_lora_weight(
         # Match dense LoRA's single-rounded fp32 merge without mutating the base.
         merged = tensor.to(torch.float32) + delta * expert_module.scale
         del delta
-        return merged.to(tensor.dtype)
+        merged = merged.to(tensor.dtype)
+        return _full_tensor_if_dtensor(merged)
 
+    tensor = _full_tensor_if_dtensor(tensor)
     if not fqn.endswith(".weight"):
         return tensor
     module_name = fqn[: -len(".weight")]
@@ -663,7 +843,9 @@ class AutomodelPolicyWorkerImpl(
         # reference stays anchored to the same policy across resumes.
         self.reference_model_state_dict = None
         if init_reference_model:
-            self.reference_model_state_dict = setup_reference_model_state(self.model)
+            self.reference_model_state_dict = setup_reference_model_state(
+                self.model, lora_enabled=self.lora_enabled
+            )
 
         self._weight_exporter = (
             PipelineWeightExporter(
@@ -693,6 +875,34 @@ class AutomodelPolicyWorkerImpl(
             self.sampling_params,
             _runtime_is_reward_model,  # Duplicate, already set as _is_reward_model
         ) = runtime_config
+
+    def validate_sc_moe_gates(self) -> None:
+        """Check loaded MoE gates for streaming, DAPO and dynamic batching."""
+        _validate_sc_moe_gates(
+            (module for module in self.model.modules() if isinstance(module, Gate)),
+            dynamic=self.cfg["dynamic_batching"]["enabled"],
+        )
+
+    def validate_sc_lora(self) -> None:
+        """Check the loaded modules after AutoModel has applied the LoRA targets."""
+        tied_lm_head = is_tied_word_embeddings(self.model)
+        for name, module in self.model.named_modules():
+            # PEFT checkpoints save adapters only, not mutable router buffers.
+            if isinstance(module, Gate) and module.bias_update_factor > 0:
+                raise ValueError(
+                    f"AutoModel SC LoRA requires gate_bias_update_factor=0 at {name}: "
+                    "PEFT checkpoints cannot restore dynamic router bias."
+                )
+            if (
+                tied_lm_head
+                and isinstance(module, LinearLoRA)
+                and canonical_parameter_fqn(name).rsplit(".", 1)[-1] == "lm_head"
+            ):
+                raise ValueError(
+                    "AutoModel SC merged LoRA cannot refit a tied lm_head separately "
+                    "from the input embeddings. Set match_all_linear=false and "
+                    "exclude lm_head from the LoRA targets."
+                )
 
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
@@ -770,11 +980,12 @@ class AutomodelPolicyWorkerImpl(
         )
 
     def _clip_policy_grad_norm(self) -> torch.Tensor:
-        """Clip the policy's gradients and return the pre-clip norm on CPU.
+        """Sync TP-replicated gradients, clip, and return the pre-clip norm on CPU.
 
-        num_label_tokens=None avoids rescaling gradients already normalized by
-        the loss.
+        Call once per optimizer update. num_label_tokens=None avoids rescaling
+        gradients already normalized by the loss.
         """
+        synchronize_tp_replica_gradients([self.model], self.device_mesh)
         grad_norm = scale_grads_and_clip_grad_norm(
             self.max_grad_norm,
             [self.model],
@@ -954,6 +1165,9 @@ class AutomodelPolicyWorkerImpl(
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
                     if draft_runtime is not None:
+                        synchronize_tp_replica_gradients(
+                            [self.draft_model], self.device_mesh
+                        )
                         draft_grad_norm = float(
                             scale_grads_and_clip_grad_norm(
                                 self.max_grad_norm,
@@ -1024,18 +1238,30 @@ class AutomodelPolicyWorkerImpl(
             raise RuntimeError("an SC step requires an optimizer and scheduler")
         batch_size = self.cfg["train_global_batch_size"] if gbs is None else gbs
         micro_batch_size = self.cfg["train_micro_batch_size"] if mbs is None else mbs
+        dynamic = self.cfg["dynamic_batching"]["enabled"]
+        alignment = self.dp_size if dynamic else self.dp_size * micro_batch_size
+        if batch_size <= 0 or micro_batch_size <= 0 or batch_size % alignment != 0:
+            divisor = "DP size for dynamic batching" if dynamic else "DP size × MBS"
+            raise ValueError(
+                f"GBS and MBS must be positive and GBS must be divisible by {divisor}, "
+                f"got gbs={batch_size}, mbs={micro_batch_size}, dp_size={self.dp_size}"
+            )
         if (
-            batch_size <= 0
-            or micro_batch_size <= 0
-            or batch_size % (self.dp_size * micro_batch_size) != 0
+            self.pipeline is not None
+            and micro_batch_size != self.pipeline.pp_microbatch_size
         ):
-            raise ValueError("GBS must be positive and divisible by DP size × MBS")
+            raise ValueError(
+                "Pipeline parallelism runs microbatches of "
+                f"{self.pipeline.pp_microbatch_size} samples "
+                "(policy.train_micro_batch_size), but this step requested "
+                f"mbs={micro_batch_size}."
+            )
         state = _TrainStepState(
             loss_fn=loss_fn,
             gbs=batch_size,
             mbs=micro_batch_size,
             # AutoModel Gate keeps this training accumulator outside state_dict.
-            router_loads=[
+            gates=[
                 (
                     module,
                     module._cumulative_expert_load.detach().clone()
@@ -1045,36 +1271,74 @@ class AutomodelPolicyWorkerImpl(
                 for module in self.model.modules()
                 if isinstance(module, Gate)
             ],
+            local_valid_seqs=torch.tensor(0.0, dtype=torch.float64, device="cuda"),
+            local_valid_toks=torch.tensor(0.0, dtype=torch.float64, device="cuda"),
+            metric_normalizations=loss_fn.metric_normalizations
+            if isinstance(loss_fn, ClippedPGLossFn)
+            else {},
         )
+        if dynamic:
+            _validate_sc_moe_gates((gate for gate, _ in state.gates), dynamic=True)
         self.optimizer.zero_grad()
         self.model.train()
         self._train_step_state = state
 
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Compute a full dispatch's gradients using existing numerical primitives.
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one aligned dispatch without committing the optimizer.
 
-        One dispatch may contain many backend forward/backward microbatches.
-        Requires exactly one complete batch; streaming is not supported.
+        Returns the loss's per-row outputs in ``data`` row order, keyed by the
+        names in its ``row_output_kinds`` and the in-loss keep mask, each present
+        only when the loss returns it.
         """
         state = self._train_step_state
         if state is None:
             raise RuntimeError("begin_train_step must precede train_microbatch")
-        if state.dispatched:
+        if state.failed:
+            raise RuntimeError(
+                "train dispatch failed; abort this step before continuing"
+            )
+        if state.dispatched and not state.deferred_normalization:
             raise RuntimeError(
                 "AutoModel SC accepts exactly one full-batch dispatch per step"
             )
-        state.dispatched = True
+        try:
+            return self._train_microbatch_body(state, data)
+        except Exception:
+            state.failed = True
+            raise
+
+    def _train_microbatch_body(
+        self, state: _TrainStepState, data: BatchedDataDict[Any]
+    ) -> dict[str, Any]:
+        """Run a dispatch, retaining numerator gradients for partial batches."""
         sizes = torch.tensor([data.size, -data.size], device="cuda")
         torch.distributed.all_reduce(
             sizes, op=torch.distributed.ReduceOp.MIN, group=self.dp_mesh.get_group()
         )
         minimum, negative_maximum = sizes.tolist()
         local_gbs = state.gbs // self.dp_size
-        if minimum != local_gbs or -negative_maximum != local_gbs:
+        dynamic = self.cfg["dynamic_batching"]["enabled"]
+        if (
+            minimum != -negative_maximum
+            or minimum <= 0
+            or (not dynamic and minimum % state.mbs)
+            or state.local_rows + minimum > local_gbs
+        ):
             raise ValueError(
-                f"AutoModel SC requires {local_gbs} rows on every DP rank; "
+                f"AutoModel SC requires equal positive rows on every DP rank "
+                f"(MBS-aligned for static batching), "
+                f"without exceeding {local_gbs} rows per step; "
                 f"received between {minimum} and {-negative_maximum}. Abort this step."
             )
+        if not state.dispatched:
+            state.deferred_normalization = minimum < local_gbs
+            if state.deferred_normalization:
+                self._raise_if_pipeline_parallel("SingleController streaming training")
+                if not dynamic:
+                    _validate_sc_moe_gates(
+                        (gate for gate, _ in state.gates), dynamic=False
+                    )
+        state.dispatched = True
         with self.timer.time("train"):
             sequence_dim, _ = check_sequence_dim(data)
             self.model.train()
@@ -1090,58 +1354,164 @@ class AutomodelPolicyWorkerImpl(
                 if empty_cache_steps and mb_idx % empty_cache_steps == 0:
                     torch.cuda.empty_cache()
 
-            gb_result = process_global_batch(
-                data.to("cuda"),
-                state.loss_fn,
-                self.dp_mesh.get_group(),
-                batch_idx=0,
-                batch_size=local_gbs,
-            )
+            if state.deferred_normalization:
+                batch = data.to("cuda")
+                local_seqs, local_toks, _ = get_objective_reduction(
+                    state.loss_fn
+                ).local_counts(batch)
+                state.local_valid_seqs += local_seqs
+                state.local_valid_toks += local_toks
+                placeholder = torch.tensor(1.0, device="cuda")
+                gb_result: dict[str, Any] = {
+                    "batch": batch,
+                    "global_valid_seqs": placeholder,
+                    "global_valid_toks": placeholder,
+                }
+            else:
+                gb_result = process_global_batch(
+                    data.to("cuda"),
+                    state.loss_fn,
+                    self.dp_mesh.get_group(),
+                    batch_idx=0,
+                    batch_size=local_gbs,
+                )
             global_valid_seqs = gb_result["global_valid_seqs"]
             global_valid_toks = gb_result["global_valid_toks"]
-            processed_iterator, iterator_len = get_microbatch_iterator(
-                gb_result["batch"],
-                cast(dict[str, Any], self.cfg),
-                state.mbs,
-                self.dp_mesh,
-                tokenizer=self.tokenizer,
-            )
-            mb_results = self._forward_backward(
-                processed_iterator,
-                loss_post_processor,
-                forward_only=False,
-                global_valid_seqs=global_valid_seqs,
-                global_valid_toks=global_valid_toks,
-                sequence_dim=sequence_dim,
-                num_global_batches=1,
-                num_valid_microbatches=iterator_len,
-                on_microbatch_start=on_microbatch_start,
-            )
+            if global_valid_seqs <= 0 or global_valid_toks <= 0:
+                raise ValueError("AutoModel SC step has no valid response tokens")
+            if self.pipeline is not None:
+                execution_batches = self._plan_execution_batches(
+                    gb_result["batch"], state.mbs
+                )
+                mb_results = pipeline_forward_backward(
+                    self.pipeline,
+                    execution_batches,
+                    loss_post_processor,
+                    autocast_context_factory=self._autocast_context,
+                    forward_only=False,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    sampling_params=self.sampling_params,
+                    sequence_dim=sequence_dim,
+                    dp_size=self.dp_size,
+                    cp_size=self.cp_size,
+                    num_global_batches=1,
+                )
+                iterator_len = sum(
+                    execution_batch.num_real_microbatches
+                    for execution_batch in execution_batches
+                )
+            else:
+                processed_iterator, iterator_len = get_microbatch_iterator(
+                    gb_result["batch"],
+                    cast(dict[str, Any], self.cfg),
+                    state.mbs,
+                    self.dp_mesh,
+                    tokenizer=self.tokenizer,
+                )
+                mb_results = self._forward_backward(
+                    processed_iterator,
+                    loss_post_processor,
+                    forward_only=False,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    sequence_dim=sequence_dim,
+                    num_global_batches=1,
+                    num_valid_microbatches=iterator_len,
+                    on_microbatch_start=on_microbatch_start,
+                )
             mb_losses = []
             all_mb_metrics = []
+            row_outputs: dict[str, list[Any]] = {}
             for mb_idx, (_, loss_metrics) in enumerate(mb_results):
                 if mb_idx < iterator_len:
-                    loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[0][
-                        "lr"
-                    ]
-                    loss_metrics["global_valid_seqs"] = global_valid_seqs.item()
-                    loss_metrics["global_valid_toks"] = global_valid_toks.item()
+                    for key, rows in pop_row_outputs([loss_metrics]).items():
+                        row_outputs.setdefault(key, []).extend(rows)
+                    if not state.deferred_normalization:
+                        loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
+                            0
+                        ]["lr"]
+                        loss_metrics["global_valid_seqs"] = global_valid_seqs.item()
+                        loss_metrics["global_valid_toks"] = global_valid_toks.item()
                     if loss_metrics["num_valid_samples"] > 0:
                         mb_losses.append(loss_metrics["loss"])
                         all_mb_metrics.append(loss_metrics)
-            state.metrics = aggregate_training_statistics(
-                losses=[torch.tensor(mb_losses).sum().item()],
-                all_mb_metrics=all_mb_metrics,
-                grad_norm=None,
-                dp_group=self.dp_mesh.get_group(),
-                dtype=self.dtype,
-            )
+            if state.deferred_normalization:
+                state.all_mb_metrics.extend(all_mb_metrics)
+                release_moe_dispatcher_state(self.model)
+            else:
+                step_losses = [torch.tensor(mb_losses).sum().item()]
+                if self.pipeline is not None:
+                    # Only the last stage computes row outputs, but PP rank 0 writes them to TQ.
+                    step_losses, all_mb_metrics, row_outputs = (
+                        broadcast_object_from_last_stage(
+                            self.pipeline, (step_losses, all_mb_metrics, row_outputs)
+                        )
+                    )
+                state.metrics = aggregate_training_statistics(
+                    losses=step_losses,
+                    all_mb_metrics=all_mb_metrics,
+                    grad_norm=None,
+                    dp_group=self.dp_mesh.get_group(),
+                    dtype=self.dtype,
+                )
+            state.local_rows += minimum
+            state.num_chunks += 1
+        return row_outputs
+
+    def _finalize_streaming_metrics(self, state: _TrainStepState) -> None:
+        """Normalize accumulated gradients and metrics once for the entire step."""
+        counts = torch.stack((state.local_valid_seqs, state.local_valid_toks))
+        torch.distributed.all_reduce(counts, group=self.dp_mesh.get_group())
+        global_seqs, global_toks = counts.tolist()
+        if global_seqs <= 0 or global_toks <= 0:
+            raise ValueError("AutoModel streaming step has no valid response tokens")
+        valid_seqs, valid_toks = counts.unbind()
+        factors = metric_normalizer_scales(
+            get_objective_reduction(state.loss_fn),
+            global_valid_toks=valid_toks,
+            global_valid_seqs=valid_seqs,
+            global_objective_denominator=valid_toks,
+        )
+        loss_scale = factors[MetricNormalizer.LOSS_DIVISOR]
+        for parameter in self.model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.mul_(loss_scale)
+        metrics = []
+        for contribution in state.all_mb_metrics:
+            normalized = {
+                name: value
+                * factors[
+                    state.metric_normalizations.get(name, MetricNormalizer.LOSS_DIVISOR)
+                ]
+                for name, value in contribution.items()
+            }
+            normalized[LEARNING_RATE_KEY] = self.optimizer.param_groups[0]["lr"]
+            normalized["global_valid_seqs"] = global_seqs
+            normalized["global_valid_toks"] = global_toks
+            metrics.append(normalized)
+        state.metrics = aggregate_training_statistics(
+            losses=[torch.tensor([metric["loss"] for metric in metrics]).sum().item()],
+            all_mb_metrics=metrics,
+            grad_norm=None,
+            dp_group=self.dp_mesh.get_group(),
+            dtype=self.dtype,
+        )
 
     def finish_train_step(self) -> dict[str, Any]:
         """Commit one update; a failed commit requires checkpoint recovery."""
         state = self._train_step_state
-        if state is None or state.metrics is None:
-            raise RuntimeError("finish requires one successfully completed full batch")
+        if state is None or state.failed or state.num_chunks == 0:
+            raise RuntimeError(
+                "finish requires a successfully completed dispatch and no failure"
+            )
+        if state.deferred_normalization:
+            try:
+                self._finalize_streaming_metrics(state)
+            except Exception:
+                state.failed = True
+                raise
+        assert state.metrics is not None
         # Keep the fence raised until cleanup also succeeds: a failure after
         # optimizer.step still leaves the caller unsure whether it committed.
         self._train_step_commit_failed = True
@@ -1165,9 +1535,11 @@ class AutomodelPolicyWorkerImpl(
         state = self._train_step_state
         if state is None:
             return
-        for gate, load in state.router_loads:
-            gate._cumulative_expert_load = load
+        for gate, cumulative_load in state.gates:
+            gate._cumulative_expert_load = cumulative_load
         self.optimizer.zero_grad()
+        if self.pipeline is not None:
+            release_pipeline_runtime_state(self.pipeline)
         release_moe_dispatcher_state(self.model)
         self._train_step_state = None
 
@@ -1196,7 +1568,7 @@ class AutomodelPolicyWorkerImpl(
         logprob_batch_size = (
             micro_batch_size
             if micro_batch_size is not None
-            else self.cfg["logprob_batch_size"]
+            else self.cfg.get("logprob_batch_size", self.cfg["train_micro_batch_size"])
         )
 
         # Validate sequence dimension
@@ -1249,6 +1621,7 @@ class AutomodelPolicyWorkerImpl(
                 replay_context = microbatch_replay_context(
                     self._router_replay_gates if require_router_replay else None,
                     processed_mb,
+                    cp_sharder=prepared.cp_sharder,
                 )
                 with (
                     replay_context,
@@ -1395,8 +1768,9 @@ class AutomodelPolicyWorkerImpl(
 
                 all_rm_scores.append(rm_scores)
 
-        all_rm_scores = torch.cat(all_rm_scores, dim=0)
-        all_rm_scores = all_rm_scores.squeeze(-1).cpu()
+        # ScorePostProcessor already dropped the head's size-1 dim, so this is
+        # [batch]; squeezing again would make a one-row batch 0-d.
+        all_rm_scores = torch.cat(all_rm_scores, dim=0).cpu()
         return_data = BatchedDataDict[ScoreOutputSpec](
             {
                 "scores": all_rm_scores,
@@ -1649,11 +2023,14 @@ class AutomodelPolicyWorkerImpl(
         with torch.no_grad():
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
-                self.model.state_dict().items(), pin_memory=True
+                reference_model_state_items(self.model, lora_enabled=self.lora_enabled),
+                pin_memory=True,
             )
 
             # Swap reference model state_dict to self.model
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(self.reference_model_state_dict[k])
 
@@ -1680,7 +2057,9 @@ class AutomodelPolicyWorkerImpl(
             self.sampling_params = saved_sampling_params
 
             # Restore train model state_dict
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(curr_state_dict[k])
 
@@ -1717,9 +2096,20 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
-        for name, tensor in self.model.state_dict().items():
-            if _is_lora_adapter_tensor(name):
+        state_dict = self.model.state_dict(keep_vars=True)
+        for name, tensor, owner_group in _refit_state_items(state_dict):
+            if owner_group is not None:
+                _, ordered_specs = _gather_model_owned_views(
+                    self.model,
+                    name,
+                    tensor,
+                    process_group=owner_group,
+                    target_dtype=self.dtype,
+                )
+                for spec in ordered_specs:
+                    state_dict_info[spec.name] = (spec.shape, spec.dtype)
                 continue
+
             full_tensor = (
                 tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
             )
@@ -1838,11 +2228,6 @@ class AutomodelPolicyWorkerImpl(
         if self.cpu_offload:
             self.model = self.move_to_cuda(self.model)
 
-        from nemo_rl.models.policy.utils import (
-            iter_named_tensor_buckets,
-            send_hf_buckets_via_ipc_actor_impl,
-        )
-
         bucket_iter = iter_named_tensor_buckets(
             self._iter_refit_params(include_draft=False),
             buffer_size_bytes=buffer_size_bytes,
@@ -1852,6 +2237,66 @@ class AutomodelPolicyWorkerImpl(
             rollout_engines=list(rollout_engines),
             worker_state=self._refit_transport_state("sglang_ipc"),
         )
+
+    @torch.no_grad()
+    @wrap_with_nvtx_name("automodel_policy_worker/update_weights_to_sglang_distributed")
+    def update_weights_to_sglang_distributed(
+        self,
+        *,
+        rollout_engines: list[ray.actor.ActorHandle],
+        rollout_engine_lock: ray.actor.ActorHandle,
+        buffer_size_bytes: int,
+        target_precision: str = "bf16",
+        sglang_quantization_cfg: dict[str, Any] | None = None,
+    ) -> None:
+        """Broadcast HF tensor buckets to disaggregated SGLang engines from rank 0."""
+        if sglang_quantization_cfg is not None:
+            configured_precision = sglang_quantization_cfg["scheme"]
+            if target_precision != configured_precision:
+                raise ValueError(
+                    "SGLang refit target precision does not match its quantization "
+                    f"config: target={target_precision!r}, "
+                    f"configured={configured_precision!r}."
+                )
+        if target_precision != "bf16":
+            raise ValueError(
+                "The Automodel policy only supports BF16 SGLang refits; "
+                f"got target_precision={target_precision!r}."
+            )
+
+        state = self._refit_transport_state("sglang_dist")
+        if self.rank == 0 and state.get("group") is None:
+            raise RuntimeError(
+                "connect_sglang_rollout_engines_distributed must be called "
+                "before update_weights_to_sglang_distributed."
+            )
+
+        if self.cpu_offload:
+            self.model = self.move_to_cuda(self.model)
+
+        try:
+            params = self._iter_refit_params(include_draft=False)
+            if self.rank != 0:
+                # All ranks participate in FSDP2/EP collectives, but only rank 0 sends weights.
+                for _, tensor in params:
+                    materialize_refit_tensor(tensor)
+                    del tensor
+                return
+
+            state["weight_version"] = state.get("weight_version", 0) + 1
+            broadcast_hf_buckets_via_distributed_impl(
+                bucket_iterator=iter_named_tensor_buckets(
+                    params, buffer_size_bytes=buffer_size_bytes
+                ),
+                rollout_engines=list(rollout_engines),
+                rollout_engine_lock=rollout_engine_lock,
+                group_name=state["group_name"],
+                model_update_group=state["group"],
+                weight_version=state["weight_version"],
+            )
+        finally:
+            if self.cpu_offload:
+                self.model = self.move_to_cpu(self.model)
 
     def _checkpoint_engine_params(
         self,

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import json
+import logging
 import os
 import random
 import re
@@ -57,6 +58,8 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_and_free_port,
     _init_ray,
     _reserve_data_plane_ports,
+    get_bundle_gpu_id,
+    get_reordered_bundle,
 )
 from nemo_rl.utils.venvs import create_local_venv
 from tests.unit.conftest import TEST_ASSETS_DIR
@@ -399,6 +402,50 @@ def test_create_sorted_bundle_indices_for_unified_pg():
     assert len(cluster._sorted_bundle_indices) == 2
     assert 0 in cluster._sorted_bundle_indices
     assert 1 in cluster._sorted_bundle_indices
+
+
+def test_get_bundle_gpu_id_matches_bundle_probe():
+    """get_bundle_gpu_id returns the GPU Ray assigned to each bundle."""
+    cluster = RayVirtualCluster(bundle_ct_per_node_list=[2], use_gpus=True)
+    try:
+        (pg,) = cluster.get_placement_groups()
+        bundles, gpu_ids, _ = get_reordered_bundle(pg)
+        expected = dict(zip(bundles, gpu_ids))
+        assert {b: get_bundle_gpu_id(pg, b) for b in range(2)} == expected
+        assert len(set(expected.values())) == 2
+    finally:
+        cluster.shutdown()
+
+
+def test_claim_gpu_metrics_one_group_per_cluster(caplog):
+    """Only one process can sample a GPU: the first group on a cluster samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=2, name="shared"
+    )
+    assert cluster.claim_gpu_metrics("a") is True
+    assert cluster.claim_gpu_metrics("a") is True  # the same group again, e.g. rebuilt
+    with caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"):
+        assert cluster.claim_gpu_metrics("b") is False
+    assert "in a's reports; b's reports have none" in caplog.text
+
+
+@pytest.mark.parametrize("max_colocated,expected", [(2, False), (1, True)])
+def test_claim_gpu_metrics_generation_yields_only_shared_gpus(max_colocated, expected):
+    """Colocated generation leaves the GPUs to training; on its own GPUs it samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=max_colocated
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is expected
+
+
+def test_claim_gpu_metrics_yielding_group_created_first_leaves_the_claim_open():
+    """PPO builds vLLM before the policy and the critic: the policy still samples."""
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], max_colocated_worker_groups=3
+    )
+    assert cluster.claim_gpu_metrics("vllm_policy", yields_shared_gpu=True) is False
+    assert cluster.claim_gpu_metrics("lm_policy") is True
+    assert cluster.claim_gpu_metrics("lm_value") is False
 
 
 def test_node_ids_name_each_node_of_the_cluster_once():
@@ -969,10 +1016,47 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         assert payload["all_system"], (payload["envs"], payload["constants"])
     else:
         envs = payload["envs"]
+        from nemo_rl.utils.venvs import uv_lock_flag
+
+        expected_prefix = f"uv run {uv_lock_flag()}"
         assert envs[
             "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker"
-        ].startswith("uv run")
-        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith("uv run")
+        ].startswith(expected_prefix)
+        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(expected_prefix)
+
+
+@pytest.mark.parametrize(
+    "uv_frozen, expected_flag",
+    [
+        pytest.param(None, "--locked", id="unset"),
+        pytest.param("0", "--locked", id="falsy"),
+        pytest.param("1", "--frozen", id="enabled"),
+    ],
+)
+def test_py_executables_and_registry_honor_uv_frozen(
+    uv_frozen: str | None, expected_flag: str
+):
+    env = {k: v for k, v in os.environ.items() if k != "UV_FROZEN"}
+    env["NEMO_RL_PY_EXECUTABLES_SYSTEM"] = "0"
+    if uv_frozen is not None:
+        env["UV_FROZEN"] = uv_frozen
+    result = subprocess.run(
+        [sys.executable, "-c", _REGISTRY_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+
+    expected_prefix = f"uv run {expected_flag} "
+    uv_constants = {k: v for k, v in payload["constants"].items() if k != "SYSTEM"}
+    assert "BASE" in uv_constants
+    for name, cmd in uv_constants.items():
+        assert cmd.startswith(expected_prefix), (name, cmd)
+    for fqn, cmd in payload["envs"].items():
+        if cmd != payload["constants"]["SYSTEM"]:
+            assert cmd.startswith(expected_prefix), (fqn, cmd)
 
 
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
@@ -1008,10 +1092,48 @@ def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
     env = {**launcher, **kept}
     spec = "importlib.util.find_spec"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=object()):
-        hook()
-        assert dict(os.environ) == kept
+    worker_bin = "/opt/ray_venvs/trtllm/bin"
+    fake_exe = "nemo_rl.distributed.ray_worker_setup.sys.executable"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=None):
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=object()),
+    ):
+        hook()
+        expected = {**kept, "PATH": worker_bin}
+        assert dict(os.environ) == expected
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=None),
+    ):
         hook()
         assert dict(os.environ) == env
+
+    # With an existing PATH, the worker venv bin dir is prepended once in TRT-LLM
+    # workers (including when it appears later in PATH) and left untouched in
+    # other workers.
+    for initial_path in (
+        "/opt/nemo_rl_venv/bin:/usr/bin",
+        f"/opt/nemo_rl_venv/bin{os.pathsep}{worker_bin}{os.pathsep}/usr/bin",
+    ):
+        with (
+            patch(fake_exe, f"{worker_bin}/python"),
+            patch.dict(os.environ, {"PATH": initial_path}, clear=True),
+            patch(spec, return_value=object()),
+        ):
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+            # Idempotent on repeated calls.
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, {"PATH": "/opt/nemo_rl_venv/bin:/usr/bin"}, clear=True),
+        patch(spec, return_value=None),
+    ):
+        hook()
+        assert os.environ["PATH"] == "/opt/nemo_rl_venv/bin:/usr/bin"

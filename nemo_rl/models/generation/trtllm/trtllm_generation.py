@@ -22,7 +22,7 @@ to time-multiplex GPU memory between training and inference phases.
 import asyncio
 import os
 from collections import defaultdict
-from typing import Any, AsyncGenerator, Literal, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Literal, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -49,9 +49,34 @@ from nemo_rl.models.generation.trtllm.config import (
     role_tensor_parallel_size,
 )
 
+if TYPE_CHECKING:
+    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneConfig
+
 
 class TrtllmGeneration(GenerationInterface):
     """TRT-LLM generation backend (requires trtllm_cfg.async_engine=true)."""
+
+    @classmethod
+    def validate_settings(cls, master_config: "MasterConfig") -> None:
+        """Reject conflicting TRT-LLM SingleController settings."""
+        generation = cast(TrtllmConfig, master_config.policy["generation"])
+        trtllm_cfg = generation["trtllm_cfg"]
+        if trtllm_cfg.get("in_flight_weight_updates"):
+            trtllm_recompute = bool(
+                trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+            )
+            async_recompute = (
+                master_config.async_rl.recompute_kv_cache_after_weight_updates
+            )
+            if trtllm_recompute != async_recompute:
+                raise ValueError(
+                    "async_rl.recompute_kv_cache_after_weight_updates="
+                    f"{async_recompute} conflicts with "
+                    "policy.generation.trtllm_cfg."
+                    f"recompute_kv_cache_after_weight_updates={trtllm_recompute} "
+                    "when trtllm_cfg.in_flight_weight_updates=true: the two must agree."
+                )
 
     @staticmethod
     def init_cluster_placement_groups(
@@ -68,10 +93,6 @@ class TrtllmGeneration(GenerationInterface):
                 for role in ("prefill", "decode")
             )
         pp = trtllm_cfg.get("pipeline_parallel_size", 1)
-        assert pp == 1, (
-            "TRT-LLM backend does not support pipeline parallelism yet "
-            f"(pipeline_parallel_size={pp}, must be 1)."
-        )
         # GPUs held by the *widest single engine*. Deliberately not a replica's
         # width: this decides use_unified_pg, which exists so one tied worker
         # group can take bundles across nodes, and the tied group is an engine
@@ -83,20 +104,6 @@ class TrtllmGeneration(GenerationInterface):
         # unified PG for nothing.
         widest_engine_gpus = engine_tp * pp
         colocated = bool(config.get("colocated", {}).get("enabled", False))
-
-        # Colocated time-multiplexes the GPUs: engines sleep (dropping the whole
-        # KV pool) while the policy trains. Disaggregation cannot survive that --
-        # a replica's prefill and decode engines must be resident *at the
-        # same time* for the transceiver to hand a prefilled cache over, and the
-        # disagg servers hold HTTP connections to engines that would be asleep.
-        # Reject the combination instead of hanging on the first request after a
-        # sleep.
-        assert not (disagg.enabled and colocated), (
-            "PD disaggregation requires non-colocated generation: colocated mode "
-            "sleeps the engines between rollouts, which drops the KV cache the "
-            "transceiver needs. Set colocated.enabled=false or "
-            "generation.disaggregation.enabled=false."
-        )
 
         needs_cross_node = widest_engine_gpus > cluster.num_gpus_per_node
         assert not (needs_cross_node and colocated), (
@@ -150,32 +157,6 @@ class TrtllmGeneration(GenerationInterface):
             f"({self._engine_tps}) but the cluster has {cluster.world_size()}."
         )
 
-        # MoE: TRT-LLM partitions TP on MoE layers into moe_tp x moe_ep, so the
-        # product must equal that engine's TP width. Validate here to fail fast
-        # -- the LLM constructor would otherwise raise a less actionable error
-        # deep inside the engine. Under disaggregation this is per role, since
-        # both TP and the MoE split can differ between prefill and decode.
-        if self._disagg_cfg.enabled:
-            engine_configs = [
-                (f"trtllm_cfg.{role}_engine", role_engine_config(self.cfg, role))
-                for role in ("prefill", "decode")
-            ]
-        else:
-            engine_configs = [("trtllm_cfg", self.cfg["trtllm_cfg"])]
-
-        for label, kwargs in engine_configs:
-            m_tp = kwargs.get("moe_tensor_parallel_size")
-            m_ep = kwargs.get("moe_expert_parallel_size")
-            if m_tp is None and m_ep is None:
-                continue
-            product = (m_tp or 1) * (m_ep or 1)
-            engine_tp = int(kwargs["tensor_parallel_size"])
-            assert product == engine_tp, (
-                f"{label}: moe_tensor_parallel_size ({m_tp}) * "
-                f"moe_expert_parallel_size ({m_ep}) = {product} must equal "
-                f"tensor_parallel_size ({engine_tp})."
-            )
-
         missing_keys = [k for k in TrtllmConfig.__required_keys__ if k not in self.cfg]
         if "model_name" not in self.cfg:
             missing_keys.append("model_name")
@@ -205,16 +186,8 @@ class TrtllmGeneration(GenerationInterface):
         # One disagg server actor and one URL per replica; stay empty unless
         # disaggregation is on. See _start_disagg_servers.
         self._disagg_actors: list[ray.actor.ActorHandle] = []
+        self._disagg_capture_state: Optional[ray.actor.ActorHandle] = None
         self._disagg_server_urls: list[Optional[str]] = []
-        # The synchronous TRT-LLM engine path is no longer supported: only the
-        # async worker wires up colocated sleep/wakeup, IPC-ZMQ refit, and
-        # per-sample streaming. Fail loudly at setup rather than silently
-        # running a half-supported path.
-        assert self.cfg["trtllm_cfg"].get("async_engine", False), (
-            "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
-            "synchronous engine path (async_engine=false) is no longer supported."
-        )
-
         self.init_cluster_placement_groups(cluster, config)
 
         # Engines differ from one another only under disaggregation, so the
@@ -280,6 +253,7 @@ class TrtllmGeneration(GenerationInterface):
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
                 dp_leader_worker_indices=self._replica_owner_indices,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             self.worker_group = RayWorkerGroup(
@@ -289,6 +263,7 @@ class TrtllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # post-init on workers (starts HTTP server when expose_http_server=true,
@@ -570,6 +545,7 @@ class TrtllmGeneration(GenerationInterface):
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
         from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+            DisaggCaptureStateActor,
             DisaggServerActor,
         )
 
@@ -590,6 +566,7 @@ class TrtllmGeneration(GenerationInterface):
         base_port = disagg.frontend_base_port
 
         self._disagg_actors = []
+        self._disagg_capture_state = DisaggCaptureStateActor.remote()
         futures = []
         for replica_idx in range(self.num_replicas):
             base = replica_idx * per_replica
@@ -640,6 +617,7 @@ class TrtllmGeneration(GenerationInterface):
                     num_frontends=n_fe,
                     port=base_port + replica_idx * n_fe + fe_idx,
                     serve_args=serve_args,
+                    capture_state=self._disagg_capture_state,
                 )
                 self._disagg_actors.append(actor)
                 # start() waits for readiness and returns the URL; the server
@@ -1059,7 +1037,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "nccl_reshard_refit_async",
             refit_timeout_s=refit_timeout_s,
@@ -1105,7 +1085,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "update_weights_from_collective_async",
             drain=not in_flight,
@@ -1133,7 +1115,73 @@ class TrtllmGeneration(GenerationInterface):
           * ``NcclExtension.update_weights_from_collective`` (NCCL path)
           * ``NcclExtension.update_weights_via_ipc_zmq`` (IPC-ZMQ path)
         """
+        trtllm_cfg = self.cfg["trtllm_cfg"]
+        if trtllm_cfg.get("in_flight_weight_updates"):
+            return bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
         return True
+
+    def setup_token_capture(
+        self,
+        dp_cfg: "DataPlaneConfig",
+        staging_partition: str,
+        *,
+        capture_media: bool = False,
+        media_family: str | None = None,
+        top_logprobs: int = 0,
+        generation_prefix_cuts_enabled: bool = False,
+        generation_cut_control_token: str | None = None,
+        generation_cut_control_timeout_s: float | None = None,
+        prefix_write_max_rows: int = 0,
+        prefix_write_max_tokens: int = 0,
+        prefix_writers: int = 0,
+        prefix_read_max_rows: int = 0,
+        invalidate_rewritten_history: bool = False,
+    ) -> None:
+        """Install token capture on every PD disagg frontend.
+
+        The frontends are where Gym's capture admissions enter and finished
+        responses leave, so they stage each call's token delta to
+        TransferQueue (see :mod:`nemo_rl.models.generation.trtllm.token_capture`).
+        Text-only; returns ``None`` (no media column spec).
+        """
+        if capture_media:
+            raise NotImplementedError("TRT-LLM token capture is text-only")
+        if top_logprobs:
+            raise NotImplementedError(
+                "TRT-LLM token capture does not stage sampler top-k log-probs "
+                "(policy.generation.top_logprobs)"
+            )
+        if generation_prefix_cuts_enabled:
+            raise NotImplementedError(
+                "generation-prefix recovery is not implemented for TRT-LLM inference"
+            )
+        if not self._disagg_actors:
+            raise NotImplementedError(
+                "TRT-LLM token capture is hosted by the PD disagg frontends; "
+                "enable policy.generation.disaggregation"
+            )
+        capture_state = getattr(self, "_disagg_capture_state", None)
+        if capture_state is not None:
+            ray.get(capture_state.set_capture.remote(dp_cfg, staging_partition))
+        ray.get(
+            [
+                actor.setup_token_capture.remote(dp_cfg, staging_partition)
+                for actor in self._disagg_actors
+            ]
+        )
+        return None
+
+    def set_rollout_weight_version(self, version: int) -> None:
+        """Rotate the weight version the frontends stamp on captured calls."""
+        capture_state = getattr(self, "_disagg_capture_state", None)
+        if capture_state is not None:
+            ray.get(capture_state.set_weight_version.remote(version))
+        ray.get(
+            [
+                actor.set_rollout_weight_version.remote(version)
+                for actor in self._disagg_actors
+            ]
+        )
 
     def clear_logger_metrics(self) -> None:
         """No-op: TRT-LLM rollout telemetry is not yet wired up.
@@ -1172,6 +1220,10 @@ class TrtllmGeneration(GenerationInterface):
                     print(f"Error stopping disagg server: {e}")
                 ray.kill(actor)
             self._disagg_actors = []
+            capture_state = getattr(self, "_disagg_capture_state", None)
+            if capture_state is not None:
+                ray.kill(capture_state)
+                self._disagg_capture_state = None
             self._disagg_server_urls = []
 
             return self.worker_group.shutdown(cleanup_method="shutdown")

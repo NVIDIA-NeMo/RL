@@ -36,14 +36,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import json
-import math
 import os
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, Union
@@ -53,10 +53,14 @@ import pytest
 import torch
 import yaml
 from pydantic import ValidationError
+from ray import cloudpickle
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DATA_PLANE_CHECKPOINT_DIR,
+    QUEUE_DEQUEUE_VERSION,
+    QUEUE_PROMPT_REF,
+    QUEUE_TRAIN_VERSION,
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     REPLAY_BUFFER_METADATA_STORAGE,
@@ -67,9 +71,12 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     validate_forest_checkpoint_metadata,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    InOrderSampler,
     InOrderSamplerConfig,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
+    WindowedSampler,
     WindowedSamplerConfig,
     sampler_supports_buffer_checkpoint,
 )
@@ -81,11 +88,11 @@ from nemo_rl.algorithms.grpo import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
-from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.rollout_checkpointing import snapshots as snapshots_module
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
     list_staging_keys,
+    validate_replay_inventory,
     validate_rollout_recovery_inventory,
 )
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
@@ -114,30 +121,43 @@ from nemo_rl.algorithms.single_controller_utils import (
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    ForestConfig,
+    ForestConfigDisabled,
     TokenCaptureConfig,
-    forest_execution_row_multiple,
     validate_single_controller_config,
 )
-from nemo_rl.algorithms.single_controller_utils.setup import SingleControllerActorArgs
+from nemo_rl.algorithms.single_controller_utils.setup import (
+    SingleControllerActorArgs,
+    _build_training_dataloader,
+)
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     StepAssembly as _StepAssembly,
 )
+from nemo_rl.data import ResponseDatasetConfig
+from nemo_rl.data.dataloader import MultipleDataloaderWrapper
+from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.utils import load_dataloader_state
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.checkpoint import CheckpointCapture, CheckpointReleaseError
-from nemo_rl.data_plane.schema import GROUP_ID_TAG, ROUTE_PLAN_TAG
+from nemo_rl.data_plane.schema import (
+    GROUP_ID_TAG,
+    ROUTE_PLAN_TAG,
+    forest_step_padding_id,
+)
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.checkpointing.interfaces import NoEnvironmentCheckpoint
 from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointNotReady,
     GymCheckpointOperationError,
 )
-from nemo_rl.experience.rollout_manager import RolloutManager
+from nemo_rl.experience.rollout_manager import RolloutManager, ValidationRollout
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
     ROLLOUT_RECOVERY_STATE_FILENAME,
     RecoveryTargetLevel,
     RolloutRecoveryLedger,
+    build_rollout_recovery_state,
 )
 from nemo_rl.experience.route_plan import (
     ROUTE_PLAN_SCHEMA_VERSION,
@@ -161,6 +181,7 @@ from tests.unit.environments.gym_checkpoint_fakes import (
     gym_environment_checkpoint,
 )
 from tests.unit.experience.test_rollout_recovery import _forest_sealed_ledger
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
 )
@@ -374,6 +395,23 @@ class _FailingFinalizeTrainer(_FakeTrainer):
         raise RuntimeError("injected async-writer failure")
 
 
+class _ShardCheckedTrainer(_FakeTrainer):
+    """Shards every training chunk across the policy DP ranks, as the dispatch does."""
+
+    def __init__(self, policy_dp: int) -> None:
+        super().__init__()
+        self._policy_dp = policy_dp
+        self.chunk_sizes: list[int] = []
+
+    def train_microbatches_from_meta(
+        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+    ) -> None:
+        self.chunk_sizes.append(len(meta.sample_ids))
+        BatchedDataDict({"x": torch.zeros(len(meta.sample_ids))}).shard_by_batch_size(
+            self._policy_dp
+        )
+
+
 class _FakeSampler:
     """PromptGroupSampler stand-in: always returns a full, fresh batch."""
 
@@ -457,6 +495,21 @@ class _ExhaustingSampler(_FakeSampler):
         return await super().select(**kwargs)
 
 
+class _WavesSampler(_FakeSampler):
+    """Real in-order selection over groups that finish rolling out in waves."""
+
+    def __init__(self, generations: int, waves: list[int]) -> None:
+        super().__init__()
+        self._buffer = _ReadyGroupBuffer(generations)
+        self._waves = list(waves)
+        self._sampler = InOrderSampler(self._buffer, max_lookahead_versions=1)
+
+    async def select(self, **kwargs) -> tuple[Optional[KVBatchMeta], int]:
+        if self._waves:
+            self._buffer.add_groups(self._waves.pop(0))
+        return await self._sampler.select(**kwargs)
+
+
 class _EvictOnceSampler(_FakeSampler):
     """Reports one stale group evicted on the first train step."""
 
@@ -525,6 +578,9 @@ class _FakeDPClient:
         self.save_error = save_error
         self.sample_ids = list(sample_ids or [])
 
+    def put_samples(self, *, sample_ids, **kwargs) -> None:
+        self.sample_ids.extend(sample_ids)
+
     def list_sample_ids(self, partition_id: str) -> list[str]:
         if partition_id == _PARTITION_ID:
             return sorted(self.sample_ids)
@@ -555,6 +611,72 @@ class _FakeDPClient:
         os.makedirs(checkpoint_dir, exist_ok=True)
         with open(os.path.join(checkpoint_dir, "metadata.json"), "w") as f:
             json.dump({"user_metadata": metadata or {}}, f)
+
+
+@pytest.mark.parametrize("step_padding", ["reject", "allow", "clear"])
+def test_replay_inventory_step_padding(step_padding):
+    """Forest step-padding copies are tolerated or cleared, nothing else."""
+    # Built with the controller's helper, so the parser must recognise its IDs.
+    copies = [forest_step_padding_id("g0-0", index) for index in range(2)]
+    dp_client = _FakeDPClient(sample_ids=["g0-0", "g0-1", *copies, "other_pad0"])
+    replay_metadata = {
+        "groups": [
+            {
+                "meta": KVBatchMeta(
+                    partition_id=_PARTITION_ID,
+                    task_name="train",
+                    sample_ids=["g0-0", "g0-1"],
+                    sequence_lengths=[16, 16],
+                )
+            }
+        ]
+    }
+
+    # other_pad0 copies no replayed row, so it stays unexpected in every mode.
+    with pytest.raises(RuntimeError, match="unexpected=") as error:
+        asyncio.run(
+            validate_replay_inventory(
+                replay_metadata,
+                dp_client=dp_client,
+                partition_id=_PARTITION_ID,
+                step_padding=step_padding,
+            )
+        )
+    unexpected = [*copies, "other_pad0"] if step_padding == "reject" else ["other_pad0"]
+    assert f"unexpected={unexpected!r}" in str(error.value)
+    assert dp_client.clear_calls == (
+        [(copies, _PARTITION_ID)] if step_padding == "clear" else []
+    )
+
+
+@pytest.mark.parametrize("step_padding", ["allow", "clear"])
+def test_replay_inventory_accepts_only_step_padding_extras(step_padding):
+    dp_client = _FakeDPClient(sample_ids=["g0-0", "g0-1", "g0-1_pad0"])
+    replay_metadata = {
+        "groups": [
+            {
+                "meta": KVBatchMeta(
+                    partition_id=_PARTITION_ID,
+                    task_name="train",
+                    sample_ids=["g0-0", "g0-1"],
+                    sequence_lengths=[16, 16],
+                )
+            }
+        ]
+    }
+
+    asyncio.run(
+        validate_replay_inventory(
+            replay_metadata,
+            dp_client=dp_client,
+            partition_id=_PARTITION_ID,
+            step_padding=step_padding,
+        )
+    )
+
+    assert dp_client.sample_ids == (
+        ["g0-0", "g0-1"] if step_padding == "clear" else ["g0-0", "g0-1", "g0-1_pad0"]
+    )
 
 
 class _StagingInventoryDPClient:
@@ -705,8 +827,6 @@ class _RefitRecordingTrainer(_FakeTrainer):
 
 
 class _FakeRolloutManager:
-    execution_row_multiple = 1
-
     def __init__(self, events: Optional[list[str]] = None) -> None:
         self.weight_versions: list[int] = []
         self.next_nemo_gym_task_index = 0
@@ -776,6 +896,9 @@ class _FakeRolloutManager:
         if self._events is not None:
             self._events.append("resume_deadlines")
 
+    def pop_mask_rule_metrics(self) -> dict[str, float]:
+        return {}
+
     def telemetry_snapshot(self) -> dict[str, int]:
         return dict(self.telemetry)
 
@@ -790,6 +913,8 @@ class _FakeRolloutManager:
 
 class _FakeTQBuffer:
     """TQReplayBuffer stand-in for the SC save/restore integration tests."""
+
+    queue_recycle_enabled = False
 
     def __init__(
         self,
@@ -816,6 +941,9 @@ class _FakeTQBuffer:
         self.remove_calls: list[dict[str, Any]] = []
         self.checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
         self.training_claims: list[dict[str, Any]] = []
+
+    def set_trainer_version_provider(self, provider: Callable[[], int]) -> None:
+        self.trainer_version_provider = provider
 
     @property
     def group_ids(self) -> tuple[str, ...]:
@@ -865,7 +993,9 @@ class _FakeTQBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return {group["group_id"] for group in self.training_claims}
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         claimed = {group["group_id"] for group in self.training_claims}
         assert len(group_ids) == len(set(group_ids))
         assert set(group_ids) == claimed
@@ -950,7 +1080,7 @@ def _actor_master_config(
     checkpoint_must_save_by: Optional[str] = None,
     ft_save_period: Optional[int] = None,
     num_prompts_per_step: int = 2,
-    max_num_epochs: int = 1,
+    max_num_epochs: int | None = 1,
     buffer_checkpoint: bool = False,
     data_plane_checkpoint: bool = True,
     rollout_checkpoint_attempt_interval_s: Optional[float] = None,
@@ -988,6 +1118,7 @@ def _actor_master_config(
             max_num_epochs=max_num_epochs,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=2,
+            val_period=0,
             seed=42,
         ),
         logger=LoggerConfig(log_dir=str(tmp_path / "logs"), monitor_gpus=False),
@@ -1031,7 +1162,7 @@ def _make_actor_args(
     weight_synchronizer: Optional[_FakeWeightSynchronizer] = None,
     rollout_manager: Optional[Any] = None,
     save_state: Optional[GRPOSaveState] = None,
-    dataloader: Optional[_FakeDataloader] = None,
+    dataloader: _FakeDataloader | MultipleDataloaderWrapper | None = None,
     tq_buffer: Optional[_FakeTQBuffer] = None,
     dp_client: Optional[_FakeDPClient] = None,
     last_checkpoint_path: Optional[str] = None,
@@ -1039,6 +1170,7 @@ def _make_actor_args(
     bootstrap_identity: Optional[BootstrapCompatibilityIdentity] = None,
     rollout_checkpoint_load_metrics: Optional[dict[str, float]] = None,
     loss_fn: Optional[Any] = None,
+    grpo_group_multiple: int = 1,
 ) -> SingleControllerActorArgs:
     return SingleControllerActorArgs(
         gen_handle=gen if gen is not None else _FakeGeneration(),
@@ -1069,6 +1201,7 @@ def _make_actor_args(
         data_plane_checkpoint_metadata=data_plane_checkpoint_metadata,
         bootstrap_identity=bootstrap_identity,
         rollout_checkpoint_load_metrics=rollout_checkpoint_load_metrics,
+        grpo_group_multiple=grpo_group_multiple,
     )
 
 
@@ -1104,7 +1237,7 @@ def _data_plane_checkpoint_metadata(
     [
         (True, False, 8, "forest_training mismatch: saved=True, current=False"),
         (False, True, None, "forest_training mismatch: saved=False, current=True"),
-        (True, True, 8, "forest execution padding mismatch: saved=8, current=4"),
+        (True, True, 8, "per-group Forest padding \\(row multiple 8\\)"),
     ],
 )
 def test_replay_compatibility_is_checked_without_unfinished_groups(
@@ -1117,7 +1250,9 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 ) -> None:
     """Finished replay groups must not bypass validation through an empty ledger."""
     config = _actor_master_config(tmp_path, token_capture_enabled=capture_enabled)
-    config.token_capture.forest_training = current_mode
+    config.token_capture.forest = (
+        ForestConfig(enabled=True) if current_mode else ForestConfigDisabled()
+    )
     metadata = _data_plane_checkpoint_metadata(group_count=1)
     metadata.update(
         rollout_recovery_schema_version=ROLLOUT_RECOVERY_SCHEMA_VERSION,
@@ -1132,7 +1267,6 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
         ),
         SetupTimingMetrics(),
     )
-    actor._rollout_manager.execution_row_multiple = 4
     actor._buffer.load_state_dict = AsyncMock()
     try:
         assert actor._rollout_recovery_ledger.groups() == []
@@ -1145,51 +1279,50 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 
 
 @pytest.mark.parametrize(
-    ("metadata", "mode", "multiple", "error"),
+    ("metadata", "mode", "error"),
     [
-        ({"rollout_recovery_schema_version": 3}, False, None, None),
-        ({"rollout_recovery_schema_version": 3}, True, 4, "checkpoint has schema 3"),
-        ({"rollout_recovery_schema_version": 2}, False, None, None),
-        ({"rollout_recovery_schema_version": 2}, True, 4, "checkpoint has schema 2"),
-        ({"rollout_recovery_schema_version": 4}, False, None, None),
-        ({"rollout_recovery_schema_version": 4}, True, 4, "checkpoint has schema 4"),
+        ({"rollout_recovery_schema_version": 3}, False, None),
+        ({"rollout_recovery_schema_version": 3}, True, "checkpoint has schema 3"),
+        ({"rollout_recovery_schema_version": 2}, False, None),
+        ({"rollout_recovery_schema_version": 2}, True, "checkpoint has schema 2"),
+        ({"rollout_recovery_schema_version": 4}, False, None),
+        ({"rollout_recovery_schema_version": 4}, True, "checkpoint has schema 4"),
         (
             {"rollout_recovery_schema_version": 5},
             False,
-            None,
             "missing forest_training",
         ),
-        ({"rollout_recovery_schema_version": 5}, True, 4, "missing forest_training"),
+        ({"rollout_recovery_schema_version": 5}, True, "missing forest_training"),
         (
             {"forest_training": False, "forest_execution_row_multiple": None},
             False,
             None,
-            None,
         ),
-        ({"forest_training": True, "forest_execution_row_multiple": 4}, True, 4, None),
+        ({"forest_training": True, "forest_execution_row_multiple": 1}, True, None),
+        (
+            {"forest_training": True, "forest_execution_row_multiple": 4},
+            True,
+            "per-group Forest padding",
+        ),
         (
             {"forest_training": 1, "forest_execution_row_multiple": 4},
             True,
-            4,
             "forest_training mismatch",
         ),
-        ({"forest_training": True}, True, 4, "padding mismatch"),
+        ({"forest_training": True}, True, "padding mismatch"),
         (
             {"forest_training": True, "forest_execution_row_multiple": True},
             True,
-            1,
             "padding mismatch",
         ),
         (
             {"forest_training": True, "forest_execution_row_multiple": 0},
             True,
-            4,
             "padding mismatch",
         ),
         (
             {"forest_training": False, "forest_execution_row_multiple": 4},
             False,
-            None,
             "padding mismatch",
         ),
     ],
@@ -1197,72 +1330,28 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 def test_forest_checkpoint_metadata_compatibility(
     metadata: DataPlaneCheckpointMetadata,
     mode: bool,
-    multiple: int | None,
     error: str | None,
 ) -> None:
     if error is None:
-        validate_forest_checkpoint_metadata(
-            metadata, forest_training=mode, execution_row_multiple=multiple
-        )
+        validate_forest_checkpoint_metadata(metadata, forest_training=mode)
     else:
         with pytest.raises(ValueError, match=error):
-            validate_forest_checkpoint_metadata(
-                metadata, forest_training=mode, execution_row_multiple=multiple
-            )
+            validate_forest_checkpoint_metadata(metadata, forest_training=mode)
 
 
-def _forest_consumer(**cfg: Any) -> dict[str, Any]:
-    """A fixed-batch Megatron trainer or critic config as Forest row sizing reads it."""
-    return {
-        "megatron_cfg": {"enabled": True},
-        "dynamic_batching": {"enabled": False},
-        "sequence_packing": {"enabled": False},
-        **cfg,
-    }
-
-
-@pytest.mark.parametrize(
-    ("critic", "current"),
-    [
-        ({}, 12),
-        ({"dp_size": 3}, 36),
-        ({"train_micro_batch_size": 5}, 20),
-        ({"logprob_batch_size": 5}, 60),
-    ],
-)
-def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
-    tmp_path: Path, critic: dict[str, int], current: int
+@pytest.mark.parametrize("saved_multiple", [1, 12])
+def test_forest_checkpoint_rejects_per_group_padding(
+    tmp_path: Path, saved_multiple: int
 ) -> None:
-    """A PPO checkpoint saves the policy/critic lcm; a critic reshape fails resume."""
+    """Forest saves row multiple 1; resume rejects groups saved with their own padding."""
     mc = _actor_master_config(tmp_path, max_num_steps=1, data_plane_checkpoint=True)
-    mc.token_capture.forest_training = True
-    algo_cfg = PPOConfig.model_construct()
-    # Policy and reference forwards: DP 2 x lcm(train 2, logprob 2) = 4.
-    policy = _forest_consumer(train_micro_batch_size=2, logprob_batch_size=2)
-
-    def row_multiple(*, dp_size: int = 1, **cfg: int) -> int:
-        # Critic: DP x lcm(train MBS, logprob_batch_size when set); 1 x 3 by default.
-        value = _forest_consumer(**({"train_micro_batch_size": 3} | cfg))
-        ppo_mc = mc.model_copy(
-            update={"policy": policy, "value": value, "ppo": algo_cfg}
-        )
-        return forest_execution_row_multiple(
-            ppo_mc, algo_cfg, policy_dp=2, value_dp=dp_size
-        )
-
-    policy_only = forest_execution_row_multiple(
-        mc.model_copy(update={"policy": policy}), algo_cfg, policy_dp=2
-    )
-    assert policy_only == 4
-    saved = row_multiple()
-    assert saved == math.lcm(policy_only, 3) == 12
+    mc.token_capture.forest = ForestConfig(enabled=True)
     dp_client = _FakeDPClient()
 
     async def _save() -> None:
         actor = _ACTOR_CLS(
             mc, _make_actor_args(dp_client=dp_client), SetupTimingMetrics()
         )
-        actor._rollout_manager.execution_row_multiple = saved
         try:
             await actor._rollout_snapshots._save_data_plane_checkpoint(
                 str(tmp_path / "tmp_step_1"),
@@ -1278,8 +1367,9 @@ def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
     asyncio.run(_save())
     metadata = dp_client.save_calls[0]["metadata"]
     assert metadata["forest_training"] is True
-    assert metadata["forest_execution_row_multiple"] == 12
+    assert metadata["forest_execution_row_multiple"] == 1
 
+    metadata["forest_execution_row_multiple"] = saved_multiple
     actor = _ACTOR_CLS(
         mc,
         _make_actor_args(
@@ -1287,15 +1377,13 @@ def test_forest_ppo_checkpoint_pins_the_critic_row_multiple(
         ),
         SetupTimingMetrics(),
     )
-    actor._rollout_manager.execution_row_multiple = row_multiple(**critic)
-    assert actor._rollout_manager.execution_row_multiple == current
     try:
-        if current == saved:
+        if saved_multiple == 1:
             actor._rollout_restorer._validate_forest_checkpoint_metadata()
         else:
             with pytest.raises(
                 ValueError,
-                match=f"forest execution padding mismatch: saved=12, current={current}",
+                match="per-group Forest padding \\(row multiple 12\\)",
             ):
                 actor._rollout_restorer._validate_forest_checkpoint_metadata()
     finally:
@@ -1603,6 +1691,57 @@ class TestCounterRestore:
         info = _training_info(tmp_path / "checkpoints", 4)
         assert info["current_step"] == 4
         assert info["consumed_samples"] == 4 + 2 * 2
+
+
+def test_grpo_pump_trains_only_chunks_that_shard_across_policy_dp(tmp_path) -> None:
+    """21 ready groups of 16 samples on policy DP 32 must not reach training as 336."""
+    mc = _actor_master_config(tmp_path, max_num_steps=1, num_prompts_per_step=32)
+    mc.grpo.num_generations_per_prompt = 16
+    mc.async_rl.min_groups_for_streaming_train = 1
+    trainer = _ShardCheckedTrainer(policy_dp=32)
+
+    def ready_groups_arrive_in_waves(actor: Any) -> None:
+        actor._sampler = _WavesSampler(generations=16, waves=[21, 11])
+
+    _run_train_pump(
+        mc,
+        _make_actor_args(trainer=trainer, grpo_group_multiple=2),
+        seed=ready_groups_arrive_in_waves,
+    )
+
+    assert trainer.chunk_sizes == [20 * 16, 12 * 16]
+
+
+@pytest.mark.parametrize("use_dynamic_sampling", [False, True])
+def test_windowed_eof_tail_below_group_multiple(
+    tmp_path: Path, use_dynamic_sampling: bool
+) -> None:
+    """An exhausted windowed tail below the group multiple drains cleanly."""
+    mc = _actor_master_config(tmp_path, max_num_steps=3, num_prompts_per_step=32)
+    mc.grpo.num_generations_per_prompt = 16
+    mc.grpo.use_dynamic_sampling = use_dynamic_sampling
+    mc.async_rl.min_groups_for_streaming_train = 1
+    trainer = _ShardCheckedTrainer(policy_dp=32)
+    buffer = _ReadyGroupBuffer(generations=16)
+    buffer.add_groups(31)
+
+    def seed_exhausted_tail(actor: Any) -> None:
+        actor._buffer = buffer
+        actor._sampler = WindowedSampler(buffer, max_staleness_versions=1)
+        actor._rollout_exhausted.set()
+
+    actor = _run_train_pump(
+        mc,
+        _make_actor_args(trainer=trainer, grpo_group_multiple=2),
+        seed=seed_exhausted_tail,
+    )
+
+    assert trainer.chunk_sizes == [30 * 16]
+    assert actor._train_steps == 1
+    assert len(buffer) == 1
+    # The step before the stranded tail is the last, so it saves the final checkpoint.
+    assert trainer.save_calls[-1]["is_final_checkpoint"] is True
+    assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
 
 
 # ── save trigger + write path ────────────────────────────────────────────────
@@ -2109,6 +2248,59 @@ class TestFinalizerStateRelease:
 
 
 class TestPeriodicRolloutCheckpoint:
+    @pytest.mark.parametrize(
+        ("train", "dequeue"),
+        [(2, 1), (1, 0), (3, 2), (2, 2)],
+        ids=["prefetched", "past", "future", "bootstrap"],
+    )
+    def test_full_checkpoint_only_persists_next_prefetch(
+        self, tmp_path, train, dequeue
+    ):
+        actor = self._actor(tmp_path)
+        actor._sampler = QueueRecycleSampler(actor._buffer, max_staleness_versions=8)
+        actor._buffer.queue_recycle_enabled = True
+        actor._buffer.recycled_prompt_group_ids = set()
+        actor._trainer_version = 2
+        actor._train_steps = 2
+        meta = KVBatchMeta(
+            partition_id=_PARTITION_ID,
+            task_name=None,
+            sample_ids=["owned_g0"],
+            sequence_lengths=[1],
+            tags=[{"weight_version": 1, GROUP_ID_TAG: "owned"}],
+            extra_info={QUEUE_TRAIN_VERSION: train, QUEUE_DEQUEUE_VERSION: dequeue},
+        )
+        actor._buffer.training_claims = [
+            {
+                "group_id": "owned",
+                "meta": meta,
+                "start_weight": 1,
+                "end_weight": 1,
+                "target_step": None,
+            }
+        ]
+        actor._dp_client.sample_ids = list(meta.sample_ids)
+        attach_rollout_checkpointing(actor)
+        try:
+            save = actor._save_checkpoint(
+                {}, is_policy_training_step=True, is_final_checkpoint=False
+            )
+            if (train, dequeue) == (2, 1):
+                asyncio.run(save)
+                state = torch.load(
+                    tmp_path
+                    / "checkpoints"
+                    / "step_2"
+                    / REPLAY_BUFFER_METADATA_FILENAME,
+                    weights_only=False,
+                )
+                assert [g["group_id"] for g in state["groups"]] == ["owned"]
+            else:
+                with pytest.raises(RuntimeError, match="owns streamed training rows"):
+                    asyncio.run(save)
+        finally:
+            actor._checkpointer.shutdown()
+
     def test_release_timeout_retains_unpublished_files_and_stops_checkpointing(
         self, tmp_path: Path
     ) -> None:
@@ -2149,14 +2341,38 @@ class TestPeriodicRolloutCheckpoint:
         assert len(list(snapshots.rglob("pending-write"))) == 1
         assert not list(snapshots.glob("snapshot_*"))
 
+    @pytest.mark.parametrize("multiple_sources", [False, True])
     @pytest.mark.parametrize("failure", [None, "persist", "resume", "publish"])
     def test_deferred_tq_persists_after_resume_and_releases_on_failure(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: str | None,
+        multiple_sources: bool,
     ) -> None:
         actor = self._actor(tmp_path)
         events = []
-        live_cursor = {"cursor": {"offset": 1}}
-        actor._dataloader.state_dict = lambda: live_cursor
+        initial_offsets = {"short": 1, "long": 10} if multiple_sources else {"": 1}
+        live_cursors = {
+            task: {"cursor": {"offset": offset}}
+            for task, offset in initial_offsets.items()
+        }
+        if multiple_sources:
+            actor._dataloader = MultipleDataloaderWrapper(
+                expected_num_prompts=2,
+                data_config={
+                    "custom_dataloader": (
+                        "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+                    )
+                },
+                dataloaders={
+                    task: _FakeDataloader(state=cursor)
+                    for task, cursor in live_cursors.items()
+                },
+                defer_iterator_creation=True,
+            )
+        else:
+            actor._dataloader.state_dict = lambda: live_cursors[""]
         environment_snapshot = _FakeEnvironmentSnapshot()
         cuts = []
 
@@ -2165,7 +2381,8 @@ class TestPeriodicRolloutCheckpoint:
             events.append("pause")
             yield environment_snapshot
             events.append("resume")
-            live_cursor["cursor"]["offset"] = 2
+            for cursor in live_cursors.values():
+                cursor["cursor"]["offset"] += 1
             if failure == "resume":
                 raise OSError("resume failed")
 
@@ -2221,10 +2438,18 @@ class TestPeriodicRolloutCheckpoint:
         published = list(snapshots.glob("snapshot_*"))
         assert len(published) == int(failure is None)
         if published:
-            saved_cursor = torch.load(
-                published[0] / "train_dataloader.pt", weights_only=True
-            )
-            assert saved_cursor["cursor"]["offset"] == 1
+            suffixes = {
+                f"_{task}" if multiple_sources else "": offset
+                for task, offset in initial_offsets.items()
+            }
+            assert {
+                path.name for path in published[0].glob("train_dataloader*.pt")
+            } == {f"train_dataloader{suffix}.pt" for suffix in suffixes}
+            for suffix, offset in suffixes.items():
+                saved_cursor = torch.load(
+                    published[0] / f"train_dataloader{suffix}.pt", weights_only=True
+                )
+                assert saved_cursor["cursor"]["offset"] == offset
 
     def test_deferred_snapshot_serializes_recovery_state_after_resume(
         self,
@@ -2562,11 +2787,12 @@ class TestPeriodicRolloutCheckpoint:
 
     @pytest.mark.parametrize("anchor_step", [0, 1])
     @pytest.mark.parametrize("claimed", [False, True])
+    @pytest.mark.parametrize("step_padding_copy", [False, True])
     def test_forest_snapshot_preserves_buffered_and_training_owned_rows(
-        self, tmp_path: Path, anchor_step: int, claimed: bool
+        self, tmp_path: Path, anchor_step: int, claimed: bool, step_padding_copy: bool
     ) -> None:
         actor = self._actor(tmp_path)
-        actor._master_config.token_capture.forest_training = True
+        actor._master_config.token_capture.forest = ForestConfig(enabled=True)
         actor._master_config.async_rl.sampler = InOrderSamplerConfig(
             max_lookahead_versions=0
         )
@@ -2603,6 +2829,11 @@ class TestPeriodicRolloutCheckpoint:
                 expected_manifest_digest=state["manifest_digest"],
             )
             actor._dp_client.sample_ids = list(group["meta"].sample_ids)
+            if step_padding_copy:
+                # A streamed step's padding copy; only a snapshot may hold it.
+                actor._dp_client.sample_ids.append(
+                    f"{group['meta'].sample_ids[0]}_pad0"
+                )
             if claimed:
                 assert await actor._buffer.claim_for_training([0]) == 1
             assert await actor._rollout_snapshots.save_snapshot(force=True)
@@ -2631,10 +2862,7 @@ class TestPeriodicRolloutCheckpoint:
             "user_metadata"
         ]
         assert metadata["forest_training"] is True
-        assert (
-            metadata["forest_execution_row_multiple"]
-            == actor._rollout_manager.execution_row_multiple
-        )
+        assert metadata["forest_execution_row_multiple"] == 1
         restored = TQReplayBuffer(
             actor._dp_client,
             _PARTITION_ID,
@@ -2832,8 +3060,8 @@ class TestPeriodicRolloutCheckpoint:
                 clock_now[0] += 3.0
 
         actor._environment_checkpoint = _FakeEnvironmentCheckpoint(snapshot)
-        actor._dp_client.capture_checkpoint = (
-            lambda checkpoint_dir, *, metadata: Capture()
+        actor._dp_client.capture_checkpoint = lambda checkpoint_dir, *, metadata: (
+            Capture()
         )
         attach_rollout_checkpointing(actor)
         try:
@@ -3830,6 +4058,144 @@ class TestPeriodicRolloutCheckpoint:
         assert not (checkpoints / "step_1").exists()
         assert list(checkpoints.glob("tmp_rollout_snapshot_step_*")) == []
 
+    @staticmethod
+    def _record_releases(actor) -> list[list[Path]]:
+        """Record the snapshot directories each environment release keeps."""
+        released: list[list[Path]] = []
+
+        async def release(snapshot_dirs) -> None:
+            released.append(list(snapshot_dirs))
+
+        actor._environment_checkpoint.release = release
+        return released
+
+    def test_a_published_snapshot_releases_the_environment_keeping_it(
+        self, tmp_path: Path
+    ):
+        """The release comes after the publish, so the new snapshot is kept."""
+        checkpoints = tmp_path / "checkpoints"
+        actor = self._staged_actor(tmp_path)
+        released = self._record_releases(actor)
+        (checkpoints / "tmp_step_1").mkdir(parents=True)
+        actor._checkpointer.begin_finalization(checkpoints / "tmp_step_1")
+        try:
+            result = asyncio.run(
+                actor._rollout_snapshots.save_snapshot(force=True, staged=True)
+            )
+        finally:
+            actor._checkpointer.shutdown()
+
+        assert result.saved
+        assert released == [
+            [checkpoints / "step_1" / "rollout_snapshots" / "snapshot_000001"]
+        ]
+
+    def test_a_skipped_snapshot_does_not_release_the_environment(self, tmp_path: Path):
+        actor = self._staged_actor(tmp_path)
+        released = self._record_releases(actor)
+        try:
+            result = asyncio.run(
+                actor._rollout_snapshots.save_snapshot(force=True, staged=True)
+            )
+        finally:
+            actor._checkpointer.shutdown()
+
+        assert not result.saved
+        assert released == []
+
+    def test_the_end_of_run_release_keeps_every_published_snapshot(
+        self, tmp_path: Path
+    ):
+        checkpoints = tmp_path / "checkpoints"
+        actor = self._staged_actor(tmp_path)
+        released = self._record_releases(actor)
+        published = [
+            checkpoints / "step_1" / "rollout_snapshots" / "snapshot_000002",
+            checkpoints / "step_2" / "rollout_snapshots" / "snapshot_000001",
+        ]
+        for path in published:
+            path.mkdir(parents=True)
+
+        asyncio.run(actor._rollout_snapshots.release_environment_state())
+
+        assert released == [published]
+
+    def test_a_release_that_cannot_list_the_snapshots_warns_and_skips(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Releasing with an incomplete kept list would delete restorable state."""
+        actor = self._staged_actor(tmp_path)
+        released = self._record_releases(actor)
+
+        def unlistable(checkpoint_dir: Path) -> list[Path]:
+            raise OSError(f"cannot list {checkpoint_dir}")
+
+        monkeypatch.setattr(snapshots_module, "published_snapshot_dirs", unlistable)
+
+        with pytest.warns(UserWarning, match="Skipping the environment release"):
+            asyncio.run(actor._rollout_snapshots.release_environment_state())
+        assert released == []
+
+    def test_a_backend_without_rollout_state_is_not_released(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Every run releases at its end; one without such a backend lists nothing."""
+        actor = self._actor(tmp_path)
+        actor._environment_checkpoint = NoEnvironmentCheckpoint()
+        attach_rollout_checkpointing(actor)
+        listed: list[Path] = []
+        monkeypatch.setattr(snapshots_module, "published_snapshot_dirs", listed.append)
+
+        asyncio.run(actor._rollout_snapshots.release_environment_state())
+
+        assert listed == []
+
+    def test_a_release_still_deleting_holds_up_the_next_snapshot_only(
+        self, tmp_path: Path
+    ):
+        """A trainer checkpoint takes the save lock while the environment deletes."""
+        actor = self._staged_actor(tmp_path)
+        events: list[str] = []
+
+        async def exercise() -> None:
+            deleted = asyncio.Event()
+
+            async def wait_released() -> None:
+                events.append("snapshot waits for the deletes")
+                await deleted.wait()
+
+            actor._environment_checkpoint.wait_released = wait_released
+            snapshot = asyncio.create_task(
+                actor._rollout_snapshots.save_snapshot(force=True)
+            )
+            await asyncio.sleep(0)
+            async with asyncio.timeout(5):
+                async with actor._rollout_snapshots.trainer_checkpoint():
+                    events.append("trainer checkpoint")
+            deleted.set()
+            await snapshot
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            actor._checkpointer.shutdown()
+
+        assert events == ["snapshot waits for the deletes", "trainer checkpoint"]
+
+    def test_the_end_of_run_release_waits_for_its_deletes(self, tmp_path: Path):
+        actor = self._staged_actor(tmp_path)
+        released = self._record_releases(actor)
+        events: list[str] = []
+
+        async def wait_released() -> None:
+            events.append(f"waited after {len(released)} release")
+
+        actor._environment_checkpoint.wait_released = wait_released
+
+        asyncio.run(actor._rollout_snapshots.release_environment_state())
+
+        assert events == ["waited after 1 release"]
+
     @pytest.mark.parametrize(
         ("prefix_cuts_enabled", "restore_level", "expect_save"),
         [
@@ -4405,7 +4771,9 @@ class TestDataPlaneCheckpoint:
             ),
             SetupTimingMetrics(),
         )
-        actor._master_config.token_capture.forest_training = damage != "mode"
+        actor._master_config.token_capture.forest = (
+            ForestConfig(enabled=True) if damage != "mode" else ForestConfigDisabled()
+        )
         actor._dataloader = SimpleNamespace(dataset={7: {"idx": 7}})
         attach_rollout_checkpointing(actor)
         try:
@@ -4452,7 +4820,9 @@ class TestDataPlaneCheckpoint:
         save_state.trainer_version = 7
         save_state.current_epoch = 2
         dp_client = _FakeDPClient()
-        mc.token_capture.forest_training = forest_training
+        mc.token_capture.forest = (
+            ForestConfig(enabled=True) if forest_training else ForestConfigDisabled()
+        )
 
         actor = _ACTOR_CLS(
             mc,
@@ -4463,7 +4833,6 @@ class TestDataPlaneCheckpoint:
         # mutable controller fields after checkpoint I/O has started.
         actor._trainer_version = 11
         actor._current_epoch = 5
-        actor._rollout_manager.execution_row_multiple = 4
         try:
             metadata = actor._rollout_snapshots._data_plane_checkpoint_metadata(
                 train_steps=3,
@@ -4479,7 +4848,7 @@ class TestDataPlaneCheckpoint:
         assert metadata["loss_normalization"] == "global_token_mean"
         assert metadata["forest_training"] is forest_training
         assert metadata["forest_execution_row_multiple"] == (
-            4 if forest_training else None
+            1 if forest_training else None
         )
 
     def test_saves_authoritative_tq_state_and_metadata_only_replay_index(
@@ -4570,6 +4939,11 @@ class TestDataPlaneCheckpoint:
             (
                 ["g0-0", "g0-1", "orphan-0"],
                 r"unexpected=\['orphan-0'\]",
+            ),
+            # Step padding copies belong only in rollout snapshots.
+            (
+                ["g0-0", "g0-1", "g0-0_pad0"],
+                r"unexpected=\['g0-0_pad0'\]",
             ),
         ],
     )
@@ -5157,18 +5531,273 @@ class TestPPOWarmupCheckpoint:
 # ── metric_name behavior ─────────────────────────────────────────────────────
 
 
+def test_generation_metrics_preserve_rollout_admission_order(tmp_path, monkeypatch):
+    mc = _actor_master_config(tmp_path, max_num_steps=2)
+    mc.grpo.val_period = 2
+    gen = _FakeGeneration()
+    events: list[tuple[str, int]] = []
+
+    def seed(actor):
+        def get_step_metrics(*, keep_snapshot: bool) -> dict[str, float]:
+            assert keep_snapshot
+            assert actor._validation_complete.is_set() == (actor._trainer_version == 0)
+            events.append(("metrics", actor._trainer_version))
+            return {}
+
+        async def validate() -> dict[str, float]:
+            events.append(("validation", actor._trainer_version))
+            return {"accuracy": 0.75}
+
+        monkeypatch.setattr(gen, "get_step_metrics", get_step_metrics)
+        monkeypatch.setattr(actor, "_run_validation", validate)
+
+    _run_train_pump(mc, _make_actor_args(gen=gen), seed=seed)
+
+    assert events == [
+        ("metrics", 0),
+        ("metrics", 2),
+        ("validation", 2),
+        ("metrics", 2),
+    ]
+
+
 class TestMetricName:
     def test_val_metric_rejected_at_validation(self, tmp_path):
-        # SC has no validation loop, so a "val:" metric would never be
-        # collected and top-k retention would silently no-op. The config
-        # validation (run by setup before the actor exists) rejects it up
-        # front instead of warning at every save.
         mc = _actor_master_config(
             tmp_path, max_num_steps=2, save_period=2, metric_name="val:accuracy"
         )
 
-        with pytest.raises(ValueError, match="no validation loop yet"):
+        with pytest.raises(ValueError, match="require validation to be enabled"):
             validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("training_limit", "validation_limit", "expected_peak"),
+        [(2, None, 2), (1, 2, 2), (4, 2, 2), (1, 8, 4)],
+    )
+    @pytest.mark.parametrize("max_samples", [4, None])
+    def test_validation_refills_slots_and_logs_in_prompt_order(
+        self,
+        tmp_path: Path,
+        training_limit: int,
+        validation_limit: int | None,
+        expected_peak: int,
+        max_samples: int | None,
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.async_rl.max_inflight_prompts = training_limit
+        mc.async_rl.max_inflight_val_prompts = validation_limit
+        mc.grpo.val_batch_size = 3
+        mc.grpo.max_val_samples = max_samples
+        mc.grpo.val_num_generations_per_prompt = 2
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            rewards = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            next_batch_started = asyncio.Event()
+            active = peak = 0
+
+            async def rollout(
+                sample: dict[str, int], *, validation: ValidationRollout
+            ) -> SimpleNamespace:
+                nonlocal active, peak
+                idx = sample["idx"]
+                active += 1
+                peak = max(peak, active)
+                # The next batch must start while prompt 0 is still running.
+                if idx == 0:
+                    await asyncio.wait_for(next_batch_started.wait(), timeout=5)
+                elif idx == 3:
+                    next_batch_started.set()
+                await asyncio.sleep(0)
+                active -= 1
+                return SimpleNamespace(
+                    completions=[
+                        SimpleNamespace(
+                            reward=rewards[idx][i],
+                            message_log=[
+                                {"role": "assistant", "content": f"{idx}-{i}"}
+                            ],
+                        )
+                        for i in range(validation.num_generations_per_prompt)
+                    ],
+                    rollout_metrics={"mean_gen_tokens_per_sample": idx + 1},
+                )
+
+            def batches() -> Iterator[BatchedDataDict]:
+                yield BatchedDataDict({"idx": [0, 1, 2]})
+                assert active > 0  # Fetch the next batch on demand.
+                yield BatchedDataDict({"idx": [3] if max_samples is None else [3, 4]})
+
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = batches()
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = rollout
+            try:
+                metrics = await actor._run_validation()
+                assert peak == expected_peak
+                assert actor._validation_completed_prompts == 4
+                assert metrics == {
+                    "accuracy": 0.5,
+                    "pass_k": 0.75,
+                    "num_samples": 8,
+                    "avg_length": 2.5,
+                }
+                logged = actor._logger.log_batched_dict_as_jsonl.call_args.args[0]
+                assert logged["rewards"] == [0, 0, 1, 0, 0, 1, 1, 1]
+                assert [log[0]["content"] for log in logged["content"]] == [
+                    f"{idx}-{i}" for idx in range(4) for i in range(2)
+                ]
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_validation_cancelled_prompt_does_not_publish_metrics(
+        self, tmp_path: Path
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = [BatchedDataDict({"idx": [0]})]
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = AsyncMock(
+                side_effect=asyncio.CancelledError
+            )
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await actor._run_validation()
+                actor._logger.log_metrics.assert_not_called()
+                actor._logger.log_batched_dict_as_jsonl.assert_not_called()
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_validation_truncates_prompt_batch_and_omits_unknown_length(self, tmp_path):
+        mc = _actor_master_config(tmp_path)
+        mc.grpo.max_val_samples = 2
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+        samples = BatchedDataDict({"idx": [0, 1, 2]})
+        record = SimpleNamespace(
+            completions=[
+                SimpleNamespace(
+                    reward=1.0, message_log=[{"role": "assistant", "content": "reply"}]
+                )
+            ],
+            rollout_metrics={},
+        )
+
+        async def check():
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = [samples]
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = AsyncMock(return_value=record)
+            try:
+                metrics = await actor._run_validation()
+                assert metrics == {"accuracy": 1.0, "num_samples": 2}
+                calls = actor._rollout_manager.run_rollout.await_args_list
+                assert [call.args[0]["idx"] for call in calls] == [0, 1]
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_startup_only_does_not_rank_checkpoints(self, tmp_path):
+        mc = _actor_master_config(tmp_path, metric_name="val:accuracy")
+        mc.grpo.val_at_start = True
+        with pytest.raises(ValueError, match="requires periodic or final validation"):
+            validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("save_period", "periodic"), [(1, False), (4, False), (1, True), (4, True)]
+    )
+    def test_late_rollout_exhaustion_validates_last_step_once(
+        self, tmp_path, save_period, periodic
+    ):
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=4,
+            save_period=save_period,
+            metric_name="val:accuracy",
+        )
+        mc.grpo.val_at_end = True
+        mc.grpo.val_period = 1 if periodic else 0
+        trainer = _FakeTrainer()
+        validation = AsyncMock(return_value={"accuracy": 0.75})
+
+        def seed(actor):
+            class LateExhaustionSampler(_ExhaustingSampler):
+                async def select(self, **kwargs):
+                    batch, count = await super().select(**kwargs)
+                    if batch is None:
+                        actor._rollout_exhausted.set()
+                    return batch, count
+
+            actor._sampler = LateExhaustionSampler(steps=1)
+            actor._run_validation = validation
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert actor._train_steps == 1
+        validation.assert_awaited_once()
+        assert _training_info(tmp_path / "checkpoints", 1)["val:accuracy"] == 0.75
+        assert len(trainer.save_calls) == 1
+
+    def test_val_ranking_uses_same_step_and_top_k(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=4, save_period=1, metric_name="val:accuracy"
+        )
+        mc.grpo.val_period = 2
+        mc.checkpointing.keep_top_k = 1
+        mc.checkpointing.ft_keep_latest_k = 2
+        validate_single_controller_config(mc)
+        validation_steps = []
+
+        def seed(actor):
+            async def validate():
+                assert not actor._validation_complete.is_set()
+                validation_steps.append(actor._train_steps)
+                return {"accuracy": {2: 0.75, 4: 0.25}[actor._train_steps]}
+
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=_FakeTrainer()), seed=seed)
+        checkpoint_dir = tmp_path / "checkpoints"
+        assert validation_steps == [2, 4]
+        assert _training_info(checkpoint_dir, 2)["val:accuracy"] == 0.75
+        assert "val:accuracy" not in _training_info(checkpoint_dir, 3)
+        assert "val_reward" not in _training_info(checkpoint_dir, 3)
+        assert _training_info(checkpoint_dir, 4)["val:accuracy"] == 0.25
+        assert actor._checkpointer.get_best_checkpoint_path() == str(
+            checkpoint_dir / "step_2"
+        )
+
+    def test_validation_early_stop_publishes_current_step(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=4, save_period=4, metric_name="val:accuracy"
+        )
+        mc.grpo.val_period = 2
+        mc.grpo.stop_at_validation_metric = "accuracy"
+        mc.grpo.stop_at_validation_threshold = 0.75
+        validate_single_controller_config(mc)
+
+        def seed(actor):
+            actor._run_validation = AsyncMock(return_value={"accuracy": 0.75})
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=_FakeTrainer()), seed=seed)
+        assert actor._train_steps == 2
+        assert _training_info(tmp_path / "checkpoints", 2)["val:accuracy"] == 0.75
 
     def test_train_metric_lands_in_training_info(self, tmp_path):
         mc = _actor_master_config(
@@ -5223,12 +5852,12 @@ class TestMetricName:
         with pytest.raises(ValueError, match="not found in train metrics"):
             _run_train_pump(mc, _make_actor_args())
 
-    def test_metric_name_requires_train_prefix(self, tmp_path):
+    def test_metric_name_requires_source_prefix(self, tmp_path):
         mc = _actor_master_config(
             tmp_path, max_num_steps=2, save_period=2, metric_name="reward"
         )
 
-        with pytest.raises(ValueError, match="is not usable on the SingleController"):
+        with pytest.raises(ValueError, match="requires train:<name> or val:<name>"):
             validate_single_controller_config(mc)
 
 
@@ -5342,6 +5971,7 @@ def _setup_master_config(checkpoint_dir: str) -> MasterConfig:
         policy={
             "train_global_batch_size": 8,
             "max_total_sequence_length": 32,
+            "dynamic_batching": {"enabled": True},
             "tokenizer": {"use_fastokens": False},
             "megatron_cfg": {"enabled": False},
             "generation": {
@@ -5600,6 +6230,173 @@ def _make_int_dataloader() -> StatefulDataLoader:
 
 
 class TestDataloaderState:
+    @pytest.mark.parametrize("shuffle", [False, True])
+    def test_multiple_sources_resume_across_epoch_boundary(
+        self, tmp_path: Path, shuffle: bool
+    ) -> None:
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=2, save_period=2, max_num_epochs=None
+        )
+        mc.async_rl.sampler = InOrderSamplerConfig(max_lookahead_versions=0)
+        train: list[ResponseDatasetConfig] = [
+            {"dataset_name": "short"},
+            {"dataset_name": "long"},
+        ]
+        mc.data.update(
+            use_multiple_dataloader=True,
+            num_prompts_per_dataloader=1,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=train,
+            shuffle=shuffle,
+            max_input_seq_length=None,
+        )
+        datasets = {
+            task: [
+                DatumSpec(
+                    message_log=[],
+                    length=1,
+                    loss_multiplier=1.0,
+                    extra_env_info=None,
+                    idx=index,
+                    task_name=task,
+                )
+                for index in range(size)
+            ]
+            for task, size in (("short", 2), ("long", 5))
+        }
+
+        def build(checkpoint: Path | None = None) -> MultipleDataloaderWrapper:
+            loader = _build_training_dataloader(
+                datasets,
+                mc.data,
+                num_prompts_per_step=2,
+                recovery_checkpoint_path=str(checkpoint) if checkpoint else None,
+            )
+            assert isinstance(loader, MultipleDataloaderWrapper)
+            return cloudpickle.loads(cloudpickle.dumps(loader))
+
+        def ids(
+            loader: MultipleDataloaderWrapper, steps: int
+        ) -> list[list[tuple[str, int]]]:
+            batches = [next(loader) for _ in range(steps)]
+            return [list(zip(batch["task_name"], batch["idx"])) for batch in batches]
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(42)
+            dataloader = build()
+            prefix = ids(dataloader, 2)
+            assert all(
+                [task for task, _ in batch] == ["short", "long"] for batch in prefix
+            )
+            _run_train_pump(mc, _make_actor_args(dataloader=dataloader))
+            checkpoint = tmp_path / "checkpoints" / "step_2"
+            assert {p.name for p in checkpoint.glob("train_dataloader*.pt")} == {
+                "train_dataloader_short.pt",
+                "train_dataloader_long.pt",
+            }
+
+            uninterrupted = ids(dataloader, 6)
+            torch.manual_seed(123)
+            assert ids(build(checkpoint), 6) == uninterrupted
+
+            async def restore_without_native_metadata() -> None:
+                actor = _ACTOR_CLS(
+                    mc,
+                    _make_actor_args(
+                        dataloader=build(checkpoint),
+                        last_checkpoint_path=str(checkpoint),
+                    ),
+                    SetupTimingMetrics(),
+                )
+                attach_rollout_checkpointing(actor)
+                await actor._rollout_restorer._restore_replay_buffer()
+
+            with pytest.raises(RuntimeError, match="requires native replay metadata"):
+                asyncio.run(restore_without_native_metadata())
+
+            async def restore_native_checkpoint() -> None:
+                actor = _ACTOR_CLS(
+                    mc,
+                    _make_actor_args(dataloader=build(checkpoint)),
+                    SetupTimingMetrics(),
+                )
+                ledger = RolloutRecoveryLedger()
+                try:
+                    async with actor._data_plane_checkpoint_barrier.mutation() as cut:
+                        for task, source in datasets.items():
+                            ledger.reserve_group(
+                                cut,
+                                group_id=task,
+                                prompt_id="0",
+                                prompt_payload=source[0],
+                                expected_generations=2,
+                                target_step=2,
+                                start_weight_version=2,
+                                admitted=True,
+                            )
+                    recovery_path = checkpoint / ROLLOUT_RECOVERY_STATE_FILENAME
+                    torch.save(
+                        build_rollout_recovery_state(
+                            ledger,
+                            batch_shortfall={},
+                            steps_allowed_short=set(),
+                            sampler_stamps_target_steps=True,
+                        ),
+                        recovery_path,
+                    )
+                    torch.save(
+                        {"groups": []},
+                        checkpoint / REPLAY_BUFFER_METADATA_FILENAME,
+                    )
+                    actor._resume = ResumeSource(
+                        path=str(checkpoint),
+                        data_plane_metadata={
+                            **_data_plane_checkpoint_metadata(),
+                            "forest_training": False,
+                            "forest_execution_row_multiple": None,
+                            "rollout_recovery_schema_version": ROLLOUT_RECOVERY_SCHEMA_VERSION,
+                            "rollout_recovery_group_count": 2,
+                            "rollout_recovery_payload_sha256": hashlib.sha256(
+                                recovery_path.read_bytes()
+                            ).hexdigest(),
+                        },
+                    )
+                    mc.checkpointing.load_replay_buffer = True
+                    attach_rollout_checkpointing(actor)
+                    restored = await actor._rollout_restorer._restore_replay_buffer()
+                    await actor._rollout_restorer._restore_recovery_ledger(
+                        restored_replay_groups=restored
+                    )
+                    launch = AsyncMock()
+                    await actor._rollout_restorer.redispatch_restored(
+                        launch, AsyncMock()
+                    )
+                    assert launch.await_count == 2
+                    dispatched = {
+                        call.args[0]["task_name"]: call.args[0]["idx"]
+                        for call in launch.await_args_list
+                    }
+                    assert dispatched == {"short": 0, "long": 0}
+                    assert ids(actor._dataloader, 6) == uninterrupted
+                finally:
+                    actor._checkpointer.shutdown()
+
+            asyncio.run(restore_native_checkpoint())
+
+            train.reverse()
+            with pytest.raises(ValueError, match="matching data configuration"):
+                build(checkpoint)
+            train.reverse()
+            task_file = checkpoint / "train_dataloader_long.pt"
+            torch.save({}, task_file)
+            with pytest.raises(ValueError, match="nonempty dataloader state"):
+                build(checkpoint)
+            task_file.unlink()
+            with pytest.raises(FileNotFoundError, match="train_dataloader_long"):
+                build(checkpoint)
+
     def test_save_writes_dataloader_state(self, tmp_path):
         mc = _actor_master_config(tmp_path, max_num_steps=2, save_period=2)
         save_state = _initial_grpo_save_state()
@@ -5922,10 +6719,45 @@ class TestReplayBufferPersistence:
             }
         ]
 
-    @pytest.mark.parametrize("dataset_idx", [99, True])
-    def test_replay_free_restore_rejects_changed_prompt_identity(self, dataset_idx):
+    @pytest.mark.parametrize(
+        ("dataset_idx", "extra_info", "expected_error"),
+        [
+            (99, {}, "different prompt identity"),
+            (True, {}, "different prompt identity"),
+            (
+                1,
+                {
+                    QUEUE_PROMPT_REF: {
+                        "group_id": "g0",
+                        "sample_id": "1",
+                        "task_name": "old",
+                    }
+                },
+                "resolved task_name",
+            ),
+            (
+                1,
+                {
+                    QUEUE_PROMPT_REF: {
+                        "group_id": "g0",
+                        "sample_id": "1",
+                        "task_name": "old",
+                    },
+                    QUEUE_DEQUEUE_VERSION: 2,
+                    QUEUE_TRAIN_VERSION: 3,
+                },
+                "resolved task_name",
+            ),
+        ],
+        ids=["different-index", "boolean-index", "queued-task", "prefetched-task"],
+    )
+    def test_replay_free_restore_rejects_changed_prompt_identity(
+        self, dataset_idx, extra_info, expected_error
+    ):
         actor = object.__new__(_ACTOR_CLS)
-        actor._dataloader = _FakeDataloader(dataset=[{"idx": 0}, {"idx": dataset_idx}])
+        actor._dataloader = _FakeDataloader(
+            dataset=[{"idx": 0}, {"idx": dataset_idx, "task_name": "new"}]
+        )
         actor._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         actor._rollout_manager = _FakeRolloutManager()
         attach_rollout_checkpointing(actor)
@@ -5936,6 +6768,7 @@ class TestReplayBufferPersistence:
                     task_name=None,
                     sample_ids=["g0-0", "g0-1"],
                     tags=[{"prompt_idx": 1}, {"prompt_idx": 1}],
+                    extra_info=extra_info,
                 ),
                 "target_step": 3,
                 "group_id": "g0",
@@ -5947,7 +6780,7 @@ class TestReplayBufferPersistence:
                 attach_rollout_checkpointing(actor)
                 await actor._rollout_restorer._queue_replay_groups_for_regeneration(cut)
 
-        with pytest.raises(ValueError, match="prompt"):
+        with pytest.raises(ValueError, match=expected_error):
             asyncio.run(regenerate())
         assert actor._rollout_manager.reserved_prompts == []
 
@@ -6020,6 +6853,11 @@ class TestReplayBufferPersistence:
                 ["g0-0", "g0-1", "orphan-0"],
                 r"unexpected=\['orphan-0'\]",
             ),
+            # Step padding copies belong only in rollout snapshots.
+            (
+                ["g0-0", "g0-1", "g0-0_pad0"],
+                r"unexpected=\['g0-0_pad0'\]",
+            ),
         ],
     )
     def test_native_restore_rejects_tq_inventory_mismatch(
@@ -6055,17 +6893,78 @@ class TestReplayBufferPersistence:
             buffer_checkpoint=True,
             data_plane_checkpoint=True,
         )
+        dp_client = _FakeDPClient(sample_ids=actual_sample_ids)
 
         with pytest.raises(RuntimeError, match=error_fragment):
             _run_actor_run(
                 mc,
                 _make_actor_args(
                     tq_buffer=_FakeTQBuffer(load_return=1),
-                    dp_client=_FakeDPClient(sample_ids=actual_sample_ids),
+                    dp_client=dp_client,
                     last_checkpoint_path=str(ckpt_dir),
                     data_plane_checkpoint_metadata=tq_metadata,
                 ),
             )
+        # A full checkpoint never deletes rows it does not expect.
+        assert dp_client.clear_calls == []
+
+    def test_snapshot_restore_clears_step_padding_copies(self, tmp_path):
+        """A Forest resume from a rollout snapshot deletes mid-step padding copies."""
+        ckpt_dir = tmp_path / "resume_ckpt"
+        ckpt_dir.mkdir()
+        envelope = {
+            "groups": [
+                {
+                    "meta": KVBatchMeta(
+                        partition_id=_PARTITION_ID,
+                        task_name=None,
+                        sample_ids=["g0-0", "g0-1"],
+                        sequence_lengths=[16, 16],
+                        tags=[
+                            {"weight_version": 0, GROUP_ID_TAG: "g0"},
+                            {"weight_version": 0, GROUP_ID_TAG: "g0"},
+                        ],
+                    ),
+                    "start_weight": 0,
+                    "end_weight": 0,
+                    "target_step": 0,
+                    "group_id": "g0",
+                }
+            ]
+        }
+        torch.save(envelope, ckpt_dir / REPLAY_BUFFER_METADATA_FILENAME)
+        tq_metadata = _data_plane_checkpoint_metadata(group_count=1) | {
+            "forest_training": True,
+            "forest_execution_row_multiple": 1,
+        }
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=0,
+            buffer_checkpoint=True,
+            data_plane_checkpoint=True,
+        )
+        mc.token_capture.forest = ForestConfig(enabled=True)
+        copy = forest_step_padding_id("g0-0", 0)
+        dp_client = _FakeDPClient(sample_ids=["g0-0", "g0-1", copy])
+        args = dataclasses.replace(
+            _make_actor_args(
+                tq_buffer=_FakeTQBuffer(load_return=1),
+                dp_client=dp_client,
+                last_checkpoint_path=str(ckpt_dir),
+                data_plane_checkpoint_metadata=tq_metadata,
+            ),
+            restored_from_rollout_snapshot=True,
+        )
+
+        async def _restore() -> int:
+            actor = _ACTOR_CLS(mc, args, SetupTimingMetrics())
+            try:
+                return await actor._rollout_restorer._restore_replay_buffer()
+            finally:
+                actor._checkpointer.shutdown()
+
+        assert asyncio.run(_restore()) == 1
+        assert dp_client.clear_calls == [([copy], _PARTITION_ID)]
 
     def test_native_replay_metadata_requires_setup_side_tq_restore(self, tmp_path):
         ckpt_dir = tmp_path / "resume_ckpt"

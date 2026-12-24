@@ -116,7 +116,7 @@ def capture_segment(harness, scope, *, child=False):
     return {"scope": scope, "manifest": manifest, "ids": ids, "output": output}
 
 
-def finalize(finalizer, owners, *, execution_row_multiple=1, mask_sample=None):
+def finalize(finalizer, owners, *, mask_sample=None):
     receipts, selections = [], []
     for chunks in owners:
         manifest = chunks[-1]["manifest"]
@@ -149,13 +149,11 @@ def finalize(finalizer, owners, *, execution_row_multiple=1, mask_sample=None):
         prompt_idx=99,
         canonical_sample_ids=[f"group_g{i}" for i in range(len(owners))],
         logical_selections=selections,
-        execution_row_multiple=execution_row_multiple,
     )
 
 
-@pytest.mark.parametrize("padding", [1, 4])
 def test_selected_roots_publish_in_order_and_cleanup_exact_attempt(
-    monkeypatch, tmp_path, padding
+    monkeypatch, tmp_path
 ):
     from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource
     from nemo_rl.experience.rollout_reassembler import RolloutReassembler
@@ -182,11 +180,9 @@ def test_selected_roots_publish_in_order_and_cleanup_exact_attempt(
             max_seq_len=1024,
         ),
         [[first], [sibling]],
-        execution_row_multiple=padding,
     )
     assert result.valid_row_count == 2
-    assert result.meta.sample_ids[:2] == ["group_g0_s0", "group_g1_s0"]
-    assert len(result.meta.sample_ids) == (4 if padding == 4 else 2)
+    assert result.meta.sample_ids == ["group_g0_s0", "group_g1_s0"]
     assert plane.rows["canonical", "group_g0_s0"]["input_ids"].tolist() == [
         [10, 11, 1001, 20, 21, 1002]
     ]
@@ -240,10 +236,9 @@ def test_lost_publication_ack_preserves_staging_and_exact_cleanup_plan(
                 tuple(selected["ids"]), (ActionOutputFlags(False, False),) * 2
             ),
         ),
-        execution_row_multiple=4,
     )
     planned = request.cleanup_sample_ids
-    assert planned == ("group_g0_s0", "group_pad0", "group_pad1", "group_pad2")
+    assert planned == ("group_g0_s0",)
     plane.lose_ack = True
     with pytest.raises(OSError, match="acknowledgement lost"):
         finalize(
@@ -255,7 +250,6 @@ def test_lost_publication_ack_preserves_staging_and_exact_cleanup_plan(
                 max_seq_len=1024,
             ),
             [[selected]],
-            execution_row_multiple=4,
         )
     assert set(key for partition, key in plane.rows if partition == "canonical") == set(
         planned
@@ -380,6 +374,7 @@ def test_gym_adapter_returns_one_real_receipt_and_rl_selection(monkeypatch, tmp_
     env = object.__new__(NemoGym.__ray_metadata__.modified_class)
     env._forest_training = True
     env._selection_policy = "returned_history"
+    env._max_rows_per_rollout = None
     env.cfg = {}
 
     async def control(method, path):

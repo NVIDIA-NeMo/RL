@@ -354,15 +354,25 @@ def test_override_layers_cannot_set_config_paths(layer):
         parse_shard_plan(config)
 
 
-@pytest.mark.parametrize("layer", ["common", "shard"])
-def test_override_layers_cannot_set_sharding_keys(layer):
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"common_overrides": {"spinup_timeout": 7200}},
+        {
+            "shards": [
+                {
+                    "name": "judged",
+                    "config_paths": ["judge.yaml"],
+                    "overrides": {"spinup_timeout": 7200},
+                },
+                {"name": "tools", "config_paths": ["tools.yaml"]},
+            ]
+        },
+    ],
+)
+def test_override_layers_cannot_set_sharding_keys(overrides):
     """They would be merged into a shard's Gym config and then dropped."""
-    config = _sharded_config()
-    if layer == "common":
-        config["common_overrides"] = {"spinup_timeout": 7200}
-    else:
-        config["shards"][0]["overrides"] = {"spinup_timeout": 7200}
-
+    config = _sharded_config(**overrides)
     with pytest.raises(ShardConfigError, match=r"cannot set \['spinup_timeout'\]"):
         parse_shard_plan(config)
 

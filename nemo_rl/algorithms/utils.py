@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import math
 import random
 import re
 import warnings
+from collections.abc import Callable
 from functools import partial, wraps
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Self, cast
 
 import numpy as np
 import torch
@@ -45,7 +47,7 @@ from nemo_rl.telemetry.vocabulary import (
     EFFICIENCY_PCT_PER_STEP_KEY,
     RUN_WINDOW_WALL_CLOCK_CATEGORIES,
 )
-from nemo_rl.utils.fastokens import maybe_patch_fastokens
+from nemo_rl.utils.fastokens import check_fastokens_applied, maybe_patch_fastokens
 from nemo_rl.utils.logger import Logger
 
 if TYPE_CHECKING:
@@ -127,6 +129,7 @@ def calculate_baseline_and_std_per_prompt(
     valid_mask: torch.Tensor,
     leave_one_out_baseline: bool = True,
     std_rewards: torch.Tensor | None = None,
+    full_group_std: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Function to compute a baseline for each (prompt, response) pair in the batch.
 
@@ -145,6 +148,9 @@ def calculate_baseline_and_std_per_prompt(
                                   which needs std on the raw task metric for dynamic
                                   sampling filtering while keeping baseline on the
                                   shaped reward.
+    full_group_std: bool          Use the sample std (correction=1) of all valid rewards
+                                  in the group for every row, independently of the
+                                  leave-one-out baseline. False keeps the per-row std.
 
     Returns:
     tensor (b,), tensor (b,), bool tensor (b,) of baselines, std, and a per-sample
@@ -237,6 +243,16 @@ def calculate_baseline_and_std_per_prompt(
                 .nan_to_num(0)
             )
 
+            if full_group_std:
+                valid_rewards = std_rewards[prompt_idx][valid_mask[prompt_idx].bool()]
+                trivial = valid_rewards.amin() == valid_rewards.amax()
+                std[prompt_idx] = torch.where(
+                    trivial,
+                    torch.zeros((), dtype=std.dtype, device=std.device),
+                    valid_rewards.std(correction=1),
+                )
+                is_trivial_distribution[prompt_idx] = trivial
+
     return baseline, std, is_trivial_distribution
 
 
@@ -323,6 +339,68 @@ def set_seed(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+def _restore_hf_tokenizer(
+    tokenizer: PreTrainedTokenizerBase,
+    state: dict[str, Any],
+    chat_template_kwargs: dict[str, Any] | None,
+) -> PreTrainedTokenizerBase:
+    """Restore the configured tokenizer in a process without Megatron-Core."""
+    tokenizer = copy.copy(tokenizer)
+    tokenizer.__dict__.update(state)
+    if chat_template_kwargs is not None:
+        tokenizer.apply_chat_template = partial(
+            tokenizer.apply_chat_template, **chat_template_kwargs
+        )
+    return tokenizer
+
+
+def _wrap_gigatoken(
+    tokenizer: PreTrainedTokenizerBase, chat_template_kwargs: dict[str, Any] | None
+) -> PreTrainedTokenizerBase:
+    if check_fastokens_applied(tokenizer).startswith("fastokens."):
+        raise ValueError("Disable fastokens before enabling use_gigatoken.")
+    if not tokenizer.is_fast:
+        raise ValueError("use_gigatoken requires a fast Hugging Face BPE tokenizer.")
+
+    # Megatron-Core is optional for callers that leave Gigatoken disabled.
+    try:
+        from megatron.core.tokenizers.text.libraries.huggingface_tokenizer import (
+            _GigatokenTokenizer,
+        )
+    except ModuleNotFoundError as error:
+        if error.name not in ("megatron", "megatron.core"):
+            raise
+        raise ModuleNotFoundError(
+            "use_gigatoken requires the NeMo RL mcore extra in the driver environment."
+        ) from error
+
+    class DriverGigatokenTokenizer(_GigatokenTokenizer):
+        def __copy__(self) -> Self:
+            # The DeepSeek chat renderer makes a local shallow copy.
+            tokenizer_copy = object.__new__(type(self))
+            tokenizer_copy.__dict__.update(self.__dict__)
+            return tokenizer_copy
+
+        def __reduce__(
+            self,
+        ) -> tuple[Callable[..., PreTrainedTokenizerBase], tuple[Any, ...]]:
+            # Ray actors can have environments that cannot import Megatron-Core.
+            _, (hf_tokenizer,), state = cast(
+                tuple[
+                    type[PreTrainedTokenizerBase],
+                    tuple[PreTrainedTokenizerBase],
+                    dict[str, Any],
+                ],
+                super().__reduce__(),
+            )
+            del state["_hf_tokenizer"]
+            if chat_template_kwargs is not None:
+                state.pop("apply_chat_template", None)
+            return _restore_hf_tokenizer, (hf_tokenizer, state, chat_template_kwargs)
+
+    return DriverGigatokenTokenizer(tokenizer)
+
+
 def get_tokenizer(
     tokenizer_config: TokenizerConfig, get_processor: bool = False
 ) -> PreTrainedTokenizerBase:
@@ -345,6 +423,7 @@ def get_tokenizer(
                   loading, e.g. {"fix_mistral_regex": False}. When
                   get_processor=True, these are passed through
                   AutoProcessor.from_pretrained().
+                - use_gigatoken: Enable Gigatoken for text tokenization with the mcore extra.
         get_processor: Whether to return a processor (via AutoProcessor) instead of a tokenizer.
 
     Returns:
@@ -401,6 +480,9 @@ def get_tokenizer(
         >>>
         ```
     """
+    use_gigatoken = tokenizer_config.get("use_gigatoken")
+    if use_gigatoken and get_processor:
+        raise ValueError("use_gigatoken is supported only for text tokenizers.")
     maybe_patch_fastokens(bool(tokenizer_config.get("use_fastokens")))
 
     processor = None
@@ -435,6 +517,10 @@ def get_tokenizer(
     if chat_template_kwargs is not None:
         assert isinstance(chat_template_kwargs, dict), (
             "chat_template_kwargs should be a dictionary"
+        )
+    if use_gigatoken:
+        tokenizer = _wrap_gigatoken(
+            tokenizer, None if use_deepseek_v4_tokenizer else chat_template_kwargs
         )
     if use_deepseek_v4_tokenizer:
         print("Using vLLM 0.25.1's DeepSeek V4 chat renderer")

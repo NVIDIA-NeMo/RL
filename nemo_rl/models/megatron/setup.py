@@ -17,6 +17,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import warnings
@@ -309,15 +310,13 @@ def _force_sync_model_from_optimizer_fp32(optimizer):
         )
 
 
-from nemo_rl.algorithms.logits_sampling_utils import (
-    TrainingSamplingParams,
-    need_top_k_or_top_p_filtering,
-)
+from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.models.generation.megatron.config import (
     dedicated_inference_megatron_cfg,
 )
 from nemo_rl.models.megatron.community_import import (
+    _wait_for_published_conversion,
     import_model_from_hf_name,
     iter_vlm_config_overrides,
     megatron_conversion_is_complete,
@@ -332,14 +331,11 @@ from nemo_rl.models.megatron.draft.utils import (
     find_draft_owner_chunk,
     get_attached_draft_model,
 )
-from nemo_rl.models.megatron.hybridep import (
-    configure_hybridep_packed_input_padding,
-)
 from nemo_rl.models.megatron.memory_saver import inference_model_alloc_region
 from nemo_rl.models.megatron.router_replay import (
     clear_global_router_replay_instances,
     router_replay_enabled,
-    validate_router_replay_config,
+    setup_router_replay,
 )
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     enable_batch_invariant_kernels,
@@ -356,6 +352,8 @@ from nemo_rl.models.policy import (
 from nemo_rl.models.policy.utils import (
     configure_dynamo_cache,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
+    is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
 
@@ -562,19 +560,6 @@ def validate_and_set_config(
     *,
     skip_weight_load: bool = False,
 ):
-    # inference_optimized layers hard-require SP with TP>1; fail here with the config key.
-    # This guards the training cfg; the inference cfg is guarded in
-    # merged_inference_megatron_cfg (the colocated build bypasses this function).
-    if (
-        config["megatron_cfg"].get("transformer_impl") == "inference_optimized"
-        and config["megatron_cfg"]["tensor_model_parallel_size"] > 1
-        and not config["megatron_cfg"]["sequence_parallel"]
-    ):
-        raise ValueError(
-            "transformer_impl=inference_optimized requires sequence parallelism "
-            "with TP>1: set policy.megatron_cfg.sequence_parallel=true."
-        )
-
     # Handle generation configuration
     is_generation_colocated = None
     sampling_params = None
@@ -602,33 +587,6 @@ def validate_and_set_config(
     optimizer_cpu_offload = config["megatron_cfg"]["optimizer"]["optimizer_cpu_offload"]
     offload_optimizer_for_logprob = config["offload_optimizer_for_logprob"]
     offload_optimizer_for_refit = config["offload_optimizer_for_refit"]
-
-    # Reward models are not yet supported with Megatron.
-    if "reward_model_cfg" in config and config["reward_model_cfg"]["enabled"]:
-        raise NotImplementedError(
-            "Reward models are not yet supported with the Megatron backend, this issue is "
-            "tracked in https://github.com/NVIDIA-NeMo/RL/issues/720"
-        )
-
-    # Validate yarn rope_scaling fields are fully specified
-    rope_scaling = (config.get("hf_config_overrides") or {}).get("rope_scaling") or {}
-    if rope_scaling.get("rope_type") == "yarn":
-        _YARN_REQUIRED_FIELDS = (
-            "factor",
-            "rope_theta",
-            "original_max_position_embeddings",
-            "truncate",
-            "beta_fast",
-            "beta_slow",
-            "mscale",
-            "mscale_all_dim",
-        )
-        missing = [f for f in _YARN_REQUIRED_FIELDS if f not in rope_scaling]
-        assert not missing, (
-            f"rope_scaling.rope_type is 'yarn' but the following required fields are not set: "
-            f"{missing}. Please specify all of {list(_YARN_REQUIRED_FIELDS)} in "
-            f"policy.hf_config_overrides.rope_scaling."
-        )
 
     megatron_cfg, model_cfg = setup_model_config(
         config,
@@ -986,6 +944,7 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     if hf_config_overrides:
         overrides_hash = _get_hf_config_overrides_hash(hf_config_overrides)
         hf_model_subdir = f"{hf_model_subdir}__hfovr_{overrides_hash}"
+    hf_model_subdir = f"{hf_model_subdir}__{get_megatron_conversion_cache_tag()}"
     pretrained_path = os.path.join(get_megatron_checkpoint_dir(), hf_model_subdir)
     pt_checkpoint_exists = megatron_conversion_is_complete(pretrained_path)
     return hf_model_name, pretrained_path, pt_checkpoint_exists
@@ -1027,7 +986,7 @@ def setup_model_config(
     """
     pretrained_ckpt = config.get("pretrained_checkpoint")
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
-    validate_router_replay_config(config)
+    setup_router_replay(config)
 
     derive_provider_from_hf = fmt == "megatron_lm" or (
         skip_weight_load and fmt != "megatron_bridge"
@@ -1096,7 +1055,6 @@ def setup_model_config(
     # provider and the user-facing config cannot disagree about the same field.
     model_overrides = config["megatron_cfg"].get("model_overrides")
     if model_overrides:
-        _validate_model_override_conflicts(config["megatron_cfg"], model_overrides)
         if not is_dataclass(model_cfg):
             raise TypeError(
                 "model_overrides requires a dataclass-backed Megatron Bridge "
@@ -1122,9 +1080,6 @@ def setup_model_config(
     # Apply performance settings
     _apply_performance_config(model_cfg, config)
 
-    # Validate optimizer configuration
-    _validate_optimizer_config(config)
-
     # Optional layernorm epsilon
     if "layernorm_epsilon" in config["megatron_cfg"]:
         model_cfg.layernorm_epsilon = config["megatron_cfg"]["layernorm_epsilon"]
@@ -1142,9 +1097,6 @@ def setup_model_config(
                 "such field; this provider does not support that tower control."
             )
         setattr(model_cfg, vlm_key, vlm_value)
-
-    # Validate chunking configuration
-    _validate_chunking_config(config)
 
     # Reconstructed providers must be finalized so derived fields reflect the
     # merged config. Without overrides, preserve the existing checkpoint-load
@@ -1196,29 +1148,6 @@ def setup_model_config(
     _validate_dtype_config(dtype, megatron_cfg.model, megatron_cfg.optimizer)
 
     return megatron_cfg, model_cfg
-
-
-def _validate_model_override_conflicts(
-    megatron_cfg: Mapping[str, Any], overrides: dict[str, Any]
-) -> None:
-    """Reject overrides that duplicate first-class NeMo-RL Megatron settings."""
-    first_class_fields = (set(MegatronConfig.__annotations__) | set(megatron_cfg)) - {
-        "model_overrides"
-    }
-    conflicts = sorted(set(overrides) & first_class_fields)
-    if not conflicts:
-        return
-
-    conflict_paths = ", ".join(
-        f"policy.megatron_cfg.model_overrides.{name} conflicts with "
-        f"policy.megatron_cfg.{name}"
-        for name in conflicts
-    )
-    raise ValueError(
-        "model_overrides is only for Megatron Bridge model fields without a "
-        f"first-class NeMo-RL setting; {conflict_paths}. Set the first-class "
-        "field directly instead."
-    )
 
 
 def _merge_model_overrides(
@@ -1317,18 +1246,6 @@ def _apply_parallelism_config(model_cfg: Any, config: PolicyConfig) -> None:
     model_cfg.sequence_parallel = config["megatron_cfg"]["sequence_parallel"]
     model_cfg.context_parallel_size = config["megatron_cfg"]["context_parallel_size"]
 
-    if model_cfg.context_parallel_size > 1:
-        # Either NeMo-RL does the packing+CP-sharding itself (classic mcore
-        # GPTModel path) OR the model does it internally (mbridge VLM wrappers
-        # like Qwen3VL, auto-detected at model build). Both paths require
-        # cu_seqlens to flow via PackedSeqParams, so sequence_packing must be on.
-        assert config["sequence_packing"]["enabled"], (
-            "Sequence Packing must be enabled to use Context Parallelism with MCore."
-        )
-        assert not config["megatron_cfg"].get("use_fused_linear_logprobs", False), (
-            "Context Parallelism is not supported with linear CE fusion loss, please set use_fused_linear_logprobs to false"
-        )
-
 
 def _apply_multimodal_config(model_cfg: Any, config: PolicyConfig) -> None:
     """Map legacy Omni freeze controls onto canonical provider attributes."""
@@ -1412,10 +1329,12 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.moe_router_group_topk = config["megatron_cfg"][
             "moe_router_group_topk"
         ]
-    if (
-        config["megatron_cfg"].get("transformer_impl") == "inference_optimized"
-        and getattr(model_cfg, "moe_router_num_groups", None) == 1
-    ):
+    # One router group selects the same experts as no grouping. Clear it on training
+    # and generation models alike: MCore's InferenceTopKRouter rejects groups, and in
+    # batch-invariant mode only ungrouped routing runs the Triton sigmoid top-k
+    # kernel. Clearing it on one side only leaves training and generation on different
+    # routing kernels whose probabilities differ in the last bit.
+    if getattr(model_cfg, "moe_router_num_groups", None) == 1:
         model_cfg.moe_router_num_groups = None
         model_cfg.moe_router_group_topk = None
     if (
@@ -1464,7 +1383,6 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.moe_flex_dispatcher_backend = config["megatron_cfg"][
             "moe_flex_dispatcher_backend"
         ]
-    configure_hybridep_packed_input_padding(model_cfg, config)
 
     if "moe_hybridep_num_sms" in config["megatron_cfg"]:
         num_sms = config["megatron_cfg"]["moe_hybridep_num_sms"]
@@ -1801,62 +1719,11 @@ def _apply_precision_config(
     fp4_on = fp4_cfg is not None and fp4_cfg.enabled
 
     generation_cfg = config.get("generation")
-    if (
-        fp4_cfg is not None
-        and fp4_on
-        and fp4_cfg.fp4_param
-        and generation_cfg is not None
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.fp4_cfg.fp4_param=true is not supported when "
-            "policy.generation is configured because NeMo-RL refit has no FP4 "
-            "parameter-and-scale export path; set fp4_param=false."
-        )
     per_token_rollout = (
         parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
         if generation_cfg is not None and generation_cfg.get("backend") == "vllm"
         else None
     )
-    if per_token_rollout is not None:
-        required_env = {
-            "NVTE_NVFP4_ROW_SCALED_ACTIVATION": "1",
-            "NVTE_NVFP4_DISABLE_RHT": "1",
-            "NVTE_NVFP4_DISABLE_2D_QUANTIZATION": "1",
-            "NVTE_BACKWARD_OVERRIDE": "dequantized",
-        }
-        env_vars = megatron_cfg.get("env_vars") or {}
-        invalid_env = {
-            key: env_vars.get(key)
-            for key, expected in required_env.items()
-            if str(env_vars.get(key)) != expected
-        }
-        if (
-            fp4_cfg is None
-            or not fp4_cfg.enabled
-            or fp4_cfg.fp4 != "e2m1"
-            or fp4_cfg.fp4_recipe != "nvfp4"
-            or fp4_cfg.fp4_param is not False
-            or config.get("precision") != "bfloat16"
-            or config.get("quant_cfg") is not None
-            or invalid_env
-            or not te_precision_config_file
-        ):
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires policy.precision="
-                "bfloat16, policy.quant_cfg=null (TE-only training), "
-                "megatron_cfg.fp4_cfg={enabled: true, fp4: e2m1, "
-                "fp4_recipe: nvfp4, fp4_param: false}, a routed-expert TE "
-                "precision recipe, and env_vars "
-                f"{', '.join(f'{key}={value}' for key, value in required_env.items())}; "
-                f"invalid env values: {invalid_env}"
-            )
-
-    if fp8_on and fp4_on:
-        raise ValueError(
-            "policy.megatron_cfg.fp8_cfg and fp4_cfg cannot both have enabled: "
-            "true (Megatron does not allow fp8 and fp4 together)."
-        )
-
     if fp8_cfg is not None and fp8_on:
         try:
             model_cfg.fp8 = fp8_cfg["fp8"]
@@ -1867,8 +1734,6 @@ def _apply_precision_config(
             raise KeyError(f"Missing key in fp8_cfg: {e}")
 
     if fp4_cfg is not None and fp4_on:
-        if fp4_cfg.fp4 is None:
-            raise KeyError("Missing key in fp4_cfg: 'fp4'")
         model_cfg.fp4 = fp4_cfg.fp4
         model_cfg.fp4_recipe = fp4_cfg.fp4_recipe
         model_cfg.fp4_param = fp4_cfg.fp4_param
@@ -2044,12 +1909,9 @@ def _apply_performance_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.fine_grained_activation_offloading = False
         model_cfg.offload_modules = []
     elif fine_grained_activation_offloading:
-        offload_modules = config["megatron_cfg"].get("offload_modules")
-        if not isinstance(offload_modules, list) or not offload_modules:
-            raise ValueError(
-                "offload_modules must be a non-empty list when "
-                "fine_grained_activation_offloading is True."
-            )
+        offload_modules = (
+            cast(MegatronConfig, config["megatron_cfg"])["offload_modules"] or []
+        )
         moe_only_modules = {"expert_fc1", "moe_act", "fused_group_mlp"}
         invalid_dense_modules = moe_only_modules.intersection(offload_modules)
         if (
@@ -2063,69 +1925,6 @@ def _apply_performance_config(model_cfg: Any, config: PolicyConfig) -> None:
             )
         model_cfg.fine_grained_activation_offloading = True
         model_cfg.offload_modules = offload_modules
-
-
-def _validate_optimizer_config(config: PolicyConfig) -> None:
-    """Validate optimizer configuration."""
-    optimizer_config = config["megatron_cfg"]["optimizer"]
-    optimizer_cpu_offload = optimizer_config["optimizer_cpu_offload"]
-    optimizer_offload_fraction = optimizer_config["optimizer_offload_fraction"]
-
-    if optimizer_cpu_offload and not 0 < optimizer_offload_fraction <= 1:
-        raise ValueError(
-            "optimizer_cpu_offload=True requires 0 < optimizer_offload_fraction <= 1"
-        )
-    if optimizer_cpu_offload and not optimizer_config["use_distributed_optimizer"]:
-        raise ValueError(
-            "optimizer_cpu_offload=True requires use_distributed_optimizer=True"
-        )
-    if optimizer_cpu_offload and optimizer_config["optimizer"] not in {"adam", "sgd"}:
-        raise ValueError(
-            "optimizer_cpu_offload=True requires optimizer to be adam or sgd"
-        )
-    if not optimizer_cpu_offload and optimizer_config.get(
-        "overlap_cpu_optimizer_d2h_h2d"
-    ):
-        raise ValueError(
-            "overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
-        )
-
-
-def _validate_chunking_config(config: PolicyConfig) -> None:
-    """Validate chunking configuration."""
-    if (
-        "logprob_chunk_size" in config
-        and config["logprob_chunk_size"] is not None
-        and config["logprob_chunk_size"] > 0
-    ):
-        assert config["megatron_cfg"]["defer_fp32_logits"], (
-            "defer_fp32_logits must be True if logprob_chunk_size is set"
-        )
-    if config["megatron_cfg"].get("reuse_logits_storage"):
-        sequence_packing = config.get("sequence_packing")
-        chunk_size = config.get("logprob_chunk_size")
-        if not (
-            sequence_packing is not None
-            and sequence_packing["enabled"]
-            and sequence_packing.get("fuse_loss")
-            and isinstance(chunk_size, int)
-            and chunk_size > 0
-        ):
-            raise ValueError(
-                "policy.megatron_cfg.reuse_logits_storage=true requires "
-                "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
-                "a positive policy.logprob_chunk_size"
-            )
-        # Training top-k/top-p turns chunking off, which would silently drop the reuse.
-        generation = config.get("generation")
-        if generation is not None and need_top_k_or_top_p_filtering(
-            TrainingSamplingParams(top_k=generation["top_k"], top_p=generation["top_p"])
-        ):
-            raise ValueError(
-                "policy.megatron_cfg.reuse_logits_storage=true does not apply with "
-                "training top-k/top-p filtering; set policy.generation.top_k=null "
-                "and policy.generation.top_p=1.0, or disable the reuse"
-            )
 
 
 def _create_checkpoint_config(
@@ -2272,22 +2071,6 @@ def _create_megatron_config(
         "overlap_param_gather": overlap_param_gather,
         "reuse_grad_buf_for_mxfp8_param_ag": reuse_grad_buf_for_mxfp8_param_ag,
     }
-    # Fused linear logprobs run the decoder but read output_layer.weight directly
-    # instead of calling output_layer.forward(). Megatron's distributed-optimizer
-    # overlap_param_gather prefetch chain assumes every param-gather bucket
-    # (including the output layer) is consumed by a module forward; skipping it
-    # leaves a stale param_gather_handle and trips
-    #   assert self.param_gather_handle is None  (param_and_grad_buffer.py)
-    # on the next iteration, so the two are mutually exclusive.
-    if config["megatron_cfg"].get("use_fused_linear_logprobs", False):
-        assert not overlap_param_gather, (
-            "use_fused_linear_logprobs is incompatible with overlap_param_gather: "
-            "the fused forward bypasses output_layer.forward(), leaving a stale "
-            "param_gather_handle in the distributed-optimizer prefetch chain. "
-            "Set policy.megatron_cfg.distributed_data_parallel_config."
-            "overlap_param_gather=false."
-        )
-
     dist_cfg = DistributedInitConfig()
     # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
     # timeout from this field, so it must match the default group's timeout.
@@ -2398,6 +2181,101 @@ def _create_draft_pre_wrap_hook(
         return model
 
     return draft_pre_wrap_hook
+
+
+def _create_freeze_params_regex_hook(
+    freeze_params_regex: str,
+) -> Callable[[Any], None]:
+    """Build a pre-wrap hook that freezes parameters matching ``freeze_params_regex``."""
+    freeze_pattern = re.compile(freeze_params_regex)
+
+    def freeze_by_regex(megatron_model: Any) -> None:
+        model_chunks = (
+            megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        )
+        matched_count = 0
+        for model_module in model_chunks:
+            if isinstance(model_module, Float16Module):
+                model_module = model_module.module
+            for name, param in model_module.named_parameters():
+                if freeze_pattern.search(name):
+                    param.requires_grad = False
+                    matched_count += 1
+        if torch.distributed.is_initialized():
+            device = "cuda" if "nccl" in torch.distributed.get_backend() else "cpu"
+            matched_tensor = torch.tensor(
+                [matched_count], dtype=torch.long, device=device
+            )
+            torch.distributed.all_reduce(
+                matched_tensor, op=torch.distributed.ReduceOp.SUM
+            )
+            global_matched = int(matched_tensor.item())
+            rank = torch.distributed.get_rank()
+        else:
+            device = "cpu"
+            global_matched = matched_count
+            rank = 0
+        if global_matched == 0:
+            raise ValueError(
+                f"freeze_params_regex={freeze_params_regex!r} matched 0 parameters "
+                "across all ranks; check the pattern against Megatron parameter names."
+            )
+        if (
+            torch.distributed.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+        ):
+            embd_group = parallel_state.get_embedding_group(check_initialized=False)
+            if (
+                embd_group is not None
+                and torch.distributed.get_world_size(embd_group) > 1
+                and rank in torch.distributed.get_process_group_ranks(embd_group)
+            ):
+                chunk = (
+                    model_chunks[0]
+                    if parallel_state.is_pipeline_first_stage(ignore_virtual=True)
+                    else model_chunks[-1]
+                )
+                if isinstance(chunk, Float16Module):
+                    chunk = chunk.module
+                if not hasattr(chunk, "shared_embedding_or_output_weight") and hasattr(
+                    chunk, "language_model"
+                ):
+                    chunk = chunk.language_model
+                cfg = getattr(chunk, "config", None)
+                is_shared = getattr(
+                    chunk, "share_embeddings_and_output_weights", False
+                ) or bool(getattr(cfg, "mtp_num_layers", 0))
+                weight = (
+                    chunk.shared_embedding_or_output_weight()
+                    if is_shared and hasattr(chunk, "shared_embedding_or_output_weight")
+                    else None
+                )
+                counts = torch.tensor(
+                    [
+                        int(weight is not None),
+                        int(weight is not None and not weight.requires_grad),
+                    ],
+                    dtype=torch.long,
+                    device=device,
+                )
+                torch.distributed.all_reduce(
+                    counts, op=torch.distributed.ReduceOp.SUM, group=embd_group
+                )
+                has_weight, frozen_count = int(counts[0].item()), int(counts[1].item())
+                if 0 < frozen_count < has_weight:
+                    raise ValueError(
+                        f"freeze_params_regex={freeze_params_regex!r} froze shared "
+                        "embedding/output weights on only a subset of pipeline stages; "
+                        "match both `embedding.word_embeddings` and `output_layer` "
+                        "under PP > 1."
+                    )
+        if rank == 0:
+            print(
+                f"freeze_params_regex={freeze_params_regex!r}: matched "
+                f"{global_matched} parameter tensors across all ranks"
+            )
+
+    return freeze_by_regex
 
 
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False
@@ -2600,14 +2478,9 @@ def setup_model_and_optimizer(
 
     torch.distributed.barrier()
 
-    pre_wrap_hook = []
+    pre_wrap_hook: list[Callable[..., Any]] = []
 
-    use_peft = policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
-    if not use_peft and policy_cfg["megatron_cfg"].get("peft", {}).get("restore_from"):
-        raise ValueError(
-            "megatron_cfg.peft.restore_from is set but megatron_cfg.peft.enabled "
-            "is False. Enable PEFT to warm start from an adapter checkpoint."
-        )
+    peft_cfg = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get("peft")
     draft_enabled = "draft" in policy_cfg and policy_cfg["draft"].enabled
     resume_checkpoint_exists = (
         megatron_cfg.checkpoint.load is not None
@@ -2619,7 +2492,8 @@ def setup_model_and_optimizer(
     )
     preload_policy_from_pretrained_for_draft = (
         draft_enabled
-        and not use_peft  # The PEFT pre-wrap hook loads the pretrained base policy before adapters are attached.
+        # The PEFT pre-wrap hook loads the base policy before attaching adapters.
+        and not (peft_cfg and peft_cfg["enabled"])
         and not resume_checkpoint_exists  # Resume checkpoints already carry the attached draft module state.
         and pretrained_checkpoint_exists
     )
@@ -2648,11 +2522,25 @@ def setup_model_and_optimizer(
                 if hasattr(model_module, "language_model"):
                     model_module = model_module.language_model
                 for layer in model_module.decoder.layers:
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
+                    # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
+                    # store the underlying transformer block under `.inner_layer`.
+                    inner = getattr(layer, "inner_layer", None)
+                    if inner is None:
+                        inner = layer
+                    if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
+                        inner.mlp.router.weight.requires_grad = False
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
+
+    freeze_params_regex = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get(
+        "freeze_params_regex"
+    )
+    freeze_by_regex_hook = (
+        _create_freeze_params_regex_hook(freeze_params_regex)
+        if freeze_params_regex
+        else None
+    )
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -2682,16 +2570,7 @@ def setup_model_and_optimizer(
 
         pre_wrap_hook.extend([apply_freeze])
 
-    if use_peft:
-        peft_cfg = policy_cfg["megatron_cfg"].get("peft", {})
-        if "dim" not in peft_cfg or peft_cfg["dim"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, dim must be set in peft_cfg"
-            )
-        if "alpha" not in peft_cfg or peft_cfg["alpha"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, alpha must be set in peft_cfg"
-            )
+    if peft_cfg is not None and peft_cfg["enabled"] is True:
         peft = LoRA(
             target_modules=peft_cfg["target_modules"],
             exclude_modules=peft_cfg["exclude_modules"],
@@ -2788,6 +2667,9 @@ def setup_model_and_optimizer(
 
     if additional_pre_wrap_hooks:
         pre_wrap_hook.extend(additional_pre_wrap_hooks)
+
+    if freeze_by_regex_hook is not None:
+        pre_wrap_hook.append(freeze_by_regex_hook)
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2934,7 +2816,8 @@ def handle_model_import(
         pretrained_path: Output directory for the Megatron checkpoint.
         pt_checkpoint_exists: Whether a Megatron checkpoint already exists at
             ``pretrained_path``. If True and ``force_reconvert_from_hf`` is
-            False, the import is skipped.
+            False, the import is skipped. In a distributed run, if any rank
+            sees the checkpoint, every rank waits until it sees it and skips.
         model_post_wrap_hook: Optional callable forwarded to
             :func:`import_model_from_hf_name`. Invoked on each Megatron model
             chunk after it is built (and before DDP wrapping).
@@ -2955,6 +2838,19 @@ def handle_model_import(
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)
+
+    if (
+        not force_reconvert
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        # Each rank probed the shared cache by itself; if some skip the import while
+        # others run it, they hang in mismatched collectives, so lagging ranks wait.
+        seen: list[bool | None] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(seen, pt_checkpoint_exists)
+        if any(seen) and not all(seen):
+            _wait_for_published_conversion(pretrained_path)
+            pt_checkpoint_exists = True
 
     if pt_checkpoint_exists and not force_reconvert:
         print(f"Checkpoint already exists at {pretrained_path}. Skipping import.")
@@ -3019,18 +2915,11 @@ def setup_reference_model_state(
         ref_mixed_precision_wrapper = MoEFloat16Module
 
     ref_pre_wrap_hooks = []
-    use_peft = config["megatron_cfg"].get("peft", {}).get("enabled", False)
+    peft_restore_from = None
+    peft_cfg = cast(MegatronConfig, config["megatron_cfg"]).get("peft")
 
-    if use_peft:
-        peft_cfg = config["megatron_cfg"].get("peft", {})
-        if "dim" not in peft_cfg or peft_cfg["dim"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, dim must be set in peft_cfg"
-            )
-        if "alpha" not in peft_cfg or peft_cfg["alpha"] is None:
-            raise ValueError(
-                "If megtatron_cfg.peft.enabled is True, alpha must be set in peft_cfg"
-            )
+    if peft_cfg is not None and peft_cfg["enabled"] is True:
+        peft_restore_from = peft_cfg.get("restore_from")
         peft = LoRA(
             target_modules=peft_cfg["target_modules"],
             exclude_modules=peft_cfg["exclude_modules"],
@@ -3052,8 +2941,9 @@ def setup_reference_model_state(
         peft = None
 
     ref_megatron_cfg.peft = peft
+    use_peft = peft is not None
 
-    if ref_megatron_cfg.peft is not None:
+    if use_peft:
         pre_peft_hook = _create_peft_pre_wrap_hook(ref_megatron_cfg, ref_state)
         ref_megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
 
@@ -3068,7 +2958,6 @@ def setup_reference_model_state(
         # reference must include them too (zero-init adapters would anchor KL
         # to the bare base model). Unlike the policy model this runs on resumes
         # as well — the reference must stay anchored to the initial policy.
-        peft_restore_from = config["megatron_cfg"].get("peft", {}).get("restore_from")
         if peft_restore_from is not None:
             ref_pre_wrap_hooks.append(
                 _create_peft_warm_start_hook(
@@ -3118,7 +3007,9 @@ def setup_reference_model_state(
             reference_model = reference_model[0]
             reference_model.eval()
             # Store reference state dict on CPU
-            for name, item in reference_model.state_dict().items():
+            for name, item in reference_model.state_dict(keep_vars=True).items():
+                if is_shared_frozen_lora_param(item, use_peft):
+                    continue
                 if isinstance(item, torch.Tensor):
                     cpu_item = item.detach().to(
                         device="cpu", non_blocking=True, copy=True
@@ -3308,6 +3199,7 @@ def finalize_megatron_setup(
 
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
+        use_gigatoken=bool((config.get("tokenizer") or {}).get("use_gigatoken")),
         tokenizer_model=hf_model_name,
         hf_tokenizer_kwargs={
             "trust_remote_code": True,
@@ -3360,18 +3252,9 @@ class MoEFloat16Module(Float16Module):
         `_maintain_float32_expert_bias()` helper which recreates or casts the
         expert bias tensors to float32 as required by Megatron-LM.
         """
-        module = self.module
-        # Handle VLM models where language model is nested
-        if hasattr(module, "language_model"):
-            module = module.language_model
-        if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
-            for layer in module.decoder.layers:
-                mlp = getattr(layer, "mlp", None)
-                router = getattr(mlp, "router", None) if mlp is not None else None
-                if router is not None and hasattr(
-                    router, "_maintain_float32_expert_bias"
-                ):
-                    router._maintain_float32_expert_bias()
+        for submodule in self.module.modules():
+            if hasattr(submodule, "_maintain_float32_expert_bias"):
+                submodule._maintain_float32_expert_bias()
 
 
 def make_policy_like_config(config: ValueConfig) -> dict:

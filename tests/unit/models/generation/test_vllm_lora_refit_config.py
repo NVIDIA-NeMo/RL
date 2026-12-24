@@ -16,9 +16,17 @@ from copy import deepcopy
 
 import pytest
 
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.lora_utils import NATIVE_LORA_CONFIG_KEY
 from nemo_rl.models.policy.utils import configure_lora_refit
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def _native_policy_config() -> dict:
@@ -54,6 +62,9 @@ def _native_policy_config() -> dict:
 def test_native_lora_refit_materializes_vllm_adapter_config() -> None:
     policy_config = _native_policy_config()
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     generation_config = policy_config["generation"]
@@ -64,6 +75,8 @@ def test_native_lora_refit_materializes_vllm_adapter_config() -> None:
     assert vllm_kwargs["max_loras"] == 1
     assert vllm_kwargs["max_cpu_loras"] == 1
     assert vllm_kwargs["lora_dtype"] == "bfloat16"
+    # vLLM 0.35 drops lm_head/embedding LoRA unless this is on.
+    assert vllm_kwargs["enable_lora_embedding_modules"] is True
     assert vllm_kwargs["additional_config"]["preserved"] is True
     assert vllm_kwargs["additional_config"][NATIVE_LORA_CONFIG_KEY] == {
         "rank": 16,
@@ -77,12 +90,28 @@ def test_native_lora_refit_materializes_vllm_adapter_config() -> None:
     assert lora_config["exclude_modules"] == []
 
 
+def test_native_lora_refit_keeps_explicit_embedding_module_setting() -> None:
+    policy_config = _native_policy_config()
+    policy_config["generation"]["vllm_kwargs"]["enable_lora_embedding_modules"] = False
+
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
+    configure_lora_refit(policy_config)
+
+    vllm_kwargs = policy_config["generation"]["vllm_kwargs"]
+    assert vllm_kwargs["enable_lora_embedding_modules"] is False
+
+
 def test_native_lora_refit_preserves_explicit_target_modules() -> None:
     policy_config = _native_policy_config()
     lora_config = policy_config["automodel_cfg"]["lora_cfg"]
     lora_config["match_all_linear"] = False
     lora_config["target_modules"] = ["*_proj"]
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert lora_config["target_modules"] == ["*_proj"]
@@ -94,13 +123,18 @@ def test_native_lora_refit_rejects_conflicting_match_all_config() -> None:
     policy_config["automodel_cfg"]["lora_cfg"]["exclude_modules"] = ["*lm_head*"]
 
     with pytest.raises(ValueError, match="match_all_linear=true"):
-        configure_lora_refit(policy_config)
+        check_cross_section(
+            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+        )
 
 
 def test_native_lora_refit_does_not_require_force_hf() -> None:
     policy_config = _native_policy_config()
     del policy_config["automodel_cfg"]["automodel_kwargs"]
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config["generation"]["vllm_kwargs"]["enable_lora"] is True
@@ -117,6 +151,9 @@ def test_native_lora_refit_allows_explicitly_disabled_speculative_decoding() -> 
         "method": "mtp",
     }
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config["generation"]["vllm_kwargs"]["enable_lora"] is True
@@ -126,6 +163,9 @@ def test_native_lora_refit_sizes_cpu_cache_for_configured_adapter_capacity() -> 
     policy_config = _native_policy_config()
     policy_config["generation"]["vllm_kwargs"]["max_loras"] = 2
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config["generation"]["vllm_kwargs"]["max_cpu_loras"] == 2
@@ -136,6 +176,9 @@ def test_merged_lora_refit_is_an_explicit_unchanged_opt_in() -> None:
     policy_config["generation"]["lora_refit_mode"] = "merged"
     original_policy_config = deepcopy(policy_config)
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config == original_policy_config
@@ -145,8 +188,10 @@ def test_lora_refit_rejects_missing_mode() -> None:
     policy_config = _native_policy_config()
     del policy_config["generation"]["lora_refit_mode"]
 
-    with pytest.raises(KeyError, match="lora_refit_mode"):
-        configure_lora_refit(policy_config)
+    with pytest.raises(ValueError, match="lora_refit_mode"):
+        check_cross_section(
+            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+        )
 
 
 def test_lora_refit_rejects_invalid_mode() -> None:
@@ -154,7 +199,9 @@ def test_lora_refit_rejects_invalid_mode() -> None:
     policy_config["generation"]["lora_refit_mode"] = "invalid"
 
     with pytest.raises(ValueError, match="lora_refit_mode"):
-        configure_lora_refit(policy_config)
+        check_cross_section(
+            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+        )
 
 
 def test_native_default_is_a_noop_when_lora_is_disabled() -> None:
@@ -162,6 +209,9 @@ def test_native_default_is_a_noop_when_lora_is_disabled() -> None:
     policy_config["automodel_cfg"]["lora_cfg"]["enabled"] = False
     original_policy_config = deepcopy(policy_config)
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config == original_policy_config
@@ -171,6 +221,9 @@ def test_lora_without_rollout_does_not_require_refit_mode() -> None:
     policy_config = _native_policy_config()
     del policy_config["generation"]
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
 
@@ -179,7 +232,9 @@ def test_native_lora_refit_rejects_non_vllm_rollout() -> None:
     policy_config["generation"]["backend"] = "sglang"
 
     with pytest.raises(ValueError, match="backend=vllm"):
-        configure_lora_refit(policy_config)
+        check_cross_section_support(
+            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+        )
 
 
 def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
@@ -188,6 +243,9 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
     policy_config["generation"]["lora_refit_mode"] = "merged"
     original_policy_config = deepcopy(policy_config)
 
+    check_cross_section(
+        GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+    )
     configure_lora_refit(policy_config)
 
     assert policy_config == original_policy_config
@@ -202,13 +260,19 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
         ),
         (
             lambda cfg: cfg["generation"]["vllm_cfg"].update({"async_engine": True}),
-            "async_engine=true",
+            "async rollouts",
         ),
         (
             lambda cfg: cfg["generation"]["vllm_cfg"].update(
                 {"expose_http_server": True}
             ),
             "HTTP server",
+        ),
+        (
+            lambda cfg: cfg["generation"]["vllm_cfg"].update(
+                {"discard_weights_on_sleep": True}
+            ),
+            "discard_weights_on_sleep=true",
         ),
         (
             lambda cfg: cfg["generation"].update({"real_quant": True}),
@@ -244,7 +308,7 @@ def test_merged_lora_refit_allows_non_vllm_rollout() -> None:
         ),
         (
             lambda cfg: cfg.update({"precision": "float32"}),
-            "supports bfloat16 or float16",
+            "use bfloat16 or float16",
         ),
         (
             lambda cfg: cfg["generation"]["vllm_kwargs"].update(
@@ -268,8 +332,10 @@ def test_native_lora_refit_rejects_unsupported_config(mutation, message) -> None
     policy_config = _native_policy_config()
     mutation(policy_config)
 
+    config = GenerationTestConfig(policy=policy_config)
     with pytest.raises(ValueError, match=message):
-        configure_lora_refit(policy_config)
+        check_cross_section(config, entrypoint=EntryPoint.NONE)
+        check_cross_section_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_native_lora_refit_rejects_megatron_policy() -> None:
@@ -281,4 +347,6 @@ def test_native_lora_refit_rejects_megatron_policy() -> None:
     }
 
     with pytest.raises(ValueError, match="Automodel"):
-        configure_lora_refit(policy_config)
+        check_cross_section_support(
+            GenerationTestConfig(policy=policy_config), entrypoint=EntryPoint.NONE
+        )

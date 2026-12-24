@@ -16,6 +16,7 @@
 scaling algorithms in nemo_rl/utils/length_penalty.py."""
 
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -23,9 +24,11 @@ import pytest
 import nemo_rl.utils.length_penalty as length_penalty_mod
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
+    LengthPenaltyInput,
     LengthPenaltyParams,
     _band_multiplier,
     apply_group_length_penalties,
+    apply_group_length_penalties_from_inputs,
 )
 
 AGENT = "math_with_judge_simple_agent"
@@ -1643,7 +1646,7 @@ def test_precomputed_group_matches_response_path(params, rewards):
             ],
             profiled_rewards=[1.0, 1.0],
             profiled_output_lengths=[3.0, 5.0],
-            profile_band={"total": {"a": 3.0, "b": 20.0, "f": 1.0}},
+            profile_band={"total": {"a": 3.0, "b": 20.0, "f": 0.5}},
         )
     expected = deepcopy(rows)
     expected_metrics = apply_group_length_penalties(expected, config, 2)
@@ -1658,6 +1661,10 @@ def test_precomputed_group_matches_response_path(params, rewards):
     assert adjusted == pytest.approx([row["full_result"]["reward"] for row in expected])
     assert metrics == pytest.approx(expected_metrics)
     assert [row["full_result"]["reward"] for row in rows] == list(rewards)
+    if params.profile_band_total and rewards == (1.0, 1.0):
+        # Totals are 6 and 24 chars: inside the band, then past b=20.
+        assert adjusted[0] < 1.0
+        assert adjusted[1] == pytest.approx(0.5)
 
 
 @pytest.mark.parametrize("input_override,expected_reward", [(False, 0.0), (True, 1.0)])
@@ -1699,3 +1706,105 @@ def test_capture_metadata_reads_materialized_task_profiles(
     )
     assert sample.agent_name == "dataset"
     assert adjusted == [expected_reward]
+
+
+def _lp_input(answer_length: int) -> LengthPenaltyInput:
+    return LengthPenaltyInput(
+        agent_name=AGENT,
+        reasoning_length=0,
+        answer_length=answer_length,
+        all_generated_tokens=False,
+        has_reward_components=False,
+        profiled_rewards=None,
+        profiled_output_lengths=None,
+        profile_band=None,
+    )
+
+
+def _total_coeff_config(verbose: bool = False) -> LengthPenaltyConfig:
+    return LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type="chars", group_total_length_penalty_coeff=0.2
+        ),
+        verbose=verbose,
+    )
+
+
+def test_from_inputs_scores_each_group_and_keeps_rewards():
+    inputs = [_lp_input(2), _lp_input(10), _lp_input(6)]
+    rewards = [1.0, 1.0, 1.0]
+    adjusted, _ = apply_group_length_penalties_from_inputs(
+        inputs,
+        rewards,
+        generated_lengths=[2, 10, 6],
+        low_effort=[False, False, False],
+        config=_total_coeff_config(),
+        group_size=2,
+    )
+    assert rewards == [1.0, 1.0, 1.0]
+    assert adjusted[0] > adjusted[1]
+    # The trailing group has one rollout, so it has nothing to be shorter than.
+    assert adjusted[2] == pytest.approx(1.0)
+
+
+def test_from_inputs_low_effort_skips_the_group(capsys):
+    adjusted, _ = apply_group_length_penalties_from_inputs(
+        [_lp_input(2), _lp_input(10)],
+        [1.0, 1.0],
+        generated_lengths=[2, 10],
+        low_effort=[True, False],
+        config=_total_coeff_config(verbose=True),
+    )
+    assert adjusted == [1.0, 1.0]
+    assert "[low_effort — skipped]" in capsys.readouterr().out
+
+
+def test_from_inputs_early_returns():
+    rewards = [1.0]
+    adjusted, metrics = apply_group_length_penalties_from_inputs(
+        [_lp_input(2)],
+        rewards,
+        generated_lengths=[2],
+        low_effort=[False],
+        config=LengthPenaltyConfig(default=LengthPenaltyParams(enabled=False)),
+    )
+    assert adjusted == [1.0] and adjusted is not rewards
+    assert metrics == {}
+    # Empty inputs return before group_size is checked.
+    assert apply_group_length_penalties_from_inputs(
+        [],
+        [],
+        generated_lengths=[],
+        low_effort=[],
+        config=_total_coeff_config(),
+        group_size=0,
+    ) == ([], {})
+
+
+def test_from_inputs_rejects_inconsistent_inputs():
+    config = _total_coeff_config()
+    with pytest.raises(ValueError, match="one entry per rollout"):
+        apply_group_length_penalties_from_inputs(
+            [_lp_input(2), _lp_input(10)],
+            [1.0],
+            generated_lengths=[2, 10],
+            low_effort=[False, False],
+            config=config,
+        )
+    with pytest.raises(ValueError, match="group_size must be greater than zero"):
+        apply_group_length_penalties_from_inputs(
+            [_lp_input(2)],
+            [1.0],
+            generated_lengths=[2],
+            low_effort=[False],
+            config=config,
+            group_size=0,
+        )
+    with pytest.raises(ValueError, match="length_type='chars'"):
+        apply_group_length_penalties_from_inputs(
+            [_lp_input(2), replace(_lp_input(10), all_generated_tokens=True)],
+            [1.0, 1.0],
+            generated_lengths=[2, 10],
+            low_effort=[False, False],
+            config=config,
+        )

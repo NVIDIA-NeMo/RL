@@ -51,7 +51,6 @@ from nemo_rl.data.energon.sft_dataloader import (  # noqa: E402
     _identity_fingerprint,
     _loader_config,
     _loader_identity,
-    build_energon_sft_loader,
 )
 from nemo_rl.data.interfaces import TaskDataSpec  # noqa: E402
 from nemo_rl.data.llm_message_utils import (  # noqa: E402
@@ -564,29 +563,6 @@ def test_identity_pins_packing_semantics():
         assert _identity_fingerprint(changed) != _identity_fingerprint(baseline)
 
 
-def test_train_loader_rejects_shuffle_false():
-    # get_train_dataset shards by slice and Energon asserts a single slice
-    # iterator when it does not shuffle over epochs, so shuffle=false is not a
-    # valid training config. Reject it here instead of failing on the first
-    # sample inside an Energon worker.
-    with pytest.raises(ValueError, match="requires shuffle=true"):
-        build_energon_sft_loader(
-            data_config={"energon": {"model_family": "qwen"}, "shuffle": False},
-            source=EnergonSourceConfig(
-                path="/data/prepared", split="train", virtual_epoch_length=10
-            ),
-            processor=_FakeQwenProcessor(),
-            batch_size=2,
-            max_sequence_length=128,
-            split_role="train",
-            logical_rank=0,
-            logical_world_size=1,
-            placement_fingerprint="same-placement",
-            only_unmask_final=False,
-            sequence_length_pad_multiple=1,
-        )
-
-
 def test_identity_binds_the_loader_to_one_logical_shard():
     # Two shards of one run must not accept each other's state.
     assert _identity_fingerprint(_identity(logical_rank=0)) != _identity_fingerprint(
@@ -604,19 +580,6 @@ def test_config_parses_registry_keys_and_validates_packing_options():
     )
     assert config.task_encoder.name == "generic_sft"
     assert config.cookers[0].name == "generic_conversation"
-
-
-def test_config_rejects_options_for_the_generic_task_encoder():
-    with pytest.raises(ValueError, match="has no configurable options"):
-        _loader_config(
-            {
-                "model_family": "qwen",
-                "task_encoder": {
-                    "name": "generic_sft",
-                    "options": {"patch_dim": 14},
-                },
-            }
-        )
 
 
 def test_config_validates_file_backed_component_references():
@@ -642,33 +605,6 @@ def test_config_validates_file_backed_component_references():
     assert config.task_encoder.options == {"custom_setting": 8}
     assert config.cookers[0].name is None
     assert config.cookers[0].options == {"prefix": "custom"}
-
-    for task_encoder, cookers in (
-        (
-            {"python_file": "/workspace/custom_encoder.py"},
-            ["generic_conversation"],
-        ),
-        (
-            {
-                "name": "generic_sft",
-                "python_file": "/workspace/custom_encoder.py",
-                "object_name": "CustomTaskEncoder",
-            },
-            ["generic_conversation"],
-        ),
-        (
-            "generic_sft",
-            [{"python_file": "/workspace/custom_encoder.py"}],
-        ),
-    ):
-        with pytest.raises(ValueError):
-            EnergonLoaderConfig.model_validate(
-                {
-                    "model_family": "qwen",
-                    "task_encoder": task_encoder,
-                    "cookers": cookers,
-                }
-            )
 
 
 def test_config_rejects_generic_cooker_options_by_signature() -> None:
