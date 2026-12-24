@@ -83,6 +83,7 @@ policy:
       target_modules: []  # List of module names to apply LoRA (empty list with match_all_linear=true applies to all linear layers)
       exclude_modules: []  # List of module names to exclude from LoRA
       match_all_linear: true  # If True, applies LoRA to all linear layers (overrides target_modules)
+      moe_rank_scaling: false
       dim: 8  # LoRA rank (r): lower rank = fewer parameters but less capacity. Typical values: 4, 8, 16, 32, 64
       alpha: 32  # LoRA scaling factor: effective learning rate multiplier = alpha/dim. Typical values: 16, 32, 64
       dropout: 0.0  # Dropout probability applied to LoRA layers (0.0 = no dropout)

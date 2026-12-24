@@ -104,6 +104,7 @@ class LoRAConfig(TypedDict):
     target_modules: list[str]
     exclude_modules: list[str]
     match_all_linear: NotRequired[bool]
+    moe_rank_scaling: NotRequired[bool]
     dim: int
     alpha: int
     dropout: float
