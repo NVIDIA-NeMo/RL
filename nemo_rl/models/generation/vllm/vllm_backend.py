@@ -902,21 +902,33 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         port: int,
         world_size: int,
         train_world_size: int,
+        rank_offset: int = 0,
+        rollout_world_size: Optional[int] = None,
     ) -> None:
-        """Initialize the collective communication."""
+        """Initialize the collective communication.
+
+        ``rank_offset`` places this generator's ranks after those of other
+        generators sharing the communicator; ``rollout_world_size`` is then this
+        generator's own rank count (default: every rank after the trainer's).
+        """
         from nemo_rl.distributed.refit_watchdog import RELEASE_GRACE_S, release_within
         from nemo_rl.distributed.stateless_process_group import StatelessProcessGroup
 
+        if rollout_world_size is None:
+            rollout_world_size = world_size - train_world_size
         # Place vLLM ranks after all training ranks so all training workers can join
-        rank = train_world_size + resolve_rollout_rank(
-            rank_prefix, world_size - train_world_size
+        rank = (
+            train_world_size
+            + rank_offset
+            + resolve_rollout_rank(rank_prefix, rollout_world_size)
         )
 
         # The other half of the pair printed on the train side.
         print(
             f"  refit: collective rendezvous [gen] addr={ip}:{port} "
             f"rank={rank} world_size={world_size} "
-            f"train_world_size={train_world_size} prefix={rank_prefix}",
+            f"train_world_size={train_world_size} prefix={rank_prefix} "
+            f"offset={rank_offset}",
             flush=True,
         )
 
