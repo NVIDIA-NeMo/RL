@@ -70,3 +70,4 @@ uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     'max(data["train/weight_version_lag_max"]) <= 1' \
     'median(data["train/gen_kl_error"]) < 0.005'
 mv "$JSON_METRICS.pending" "$JSON_METRICS"
+rm -rf "$CKPT_DIR"
