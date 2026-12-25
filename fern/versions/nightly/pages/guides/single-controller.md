@@ -688,9 +688,12 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 | `warmup_generation_lead_steps` (PPO) | `sampler.warmup_lookahead_versions` — the lookahead to use while critic warmup is in progress |
 | `recompute_kv_cache_after_weight_updates` | `recompute_kv_cache_after_weight_updates` (same, defaults to `true` in both loops); when vLLM pauses natively, preserved requests recompute their KV cache after refit, repeating prefill. Set `false` to retain pre-update KV. For Megatron generation, pair `true` with `kv_cache_management_mode: recompute`, or `false` with `persist`/`offload`. |
 | `in_flight_weight_updates` | Always effectively true; `false`-equivalent behavior is not yet supported (drain-gate tracked in [issue #2625](https://github.com/NVIDIA-NeMo/RL/issues/2625)) |
+| `max_generation_failures` (GRPO) | No 1:1 equivalent — SC retries each prompt (`async_rl.rollout_failure.max_infra_attempts_per_prompt: 5`) and counts consecutive prompt drops via `async_rl.rollout_failure.max_consecutive_dropped_prompts` (default `0`, incompatible with some samplers/modes) rather than failed batch workers |
 | *(no legacy equivalent — matches legacy full-batch train semantics)* | `min_groups_for_streaming_train: ${grpo.num_prompts_per_step}`, or `${ppo.num_prompts_per_step}` on a PPO run |
 | *(no legacy equivalent — matches legacy `max_trajectory_age + 1` batches in flight)* | `max_inflight_prompts: num_prompts_per_step × (max_lookahead_versions + 1)` |
 | *(no legacy equivalent — legacy sizes its buffer to `num_prompts_per_step × max_trajectory_age_steps × 2`)* | `max_buffered_rollouts: num_prompts_per_step × (max_lookahead_versions + 1)` (tight; see the [Config → behavior map](#config--behavior-map) for per-sampler values) |
+
+When migrating test assertions from legacy synchronous GRPO, note that SC logs weight-sync duration under `timing/train/weight_sync` rather than `timing/train/prepare_for_generation/transfer_and_update_weights`.
 
 ## Known Missing Features
 
