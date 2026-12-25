@@ -34,9 +34,17 @@ from nemo_rl.models.generation.sglang.utils.nccl_reshard import (
 )
 from nemo_rl.models.generation.sglang.utils.train_utils import MultiprocessingSerializer
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
-from nemo_rl.weight_sync.nccl_reshard_utils import (
-    check_nccl_reshard_refit_support,
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
 )
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
+from nemo_rl.weight_sync.nccl_reshard_utils import (
+    sglang_nccl_reshard_model_violations,
+)
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangNcclReshardWeightSynchronizer,
 )
@@ -318,6 +326,19 @@ def _config() -> dict:
     }
 
 
+def _check_config(policy: dict) -> None:
+    """Run the centralized config checks that own the SGLang nccl_reshard rules."""
+    config = GenerationTestConfig(policy=policy)
+    check_cross_section(config, entrypoint=EntryPoint.GRPO)
+    check_cross_section_support(config, entrypoint=EntryPoint.GRPO)
+
+
+def _check_model(policy: dict) -> None:
+    violations = sglang_nccl_reshard_model_violations(policy, policy["generation"])
+    if violations:
+        raise ValueError("\n".join(violations))
+
+
 def _synchronizer() -> tuple[SGLangNcclReshardWeightSynchronizer, MagicMock]:
     config = _config()
     policy = MagicMock(cfg=config)
@@ -348,21 +369,22 @@ def _synchronizer() -> tuple[SGLangNcclReshardWeightSynchronizer, MagicMock]:
 def test_setup_accepts_dense_bf16_sglang(offload_config: dict[str, int]) -> None:
     config = _config()
     config["generation"]["sglang_cfg"].update(offload_config)
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    _check_config(config)
 
 
 def test_setup_rejects_cpu_weight_offload() -> None:
     config = _config()
     config["generation"]["sglang_cfg"]["cpu_offload_gb"] = 2
     with pytest.raises(ValueError, match="cpu_offload_gb"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+        _check_config(config)
 
 
 def test_setup_rejects_megatron_lora() -> None:
     config = _config()
     config["megatron_cfg"]["peft"] = {"enabled": True, "dim": 8}
+    config["generation"]["lora_refit_mode"] = "merged"
     with pytest.raises(ValueError, match="PEFT/LoRA") as exc:
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+        _check_config(config)
     assert "refit_transport=null" in str(exc.value)
 
 
@@ -370,7 +392,7 @@ def test_setup_rejects_megatron_lora() -> None:
 def test_setup_accepts_disabled_megatron_peft(peft: dict | None) -> None:
     config = _config()
     config["megatron_cfg"]["peft"] = peft
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    _check_config(config)
 
 
 @pytest.mark.parametrize("dtype", [None, "auto", "float16"])
@@ -380,16 +402,52 @@ def test_setup_requires_explicit_bf16_generation_dtype(dtype: str | None) -> Non
         del config["generation"]["sglang_cfg"]["dtype"]
     else:
         config["generation"]["sglang_cfg"]["dtype"] = dtype
-    with pytest.raises(ValueError, match="dtype must be bfloat16"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    with pytest.raises(ValueError, match="sglang_cfg.dtype"):
+        _check_config(config)
 
 
 @pytest.mark.parametrize("key,value", [("pp_size", 2), ("ep_size", 2), ("dp_size", 2)])
 def test_setup_rejects_unsupported_parallelism(key: str, value: int) -> None:
     config = _config()
     config["generation"]["sglang_cfg"][key] = value
-    with pytest.raises(ValueError, match="PP=EP=DP=1"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    with pytest.raises(ValueError, match=f"sglang_cfg.{key}"):
+        _check_config(config)
+
+
+@pytest.mark.parametrize(
+    "update,expected",
+    [
+        ({"precision": "float32"}, "non-BF16 or FP8 training"),
+        (
+            {"megatron_cfg": {"enabled": True, "fp8_cfg": {"enabled": True}}},
+            "non-BF16 or FP8 training",
+        ),
+        ({"sglang_server_config": {"num_gpus": 4}}, "multiple SGLang engines"),
+        (
+            {"sglang_server_config": {"pause_generation_mode": "in_place"}},
+            "pause_generation_mode=in_place",
+        ),
+        ({"sglang_server_config": {"needs_offload": True}}, "memory offload"),
+        (
+            {"sglang_fault_tolerance_config": {"use_fault_tolerance": True}},
+            "SGLang fault tolerance",
+        ),
+    ],
+)
+def test_setup_rejects_unsupported_sglang_reshard_settings(
+    update: dict, expected: str
+) -> None:
+    config = _config()
+    sglang = config["generation"]["sglang_cfg"]
+    for key, value in update.items():
+        if key == "sglang_server_config":
+            sglang[key].update(value)
+        elif key == "sglang_fault_tolerance_config":
+            sglang[key] = value
+        else:
+            config[key] = value
+    with pytest.raises(ValueError, match=expected):
+        _check_config(config)
 
 
 def test_sglang_lifecycle_reuses_shared_transport_and_connects_once() -> None:
@@ -545,14 +603,14 @@ def test_setup_accepts_unquantized_kv_cache_dtypes(kv_cache_dtype: str | None) -
     config = _config()
     if kv_cache_dtype is not None:
         config["generation"]["sglang_cfg"]["kv_cache_dtype"] = kv_cache_dtype
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    _check_config(config)
 
 
 def test_setup_rejects_quantized_kv_cache_dtype() -> None:
     config = _config()
     config["generation"]["sglang_cfg"]["kv_cache_dtype"] = "fp8_e4m3"
-    with pytest.raises(ValueError, match="unquantized KV cache"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    with pytest.raises(ValueError, match="quantized KV cache"):
+        _check_config(config)
 
 
 def test_setup_validates_qwen2_model_type_from_policy_sglang_and_overrides(
@@ -574,30 +632,32 @@ def test_setup_validates_qwen2_model_type_from_policy_sglang_and_overrides(
     # Valid Qwen2 policy passes.
     valid = _config()
     valid["model_name"] = "qwen2-ckpt"
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=valid))
+    _check_model(valid)
 
     # Non-Qwen2 policy.model_name rejected at setup before any engine call.
     bad_policy = _config()
     bad_policy["model_name"] = "llama-ckpt"
     with pytest.raises(ValueError, match="dense Qwen2 only"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_policy))
+        _check_model(bad_policy)
 
     # Non-Qwen2 sglang_cfg.model_path rejected even when policy.model_name is Qwen2.
     bad_sglang_path = _config()
     bad_sglang_path["model_name"] = "qwen2-ckpt"
     bad_sglang_path["generation"]["sglang_cfg"]["model_path"] = "llama-ckpt"
     with pytest.raises(ValueError, match="sglang_cfg.model_path"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_sglang_path))
+        _check_model(bad_sglang_path)
 
     # Non-Qwen2 hf_config_overrides rejected at setup.
     bad_override = _config()
     bad_override["model_name"] = "qwen2-ckpt"
     bad_override["hf_config_overrides"] = {"model_type": "llama"}
     with pytest.raises(ValueError, match="dense Qwen2 only"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=bad_override))
+        _check_model(bad_override)
 
 
-def test_validate_settings_allows_refit_deadline_only_for_nccl_reshard() -> None:
+def test_single_controller_allows_refit_deadline_only_for_nccl_reshard() -> None:
+    from nemo_rl.config.validation.unsupported_checks.generation import _check_sglang
+
     def _master(refit_transport: str | None, refit_timeout_s: float | None):
         cfg = _config()
         cfg["generation"]["refit_transport"] = refit_transport
@@ -610,10 +670,12 @@ def test_validate_settings_allows_refit_deadline_only_for_nccl_reshard() -> None
             ),
         )
 
-    SGLangGeneration.validate_settings(_master("nccl_reshard", 300.0))
-    SGLangGeneration.validate_settings(_master(None, None))
-    with pytest.raises(NotImplementedError, match="refit_timeout_s"):
-        SGLangGeneration.validate_settings(_master(None, 300.0))
+    _check_sglang(
+        _master("nccl_reshard", 300.0), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
+    _check_sglang(_master(None, None), entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="refit_timeout_s"):
+        _check_sglang(_master(None, 300.0), entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -878,7 +940,7 @@ def _tie_config(monkeypatch, tied_by_source: dict[str, bool], **policy_updates) 
 def test_setup_accepts_matching_tied_embeddings(monkeypatch, tied: bool) -> None:
     config = _tie_config(monkeypatch, {"policy-ckpt": tied, "serve-ckpt": tied})
     config["generation"]["sglang_cfg"]["model_path"] = "serve-ckpt"
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    _check_model(config)
 
 
 @pytest.mark.parametrize("train_tied", [True, False])
@@ -888,7 +950,7 @@ def test_setup_rejects_tied_embedding_mismatch(monkeypatch, train_tied: bool) ->
     )
     config["generation"]["sglang_cfg"]["model_path"] = "serve-ckpt"
     with pytest.raises(ValueError, match="tied embeddings"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+        _check_model(config)
 
 
 def test_setup_uses_trainer_tie_override_over_checkpoint(monkeypatch) -> None:
@@ -898,12 +960,12 @@ def test_setup_uses_trainer_tie_override_over_checkpoint(monkeypatch) -> None:
         "share_embeddings_and_output_weights": False
     }
     with pytest.raises(ValueError, match="model_overrides"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+        _check_model(config)
 
     config["megatron_cfg"]["model_overrides"] = {
         "share_embeddings_and_output_weights": True
     }
-    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    _check_model(config)
 
 
 def test_setup_uses_hf_tie_override_over_checkpoint(monkeypatch) -> None:
@@ -913,4 +975,4 @@ def test_setup_uses_hf_tie_override_over_checkpoint(monkeypatch) -> None:
         hf_config_overrides={"tie_word_embeddings": True},
     )
     with pytest.raises(ValueError, match="hf_config_overrides"):
-        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+        _check_model(config)

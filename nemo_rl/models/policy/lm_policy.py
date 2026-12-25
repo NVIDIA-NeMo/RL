@@ -58,8 +58,6 @@ from nemo_rl.models.policy.utils import (
     aggregate_per_sample_handles,
     resolve_policy_worker_cls,
     validate_automodel_pipeline_config,
-    validate_fp32_lm_head_config,
-    validate_lora_refit_policy_config,
 )
 from nemo_rl.utils.flops_tracker import (
     FLOPTracker,
@@ -151,41 +149,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
         automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        validate_lora_refit_policy_config(config)
         # Normalize in place: every downstream reader (workers, setup, train)
         # accesses draft config by attribute, so a hand-built PolicyConfig has
         # to be validated here rather than only inside MasterConfig.
         draft_config = coerce_draft_config(config.get("draft"))
         if draft_config is not None:
             config["draft"] = draft_config
-        generation_config = config.get("generation") or {}
-        nvfp4_pertoken_rollout = generation_config.get("nvfp4_pertoken_rollout") or {}
-        if nvfp4_pertoken_rollout.get("enabled", False) and not megatron_enabled:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires the Megatron "
-                "training backend (policy.megatron_cfg.enabled=true); Automodel "
-                "does not implement TE NVFP4 training."
-            )
-        validate_fp32_lm_head_config(
-            config,
-            megatron_enabled=megatron_enabled,
-            automodel_enabled=automodel_enabled,
-        )
         if reserved_http_server_ports is not None and not megatron_enabled:
             raise ValueError(
                 "reserved_http_server_ports is only supported by the Megatron "
                 "worker (policy.megatron_cfg.enabled=true)."
-            )
-        if (
-            automodel_enabled
-            and draft_config is not None
-            and draft_config.enabled
-            and draft_config.model_name is None
-        ):
-            raise ValueError(
-                f"policy.draft.speculator_type={draft_config.speculator_type} requires a "
-                "pretrained draft checkpoint; set policy.draft.model_name "
-                "(from-scratch draft init is not supported)."
             )
         if megatron_enabled:
             worker_builder_cls_fqn = resolve_policy_worker_cls(
@@ -363,9 +336,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 ],
                 "max_tokens_per_microbatch": 0,  # Override this in each different call (presumably different sizes)
             }
-            assert not config["sequence_packing"]["enabled"], (
-                "Dynamic Batching is exclusive of Sequence Packing. Please disable Sequence Packing to use Dynamic Batching"
-            )
         else:
             self.use_dynamic_batches = False
 
@@ -404,9 +374,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 self.sequence_packing_args["max_sequences_per_bin"] = (
                     max_sequences_per_bin
                 )
-            assert not config["dynamic_batching"]["enabled"], (
-                "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
-            )
         else:
             self.use_sequence_packing = False
 

@@ -22,13 +22,18 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig, _apply_async_sample_masks
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     agent_override_rows,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 GRADED = "rubric_judge_agent"
 OTHER = "other_agent"
@@ -63,13 +68,24 @@ def test_agent_override_leaves_unset_fields_to_the_run():
 
 
 def _check_agent_overrides(**kwargs):
+    grpo = GRPOConfig(async_grpo=None, **kwargs)
     config = MasterConfig.model_construct(
-        grpo=GRPOConfig(**kwargs),
+        async_rl=AsyncRLConfig(),
+        env={"should_use_nemo_gym": True},
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, metric_name=None
+        ),
+        data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
+        grpo=grpo,
+        loss_fn=ClippedPGLossConfig(),
         policy={
+            "train_global_batch_size": grpo.num_prompts_per_step
+            * grpo.num_generations_per_prompt,
             "megatron_cfg": {"enabled": True},
             "generation": {"backend": "vllm", "vllm_cfg": {}},
         },
     )
+    config.token_capture.enabled = True
     check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

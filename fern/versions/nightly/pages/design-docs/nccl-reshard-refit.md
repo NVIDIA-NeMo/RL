@@ -16,11 +16,12 @@ uv run ./examples/run_grpo.py \
   policy.generation.refit_transport=nccl_reshard
 ```
 
-At setup, `check_nccl_reshard_refit_support()` validates the configuration and raises a single `ValueError` listing every violation. The current requirements are:
+At startup, validation raises `ValueError` on the first violation of the following NCCL reshard refit requirements.
 
+* **Entrypoints** — GRPO and SingleController support NCCL reshard refit. Distillation requires vLLM with `policy.offload_policy_before_refit=true`.
 * **Non-colocated only** — `policy.generation.colocated.enabled=false`. The colocated path uses IPC and is unaffected by this feature.
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).
-* **vLLM, Megatron, TensorRT-LLM, or SGLang generation backend** — `policy.generation.backend` must be `vllm`, `megatron`, `trtllm`, or `sglang`. SGLang supports dense Qwen2 BF16 on one engine within one node. It requires generation PP=EP=DP=1, BF16 weights, an unquantized KV cache, and disabled memory offload and fault tolerance. TensorRT-LLM moves only routed MoE experts shard-to-shard, needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, `pipeline_parallel_size: 1`) on every engine role, and rejects models with dense MLP layers. Generation-side expert TP is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131).
+* **vLLM, Megatron, TensorRT-LLM, or SGLang generation backend** — `policy.generation.backend` must be `vllm`, `megatron`, `trtllm`, or `sglang`. SGLang supports dense Qwen2 BF16 on one engine within one node. It requires generation PP=EP=DP=1, BF16 weights, an unquantized KV cache, disabled memory offload and fault tolerance, and no Megatron LoRA. The trainer's tied embeddings must match the SGLang checkpoint's `tie_word_embeddings`; the model type and tied embeddings are checked when the SGLang synchronizer is built. TensorRT-LLM moves only routed MoE experts shard-to-shard, needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, `pipeline_parallel_size: 1`) on every engine role, and rejects models with dense MLP layers. Generation-side expert TP is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131).
 * Training-side Megatron supports expert tensor parallelism when the generation destination is Megatron. A vLLM or TensorRT-LLM destination still requires `expert_tensor_parallel_size: 1`. Custom PP layouts (`pipeline_model_parallel_layout`, virtual PP > 1, embedding/loss pipeline-split accounting) are not supported yet.
 * **Generation-side ETP with `inference_optimized` is pinned to 1.** Those MoE layers do not implement expert tensor parallelism and raise whenever the *resolved* ETP exceeds 1 — and an omitted ETP resolves to TP, not 1. So `merged_inference_megatron_cfg` pins generation-side `expert_tensor_parallel_size` to 1 for that transformer implementation, which is what lets generation-side TP > 1 work; the reshard then handles the train-ETP → gen-ETP=1 gather. Other transformer implementations retain their configured ETP. An explicitly requested generation-side ETP > 1 with `inference_optimized` is rejected by config key name rather than surfacing as a raw MCore assert at model build.
 * **Supported precisions** are listed in the table below.
@@ -48,7 +49,7 @@ The table describes supported storage combinations, subject to the backend and s
 
 * **TensorRT-LLM:** BF16 training can refit BF16, blockwise FP8 and MXFP8 engines.
   Routed MoE experts use shard-to-shard transfer; other parameters use the misc broadcast. Every engine role requires pure expert parallelism and generation PP 1, with no expert load balancer.
-* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so `check_nccl_reshard_refit_support` rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
+* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so startup validation rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
 * Blockwise FP8 training storage with vLLM requires `precision='fp8'`, `is_mx=false` because the unchanged misc path exports physical FP8 weights and inverse scales.
 * vLLM blockwise FP8 destinations use the runtime square scale grid. For MoE layers, `quant_method.moe_block_shape` can refine the checkpoint's 128×128 grid to 64×64 or 32×32 to fit the local expert shard. Receiver hooks use that refined grid for quantization and fused gate/up scale slicing; rectangular blocks are unsupported.
 * Megatron blockwise FP8 destinations require Transformer Engine layers.
@@ -153,7 +154,7 @@ To facilitate backend extension, the implementation cleanly separates backend-ag
 
 **Backend-agnostic** (no knowledge of Megatron or vLLM):
 
-* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, the config validator, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
+* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
 * `nemo_rl/weight_sync/xferdtensor.py` — the transfer entry point and its transport dispatch (see below).
 * `nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py` and the factory routing — the lifecycle orchestration.
 

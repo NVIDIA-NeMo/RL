@@ -47,6 +47,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     RolloutRecoveryConfig,
     TokenCaptureConfig,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import DataConfig
 from nemo_rl.models.generation.vllm.config import VllmConfig, VllmSpecificArgs
 from nemo_rl.models.policy import PolicyConfig
@@ -206,6 +208,23 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     )
 
 
+@pytest.mark.parametrize("limit", [None, 120])
+def test_old_bootstrap_anchor_accepts_validation_limit(
+    tmp_path: Path, limit: int | None
+) -> None:
+    original = _DumpedConfig({"async_rl": {"max_inflight_prompts": 8}})
+    legacy = bootstrap_compatibility_identity(cast(Any, original))
+    # The exclusion list is itself stored in every bootstrap anchor.
+    assert "async_rl.max_inflight_val_prompts" not in legacy.excluded_paths
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=legacy)
+    resumed = _DumpedConfig(
+        {"async_rl": {"max_inflight_prompts": 8, "max_inflight_val_prompts": limit}}
+    )
+    validate_bootstrap_anchor(
+        anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
+    )
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},
@@ -279,6 +298,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "async_rl": {
             **base["async_rl"],
             "stall_watchdog": {"interval_s": 5},
+            "max_inflight_val_prompts": 120,
         },
         "checkpointing": CheckpointingConfig.model_construct(
             checkpoint_dir="/run/two/checkpoints"
@@ -382,8 +402,14 @@ def test_bootstrap_fingerprint_extra_excluded_dotpaths_support_lists() -> None:
 def test_rollout_checkpoint_config_rejects_invalid_extra_excluded_path(
     path: str,
 ) -> None:
+    config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
+        rollout_checkpointing=RolloutCheckpointConfig(
+            extra_fingerprint_excluded_paths=[path]
+        ),
+    )
     with pytest.raises(ValueError, match="extra_fingerprint_excluded_paths"):
-        RolloutCheckpointConfig(extra_fingerprint_excluded_paths=[path])
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_builtin_fingerprint_exclusions_reference_declared_config_fields() -> None:

@@ -58,7 +58,7 @@ import ray
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
-from nemo_rl.weight_sync.nccl_reshard_utils import sglang_nccl_reshard_violations
+from nemo_rl.weight_sync.nccl_reshard_utils import sglang_nccl_reshard_model_violations
 from nemo_rl.weight_sync.nccl_reshard_weight_synchronizer import (
     NcclReshardWeightSynchronizer,
 )
@@ -76,7 +76,7 @@ class SGLangNcclReshardWeightSynchronizer(WeightSynchronizer):
         inference_cluster: Any,
         refit_timeout_s: float | None,
     ) -> None:
-        violations = sglang_nccl_reshard_violations(policy.cfg, generation.cfg)
+        violations = sglang_nccl_reshard_model_violations(policy.cfg, generation.cfg)
         if violations:
             raise ValueError("\n".join(violations))
         if generation.num_gpus_per_engine > generation.num_gpus_per_node:
@@ -226,13 +226,8 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
             self._generation.recover_updatable_engines()
 
     def _refit(self, buffer_size_bytes: int) -> None:
-        from nemo_rl.models.generation.sglang.config import (
-            get_sglang_quantization_scheme,
-        )
-
         sglang_quantization_cfg = self._quantization_cfg()
-        # Validating read: a misspelled scheme must raise, not fall back to BF16.
-        target_precision = get_sglang_quantization_scheme(sglang_quantization_cfg)
+        target_precision = sglang_quantization_cfg["scheme"]
 
         (
             rollout_engines,
@@ -292,8 +287,6 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
 
     def _compute_buffer_size(self) -> int:
         if self._refit_buffer_size_gb is not None:
-            if self._refit_buffer_size_gb <= 0:
-                raise ValueError("refit_buffer_size_gb must be > 0")
             return int(self._refit_buffer_size_gb * (1024**3))
 
         memory_ratio_raw = os.getenv("NRL_REFIT_BUFFER_MEMORY_RATIO", "0.3")

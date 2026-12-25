@@ -17,7 +17,6 @@ import glob
 import os
 from copy import deepcopy
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -65,7 +64,6 @@ from nemo_rl.utils.config import (
     load_config_with_inheritance,
     register_omegaconf_resolvers,
 )
-from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # All tests in this module should run first
 pytestmark = pytest.mark.run_first
@@ -337,16 +335,6 @@ def _check_single_controller_config(config: DictConfig) -> ClippedPGLossFn:
     return _build_loss_fn(master_config)
 
 
-def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
-    config_dict = OmegaConf.to_container(config, resolve=True)
-    generation = (config_dict.get("policy") or {}).get("generation") or {}
-    if generation.get("refit_transport") != "nccl_reshard":
-        pytest.skip("Not an nccl_reshard recipe")
-    check_nccl_reshard_refit_support(
-        SimpleNamespace(policy=config_dict["policy"]), check_model_config=False
-    )
-
-
 def _check_zero_train_gen_kl(config: DictConfig) -> None:
     config_dict = OmegaConf.to_container(config, resolve=True)
     policy = config_dict.get("policy") or {}
@@ -409,8 +397,6 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_automodel_moe_dispatcher(config_file, deepcopy(config))
         with subtests.test(check="single_controller"):
             _check_single_controller_config(deepcopy(config))
-        with subtests.test(check="nccl_reshard_refit_support"):
-            _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
