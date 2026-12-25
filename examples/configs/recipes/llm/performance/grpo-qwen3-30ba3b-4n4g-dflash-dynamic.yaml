@@ -1,0 +1,19 @@
+defaults: grpo-qwen3-30ba3b-4n4g-dflash.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-dflash-dynamic
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        num_speculative_tokens: 5
+        # Inclusive minimum and maximum scheduled requests per engine, then K.
+        num_speculative_tokens_per_batch_size:
+          - [1, 64, 5]
+          - [65, 256, 4]
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-4n4g-dflash-dynamic
+  wandb:
+    name: grpo-qwen3-30ba3b-4n4g-dflash-dynamic

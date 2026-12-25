@@ -6,11 +6,21 @@ checkpointing:
 policy:
   generation:
     vllm_kwargs:
+      compilation_config:
+        cudagraph_mode: FULL_AND_PIECEWISE
+        # Decode requests per engine. Use smaller gaps at low concurrency.
+        decode_cudagraph_capture_request_sizes: [
+          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+          18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48,
+          50, 52, 54, 56, 58, 60, 62, 64, 68, 72, 76, 80, 84, 88, 92, 96,
+          100, 104, 108, 112, 116, 120, 124, 128,
+          144, 160, 176, 192, 208, 224, 240, 256
+        ]
       speculative_config:
         method: dspark
         model: CMBTech/CMB-Qwen3-30B-A3B-DSpark-preview
         revision: 8886bbc2c880ada0ea6d21d8c3f45fdb3dab8c0f  # pragma: allowlist secret
-        num_speculative_tokens: 8
+        num_speculative_tokens: 7
         attention_backend: FLASH_ATTN
         draft_sample_method: probabilistic
 
