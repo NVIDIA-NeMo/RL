@@ -158,7 +158,6 @@ policy:
       target_modules: []
       exclude_modules: []
       match_all_linear: true
-      moe_rank_scaling: false
       dim: 8
       alpha: 32
       dropout: 0.0
@@ -404,7 +403,6 @@ value:
       target_modules: []
       exclude_modules: []
       match_all_linear: true
-      moe_rank_scaling: false
       dim: 8
       alpha: 32
       dropout: 0.0
