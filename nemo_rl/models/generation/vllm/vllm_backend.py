@@ -32,6 +32,10 @@ from nemo_rl.models.generation.vllm.checkpoint_engine import (
     preinit_nixl_from_vllm_config,
     resolve_rollout_rank,
 )
+from nemo_rl.models.generation.vllm.draft_derived_weights import (
+    QuantizedLmHeadSwap,
+    refresh_target_derived_draft_weights,
+)
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
     _assert_drafter_owns_modules,
@@ -1888,6 +1892,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
                 added_skip_tensors = deepseek_v4_fp8.SkipNames()
+            lm_head_swap = QuantizedLmHeadSwap()
 
             def finalize() -> None:
                 with torch.device(self.device):
@@ -1904,6 +1909,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         process_weights_after_loading
                     )
                     self._maybe_process_mtp_drafter_after_loading()
+                    # Re-derive quantized lm_head copies (and other drafter
+                    # weights) from the target's final weights.
+                    lm_head_swap.restore()
+                    refresh_target_derived_draft_weights(self.model_runner)
                     if getattr(model, "vision_model", None) is not None:
                         self.model_runner.reset_encoder_cache()
                         self.model_runner.reset_mm_cache()
@@ -1917,6 +1926,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         for reload_target in reload_targets:
                             initialized_targets.append(reload_target)
                             initialize_layerwise_reload(reload_target)
+                    lm_head_swap.start(self._get_drafter_model())
                     self._nrl_layerwise_reload_active = True
                     yield finalize
             except BaseException as error:
@@ -1931,6 +1941,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 self._nrl_layerwise_reload_failure = error
                 raise
             finally:
+                lm_head_swap.restore()
                 self._nrl_layerwise_reload_active = False
                 if use_deepseek_v4_fp8:
                     deepseek_v4_fp8.restore_refit(added_skip_tensors, model)
@@ -1954,6 +1965,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 self._refit_unusable_reason,
             )
 
+        lm_head_swap = QuantizedLmHeadSwap()
+
         def finalize() -> None:
             with set_current_vllm_config(self.model_runner.vllm_config):
                 process_weights_after_loading(
@@ -1961,6 +1974,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 )
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
+            # Re-derive quantized lm_head copies (and other drafter weights)
+            # from the target's final weights.
+            lm_head_swap.restore()
+            refresh_target_derived_draft_weights(self.model_runner)
 
         try:
             if getattr(self.model_runner.vllm_config, "quant_config", None) is not None:
@@ -1968,12 +1985,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
                 if fp8.is_fp8_model(self.model_runner.vllm_config):
                     fp8.prepare_fp8_linear_refit(self.model_runner.model)
+            lm_head_swap.start(self._get_drafter_model())
             yield finalize
             # KV-cache scales are covered by the full process_weights_after_loading
             # pass in finalize(); no second pass is needed.
         except BaseException as error:
             self._mark_refit_unusable(error)
             raise
+        finally:
+            lm_head_swap.restore()
         self._refit_unusable_reason = None
 
     def _new_model_update_coverage(self) -> ModelUpdateCoverage | None:
