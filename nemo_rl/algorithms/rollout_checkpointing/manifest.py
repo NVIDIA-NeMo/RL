@@ -26,7 +26,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
-from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.config.schema.algo import RewardPenaltyConfig
 from nemo_rl.experience.reward_penalties import CaptureRewardSettings
 from nemo_rl.experience.rollouts import get_effort_config, get_nemo_gym_thinking_tags
 

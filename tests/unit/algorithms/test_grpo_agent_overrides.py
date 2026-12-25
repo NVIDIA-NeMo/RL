@@ -17,12 +17,8 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GRPOAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.grpo import GRPOConfig, _apply_async_sample_masks
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     agent_override_rows,
 )
@@ -31,6 +27,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import AdvEstimatorConfig, ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.checkpoint import CheckpointingConfig

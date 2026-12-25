@@ -32,8 +32,6 @@ from tensordict import TensorDict
 
 import nemo_rl.algorithms.single_controller as single_controller
 from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GAEConfig,
     GeneralizedAdvantageEstimator,
     OPDAdvantageEstimator,
 )
@@ -56,12 +54,11 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
 )
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
-    RewardScalingConfig,
     _create_advantage_estimator,
     _initial_grpo_save_state,
     exclude_infra_policy_kinds,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
 from nemo_rl.algorithms.ppo import PPOConfig
@@ -101,6 +98,12 @@ from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
 )
 from nemo_rl.algorithms.single_controller_utils.step_assembly import ShortfallCredit
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
+    RewardScalingConfig,
+)
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta

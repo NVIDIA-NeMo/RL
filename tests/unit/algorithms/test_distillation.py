@@ -31,13 +31,14 @@ from nemo_rl.algorithms.distillation import (
     distillation_train,
     validate,
 )
-from nemo_rl.algorithms.loss import DistillationLossConfig, DistillationLossFn
+from nemo_rl.algorithms.loss import DistillationLossFn
 from nemo_rl.algorithms.metric_utils import (
     TOTAL_FLOPS_KEY,
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import DistillationLossConfig
 from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,

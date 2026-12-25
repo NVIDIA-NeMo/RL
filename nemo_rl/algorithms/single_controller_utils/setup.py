@@ -57,7 +57,6 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
-    RewardPenaltyConfig,
     _get_grpo_save_state,
     _restore_adaptive_loss_state,
     exclude_infra_policy_kinds,
@@ -100,6 +99,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
 )
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import RewardPenaltyConfig
 from nemo_rl.config.utils import (
     get_algo_config,
     get_inference_resources,

@@ -22,8 +22,9 @@ import torch
 
 pytest.importorskip("megatron.bridge")
 
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import MseValueLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.value.lm_value import Value

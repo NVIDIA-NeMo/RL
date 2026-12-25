@@ -3,6 +3,8 @@
 How to add, read and override config, and how tests build config models.
 
 - **Follow the config conventions for new and changed config.** They cover where defaults live, BaseModel vs TypedDict vs dataclass, exemplar YAML updates and the forbidden default patterns. Contributing Details: [config-conventions](details/config-conventions.md).
+- **Define loss, advantage and reward schemas under `nemo_rl/config/schema/algo/`.** Import them from `nemo_rl.config.schema.algo` outside the schema package. Contributing Details: [config-schema](details/config-schema.md#algorithm-schemas).
+- **Limit schema classes to field declarations and read-only `@property` methods.** Put all custom validation in `nemo_rl/config/validation/`. Contributing Details: [config-schema](details/config-schema.md#schema-classes).
 - **Keep imports at the top of each module under `nemo_rl/config/`. Only use a local import to avoid a circular import.** Contributing Details: [config-schema](details/config-schema.md).
 - **Limit `nemo_rl/config/utils.py` to simple, shared config lookups, calculations and feature flags.** Keep complex decisions in the relevant validator or feature module. Contributing Details: [config-schema](details/config-schema.md#config-utilities).
 - **In unit tests, build BaseModel configs with keyword arguments (`Foo(k=v)`, or `Foo.model_construct(k=v)` when required fields are missing), not `model_validate({...})` or `**{...}`, unless validating a loaded recipe YAML.** The point is to unify how tests build configs (#4278). Review Details: [unify-test-configs-to-keyword-arguments](../../review-pr-team/references/details/unify-test-configs-to-keyword-arguments.md).

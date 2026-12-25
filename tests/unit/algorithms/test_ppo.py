@@ -22,19 +22,19 @@ import torch
 
 import nemo_rl.algorithms.ppo as ppo_mod
 from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
     GeneralizedAdvantageEstimator,
     RawRewardAdvantageEstimator,
 )
-from nemo_rl.algorithms.loss.loss_functions import (
-    ClippedPGLossConfig,
-    MseValueLossConfig,
-    MseValueLossFn,
-)
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    GAEConfig,
+    MseValueLossConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.validation.config_overrides import apply_dynamo_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.other import (

@@ -26,15 +26,12 @@ import torch
 from tensordict import TensorDict
 
 from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GAEConfig,
     GeneralizedAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
@@ -55,6 +52,11 @@ from nemo_rl.algorithms.single_controller_utils.masking_stats import (
 )
 from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
     new_rollout_stats_accumulator,
+)
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
 )
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.data_plane import KVBatchMeta

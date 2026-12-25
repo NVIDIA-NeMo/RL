@@ -11,51 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Optional, TypeVar, cast
+from typing import TypeVar, cast
 
 import torch
-from pydantic import BaseModel, Field, PositiveInt
 
+from nemo_rl.config.schema.algo import RewardShapingConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 Tensor = TypeVar("Tensor", bound=torch.Tensor)
-
-
-class RewardShapingConfig(BaseModel, extra="allow"):
-    """Configuration for reward function processing.
-
-    This configuration enables custom reward shaping, currently supporting DAPO-style
-    penalties for responses that exceed the maximum response length threshold.
-    """
-
-    enabled: bool = False
-
-    # The length of the buffer to penalize responses that exceed the maximum response length threshold.
-    # Responses of length greater than overlong_buffer_length + max_response_length will
-    # receive the maximum penalty.
-    overlong_buffer_length: Optional[PositiveInt] = None
-
-    # The penalty for responses that exceed the maximum response length threshold.
-    overlong_buffer_penalty: Optional[float] = Field(
-        default=None, ge=0, allow_inf_nan=False
-    )
-
-    # The maximum response length threshold. Responses exceeding this length will be penalized.
-    max_response_length: Optional[int] = None
-
-    # Stop properly penalty: scale factor for rewards of truncated responses (0-1).
-    # When set to 0, truncated responses get zero reward.
-    # When set to 1, no penalty is applied (default behavior).
-    stop_properly_penalty_coef: Optional[float] = Field(default=None, ge=0, le=1)
-
-    # Floor the DAPO overlong penalty at -overlong_buffer_penalty when the total
-    # number of generated assistant tokens exceeds max_response_length. A single
-    # long reply or several assistant turns combined can exceed this threshold.
-    clamp_overlong_penalty: bool = False
-
-    # Apply the DAPO overlong shaping after the stop properly penalty instead of
-    # ignoring the overlong settings when stop_properly_penalty_coef is set.
-    combine_stop_properly_and_overlong: bool = False
 
 
 def apply_reward_shaping(

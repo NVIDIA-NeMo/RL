@@ -18,13 +18,12 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
     GDPOAdvantageEstimator,
     GRPOAdvantageEstimator,
     ReinforcePlusPlusAdvantageEstimator,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
+from nemo_rl.config.schema.algo import AdvEstimatorConfig, ClippedPGLossConfig
 
 
 def _estimator(**overrides) -> GRPOAdvantageEstimator:

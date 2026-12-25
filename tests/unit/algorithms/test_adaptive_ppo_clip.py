@@ -28,9 +28,10 @@ from nemo_rl.algorithms.grpo import (
     _save_adaptive_loss_state,
     _update_adaptive_loss_state,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 

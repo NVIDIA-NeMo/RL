@@ -8,7 +8,6 @@ import torch
 
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
     ClippedPGLossFn,
     SequencePackingFusionLossWrapper,
     SequencePackingLossWrapper,
@@ -24,6 +23,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_common as check_common_compatibility,
 )

@@ -23,8 +23,8 @@ import pytest
 
 import nemo_rl.utils.length_penalty as length_penalty_mod
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,

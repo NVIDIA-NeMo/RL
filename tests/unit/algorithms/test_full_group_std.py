@@ -15,15 +15,12 @@
 import pytest
 import torch
 
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GRPOAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.utils import calculate_baseline_and_std_per_prompt
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import AdvEstimatorConfig, ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 
 

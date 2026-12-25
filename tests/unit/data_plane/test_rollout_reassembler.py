@@ -1945,7 +1945,7 @@ def test_all_text_group_shares_a_train_fetch_with_a_media_group(
 def test_penalties_use_only_verified_selected_generations(
     tq_client, partitions, unwanted, expected_reward
 ):
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
 
     records, receipt, expected = build_fixture_artifacts(
@@ -2027,7 +2027,10 @@ def test_thinking_close_warning(
     warning: str | None,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+    from nemo_rl.config.schema.algo import (
+        RewardPenaltyConfig,
+        RewardPenaltyTokenIdsConfig,
+    )
 
     _finalizer(
         None,
@@ -2065,7 +2068,10 @@ def test_thinking_close_belongs_to_the_selected_cutoff(
     expected: float,
     forest_training: bool,
 ) -> None:
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+    from nemo_rl.config.schema.algo import (
+        RewardPenaltyConfig,
+        RewardPenaltyTokenIdsConfig,
+    )
     from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
     from tests.unit.experience.test_logical_owner_finalization import MemoryDataPlane
 
@@ -2138,7 +2144,7 @@ def test_thinking_close_belongs_to_the_selected_cutoff(
 def test_malformed_think_tag_penalty_decodes_each_generation(
     tq_client, partitions, decoded_text, expected_reward
 ):
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
 
     receipt, expected = _stage_fixture(tq_client, "worked_example", rollout_id="r")
     tokenizer = _TagTokenizer(decoded_text)
@@ -2164,7 +2170,7 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
     tq_client, partitions
 ):
     from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.reward_penalties import (
         aggregate_capture_reward_metrics,
         compute_reward_checks,
@@ -2247,7 +2253,7 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
 def test_missing_reward_checks_reject_before_publication(
     tq_client, partitions, shaping
 ):
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
 
     receipt, _ = _stage_fixture(tq_client, "single_call", rollout_id="r")
@@ -2270,7 +2276,7 @@ def test_missing_reward_checks_reject_before_publication(
 def test_staged_penalties_match_non_capture_all_flags(
     tq_client, partitions, flags, incoming_reward, effort_mode
 ):
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.reward_penalties import (
         compute_reward_checks,
         scored_text_checks,

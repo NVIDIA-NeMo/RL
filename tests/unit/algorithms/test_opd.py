@@ -1440,11 +1440,9 @@ def test_create_advantage_estimator_opd_branch():
     import warnings
     from types import SimpleNamespace
 
-    from nemo_rl.algorithms.advantage_estimator import (
-        AdvEstimatorConfig,
-        OPDAdvantageEstimator,
-    )
+    from nemo_rl.algorithms.advantage_estimator import OPDAdvantageEstimator
     from nemo_rl.algorithms.grpo import GRPOConfig, _create_advantage_estimator
+    from nemo_rl.config.schema.algo import AdvEstimatorConfig
 
     # loss_fn not MOPD-configured -> the 3 recommendation warnings fire.
     loss_fn = SimpleNamespace(
@@ -1480,9 +1478,7 @@ def test_create_advantage_estimator_opd_branch():
 )
 @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
 def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
-    from nemo_rl.algorithms.advantage_estimator import AdvEstimatorConfig
     from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
-    from nemo_rl.algorithms.loss import ClippedPGLossConfig
     from nemo_rl.algorithms.opd import (
         OnPolicyDistillationConfig,
         OnPolicyDistillationFullConfig,
@@ -1490,6 +1486,7 @@ def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
+    from nemo_rl.config.schema.algo import AdvEstimatorConfig, ClippedPGLossConfig
 
     config_type = (
         MasterConfig if entrypoint == EntryPoint.GRPO else SingleControllerMasterConfig

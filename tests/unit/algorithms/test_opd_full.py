@@ -26,11 +26,7 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.grpo import GRPOConfig
-from nemo_rl.algorithms.loss import (
-    ClippedPGLossConfig,
-    ClippedPGLossFn,
-    prepare_loss_input,
-)
+from nemo_rl.algorithms.loss import ClippedPGLossFn, prepare_loss_input
 from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
 from nemo_rl.algorithms.loss.utils import reconstruct_opd_full_teacher_logits
 from nemo_rl.algorithms.loss.wrapper import _SEQ_METRIC_MAX, _SEQ_METRIC_MIN
@@ -44,6 +40,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     MasterConfig,
 )
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (

@@ -2497,7 +2497,7 @@ def test_checkpoint_preserves_pending_finalizer_metrics_independently_of_sealed_
 
 
 def test_checkpoint_validates_reward_settings_and_observations():
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.reward_penalties import (
         CaptureRewardSettings,
         FinalizedReward,

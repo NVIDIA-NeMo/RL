@@ -20,10 +20,8 @@ from typing import Any
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss.loss_functions import (
-    ClippedPGLossConfig,
-    ClippedPGLossFn,
-)
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
 GOLDEN_PATH = Path(__file__).parent / "data" / "clipped_pg_loss_goldens.json"
 GOLDENS = json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))

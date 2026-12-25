@@ -38,11 +38,7 @@ from pydantic import ValidationError
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
 import nemo_rl.algorithms.single_controller_utils.simulator as sc_simulator_mod
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GAEConfig,
-    OPDAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import OPDAdvantageEstimator
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DATA_PLANE_CHECKPOINT_DIR,
     LEGACY_REPLAY_BUFFER_FILENAME,
@@ -63,18 +59,15 @@ from nemo_rl.algorithms.grpo import (
     AgentOverrideConfig,
     GRPOConfig,
     GRPOSaveState,
-    RewardPenaltyConfig,
     _initial_grpo_save_state,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.opd import (
     OnPolicyDistillationConfig,
     get_opd_full_config,
     opd_full_teacher_index_field,
 )
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     bootstrap_compatibility_identity,
     ensure_bootstrap_anchor,
@@ -104,6 +97,14 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
+    MseValueLossConfig,
+    RewardPenaltyConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.config_overrides import (
     apply_config_overrides,

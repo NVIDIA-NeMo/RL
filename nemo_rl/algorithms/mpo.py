@@ -31,7 +31,8 @@ from nemo_rl.algorithms.dpo import (
 from nemo_rl.algorithms.dpo import (
     setup as setup_preference_training,
 )
-from nemo_rl.algorithms.loss import MPOLossConfig, MPOLossFn
+from nemo_rl.algorithms.loss import MPOLossFn
+from nemo_rl.config.schema.algo import MPOLossConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import AllTaskProcessedDataset
 from nemo_rl.distributed.virtual_cluster import ClusterConfig, RayVirtualCluster

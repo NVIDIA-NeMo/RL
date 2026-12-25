@@ -17,8 +17,8 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.config.validation.config_overrides import apply_vllm_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature

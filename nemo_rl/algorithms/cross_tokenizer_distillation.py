@@ -44,10 +44,10 @@ from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
-    CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.algorithms.utils import maybe_pad_last_batch, set_seed
+from nemo_rl.config.schema.algo import CrossTokenizerDistillationLossConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,

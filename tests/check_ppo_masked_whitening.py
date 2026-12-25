@@ -22,15 +22,12 @@ import torch
 from omegaconf import OmegaConf
 from torch.nn.utils.rnn import pad_sequence
 
-from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
-    GeneralizedAdvantageEstimator,
-)
-from nemo_rl.algorithms.loss.loss_functions import (
+from nemo_rl.algorithms.advantage_estimator import GeneralizedAdvantageEstimator
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn, MseValueLossFn
+from nemo_rl.config.schema.algo import (
     ClippedPGLossConfig,
-    ClippedPGLossFn,
+    GAEConfig,
     MseValueLossConfig,
-    MseValueLossFn,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.config import (

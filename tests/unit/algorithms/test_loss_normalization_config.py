@@ -17,7 +17,8 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.utils.config import load_config
 
 

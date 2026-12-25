@@ -35,8 +35,9 @@ from transformers import AutoConfig
 
 pytest.importorskip("nemo_automodel")
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.data_plane.column_io import kv_first_write, write_columns
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict

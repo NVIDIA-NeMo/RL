@@ -28,8 +28,9 @@ import pytest
 import ray
 import torch
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn, NLLLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn, NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.policy import PolicyConfig

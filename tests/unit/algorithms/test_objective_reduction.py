@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
     GlobalTokenMeanReduction,
     LossType,
@@ -25,6 +25,7 @@ from nemo_rl.algorithms.loss.utils import (
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 

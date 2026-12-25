@@ -17,11 +17,8 @@
 import pytest
 import torch
 
-from nemo_rl.algorithms.advantage_estimator import (
-    GAEConfig,
-    GeneralizedAdvantageEstimator,
-)
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.algorithms.advantage_estimator import GeneralizedAdvantageEstimator
+from nemo_rl.config.schema.algo import ClippedPGLossConfig, GAEConfig
 
 
 def _reference_gae(

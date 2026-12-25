@@ -33,7 +33,8 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
+from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
+from nemo_rl.config.schema.algo import MseValueLossConfig
 from nemo_rl.data.multimodal_utils import attach_media_token_validity_mask
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.value.utils import gather_and_right_shift_values

@@ -17,7 +17,8 @@ from typing import Any
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss import MPOLossConfig, MPOLossFn
+from nemo_rl.algorithms.loss import MPOLossFn
+from nemo_rl.config.schema.algo import MPOLossConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 

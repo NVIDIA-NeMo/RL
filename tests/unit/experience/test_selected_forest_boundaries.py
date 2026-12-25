@@ -21,7 +21,7 @@ from responses_api_models.vllm_model.tests import test_framework_context as gym
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
-from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.config.schema.algo import RewardPenaltyConfig
 from nemo_rl.data_plane.privilege_prefix import (
     prepend_privilege_prefix,
     values_to_policy_layout,

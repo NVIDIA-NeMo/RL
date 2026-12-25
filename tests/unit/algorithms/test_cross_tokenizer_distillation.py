@@ -57,10 +57,10 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
     xtoken_off_policy_distillation_train,
 )
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
-    CrossTokenizerDistillationLossConfig,
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.schema.algo import CrossTokenizerDistillationLossConfig
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy

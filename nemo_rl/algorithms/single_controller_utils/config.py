@@ -41,20 +41,20 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     sampler_uses_pooled_replacements,
     sampler_uses_queue_recycling,
 )
-from nemo_rl.algorithms.grpo import (
-    GRPOConfig,
-    RewardPenaltyConfig,
-)
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config.schema.algo import (
+    ClippedPGLossConfig,
+    MseValueLossConfig,
+    RewardPenaltyConfig,
+)
 from nemo_rl.config.utils import (
     get_algo_config,
     is_ppo_run,

@@ -35,9 +35,10 @@ import torch
 # cleanly on non-mcore shards (same pattern as test_megatron_split_state).
 pytest.importorskip("megatron.bridge")
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import group_token_mean_weights
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster

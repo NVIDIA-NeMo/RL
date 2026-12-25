@@ -20,7 +20,8 @@ from unittest.mock import MagicMock, Mock
 import pytest
 import torch
 
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.config.schema.algo import ClippedPGLossConfig
 
 
 @pytest.mark.mcore

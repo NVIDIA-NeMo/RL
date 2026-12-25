@@ -19,15 +19,18 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    GAEConfig,
     GeneralizedAdvantageEstimator,
     OPDAdvantageEstimator,
     ReinforcePlusPlusAdvantageEstimator,
 )
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.loss_input import prepare_loss_input
+from nemo_rl.config.schema.algo import (
+    AdvEstimatorConfig,
+    ClippedPGLossConfig,
+    GAEConfig,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 

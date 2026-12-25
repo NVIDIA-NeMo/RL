@@ -16,10 +16,8 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from nemo_rl.algorithms.advantage_estimator import (
-    AdvEstimatorConfig,
-    OPDAdvantageEstimator,
-)
+from nemo_rl.algorithms.advantage_estimator import OPDAdvantageEstimator
+from nemo_rl.config.schema.algo import AdvEstimatorConfig
 
 
 def _make_estimator(alpha=1.0, subtract_global_baseline=False):

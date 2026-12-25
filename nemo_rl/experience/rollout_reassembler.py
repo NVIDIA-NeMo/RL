@@ -108,7 +108,7 @@ from nemo_rl.utils.length_penalty import (
 )
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+    from nemo_rl.config.schema.algo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
 
 
