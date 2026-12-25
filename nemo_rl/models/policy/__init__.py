@@ -227,6 +227,9 @@ class AutomodelConfig(TypedDict):
     sequence_parallel: bool
     activation_checkpointing: bool
     cpu_offload: bool
+    # Hold optimizer state on CPU through each global batch's forward/backward
+    # in train(), restoring it for the step; lowers the training peak by its size.
+    offload_optimizer_in_train: NotRequired[bool]
     custom_parallel_plan: NotRequired[str | None]
     defer_fsdp_grad_sync: NotRequired[bool]
     # AutoModel FSDP2 output precision (default float32). Master weights/reductions

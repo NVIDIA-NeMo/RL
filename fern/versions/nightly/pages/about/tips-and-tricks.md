@@ -41,3 +41,26 @@ policy:
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: "max_split_size_mb:64"
 ```
+
+## Training Memory for Long Outputs (Automodel)
+
+With long generations, for example 16k to 32k tokens with thinking on, the training forward/backward becomes the memory peak of an Automodel policy worker. These settings lower it:
+
+| Key | Default | Effect |
+|-----|---------|--------|
+| `policy.automodel_cfg.offload_optimizer_in_train` | `false` | `train()` moves the optimizer state to CPU before each global batch's forward/backward and back to the GPU for the optimizer step. The copies are exact, so training results do not change. Each global batch pays one device-to-host and one host-to-device copy of the state. |
+| `policy.automodel_cfg.env_vars.PYTORCH_CUDA_ALLOC_CONF` | unset | `per_process_memory_fraction:<f>` caps PyTorch's caching allocator at that fraction of device memory, so NCCL buffers and the CUDA context, which allocate outside it, keep the rest. An allocation past the cap raises a PyTorch out-of-memory error. |
+| `policy.logprob_chunk_size` | unset | Computes log probabilities in sequence chunks; without it the loss holds the full-sequence logits in float32. |
+
+```yaml
+policy:
+  logprob_chunk_size: 2048
+  automodel_cfg:
+    offload_optimizer_in_train: true
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: "per_process_memory_fraction:0.85"
+```
+
+- `offload_optimizer_in_train` helps most on non-colocated runs, where nothing else moves the optimizer state off the GPU. Colocated runs already offload it for generation and restore it before training, so there the key adds its copies on top of those.
+- `offload_optimizer_in_train` cannot be combined with `cpu_offload: true`, which already keeps the optimizer state on CPU. It is not supported for the PPO value model or with SingleController, which trains through the split step API.
+- `per_process_memory_fraction:0.85` leaves about 12 GiB of an 80 GB H100 outside PyTorch's pool. Join it to other allocator options with a comma, for example `expandable_segments:True,per_process_memory_fraction:0.85`. See [the PyTorch allocator options](https://docs.pytorch.org/docs/2.13/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf).

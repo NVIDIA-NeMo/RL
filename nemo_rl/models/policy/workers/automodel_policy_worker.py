@@ -1036,6 +1036,9 @@ class AutomodelPolicyWorkerImpl(
         # Draft co-training is active only for real training steps; eval and
         # logprob forwards never run capture hooks or the draft loss.
         draft_runtime = self.draft_runtime if not eval_mode else None
+        offload_optimizer = not eval_mode and bool(
+            self.cfg["automodel_cfg"].get("offload_optimizer_in_train")
+        )
 
         if eval_mode:
             ctx: AbstractContextManager[Any] = torch.no_grad()
@@ -1085,6 +1088,10 @@ class AutomodelPolicyWorkerImpl(
                 global_valid_toks = gb_result["global_valid_toks"]
 
                 self.optimizer.zero_grad()
+                if offload_optimizer:
+                    # Only the step reads the state, so it waits on the host
+                    # while activations peak in forward/backward.
+                    self.move_optimizer_to_device("cpu")
 
                 if self.pipeline is not None:
                     execution_batches = self._plan_execution_batches(batch, mbs)
@@ -1184,6 +1191,8 @@ class AutomodelPolicyWorkerImpl(
                             )
                         )
 
+                    if offload_optimizer:
+                        self.move_optimizer_to_device("cuda")
                     # Update parameters and the non-gradient MoE routing bias.
                     self.optimizer.step()
                     self._update_moe_gate_bias_if_supported()

@@ -69,6 +69,20 @@ def _check_automodel(
             suggestion="enable deterministic mode only on the policy.",
         )
 
+    # optimizer offload in train
+    if automodel.get("offload_optimizer_in_train"):
+        if path == "value":
+            raise_unsupported_feature(
+                feature="value.automodel_cfg.offload_optimizer_in_train",
+                suggestion="enable the optimizer offload only on the policy.",
+            )
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
+            raise_unsupported_feature(
+                feature="policy.automodel_cfg.offload_optimizer_in_train",
+                condition="using SingleController",
+                suggestion="set policy.automodel_cfg.offload_optimizer_in_train=false.",
+            )
+
     # router replay
     if is_router_replay_enabled:
         # generation backend

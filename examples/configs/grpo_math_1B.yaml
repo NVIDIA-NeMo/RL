@@ -196,6 +196,7 @@ policy:
       single_rank_consolidation: false
       consolidation_timeout_minutes: 30
     cpu_offload: False
+    offload_optimizer_in_train: false  # Optimizer state on CPU during train() forward/backward, back on GPU for the step
     sequence_parallel: false
     activation_checkpointing: false
     # Optional FSDP module output dtype: float32 (default), bfloat16, or float16.
