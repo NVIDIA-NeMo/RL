@@ -33,7 +33,7 @@ import pytest
 import requests
 
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from tests.unit.models.generation.chat_template_parity_common import (
     FOLLOWUP_USER_MSG,
@@ -406,7 +406,7 @@ def vllm_server(
     raw_cfg["vllm_cfg"]["http_server_serving_chat_kwargs"]["reasoning_parser"] = (
         reasoning_parser
     )
-    cfg = configure_generation_config(raw_cfg, tokenizer, is_eval=True)
+    cfg = configure_generation_token_ids(raw_cfg, tokenizer)
     gen = VllmGeneration(cluster, cfg)
 
     base_urls = gen.dp_openai_server_base_urls

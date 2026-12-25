@@ -30,7 +30,7 @@ from nemo_rl.data.datasets.response_datasets import load_response_dataset
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.utils import create_env
 from nemo_rl.evals.eval import MasterConfig, run_env_eval, setup
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.utils.config import load_config
 
 
@@ -119,9 +119,7 @@ def main():
     # Setup tokenizer — get_tokenizer handles both text-only and multimodal
     is_multimodal = _is_multimodal_dataset(config.data["dataset_name"])
     tokenizer = get_tokenizer(config.tokenizer, get_processor=is_multimodal)
-    config.generation = configure_generation_config(
-        config.generation, tokenizer, is_eval=True
-    )
+    config.generation = configure_generation_token_ids(config.generation, tokenizer)
 
     # Setup data
     (

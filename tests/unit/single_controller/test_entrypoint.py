@@ -72,9 +72,8 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
         grpo=GRPOConfig(async_grpo=None),
     )
-    configured_generation = {"backend": "vllm", "_mtp_weights_from_refit": True}
+    configured_generation = {"backend": "vllm"}
     configure_generation = MagicMock(return_value=configured_generation)
-    materialize_video_config = MagicMock()
     actor = SimpleNamespace(run=SimpleNamespace(remote=MagicMock(return_value="run")))
     actor_args = SimpleNamespace(
         env_handles={},
@@ -125,10 +124,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         entrypoint_utils, "get_next_experiment_dir", lambda _: "/tmp/logs/0"
     )
     monkeypatch.setattr(
-        entrypoint_utils, "configure_generation_config", configure_generation
-    )
-    monkeypatch.setattr(
-        entrypoint_utils, "materialize_vllm_video_config", materialize_video_config
+        entrypoint_utils, "configure_generation_token_ids", configure_generation
     )
     monkeypatch.setattr(
         entrypoint_utils, "setup_single_controller", setup_single_controller
@@ -169,7 +165,6 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         configure_generation=configure_generation,
         configured_generation=configured_generation,
         generation_config=generation_config,
-        materialize_video_config=materialize_video_config,
         overrides=overrides,
         ray_get=ray_get,
         ray_wait=ray_wait,
@@ -331,30 +326,16 @@ def test_a_controller_that_answered_once_is_reported_as_stalled(
         )
 
 
-def test_main_configures_generation_for_trained_mtp(
+def test_main_configures_generation_with_tokenizer(
     main_context: SimpleNamespace,
 ) -> None:
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=True,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation
-    )
-
-
-def test_main_materializes_video_contract_before_worker_setup(
-    main_context: SimpleNamespace,
-) -> None:
-    run_single_controller.main()
-
-    main_context.materialize_video_config.assert_called_once_with(
-        main_context.config.policy, main_context.config.data
     )
 
 
@@ -366,11 +347,7 @@ def test_main_accepts_policy_without_draft_config(
     run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=True,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
 
 
@@ -496,12 +473,20 @@ def test_simulator_node_count_reaches_keys_derived_from_cluster_nodes(
     assert colocated["resources"]["num_nodes"] == 4
 
 
-def test_simulator_main_configures_generation_as_training_without_refit_weights(
+def test_simulator_main_checks_checkpoint_and_configures_generation(
     main_context: SimpleNamespace,
 ) -> None:
-    """Same generation setup as training; no refit follows to deliver MTP weights."""
+    generation = main_context.generation_config
+    generation.update(
+        _draft_weights_from_refit=True,
+        _mtp_weights_from_refit=True,
+        _draft_full_refit=True,
+    )
     run_single_controller_simulator.main()
 
+    assert generation["_draft_weights_from_refit"] is False
+    assert generation["_mtp_weights_from_refit"] is False
+    assert generation["_draft_full_refit"] is False
     main_context.reject_online_quantization.assert_called_once_with(
         main_context.generation_config
     )
@@ -509,11 +494,7 @@ def test_simulator_main_configures_generation_as_training_without_refit_weights(
         "test-model"
     )
     main_context.configure_generation.assert_called_once_with(
-        main_context.generation_config,
-        "tokenizer",
-        has_refit_draft_weights=False,
-        trains_mtp=False,
-        draft_full_refit=False,
+        main_context.generation_config, "tokenizer", use_nemo_gym=False
     )
     assert (
         main_context.config.policy["generation"] is main_context.configured_generation

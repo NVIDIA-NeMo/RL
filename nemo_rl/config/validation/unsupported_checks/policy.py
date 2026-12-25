@@ -14,7 +14,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
@@ -22,6 +23,7 @@ from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
+    get_opd_teachers,
     get_policy_configs,
     is_automodel_enabled,
     is_hybridep_prepadding_enabled,
@@ -44,7 +46,6 @@ def _check_automodel(
     assert is_automodel_enabled(automodel)
 
     # resolve config
-    pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
     cp_enabled = automodel["context_parallel_size"] > 1
     tp_enabled = automodel.get("tensor_parallel_size", 1) > 1
     sp_enabled = automodel.get("sequence_parallel", False)
@@ -57,10 +58,6 @@ def _check_automodel(
     router_replay = policy.get("router_replay")
     is_router_replay_enabled = router_replay is not None and router_replay["enabled"]
     reward_model = policy.get("reward_model_cfg")
-    hf_config_overrides = policy.get("hf_config_overrides")
-    rope_scaling = (
-        hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
-    )
 
     # deterministic training
     if path == "value" and automodel.get("deterministic"):
@@ -87,20 +84,6 @@ def _check_automodel(
                 suggestion=f"disable {path}.router_replay or use unpacked sequences with sequence parallelism disabled.",
             )
 
-    # single controller lora refit
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and path == "policy"
-        and lora_enabled
-        and generation is not None
-        and generation.get("lora_refit_mode") != "merged"
-    ):
-        raise_unsupported_feature(
-            feature="native LoRA refit",
-            condition="using an Automodel policy with SingleController",
-            suggestion="set policy.generation.lora_refit_mode=merged.",
-        )
-
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":
         raise_unsupported_feature(
@@ -110,6 +93,10 @@ def _check_automodel(
         )
 
     # yarn
+    hf_config_overrides = policy.get("hf_config_overrides")
+    rope_scaling = (
+        hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
+    )
     if rope_scaling and rope_scaling.get("rope_type") == "yarn":
         raise_unsupported_feature(
             feature="YaRN RoPE scaling",
@@ -209,6 +196,7 @@ def _check_automodel(
             )
 
     # pipeline_parallel_size
+    pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
     if pp_enabled:
         # DPO and MPO double the microbatch size for chosen/rejected pairs.
         # Teachers need get_topk_logits or get_full_logits_ipc, which lack PP support.
@@ -256,52 +244,9 @@ def _check_automodel(
             )
 
 
-def check_megatron_support(policy: PolicyConfig, *, path: str) -> None:
-    """Check Megatron feature support for policies and non-colocated teachers.
-
-    TODO: Remove the check_megatron_support call in TeacherWorkerGroup
-    once startup resolves teacher overrides.
-    Temporary WAR until startup applies overrides before validation. Once it
-    does, inline these checks in _check_megatron and remove this helper.
-    Do not copy this pattern. Follow the contributing skill and add checks
-    to the existing backend function without creating standalone helpers.
-    """
-    megatron = policy["megatron_cfg"]
-    assert is_megatron_enabled(megatron)
-
-    # resolve config
-    packing = policy.get("sequence_packing")
-    packing_enabled = bool(packing and packing["enabled"])
-    pp_enabled = megatron.get("pipeline_model_parallel_size", 1) > 1
-    hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
-
-    # hybridep input prepadding
-    if hybridep_prepadding_enabled:
-        # pipeline parallelism
-        if pp_enabled:
-            raise_unsupported_feature(
-                feature="HybridEP input prepadding",
-                condition="using pipeline parallelism",
-                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1.",
-            )
-
-        # multi-token prediction
-        if megatron.get("mtp_num_layers"):
-            raise_unsupported_feature(
-                feature="HybridEP input prepadding",
-                condition="using MTP",
-                suggestion=f"set {path}.megatron_cfg.mtp_num_layers=0.",
-            )
-
-    # fused linear logprobs
-    if packing_enabled and megatron.get("use_fused_linear_logprobs"):
-        raise_unsupported_feature(
-            feature="fused linear logprobs + sequence packing",
-            suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or {path}.sequence_packing.enabled=false.",
-        )
-
-
-def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
+def _check_megatron(
+    config: BaseModel, policy: PolicyConfig, *, path: str, entrypoint: EntryPoint
+) -> None:
     """Reject unsupported Megatron training configurations."""
     megatron = policy["megatron_cfg"]
     assert is_megatron_enabled(megatron)
@@ -309,21 +254,12 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     # resolve config
     packing = policy.get("sequence_packing")
     generation = policy.get("generation")
-    draft = get_draft_config(policy)
-    ddp = megatron.get("distributed_data_parallel_config")
     pp_enabled = megatron["pipeline_model_parallel_size"] > 1
     packing_enabled = bool(packing and packing["enabled"])
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
-    reward_model = policy.get("reward_model_cfg")
-    router_replay = policy.get("router_replay")
-    fp4 = megatron.get("fp4_cfg")
-    if isinstance(fp4, dict):
-        fp4 = policy_schema.Fp4Config.model_validate(fp4)
-
-    # dispatch checks
-    check_megatron_support(policy, path=path)
 
     # the Megatron critic builds its own regression head
+    reward_model = policy.get("reward_model_cfg")
     if path != "value" and reward_model and reward_model["enabled"]:
         raise_unsupported_feature(
             feature="reward model training",
@@ -333,6 +269,9 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
         )
 
     # refit has no FP4 parameter-and-scale export path
+    fp4 = megatron.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
     if fp4 and fp4.enabled and fp4.fp4_param and generation is not None:
         raise_unsupported_feature(
             feature=f"{path}.megatron_cfg.fp4_cfg.fp4_param=true",
@@ -341,6 +280,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
         )
 
     # router replay
+    router_replay = policy.get("router_replay")
     if router_replay and router_replay["enabled"]:
         backend = generation.get("backend") if generation else None
         if backend not in ("vllm", "megatron"):
@@ -350,17 +290,16 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion="use vLLM or Megatron generation.",
             )
 
-        # inference inherits training pp and routing indices stay local to each stage
+        # megatron generation inherits training pp and routing indices stay local to each stage
         if generation and backend == "megatron":
-            mcore = generation.get("mcore_generation_config") or {}
-            inference_pp = mcore.get(
-                "pipeline_model_parallel_size",
-                megatron.get("pipeline_model_parallel_size", 1),
+            mcore_generation = generation.get("mcore_generation_config") or {}
+            mcore_generation_pp = mcore_generation.get(
+                "pipeline_model_parallel_size", 1
             )
-            if inference_pp != 1:
+            if mcore_generation_pp != 1:
                 raise_unsupported_feature(
                     feature=f"{path}.router_replay.enabled",
-                    condition=f"using Megatron generation with pipeline_model_parallel_size={inference_pp}",
+                    condition=f"using Megatron generation with pipeline_model_parallel_size={mcore_generation_pp}",
                     suggestion=f"set {path}.generation.mcore_generation_config.pipeline_model_parallel_size=1.",
                 )
 
@@ -382,6 +321,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
         )
 
     # draft training
+    draft = get_draft_config(policy)
     if draft is not None and draft.enabled:
         # block drafters
         if draft.speculator_type in BLOCK_DRAFT_ALGOS:
@@ -418,6 +358,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     # use_fused_linear_logprobs
     if use_fused_linear_logprobs:
         # reading the weight directly skips the output layer's gather hook
+        ddp = megatron.get("distributed_data_parallel_config")
         if ddp and ddp.get("overlap_param_gather"):
             raise_unsupported_feature(
                 feature="fused linear logprobs + overlap_param_gather",
@@ -447,6 +388,49 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion="set policy.generation.temperature=1.0 or policy.megatron_cfg.use_fused_linear_logprobs=false.",
             )
 
+    # shared policy and opd teacher settings
+    opd_megatron_models: list[tuple[str, Mapping[str, Any]]] = [(path, megatron)]
+    if path == "policy":
+        opd_megatron_models.extend(
+            (f"OPD teacher '{teacher.alias}'", teacher.megatron_cfg)
+            for teacher in get_opd_teachers(config)
+        )
+    for model_path, model in opd_megatron_models:
+        # teachers never run the optimizer step that triggers garbage collection
+        if model_path != path and model.get("manual_gc"):
+            raise_unsupported_feature(
+                feature="manual_gc",
+                condition=f"using {model_path}",
+                suggestion="disable manual_gc in the teacher overrides.",
+            )
+
+        # hybridep input prepadding
+        hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(model)
+        if hybridep_prepadding_enabled:
+            # pipeline parallelism
+            pp_enabled = model.get("pipeline_model_parallel_size", 1) > 1
+            if pp_enabled:
+                raise_unsupported_feature(
+                    feature="HybridEP input prepadding",
+                    condition="using pipeline parallelism",
+                    suggestion=f"set {model_path}.megatron_cfg.pipeline_model_parallel_size=1.",
+                )
+
+            # multi-token prediction
+            if model.get("mtp_num_layers"):
+                raise_unsupported_feature(
+                    feature="HybridEP input prepadding",
+                    condition="using MTP",
+                    suggestion=f"set {model_path}.megatron_cfg.mtp_num_layers=0.",
+                )
+
+        # fused linear logprobs
+        if packing_enabled and model.get("use_fused_linear_logprobs"):
+            raise_unsupported_feature(
+                feature="fused linear logprobs + sequence packing",
+                suggestion=f"set {model_path}.megatron_cfg.use_fused_linear_logprobs=false or {model_path}.sequence_packing.enabled=false.",
+            )
+
 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported configurations for each training backend."""
@@ -462,13 +446,11 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # resolve config
         megatron_enabled = is_megatron_enabled(megatron)
-        dynamic_batching = policy.get("dynamic_batching")
-        packing = policy.get("sequence_packing")
 
         # dispatch checks
         if megatron_enabled:
             pp_enabled = megatron["pipeline_model_parallel_size"] > 1
-            _check_megatron(policy, path=path, entrypoint=entrypoint)
+            _check_megatron(config, policy, path=path, entrypoint=entrypoint)
         else:
             pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
             _check_automodel(policy, path=path, entrypoint=entrypoint)
@@ -486,6 +468,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # dynamic batching
+        dynamic_batching = policy.get("dynamic_batching")
         if dynamic_batching and dynamic_batching["enabled"]:
             # dpo and mpo rely on stable chosen/rejected pair ordering
             if path == "policy" and entrypoint in (EntryPoint.DPO, EntryPoint.MPO):
@@ -513,6 +496,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
         # sequence packing
+        packing = policy.get("sequence_packing")
         if path == "policy" and packing and packing["enabled"]:
             # packing can separate chosen and rejected samples in dpo
             if entrypoint == EntryPoint.DPO:

@@ -26,13 +26,14 @@ import time
 import uuid
 from collections.abc import Iterable
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import Any, Literal, Optional
 
 import ray
 import torch
 from pydantic import BaseModel, Field, PositiveInt
 from tensordict import TensorDict
 
+from nemo_rl.config.utils import get_opd_teachers
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane.interfaces import DataPlaneClient, KVBatchMeta
 from nemo_rl.data_plane.schema import (
@@ -47,22 +48,13 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.nemo_gym_task import get_nemo_gym_attribution_key
 
-if TYPE_CHECKING:
-    # Imported for typing only: teacher_worker_group imports this module's
-    # config schemas at runtime.
-    from nemo_rl.models.policy.teacher_worker_group import TeacherConfig
-
 # ---------------------------------------------------------------------------
 # Config schemas
 # ---------------------------------------------------------------------------
 
 
 class TeacherResourceConfig(BaseModel, extra="allow"):
-    """Per-teacher resourcing for a non-colocated teacher worker group.
-
-    ``extra="allow"`` keeps the escape hatch for arbitrary megatron settings:
-    any unknown top-level key is folded into ``megatron_cfg_overrides``.
-    """
+    """Resource defaults and extra Megatron settings for one OPD teacher."""
 
     tensor_model_parallel_size: int = 1
     pipeline_model_parallel_size: int = 1
@@ -75,15 +67,17 @@ class TeacherResourceConfig(BaseModel, extra="allow"):
     megatron_cfg_overrides: dict[str, Any] = Field(default_factory=dict)
 
 
-class TeacherResourceOverrides(BaseModel, extra="allow"):
-    """Partial ``TeacherResourceConfig`` whose fields all default to ``None``.
+class TeacherConfig(TeacherResourceConfig):
+    """One physical OPD teacher after alias overrides and checkpoint deduplication."""
 
-    An omitted field therefore never clobbers ``default_teacher_cfg`` in the
-    defaults<-override merge (these blocks reach the merge via
-    ``model_dump(exclude_none=True)`` in ``_opd_cfg``, which strips unset
-    fields). The merged result is validated as ``TeacherResourceConfig`` in
-    ``create_teacher_configs_from_opd_config``.
-    """
+    alias: str
+    model_name: str
+    # Teacher overrides can include arbitrary Megatron provider settings.
+    megatron_cfg: dict[str, Any]
+
+
+class TeacherResourceOverrides(BaseModel, extra="allow"):
+    """Only non-null per-alias fields override the teacher defaults."""
 
     tensor_model_parallel_size: Optional[int] = None
     pipeline_model_parallel_size: Optional[int] = None
@@ -97,10 +91,11 @@ class TeacherResourceOverrides(BaseModel, extra="allow"):
 
 
 class NonColocatedTeachersConfig(BaseModel, extra="allow"):
-    """Non-colocated (separate-GPU) teacher resourcing for on-policy distillation.
+    """Resource settings for non-colocated OPD teachers.
 
-    Per-alias overrides merge shallowly with defaults: ``megatron_cfg_overrides``
-    replaces the default dictionary, while extra top-level keys merge individually.
+    Per-alias Megatron overrides replace the default block. Other fields
+    inherit their defaults individually. Startup resolves one entry per
+    physical teacher before resource validation.
     """
 
     enabled: bool = False
@@ -108,6 +103,7 @@ class NonColocatedTeachersConfig(BaseModel, extra="allow"):
         default_factory=TeacherResourceConfig
     )
     teacher_overrides: dict[str, TeacherResourceOverrides] = Field(default_factory=dict)
+    resolved_teachers: list[TeacherConfig] = Field(default_factory=list, exclude=True)
 
 
 class OnPolicyDistillationFullConfig(BaseModel, extra="allow"):
@@ -239,8 +235,8 @@ def opd_full_teacher_index_field(
 
 
 def teacher_configs_by_index(
-    teacher_configs: Iterable["TeacherConfig"],
-) -> list["TeacherConfig"]:
+    teacher_configs: Iterable[TeacherConfig],
+) -> list[TeacherConfig]:
     """Deduplicated teacher configs in ``teacher_index`` order."""
     return sorted(teacher_configs, key=lambda cfg: (cfg.model_name, cfg.alias))
 
@@ -255,13 +251,7 @@ def opd_full_teacher_checkpoints_by_index(
     full_cfg = get_opd_full_config(master_config)
     if full_cfg is None or opd_full_teacher_index_field(full_cfg) is None:
         return None
-    # Imported lazily to break the cycle: teacher_worker_group imports the OPD
-    # config schemas defined in this module.
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    teacher_configs = create_teacher_configs_from_opd_config(_opd_cfg(master_config))
+    teacher_configs = get_opd_teachers(master_config)
     return [cfg.model_name for cfg in teacher_configs_by_index(teacher_configs)]
 
 
@@ -677,14 +667,7 @@ def reserve_teacher_clusters(
             be formed.
         TimeoutError: If Ray cannot reserve a teacher placement group.
     """
-    # Imported lazily to break the cycle: teacher_worker_group imports the OPD
-    # config schemas defined in this module.
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    opd_cfg = _opd_cfg(master_config)
-    teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
+    teacher_configs = get_opd_teachers(master_config)
 
     # Running topology of still-free nodes; each teacher consumes a segment and
     # passes the remainder to the next so teachers don't collide.
@@ -774,17 +757,11 @@ def create_teacher_worker_groups(
             invalid, or teacher sequence-packing settings are incompatible.
         RuntimeError: If any teacher worker fails during initialization.
     """
-    # Imported lazily to break the cycle: teacher_worker_group imports the OPD
-    # config schemas defined in this module.
-    from nemo_rl.models.policy.teacher_worker_group import (
-        TeacherWorkerGroup,
-        create_teacher_configs_from_opd_config,
-    )
+    from nemo_rl.models.policy.teacher_worker_group import TeacherWorkerGroup
 
-    opd_cfg = _opd_cfg(master_config)
-    teacher_model_by_agent_name = dict(opd_cfg.get("teacher_model_by_agent_name", {}))
-
-    teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
+    opd = master_config.on_policy_distillation
+    teacher_model_by_agent_name = opd.teacher_model_by_agent_name
+    teacher_configs = get_opd_teachers(master_config)
     expected_aliases = {teacher_config.alias for teacher_config in teacher_configs}
     if set(teacher_clusters) != expected_aliases:
         raise ValueError(

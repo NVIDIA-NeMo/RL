@@ -290,10 +290,6 @@ def setup(
         loss_fn,
     )
 
-    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
-    if checkpointing_pretrained is not None:
-        policy_config["pretrained_checkpoint"] = checkpointing_pretrained
-
     # ==========================
     #         Logger
     # ==========================

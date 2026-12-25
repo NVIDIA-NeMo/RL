@@ -398,7 +398,7 @@ def test_policy_rejects_megatron_fp32_lm_head_with_fused_logprobs(with_generatio
         del config["generation"]
 
     with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        check_policy(
+        check_cross_section(
             MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
 
@@ -409,7 +409,7 @@ def test_policy_rejects_non_bool_megatron_fp32_lm_head():
     set_vllm_generation(config, {"fp32_lm_head": True})
 
     with pytest.raises(ValueError, match="true or false"):
-        check_policy(
+        check_cross_section(
             MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
 

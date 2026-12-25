@@ -74,15 +74,10 @@ from nemo_rl.models.generation.interfaces import (
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
-from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
-    normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
-)
+from nemo_rl.models.generation.vllm.config import normalize_nvfp4_pertoken_policy_config
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
     RL_ITERATION_ATTR,
@@ -257,21 +252,15 @@ def setup(
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
 
-    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
-    if checkpointing_pretrained is not None:
-        policy_config["pretrained_checkpoint"] = checkpointing_pretrained
-
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
     checkpoint_engine_config = None
-    configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
-        normalize_vllm_refit_config(vllm_config)
         checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
@@ -489,14 +478,7 @@ def setup(
     #    Student Generation Interface
     # ==========================
     backend = generation_config["backend"]
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     student_policy = None
-
-    if backend == "vllm":
-        generation_config = cast(VllmConfig, generation_config)
-        merge_vllm_hf_overrides(
-            generation_config.setdefault("vllm_kwargs", {}), policy_config
-        )
 
     # Real-quant vLLM loads the policy-exported ModelOpt config, so the policy
     # is built first.
@@ -531,7 +513,7 @@ def setup(
                 shard_set = build_nemo_gym_actors(
                     env_configs,
                     base_urls=cast(list[str], deferred_vllm.client_base_urls),
-                    model_name=generation_config["model_name"],
+                    model_name=policy_config["model_name"],
                     tokenizer=tokenizer,
                     # Distillation does not configure vLLM for router replay.
                     enable_router_replay=False,

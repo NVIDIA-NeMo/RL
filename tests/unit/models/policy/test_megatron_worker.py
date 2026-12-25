@@ -41,9 +41,12 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.megatron import MegatronGeneration
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     get_hf_attention_prefixes,
@@ -4118,7 +4121,7 @@ def create_megatron_test_config(
     attention_backend: Optional[str] = None,
 ) -> PolicyConfig:
     """Create a test config for Megatron policy worker."""
-    return {
+    config: PolicyConfig = {
         "model_name": model_name,
         "tokenizer": {"name": model_name},
         "generation_batch_size": 2,  # Small batch size for testing
@@ -4266,6 +4269,8 @@ def create_megatron_test_config(
         "scheduler": None,  # Remove default scheduler
         "max_grad_norm": 1.0,
     }
+    apply_megatron_generation_overrides({"policy": config})
+    return config
 
 
 @pytest.fixture(scope="function")
@@ -4305,7 +4310,7 @@ def policy_setup(request, tiny_llama_model_path):
 
         config = create_megatron_test_config(tiny_llama_model_path, tp=tp, pp=pp)
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -4396,7 +4401,7 @@ def training_setup(request):
                 ]
 
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -4577,7 +4582,7 @@ def test_megatron_policy_training_manual_gc(tiny_llama_model_path):
         config["megatron_cfg"]["manual_gc"] = True
         config["megatron_cfg"]["manual_gc_interval"] = 2
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
         policy = Policy(
@@ -4664,7 +4669,7 @@ def generation_setup(request, tiny_llama_model_path):
             }
 
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -4824,7 +4829,7 @@ def logprob_setup(request):
             defer_fp32_logits=defer_fp32_logits,
         )
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -4974,7 +4979,7 @@ def test_megatron_loss_independent_of_microbatch_size(tiny_llama_model_path):
     config1 = create_megatron_test_config(tiny_llama_model_path)
     config1["train_micro_batch_size"] = 1
     tokenizer = get_tokenizer(config1["tokenizer"])
-    config1["generation"] = configure_generation_config(
+    config1["generation"] = configure_generation_token_ids(
         config1["generation"], tokenizer
     )
 
@@ -5010,7 +5015,7 @@ def test_megatron_loss_independent_of_microbatch_size(tiny_llama_model_path):
 
     config2 = create_megatron_test_config(tiny_llama_model_path)
     config2["train_micro_batch_size"] = 2
-    config2["generation"] = configure_generation_config(
+    config2["generation"] = configure_generation_token_ids(
         config2["generation"], tokenizer
     )
 
@@ -5078,7 +5083,7 @@ def test_megatron_grad_norm_invariant_to_number_of_microbatches(tiny_llama_model
     config1 = create_megatron_test_config(tiny_llama_model_path)
     config1["train_global_batch_size"] = global_batch_size
     config1["train_micro_batch_size"] = 1
-    config1["generation"] = configure_generation_config(
+    config1["generation"] = configure_generation_token_ids(
         config1["generation"], tokenizer
     )
 
@@ -5106,7 +5111,7 @@ def test_megatron_grad_norm_invariant_to_number_of_microbatches(tiny_llama_model
     config2 = create_megatron_test_config(tiny_llama_model_path)
     config2["train_global_batch_size"] = global_batch_size
     config2["train_micro_batch_size"] = 2
-    config2["generation"] = configure_generation_config(
+    config2["generation"] = configure_generation_token_ids(
         config2["generation"], tokenizer
     )
 
@@ -5149,7 +5154,9 @@ def test_megatron_reference_policy_functionality(
     config["megatron_cfg"]["optimizer"]["min_lr"] = 1e-3  # Increase min_lr as well
 
     tokenizer = get_tokenizer(config["tokenizer"])
-    config["generation"] = configure_generation_config(config["generation"], tokenizer)
+    config["generation"] = configure_generation_token_ids(
+        config["generation"], tokenizer
+    )
     if peft_enabled:
         # DPO reference scoring has no rollout backend to refit.
         config["generation"] = None
@@ -5796,7 +5803,7 @@ def topk_setup(request):
             defer_fp32_logits=defer_fp32_logits,
         )
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -5982,7 +5989,7 @@ def test_megatron_context_parallel_topk_agreement(tiny_qwen2_model_path):
     }
 
     tokenizer = get_tokenizer(config_no_cp["tokenizer"])
-    config_no_cp["generation"] = configure_generation_config(
+    config_no_cp["generation"] = configure_generation_token_ids(
         config_no_cp["generation"], tokenizer
     )
 
@@ -6064,7 +6071,7 @@ def test_megatron_context_parallel_topk_agreement(tiny_qwen2_model_path):
         "logprob_mb_tokens": seq_len,
         "algorithm": "modified_first_fit_decreasing",
     }
-    config_cp["generation"] = configure_generation_config(
+    config_cp["generation"] = configure_generation_token_ids(
         config_cp["generation"], tokenizer
     )
 
@@ -6544,7 +6551,7 @@ def test_megatron_context_parallel_logprob_agreement(tiny_llama_model_path):
     }
 
     tokenizer = get_tokenizer(config_no_cp["tokenizer"])
-    config_no_cp["generation"] = configure_generation_config(
+    config_no_cp["generation"] = configure_generation_token_ids(
         config_no_cp["generation"], tokenizer
     )
 
@@ -6628,7 +6635,7 @@ def test_megatron_context_parallel_logprob_agreement(tiny_llama_model_path):
         "algorithm": "modified_first_fit_decreasing",
     }
 
-    config_cp["generation"] = configure_generation_config(
+    config_cp["generation"] = configure_generation_token_ids(
         config_cp["generation"], tokenizer
     )
 
@@ -6772,7 +6779,7 @@ def test_megatron_context_parallel_training_agreement(tiny_llama_model_path):
     }
 
     tokenizer = get_tokenizer(config_no_cp["tokenizer"])
-    config_no_cp["generation"] = configure_generation_config(
+    config_no_cp["generation"] = configure_generation_token_ids(
         config_no_cp["generation"], tokenizer
     )
 
@@ -6826,7 +6833,7 @@ def test_megatron_context_parallel_training_agreement(tiny_llama_model_path):
         "algorithm": "modified_first_fit_decreasing",
     }
 
-    config_cp["generation"] = configure_generation_config(
+    config_cp["generation"] = configure_generation_token_ids(
         config_cp["generation"], tokenizer
     )
 
@@ -6966,7 +6973,7 @@ def test_megatron_gradient_norm_consistency_across_parallelism(tiny_llama_model_
         )
 
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -7125,7 +7132,9 @@ def test_megatron_policy_flops_range_check(tiny_llama_model_path):
     # Use the default config function
     config = create_megatron_test_config(tiny_llama_model_path)
     tokenizer = get_tokenizer(config["tokenizer"])
-    config["generation"] = configure_generation_config(config["generation"], tokenizer)
+    config["generation"] = configure_generation_token_ids(
+        config["generation"], tokenizer
+    )
 
     policy = Policy(
         cluster=cluster,

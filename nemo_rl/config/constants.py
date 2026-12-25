@@ -17,6 +17,7 @@ BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
 # vLLM draft speculators
 SPECULATOR_TYPES = ("eagle3", "dflash", "dspark")
+MTP_SPECULATIVE_METHODS = ("deepseek_mtp", "mtp")
 
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
@@ -46,3 +47,10 @@ SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
 
 # HTTP statuses retried internally by NeMo-Gym
 GYM_RETRY_STATUSES = (429, 500, 502, 503, 504, 520)
+
+# Megatron engine layouts behind Dynamo
+MEGATRON_ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")
+
+# Megatron refit behind Dynamo
+DYNAMO_REFIT_TRANSPORTS = (None, "mcore")
+DYNAMO_MCORE_REFIT_BACKENDS = ("nccl", "gloo")

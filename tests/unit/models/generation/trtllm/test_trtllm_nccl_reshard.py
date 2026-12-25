@@ -25,6 +25,7 @@ import torch
 from torch.distributed._tensor import Replicate, Shard
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_trtllm_overrides
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
@@ -524,6 +525,10 @@ def test_support_check_accepts_pure_ep_trtllm():
         if disagg is not None:
             generation["disaggregation"] = {"enabled": True}
             generation["trtllm_cfg"].update(disagg)
+            apply_trtllm_overrides(
+                {"policy": {"generation": generation}},
+                entrypoint=EntryPoint.SINGLE_CONTROLLER,
+            )
         return GenerationTestConfig(
             policy={
                 "precision": "bfloat16",

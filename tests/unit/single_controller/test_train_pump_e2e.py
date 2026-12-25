@@ -47,7 +47,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import GROUP_ID_TAG
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
@@ -286,7 +286,7 @@ def test_train_pump_drives_mcore_training_step(
     policy_cfg["train_global_batch_size"] = train_gbs
     policy_cfg["train_micro_batch_size"] = train_gbs
     tokenizer = get_tokenizer(policy_cfg["tokenizer"])
-    policy_cfg["generation"] = configure_generation_config(
+    policy_cfg["generation"] = configure_generation_token_ids(
         policy_cfg["generation"], tokenizer
     )
 

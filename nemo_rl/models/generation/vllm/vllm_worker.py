@@ -24,7 +24,10 @@ import ray
 import torch
 from transformers import AutoConfig
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+from nemo_rl.config.constants import (
+    MTP_SPECULATIVE_METHODS,
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_abort
 from nemo_rl.distributed.virtual_cluster import (
@@ -660,9 +663,9 @@ class BaseVllmGenerationWorker:
         # (see VllmInternalWorkerExtension.load_mtp_weights_from_disk).
         spec_cfg = vllm_kwargs.get("speculative_config")
         mtp_weights_from_refit = bool(self.cfg.get("_mtp_weights_from_refit"))
-        self._mtp_speculative_enabled = spec_cfg is not None and spec_cfg.get(
-            "method"
-        ) in ("deepseek_mtp", "mtp")
+        self._mtp_speculative_enabled = (
+            spec_cfg is not None and spec_cfg.get("method") in MTP_SPECULATIVE_METHODS
+        )
         self._mtp_weights_from_refit = mtp_weights_from_refit
         self._mtp_load_from_disk: bool = (
             load_format == "dummy"
@@ -776,7 +779,6 @@ class BaseVllmGenerationWorker:
             model=self.model_name,
             served_model_name=self.model_name,
             load_format=load_format,
-            # Set in nemo_rl.models.generation.configure_generation_config
             skip_tokenizer_init=self.cfg["vllm_cfg"]["skip_tokenizer_init"],
             tensor_parallel_size=self.tensor_parallel_size,
             pipeline_parallel_size=self.pipeline_parallel_size,

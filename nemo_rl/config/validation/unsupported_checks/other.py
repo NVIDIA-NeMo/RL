@@ -44,16 +44,6 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     is_msc = checkpointing is not None and is_msc_path(checkpointing.checkpoint_dir)
-    snapshot_cause = None
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
-        config = cast("SingleControllerMasterConfig", config)
-        recovery = config.rollout_recovery
-        if recovery.turn_checkpointing_enabled:
-            snapshot_cause = (
-                f"rollout_recovery.target_level='{recovery.target_level.value}'"
-            )
-        elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
-            snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
 
     # defer_async_checkpoint_finalize
     if (
@@ -68,6 +58,16 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # rollout snapshots
+    snapshot_cause = None
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        config = cast("SingleControllerMasterConfig", config)
+        recovery = config.rollout_recovery
+        if recovery.turn_checkpointing_enabled:
+            snapshot_cause = (
+                f"rollout_recovery.target_level='{recovery.target_level.value}'"
+            )
+        elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
+            snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
     if is_msc and snapshot_cause:
         raise_unsupported_feature(
             feature=f"rollout snapshots required by {snapshot_cause}",
@@ -89,13 +89,10 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if data is None:
         return
 
-    # resolve config
-    data_backend = data.get("backend")
+    # use_multiple_dataloader
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     use_multiple_dataloader = data.get("use_multiple_dataloader")
-
-    # use_multiple_dataloader
     if use_multiple_dataloader and (async_grpo_enabled or async_ppo_enabled):
         if async_grpo_enabled:
             condition = "using async GRPO"
@@ -173,6 +170,7 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # energon
+    data_backend = data.get("backend")
     if entrypoint == EntryPoint.SFT and data_backend == "energon":
         raise_unsupported_feature(
             feature="energon",
@@ -189,9 +187,6 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if not (data_plane and data_plane.get("enabled")):
         return
 
-    # resolve config
-    simple = data_plane.get("simple")
-
     # legacy grpo
     if entrypoint == EntryPoint.GRPO:
         raise_unsupported_feature(
@@ -203,6 +198,7 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # single controller
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # async checkpointing
+        simple = data_plane.get("simple")
         if simple and simple.async_checkpoint and simple.ssd_offload.enabled:
             raise_unsupported_feature(
                 feature="SimpleStorage async checkpointing",
@@ -226,10 +222,8 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if not (env and env.get("should_use_nemo_gym")):
         return
 
-    # resolve config
-    mask_sample_rules = env.get("mask_sample_rules")
-
     # sample masking
+    mask_sample_rules = env.get("mask_sample_rules")
     if (
         entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION)
         and mask_sample_rules
@@ -240,16 +234,34 @@ def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion="use SingleController.",
         )
 
+    # per-dataset image tile caps
+    # Token capture preserves media tensors but does not change the dynamic tiler.
+    data = get_data_config(config)
+    if data and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        for section in ("default", "train", "validation"):
+            datasets = data.get(section)
+            if datasets is None:
+                continue
+            for dataset in datasets if isinstance(datasets, list) else [datasets]:
+                if dataset.get("image_max_num_tiles") is not None:
+                    raise_unsupported_feature(
+                        feature=f"data.{section}.image_max_num_tiles",
+                        condition="using NeMo Gym",
+                        suggestion=f"remove data.{section}.image_max_num_tiles.",
+                    )
+
 
 def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint != EntryPoint.SINGLE_CONTROLLER:
         return
 
-    # resolve config
+    # environment checkpoints
     config = cast("SingleControllerMasterConfig", config)
     recovery = config.rollout_recovery
-
-    # environment checkpoints
     if recovery.turn_checkpointing_enabled:
         backend = config.policy["generation"]["backend"]
         if backend != "vllm":

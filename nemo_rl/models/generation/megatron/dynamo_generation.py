@@ -57,7 +57,6 @@ from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
-    role_overrides,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.policy import PolicyConfig
@@ -76,40 +75,20 @@ LOGGER = logging.getLogger(__name__)
 def role_policy_config(
     policy_config: Mapping[str, Any],
     role: Role,
-    overrides: Mapping[str, int],
 ) -> dict[str, Any]:
-    """The policy config a worker of one role builds its engine from.
+    """Select the resolved prefill or decode layout on a copy of the policy.
 
-    A deep copy of ``policy_config`` with the role in
-    ``generation._disaggregation_role`` (what makes the worker build the handoff
-    engine for that role) and ``overrides`` (the role's
-    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` keys) merged into
-    ``generation.mcore_generation_config``, which is where the dedicated
-    inference policy takes its layout from. ``generation.dynamo`` is turned
-    off: each engine is a plain Megatron engine sized by its own layout, and
-    only ``MegatronDynamoGeneration`` serves through Dynamo. ``policy_config``
-    is left as is.
-
-    Args:
-        policy_config: The full ``policy`` config.
-        role: ``prefill`` or ``decode``.
-        overrides: Keys from ``dynamo_config.role_overrides``; empty for
-            a role that keeps the shared ``mcore_generation_config``.
-
-    Returns:
-        A fresh config for one engine of ``role``.
+    The role selects the handoff engine. Disable Dynamo on the worker so its
+    NVLink span reflects its own layout. Only the fleet serves through Dynamo.
     """
     config = copy.deepcopy(dict(policy_config))
     generation: dict[str, Any] = dict(config["generation"])
-    # Off, so each plain MegatronGeneration derives its NVLink span from its
-    # own layout rather than using the fleet's widest engine.
     generation["dynamo"] = False
     generation["_disaggregation_role"] = role
-    if overrides:
-        generation["mcore_generation_config"] = {
-            **generation["mcore_generation_config"],
-            **overrides,
-        }
+    mcore_generation_config = generation["mcore_generation_config"]
+    generation["mcore_generation_config"] = mcore_generation_config.get(
+        f"{role}_engine", mcore_generation_config
+    )
     config["generation"] = generation
     return config
 
@@ -817,9 +796,8 @@ class MegatronDynamoGeneration(GenerationInterface):
         offsets = self.engine_rank_offsets(train_world_size)
         futures: list[ray.ObjectRef] = []
         if self.uses_native_refit:
-            mcore_cfg = self.cfg["mcore_generation_config"]
-            refit_backend = mcore_cfg["refit_backend"]
-            # validate_megatron_dynamo_generation admits only these two.
+            mcore_generation_config = self.cfg["mcore_generation_config"]
+            refit_backend = mcore_generation_config["refit_backend"]
             assert refit_backend == "nccl" or refit_backend == "gloo", refit_backend
             for handle, offset in zip(self._engine_handles, offsets, strict=True):
                 futures.extend(
@@ -828,7 +806,7 @@ class MegatronDynamoGeneration(GenerationInterface):
                         port,
                         world_size,
                         rank_offset=offset,
-                        refit_execution_batch_bytes=mcore_cfg[
+                        refit_execution_batch_bytes=mcore_generation_config[
                             "refit_execution_batch_bytes"
                         ],
                         refit_backend=refit_backend,
@@ -1237,10 +1215,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         # Each role's engines are built from the policy config with that
         # role and its overrides.
         policy_config_by_role: dict[str, dict[str, Any]] = {
-            role: role_policy_config(
-                self._policy_config, role, role_overrides(self.cfg, role)
-            )
-            for role in ROLES
+            role: role_policy_config(self._policy_config, role) for role in ROLES
         }
         # One call per engine, in launch order, that starts it.
         starts: list[

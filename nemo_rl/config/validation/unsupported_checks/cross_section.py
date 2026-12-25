@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
+    MTP_SPECULATIVE_METHODS,
     NATIVE_LORA_DTYPE_BY_PRECISION,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
@@ -44,7 +45,6 @@ from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
-    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
@@ -97,21 +97,23 @@ def _check_validation_sampling(
 
 
 def _check_draft_refit(config: BaseModel) -> None:
-    """Reject transports that cannot stream draft weights during refit."""
+    """Check whether refit can deliver the trainer's draft and MTP weights."""
     for path, policy in get_policy_configs(config):
-        draft = get_draft_config(policy)
-        if draft is None or not draft.enabled:
-            continue
-
-        # resolve config
         generation = policy.get("generation")
-        refit_transport = generation.get("refit_transport") if generation else None
+        if generation is None:
+            continue
 
         # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
         # weights, leaving the serving draft stale
+        draft = get_draft_config(policy)
+        refit_transport = generation.get("refit_transport")
         if (
-            refit_transport == "nccl_reshard"
-            or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+            draft is not None
+            and draft.enabled
+            and (
+                refit_transport == "nccl_reshard"
+                or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+            )
         ):
             raise_unsupported_feature(
                 feature=f"{path}.generation.refit_transport={refit_transport}",
@@ -119,9 +121,45 @@ def _check_draft_refit(config: BaseModel) -> None:
                 suggestion=f"set {path}.generation.refit_transport=null to refit all draft weights.",
             )
 
+        # vllm reload refit
+        vllm_generation = cast("VllmConfig", generation)
+        vllm = vllm_generation.get("vllm_cfg")
+        if (
+            generation.get("backend") == "vllm"
+            and vllm
+            and vllm.get("refit_with_reload_api")
+        ):
+            feature = f"{path}.generation.vllm_cfg.refit_with_reload_api=true"
+
+            # draft weights
+            if generation.get("_draft_weights_from_refit"):
+                raise_unsupported_feature(
+                    feature=feature,
+                    condition=f"using {path}.draft.enabled=true",
+                    suggestion=f"set {path}.draft.enabled=false or refit_with_reload_api=false.",
+                )
+
+            # mtp weights
+            vllm_kwargs = vllm_generation.get("vllm_kwargs") or {}
+            speculative = vllm_kwargs.get("speculative_config")
+            if (
+                generation.get("_mtp_weights_from_refit")
+                and isinstance(speculative, dict)
+                and speculative.get("num_speculative_tokens") != 0
+                and speculative.get("method") in MTP_SPECULATIVE_METHODS
+            ):
+                raise_unsupported_feature(
+                    feature=feature,
+                    condition="refitting MTP draft weights",
+                    suggestion="set refit_with_reload_api=false.",
+                )
+
 
 def _check_lora_refit(
-    config: BaseModel, policy: PolicyConfig | None, generation: GenerationConfig | None
+    policy: PolicyConfig | None,
+    generation: GenerationConfig | None,
+    *,
+    entrypoint: EntryPoint,
 ) -> None:
     """Check whether the rollout engine can apply the trainer's adapters."""
     if policy is None or generation is None or not is_lora_enabled(policy):
@@ -131,6 +169,19 @@ def _check_lora_refit(
     automodel = policy.get("automodel_cfg")
     lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
     mode = generation.get("lora_refit_mode")
+
+    # single controller lora refit
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and lora
+        and lora["enabled"]
+        and mode != "merged"
+    ):
+        raise_unsupported_feature(
+            feature="native LoRA refit",
+            condition="using an Automodel policy with SingleController",
+            suggestion="set policy.generation.lora_refit_mode=merged.",
+        )
 
     # native refit
     if mode == "native":
@@ -185,7 +236,7 @@ def _check_lora_refit(
         # rollout engine
         generation = cast("VllmConfig", generation)
         vllm = generation["vllm_cfg"]
-        if uses_async_rollouts(config, generation):
+        if uses_async_rollouts(generation):
             raise_unsupported_feature(
                 feature="native LoRA refit",
                 condition="using async rollouts",
@@ -240,11 +291,9 @@ def _check_fp32_lm_head(
     if not (vllm and vllm.get("fp32_lm_head")):
         return
 
-    # resolve config
+    # fp32 lm head
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
-
-    # fp32 lm head
     if automodel_enabled:
         raise_unsupported_feature(
             feature="policy.generation.vllm_cfg.fp32_lm_head=true",
@@ -254,25 +303,57 @@ def _check_fp32_lm_head(
 
 
 def _check_nvfp4_rollout(
-    policy: PolicyConfig | None, generation: GenerationConfig | None
+    policy: PolicyConfig | None,
+    generation: GenerationConfig | None,
+    *,
+    entrypoint: EntryPoint,
 ) -> None:
-    """Check trainer support for per-token NVFP4 rollout."""
-    if (
-        policy is None
-        or generation is None
-        or not generation.get("nvfp4_pertoken_rollout")
-    ):
+    """Check training and generation settings for per-token NVFP4 rollout."""
+    if generation is None or generation.get("nvfp4_pertoken_rollout") is None:
+        return
+    generation = cast("VllmConfig", generation)
+    if parse_nvfp4_pertoken_rollout(generation) is None:
         return
 
-    if parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation)) is None:
-        return
+    # vllm rollout
+    vllm = generation.get("vllm_cfg") if generation.get("backend") == "vllm" else None
+    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
+    if vllm is not None:
+        if entrypoint == EntryPoint.EVAL:
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="running standalone evaluation",
+                suggestion=f"disable {path}.nvfp4_pertoken_rollout.",
+            )
 
-    # resolve config
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
+        # a stage cannot refit expert weights owned by another stage
+        if (
+            vllm.get("pipeline_parallel_size", 1) > 1
+            or vllm.get("expert_parallel_size") != 1
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="using vLLM pipeline or expert parallelism",
+                suggestion=f"set {path}.vllm_cfg.pipeline_parallel_size=1 and {path}.vllm_cfg.expert_parallel_size=1.",
+            )
+
+        # speculative decoding
+        vllm_kwargs = generation.get("vllm_kwargs") or {}
+        speculative = vllm_kwargs.get("speculative_config")
+        if speculative and not (
+            isinstance(speculative, dict)
+            and speculative.get("num_speculative_tokens") == 0
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.nvfp4_pertoken_rollout",
+                condition="using speculative decoding",
+                suggestion=f"remove {path}.vllm_kwargs.speculative_config.",
+            )
 
     # training backend
-    if not megatron_enabled:
+    megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+    if policy is not None and not megatron_enabled:
         raise_unsupported_feature(
             feature="policy.generation.nvfp4_pertoken_rollout",
             condition="training without Megatron",
@@ -293,13 +374,8 @@ def _check_nccl_reshard_refit(
     # resolve config
     path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
     megatron = policy.get("megatron_cfg") if policy else None
-    automodel = policy.get("automodel_cfg") if policy else None
-    megatron_enabled = is_megatron_enabled(megatron)
-    automodel_enabled = is_automodel_enabled(automodel)
     backend = generation.get("backend")
-    colocated = generation.get("colocated")
     vllm_kwargs = cast("VllmConfig", generation).get("vllm_kwargs") or {}
-    speculative = vllm_kwargs.get("speculative_config")
 
     # legacy ppo
     if entrypoint == EntryPoint.PPO:
@@ -324,6 +400,7 @@ def _check_nccl_reshard_refit(
         )
 
     # colocation
+    colocated = generation.get("colocated")
     if colocated and colocated["enabled"]:
         raise_unsupported_feature(
             feature="nccl_reshard refit",
@@ -350,6 +427,9 @@ def _check_nccl_reshard_refit(
         )
 
     # training backend
+    automodel = policy.get("automodel_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+    automodel_enabled = is_automodel_enabled(automodel)
     if not megatron_enabled or automodel_enabled:
         raise_unsupported_feature(
             feature="nccl_reshard refit",
@@ -366,6 +446,7 @@ def _check_nccl_reshard_refit(
         )
 
     # refit finalizes only the target model
+    speculative = vllm_kwargs.get("speculative_config")
     if isinstance(speculative, dict):
         # vLLM can infer the method from the draft checkpoint
         method = speculative.get("method")
@@ -443,9 +524,9 @@ def _check_nccl_reshard_refit(
     if backend == "vllm":
         # resolve config
         vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
-        precision = vllm.get("precision")
 
         # weight precision
+        precision = vllm.get("precision")
         if precision not in (
             None,
             "auto",
@@ -471,12 +552,18 @@ def _check_nccl_reshard_refit(
                 suggestion="set policy.generation.vllm_cfg.pipeline_parallel_size=1.",
             )
 
+        # nccl_reshard handles weight conversion itself
+        if vllm.get("refit_prequantize"):
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.refit_prequantize",
+                condition=f"using {path}.refit_transport=nccl_reshard",
+                suggestion=f"set {path}.vllm_cfg.refit_prequantize=false.",
+            )
+
     # megatron destination
     elif backend == "megatron":
         # resolve config
-        mcore = cast("MCoreGenerationConfig", generation)
-        mcore_generation = {**megatron, **(mcore.get("mcore_generation_config") or {})}
-        gen_fp8 = mcore_generation.get("fp8_cfg") or {}
+        mcore_generation = generation.get("mcore_generation_config") or {}
 
         # pipeline parallelism
         if mcore_generation.get("pipeline_model_parallel_size", 1) != 1:
@@ -487,6 +574,7 @@ def _check_nccl_reshard_refit(
             )
 
         # fp8 recipe
+        gen_fp8 = mcore_generation.get("fp8_cfg") or {}
         if gen_fp8.get("enabled") and gen_fp8.get("fp8_recipe") not in (
             "mxfp8",
             "blockwise",
@@ -523,7 +611,7 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     _check_validation_sampling(generation, env, entrypoint=entrypoint)
     _check_draft_refit(config)
-    _check_lora_refit(config, policy, generation)
+    _check_lora_refit(policy, generation, entrypoint=entrypoint)
     _check_fp32_lm_head(policy, generation)
-    _check_nvfp4_rollout(policy, generation)
+    _check_nvfp4_rollout(policy, generation, entrypoint=entrypoint)
     _check_nccl_reshard_refit(policy, generation, entrypoint=entrypoint)

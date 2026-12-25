@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Iterator, TypeGuard, TypeIs, cast
 
 from pydantic import BaseModel
@@ -24,6 +25,7 @@ from nemo_rl.config.interfaces import EntryPoint
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
+    from nemo_rl.algorithms.opd import TeacherConfig
     from nemo_rl.algorithms.ppo import PPOConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.environments.reward_model_environment import (
@@ -58,14 +60,6 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     return dict(env) if isinstance(env, BaseModel) else env
 
 
-def get_policy_config(config: BaseModel) -> PolicyConfig | None:
-    """Read the top-level policy block."""
-    policy = getattr(config, "policy", None)
-    return (
-        cast("PolicyConfig", dict(policy)) if isinstance(policy, BaseModel) else policy
-    )
-
-
 def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
     """Read a validated draft or a raw draft mapping from an XToken teacher."""
     draft = policy.get("draft")
@@ -84,6 +78,14 @@ def get_generation_config(config: BaseModel) -> GenerationConfig | None:
     if policy_config is not None:
         return policy_config.get("generation")
     return getattr(config, "generation", None)
+
+
+def get_policy_config(config: BaseModel) -> PolicyConfig | None:
+    """Read the top-level policy block."""
+    policy = getattr(config, "policy", None)
+    return (
+        cast("PolicyConfig", dict(policy)) if isinstance(policy, BaseModel) else policy
+    )
 
 
 def get_policy_configs(
@@ -120,6 +122,15 @@ def get_policy_configs(
             block = dict(block)
         if isinstance(block, dict):
             yield path, cast("PolicyConfig", block)
+
+
+def get_opd_teachers(config: BaseModel) -> list[TeacherConfig]:
+    """Return the physical teachers selected at startup."""
+    opd = getattr(config, "on_policy_distillation", None)
+    if opd is None or not opd.enabled:
+        return []
+    teachers = opd.non_colocated_teachers
+    return teachers.resolved_teachers if teachers and teachers.enabled else []
 
 
 def get_algo_config(config: BaseModel) -> GRPOConfig | PPOConfig:
@@ -218,7 +229,7 @@ def is_automodel_enabled(
     return automodel is not None and automodel["enabled"] is True
 
 
-def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
+def is_hybridep_prepadding_enabled(megatron: Mapping[str, Any]) -> bool:
     """Whether HybridEP pads packed inputs before the forward pass."""
     return megatron.get("moe_flex_dispatcher_backend") == "hybridep" and bool(
         megatron.get("moe_hybridep_prepad_packed_inputs")
@@ -269,21 +280,11 @@ def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
     )
 
 
-def uses_async_rollouts(config: BaseModel, generation: GenerationConfig) -> bool:
-    """Return whether generation uses async rollouts after setup."""
-    env = get_env_config(config)
-    if (
-        env
-        and env.get("should_use_nemo_gym")
-        and generation["backend"] in ("vllm", "trtllm")
-    ):
-        return True
+def uses_async_rollouts(generation: GenerationConfig) -> bool:
+    """Return whether the generation backend uses asynchronous rollouts."""
     backend = generation["backend"]
     if backend == "vllm":
-        return bool(
-            generation.get("dynamo")
-            or (generation.get("vllm_cfg") or {}).get("async_engine")
-        )
+        return bool((generation.get("vllm_cfg") or {}).get("async_engine"))
     if backend == "trtllm":
         return bool((generation.get("trtllm_cfg") or {}).get("async_engine"))
     if backend == "sglang":

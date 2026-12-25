@@ -25,7 +25,7 @@ from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.conftest import TEST_ASSETS_DIR
@@ -142,7 +142,7 @@ def test_colocated_refit_from_pipeline_parallel_policy(tiny_untied_llama_path):
     every pipeline stage reached each colocated vLLM worker.
     """
     tokenizer = get_tokenizer({"name": tiny_untied_llama_path})
-    generation_config = configure_generation_config(
+    generation_config = configure_generation_token_ids(
         _generation_config(tiny_untied_llama_path), tokenizer
     )
     cluster = RayVirtualCluster(

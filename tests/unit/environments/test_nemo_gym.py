@@ -28,7 +28,11 @@ import torch
 from PIL import Image
 from yaml import safe_load
 
-from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_config_overrides,
+    apply_data_overrides,
+)
 from nemo_rl.data.interfaces import TaskDataSpec
 from nemo_rl.data.multimodal_utils import (
     MULTIMODAL_CONTENT_TYPES,
@@ -52,7 +56,6 @@ from nemo_rl.environments.nemo_gym import (
     build_reward_component_columns,
     extract_external_service_readiness,
     extract_reward_components,
-    setup_nemo_gym_config,
     spinup_nemo_gym_actor,
     validate_policy_failure_kinds,
     validate_reward_components_match_scalar,
@@ -896,6 +899,7 @@ def test_recipe_video_defaults_reach_nemo_gym_data_processor(monkeypatch, tmp_pa
         tokenizer=SimpleNamespace(bos_token_id=None),
     )
 
+    apply_data_overrides({"data": data_config})
     train_dataset, _ = setup_response_data(
         processor,
         data_config,
@@ -1387,12 +1391,15 @@ def test_nemo_gym_stub_module():
 
 
 @pytest.fixture(scope="function")
-def nemo_gym_vllm_generation(cluster, nemo_gym_tokenizer):  # noqa: F811
+def nemo_gym_vllm_generation(cluster):  # noqa: F811
     generation_config = deepcopy(basic_vllm_test_config)
-    master_config = MasterConfig.model_construct(
-        policy={"generation": generation_config}, data={}
+    apply_config_overrides(
+        {
+            "policy": {"generation": generation_config},
+            "env": {"should_use_nemo_gym": True},
+        },
+        entrypoint=EntryPoint.GRPO,
     )
-    setup_nemo_gym_config(master_config, nemo_gym_tokenizer)
 
     generation_config["vllm_cfg"]["max_model_len"] = 16_384
     # This is the tool parser for Qwen/Qwen3-0.6B. This needs to be changed for other models.

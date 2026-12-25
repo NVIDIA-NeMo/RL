@@ -22,7 +22,9 @@ import torch
 from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.models.generation.vllm.config import vllm_fp32_lm_head_enabled
 from nemo_rl.models.generation.vllm.vllm_worker import _apply_fp32_lm_head
-from tests.unit.models.generation.config_validation import check_generation
+from tests.unit.models.generation.config_validation import (
+    check_generation_without_policy,
+)
 
 
 @pytest.mark.parametrize(
@@ -62,7 +64,7 @@ def test_fp32_lm_head_disabled_leaves_overrides_alone(vllm_cfg):
     ("fp32_lm_head", "head_dtype"), [(True, "float32"), (False, "bfloat16")]
 )
 def test_eval_allows_compatible_head_dtype(fp32_lm_head, head_dtype):
-    check_generation(
+    check_generation_without_policy(
         {
             "backend": "vllm",
             "vllm_cfg": {"fp32_lm_head": fp32_lm_head},
@@ -75,7 +77,7 @@ def test_eval_allows_compatible_head_dtype(fp32_lm_head, head_dtype):
 @pytest.mark.parametrize("head_dtype", ["model", "bfloat16"])
 def test_eval_rejects_conflicting_head_dtype(head_dtype):
     with pytest.raises(ValueError, match="conflicts with hf_overrides.head_dtype"):
-        check_generation(
+        check_generation_without_policy(
             {
                 "backend": "vllm",
                 "vllm_cfg": {"fp32_lm_head": True},

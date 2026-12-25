@@ -25,7 +25,6 @@ from typing import Any, Optional, cast
 
 import ray
 from omegaconf import OmegaConf
-from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -45,15 +44,11 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.config.utils import is_ppo_run
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import (
-    configure_generation_config,
-    draft_full_refit_enabled,
+    configure_generation_token_ids,
     maybe_configure_engine_reaping_env,
 )
-from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
-from nemo_rl.models.policy.draft_config import draft_refit_enabled
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -147,51 +142,9 @@ def _load_config(
     master_config = validate_config(
         raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
     )
-    # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
-    # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even
-    # when a video recipe requests (and caches) 64 frames.
-    materialize_vllm_video_config(
-        cast(dict[str, Any], master_config.policy),
-        cast(dict[str, Any], master_config.data),
-    )
     print("Applied CLI overrides")
 
     return master_config
-
-
-def _configure_generation(
-    config: MasterConfig,
-    tokenizer: PreTrainedTokenizerBase,
-    *,
-    simulator: Optional[SimulatorConfig],
-) -> None:
-    """Normalize ``config.policy["generation"]`` in place for the engines setup builds.
-
-    Args:
-        config: The validated recipe.
-        tokenizer: Tokenizer used by the policy.
-        simulator: The simulator config, or None on a training run.
-    """
-    if simulator is None:
-        has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
-        megatron_cfg = config.policy.get("megatron_cfg") or {}
-        trains_mtp = bool(megatron_cfg.get("mtp_num_layers"))
-        # Only used by Automodel draft co-training; AutoModel SC rejects
-        # draft training at validation, so this is always False here.
-        draft_full_refit = draft_full_refit_enabled(cast(dict[str, Any], config.policy))
-    else:
-        # First: configure_generation_config's nvfp4 check rejects such a recipe without saying why.
-        reject_online_quantization(config.policy["generation"])
-        reject_dummy_weights_only_checkpoint(config.policy["model_name"])
-        # No refit follows, so the engine expects no draft or MTP weights from one.
-        has_refit_draft_weights = trains_mtp = draft_full_refit = False
-    config.policy["generation"] = configure_generation_config(
-        config.policy["generation"],
-        tokenizer,
-        has_refit_draft_weights=has_refit_draft_weights,
-        trains_mtp=trains_mtp,
-        draft_full_refit=draft_full_refit,
-    )
 
 
 def run_single_controller(
@@ -259,14 +212,20 @@ def run_single_controller(
                     tokenizer = processor.tokenizer
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
-                _configure_generation(config, tokenizer, simulator=simulator)
-
-            # Its own phase rather than part of the tokenizer block: it resolves
-            # and can launch gym resource servers, so it is one of the phases
-            # most likely to be the slow one.
-            if bool(config.env.get("should_use_nemo_gym")):
-                with setup_span("nemo_gym_config"):
-                    setup_nemo_gym_config(config, tokenizer)
+                if simulator is not None:
+                    generation = config.policy["generation"]
+                    reject_online_quantization(generation)
+                    reject_dummy_weights_only_checkpoint(config.policy["model_name"])
+                    # No trainer sends draft or MTP weights during simulated refits.
+                    if generation["backend"] == "vllm":
+                        generation["_draft_weights_from_refit"] = False
+                        generation["_mtp_weights_from_refit"] = False
+                        generation["_draft_full_refit"] = False
+                config.policy["generation"] = configure_generation_token_ids(
+                    config.policy["generation"],
+                    tokenizer,
+                    use_nemo_gym=bool(config.env.get("should_use_nemo_gym")),
+                )
 
             # No child spans here: parallel init runs in threads, which do not
             # carry the OTel context. The breakdown comes from the

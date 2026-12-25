@@ -391,15 +391,6 @@ def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
     return logprobs_mode
 
 
-def enable_vllm_turn_priority(config: VllmConfig) -> None:
-    """Serve vLLM with the priority scheduling policy for ``prioritize_later_turns``.
-
-    NeMo-Gym setup calls this; Gym's policy model server sends the priorities.
-    """
-    vllm_kwargs = config.setdefault("vllm_kwargs", {})
-    vllm_kwargs["scheduling_policy"] = "priority"
-
-
 def aged_turn_priority(priority: int, *, aging_s: float, arrival_ms: int) -> int:
     """The vLLM priority that serves ``priority`` with ``turn_priority_aging_s`` aging.
 
@@ -425,66 +416,6 @@ def resolve_vllm_video_config(config: VllmConfig) -> VllmVideoConfig | None:
     if raw_video_config is None:
         return None
     return VllmVideoConfig.model_validate(raw_video_config)
-
-
-def materialize_vllm_video_config(
-    policy_config: dict[str, Any], data_config: dict[str, Any]
-) -> None:
-    """Apply one video contract to tokenizer, data, and vLLM request config."""
-    generation_config = policy_config["generation"]
-    if generation_config["backend"] != "vllm":
-        return
-
-    video_config = resolve_vllm_video_config(generation_config)
-    if video_config is None:
-        return
-
-    # Keep the normalized value dict-shaped for OmegaConf/Ray serialization.
-    generation_config["vllm_cfg"]["video"] = video_config.model_dump()
-
-    tokenizer_video_config = policy_config["tokenizer"].setdefault("video", {})
-    tokenizer_video_config["num_frames"] = video_config.num_frames
-
-    # TODO(rohitrango): Let ProcessorInterface materialize model-specific data keys.
-    data_defaults = data_config.setdefault("default", {})
-    data_defaults.update(
-        {
-            "num_frames": video_config.num_frames,
-            "video_sampling_style": video_config.sampling_style,
-            "video_temporal_patch_size": video_config.temporal_patch_size,
-        }
-    )
-
-    vllm_kwargs = generation_config.get("vllm_kwargs")
-    if vllm_kwargs is None:
-        raise ValueError(
-            "policy.generation.vllm_kwargs is required when vllm_cfg.video is set"
-        )
-    limit_mm_per_prompt = vllm_kwargs.get("limit_mm_per_prompt")
-    if not isinstance(limit_mm_per_prompt, dict):
-        raise ValueError(
-            "policy.generation.vllm_kwargs.limit_mm_per_prompt must configure video"
-        )
-    video_limit = limit_mm_per_prompt.get("video")
-    if not isinstance(video_limit, dict):
-        raise ValueError(
-            "policy.generation.vllm_kwargs.limit_mm_per_prompt.video must be a mapping"
-        )
-    video_limit["num_frames"] = video_config.num_frames
-
-    media_io_kwargs = vllm_kwargs.setdefault("media_io_kwargs", {})
-    if not isinstance(media_io_kwargs, dict):
-        raise ValueError(
-            "policy.generation.vllm_kwargs.media_io_kwargs must be a mapping"
-        )
-    video_media_io_kwargs = media_io_kwargs.setdefault("video", {})
-    if not isinstance(video_media_io_kwargs, dict):
-        raise ValueError(
-            "policy.generation.vllm_kwargs.media_io_kwargs.video must be a mapping"
-        )
-    # VideoMediaIO otherwise defaults to 32 independently of the policy-side
-    # frame count. Materializing the value here makes a mismatch impossible.
-    video_media_io_kwargs["num_frames"] = video_config.num_frames
 
 
 # Entry points with end-to-end coverage for the per-token NVFP4 rollout.
@@ -602,12 +533,3 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
             "generation.nvfp4_pertoken_rollout requires a model with routed "
             f"experts; no routed-expert count was found for {architectures or 'the HF config'}."
         )
-
-
-def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
-    """Resolve transport-scoped defaults for downstream refit consumers."""
-    if config.get("refit_transport") in (None, "nccl_reshard"):
-        return None
-    refit = VllmRefitConfig.model_validate(config.get("refit_cfg") or {})
-    config["refit_cfg"] = refit
-    return refit

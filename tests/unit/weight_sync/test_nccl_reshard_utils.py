@@ -28,6 +28,9 @@ import torch
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
@@ -566,7 +569,7 @@ def test_check_nccl_reshard_accepts_every_grouped_gemm_backend_for_mxfp8(
     check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def _megatron_gen_config(*, policy_updates=None, **mcore_generation_config):
+def _megatron_gen_config(*, policy_updates=None, **megatron_generation):
     config = _valid_nccl_reshard_config()
     config.policy["precision"] = "bfloat16"
     config.policy.update(policy_updates or {})
@@ -576,21 +579,24 @@ def _megatron_gen_config(*, policy_updates=None, **mcore_generation_config):
         "colocated": {"enabled": False},
         "mcore_generation_config": {
             "pipeline_model_parallel_size": 1,
-            **mcore_generation_config,
+            **megatron_generation,
         },
     }
+    apply_megatron_generation_overrides({"policy": config.policy})
     return config
 
 
 @pytest.mark.parametrize(
-    ("mcore", "expected"),
+    ("megatron_generation", "expected"),
     [
         ({"pipeline_model_parallel_size": 2}, "pipeline_model_parallel_size=1"),
         ({"fp8_cfg": {"enabled": True, "fp8_recipe": "delayed"}}, "fp8_recipe=delayed"),
     ],
 )
-def test_check_nccl_reshard_rejects_unsupported_megatron_generation(mcore, expected):
-    config = _megatron_gen_config(**mcore)
+def test_check_nccl_reshard_rejects_unsupported_megatron_generation(
+    megatron_generation, expected
+):
+    config = _megatron_gen_config(**megatron_generation)
     check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     with pytest.raises(ValueError, match=expected):
         check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

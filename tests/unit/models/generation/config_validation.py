@@ -12,13 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Mapping
 
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+    apply_trtllm_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import generation as incompatible
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section as check_incompatible_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_unsupported_cross_section,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -34,12 +45,16 @@ def check_generation(
     generation: Mapping[str, Any], *, is_eval: bool = False, **policy: Any
 ) -> None:
     """Exercise the generation checks with a partial training or evaluation config."""
+    generation_copy = deepcopy(dict(generation))
     if is_eval:
-        config = GenerationTestConfig(generation=dict(generation))
         entrypoint = EntryPoint.EVAL
+        raw_config = {"generation": generation_copy}
     else:
-        config = GenerationTestConfig(policy={**policy, "generation": generation})
         entrypoint = EntryPoint.NONE
+        raw_config = {"policy": {**policy, "generation": generation_copy}}
+    apply_trtllm_overrides(raw_config, entrypoint=entrypoint)
+    apply_megatron_generation_overrides(raw_config)
+    config = GenerationTestConfig(**raw_config)
     incompatible.check_generation(config, entrypoint=entrypoint)
     unsupported.check_generation(config, entrypoint=entrypoint)
 
@@ -72,3 +87,15 @@ def check_single_controller_generation(config: "MasterConfig") -> None:
     """Run generation checks in startup order."""
     incompatible.check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     unsupported.check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def check_generation_without_policy(
+    generation: Mapping[str, Any], *, is_eval: bool = False
+) -> None:
+    """Run generation and cross-section checks without a training backend."""
+    config = GenerationTestConfig(generation=dict(generation))
+    entrypoint = EntryPoint.EVAL if is_eval else EntryPoint.NONE
+    incompatible.check_generation(config, entrypoint=entrypoint)
+    check_incompatible_cross_section(config, entrypoint=entrypoint)
+    unsupported.check_generation(config, entrypoint=entrypoint)
+    check_unsupported_cross_section(config, entrypoint=entrypoint)

@@ -41,7 +41,7 @@ from nemo_rl.data_plane.column_io import kv_first_write, write_columns
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
@@ -187,7 +187,9 @@ def _make_policy(
     config["make_sequence_length_divisible_by"] = sequence_length_round
     config["logprob_chunk_size"] = logprob_chunk_size
     tokenizer = get_tokenizer(config["tokenizer"])
-    config["generation"] = configure_generation_config(config["generation"], tokenizer)
+    config["generation"] = configure_generation_token_ids(
+        config["generation"], tokenizer
+    )
     policy_class = TQPolicy if dynamic_batching else Policy
     extra = (
         {

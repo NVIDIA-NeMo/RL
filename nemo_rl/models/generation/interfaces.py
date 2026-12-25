@@ -274,7 +274,7 @@ class GenerationConfig(TypedDict):
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
-    model_name: NotRequired[str]  # Not Required b/c GRPO writes this
+    model_name: NotRequired[str]  # Training inherits policy.model_name.
     stop_token_ids: list[int] | None
     stop_strings: list[str] | None
     bad_words: NotRequired[list[str] | None]
@@ -283,7 +283,7 @@ class GenerationConfig(TypedDict):
     port_range_low: NotRequired[int]
     port_range_high: NotRequired[int]
     use_async_rollouts: NotRequired[bool]
-    # This isn't meant to be passed by the user, but is populated by nemo_rl.models.generation.__init__.configure_generation_config
+    # configure_generation_token_ids sets this from the tokenizer at runtime.
     _pad_token_id: NotRequired[int]
     # Eagle draft weights arrive via refit when policy.draft.enabled=true.
     _draft_weights_from_refit: NotRequired[bool]

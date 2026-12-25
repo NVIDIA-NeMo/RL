@@ -17,7 +17,6 @@ import base64
 import hashlib
 import importlib.util
 import json
-from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -522,6 +521,7 @@ def test_composed_recipe_loads_only_prepared_training_and_validation_rows(
     from tokenizers.models import WordLevel
     from transformers import PreTrainedTokenizerFast
 
+    from nemo_rl.config.validation.config_overrides import apply_data_overrides
     from nemo_rl.data.datasets.response_datasets import DATASET_REGISTRY
     from nemo_rl.data.utils import setup_response_data
     from nemo_rl.utils.config import load_config_with_inheritance
@@ -561,7 +561,8 @@ def test_composed_recipe_loads_only_prepared_training_and_validation_rows(
         tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
         unk_token="[UNK]",
     )
-    train, validation = setup_response_data(tokenizer, deepcopy(data))
+    apply_data_overrides({"data": data})
+    train, validation = setup_response_data(tokenizer, data)
     assert [train[i]["extra_env_info"] for i in range(len(train))] == split_rows[
         "train"
     ]

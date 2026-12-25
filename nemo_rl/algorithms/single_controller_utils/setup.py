@@ -103,8 +103,10 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
     get_inference_resources,
+    get_opd_teachers,
     get_reward_model_config,
     get_reward_model_reservation,
+    is_lora_enabled,
     is_ppo_run,
     rollout_snapshots_enabled,
     uses_reward_model,
@@ -184,16 +186,11 @@ from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
 )
-from nemo_rl.models.megatron.router_replay import (
-    configure_vllm_for_router_replay,
-    router_replay_enabled,
-)
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
-from nemo_rl.models.policy.utils import configure_lora_refit, is_lora_enabled
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
@@ -467,6 +464,7 @@ def _register_single_controller_partitions(
     policy_config = master_config.policy
     token_capture_cfg = master_config.token_capture
     r3_enabled = router_replay_enabled(policy_config)
+    top_logprobs = policy_config["generation"].get("top_logprobs", 0)
     capture_media = token_capture_cfg.enabled and include_multimodal_fields
     group_size = algo_cfg.num_generations_per_prompt
     num_rollout_samples = master_config.async_rl.max_buffered_rollouts * group_size
@@ -483,7 +481,7 @@ def _register_single_controller_partitions(
             else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
-        if master_config.policy["generation"]["top_logprobs"] > 0:
+        if top_logprobs > 0:
             partition_fields.extend(SAMPLER_TOPK_FIELDS)
     partition_fields.extend(
         field for field in sorted(row_output_fields) if field not in partition_fields
@@ -522,11 +520,7 @@ def _register_single_controller_partitions(
             fields=list(STAGING_FIELDS)
             + ([STAGING_ROUTED_EXPERTS_FIELD] if r3_enabled else [])
             + (list(MEDIA_STAGING_FIELDS) if capture_media else [])
-            + (
-                list(SAMPLER_TOPK_FIELDS)
-                if master_config.policy["generation"]["top_logprobs"] > 0
-                else []
-            ),
+            + (list(SAMPLER_TOPK_FIELDS) if top_logprobs > 0 else []),
             num_samples=num_rollout_samples,
             consumer_tasks=["finalize", "prev_lp", "train"],
         )
@@ -534,19 +528,7 @@ def _register_single_controller_partitions(
 
 def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
     """Return the node count for distinct non-colocated teachers."""
-    if not opd_module.is_non_colocated_teachers_enabled(master_config):
-        return 0
-
-    # Lazy to preserve teacher_worker_group's existing import cycle boundary:
-    # that module imports the OPD config schemas.
-    from nemo_rl.models.policy.teacher_worker_group import (
-        create_teacher_configs_from_opd_config,
-    )
-
-    teacher_configs = create_teacher_configs_from_opd_config(
-        opd_module._opd_cfg(master_config)
-    )
-    return sum(config.num_nodes for config in teacher_configs)
+    return sum(teacher.num_nodes for teacher in get_opd_teachers(master_config))
 
 
 def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
@@ -836,17 +818,6 @@ def _build_clusters(
     return train_cluster, inference_cluster, value_cluster, teacher_topology
 
 
-def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
-    """Write the generation-config keys vLLM derives from the policy (idempotent)."""
-    generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
-    vllm_config = cast(VllmConfig, generation_config)
-    merge_vllm_hf_overrides(
-        vllm_config.setdefault("vllm_kwargs", {}), master_config.policy
-    )
-    configure_vllm_for_router_replay(master_config.policy)
-
-
 def _build_generation(
     inference_cluster: RayVirtualCluster,
     master_config: MasterConfig,
@@ -877,15 +848,12 @@ def _build_generation(
     """
     t0 = time.perf_counter()
     generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
     backend = generation_config["backend"]
 
     if backend == "vllm":
-        _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
         if quantization_config is not None:
-            # After the merge above: merged later, a user quantization_config would be
-            # deep-merged into this one without an error; injected now, any difference raises.
+            # Inject after startup merges HF overrides so conflicts remain visible.
             prepare_real_quant_generation_config(vllm_config, quantization_config)
         gen = VllmGeneration(
             cluster=inference_cluster,
@@ -907,9 +875,6 @@ def _build_generation(
             "defer_model_load is only supported for the vllm backend"
         )
         sglang_config = cast(SGLangConfig, generation_config)
-        sglang_config["sglang_cfg"].setdefault(
-            "model_path", master_config.policy["model_name"]
-        )
         gen = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=sglang_config,
@@ -1098,7 +1063,7 @@ def _spinup_gym(
         token_capture=(
             {
                 **master_config.token_capture.model_dump(),
-                "top_logprobs": generation_config["top_logprobs"],
+                "top_logprobs": generation_config.get("top_logprobs", 0),
             }
             if master_config.token_capture.enabled
             else None
@@ -1643,15 +1608,6 @@ def setup_single_controller(
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
 
-    generation_config = master_config.policy["generation"]
-    # Normalize the optional request count once before partitions/workers start.
-    top_logprobs = generation_config.setdefault("top_logprobs", 0)
-    if top_logprobs > 0:
-        vllm_config = cast(VllmConfig, generation_config)
-        vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
-        cap = vllm_kwargs.get("max_logprobs")
-        if cap is None or (cap != -1 and cap < top_logprobs):
-            vllm_kwargs["max_logprobs"] = top_logprobs
     effort_config = get_effort_config(master_config.env)
     resolved_reward_penalty_config = resolve_reward_penalty_config(
         master_config.reward_penalties,
@@ -1664,12 +1620,10 @@ def setup_single_controller(
     dp_config = master_config.data_plane
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
+    top_logprobs = generation_config.get("top_logprobs", 0)
     data_config = master_config.data
     use_multiple_dataloader = data_config.get("use_multiple_dataloader", False)
 
-    # Validate every LoRA rollout representation and materialize native vLLM
-    # settings before generation and trainer are constructed concurrently.
-    configure_lora_refit(policy_config)
     # Only GRPO has end-to-end coverage here; the other algorithms warn.
     if is_ppo_run(master_config):
         nvfp4_entry_point = "single_controller_ppo"
@@ -1764,10 +1718,6 @@ def setup_single_controller(
             "SingleController multimodal MOPD requires token_capture.enabled=true "
             "to reuse the rollout's captured media for teacher scoring."
         )
-
-    checkpointing_pretrained = master_config.checkpointing.pretrained_checkpoint
-    if checkpointing_pretrained is not None:
-        policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
     token_capture_cfg = master_config.token_capture
     capture_media = token_capture_cfg.enabled and processor is not None
@@ -2050,9 +2000,6 @@ def setup_single_controller(
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    # tokenizer and refit settings are derived after config validation
-    if generation_config["backend"] == "vllm":
-        VllmGeneration.validate_settings(master_config)
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
@@ -2273,8 +2220,6 @@ def setup_single_controller(
     weight_synchronizer: Optional[WeightSynchronizer] = None
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
     grpo_group_multiple = 1
-    if megatron_backend:
-        generation_config["model_name"] = master_config.policy["model_name"]
 
     def _build_trainer_and_value(
         reserved_http_server_ports: Optional[dict[int, int]] = None,
@@ -2453,8 +2398,6 @@ def setup_single_controller(
     ):
         # Built beside the vLLM reserve only once segment_size has the training
         # placement groups claimed above; otherwise the two could interleave on nodes.
-        # The trainer thread reads this config, so write it before the thread starts.
-        _apply_vllm_generation_config(master_config)
         early_trainer_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="early-trainer"
         )
@@ -2462,8 +2405,6 @@ def setup_single_controller(
 
     real_quant_config: Optional[dict[str, Any]] = None
     if real_quant:
-        # The trainer reads this config, so write it first, as for the early build.
-        _apply_vllm_generation_config(master_config)
         trainer_result = _build_trainer_and_value()
         real_quant_config = trainer_result[0].get_real_quantization_config()
         # Consumed below like an early trainer build.
@@ -2920,7 +2861,7 @@ def setup_single_controller(
             token_capture_cfg.staging_partition,
             capture_media=capture_media,
             media_family=media_family,
-            top_logprobs=master_config.policy["generation"]["top_logprobs"],
+            top_logprobs=top_logprobs,
             generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
             generation_cut_control_token=token_capture_cfg.control_auth_token,
             generation_cut_control_timeout_s=token_capture_cfg.control_timeout_s,
@@ -3032,7 +2973,7 @@ def setup_single_controller(
                         else None
                     ),
                     thinking_tags=thinking_tags,
-                    top_logprobs=master_config.policy["generation"]["top_logprobs"],
+                    top_logprobs=top_logprobs,
                     stamp_agent_names=(
                         master_config.grpo is not None
                         and bool(master_config.grpo.agent_overrides)

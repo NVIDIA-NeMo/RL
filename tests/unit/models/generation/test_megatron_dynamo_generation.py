@@ -29,13 +29,13 @@ import torch
 from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
+from nemo_rl.config.validation.config_overrides import (
+    apply_megatron_generation_overrides,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
 from nemo_rl.models.generation.megatron import megatron_generation_cls
-from nemo_rl.models.generation.megatron.dynamo_config import (
-    engine_width,
-    role_overrides,
-)
+from nemo_rl.models.generation.megatron.dynamo_config import engine_width
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoEngineHandle,
     MegatronDynamoGeneration,
@@ -469,6 +469,7 @@ class _Env:
             segment_size=None,
         )
         cluster.update(cluster_overrides)
+        apply_megatron_generation_overrides({"policy": policy})
         generation = MegatronDynamoGeneration(
             config=policy,  # type: ignore[arg-type]
             tokenizer="tok",  # type: ignore[arg-type]
@@ -664,26 +665,30 @@ def test_each_role_builds_with_its_own_layout(env, prefill, decode, widths, layo
     assert [_layout(c.placement_policy_config) for c in env.clusters] == layouts
     # The shared policy config is untouched; each engine got its own copy.
     assert generation._policy_config == shared
-    for role in ("prefill", "decode"):
-        assert generation_module.role_policy_config(shared, role, {}) == _with_role(
-            shared, role
-        )
+    assert (
+        generation_config["mcore_generation_config"]["tensor_model_parallel_size"] == 2
+    )
 
 
 def test_role_policy_config_merges_overrides_into_a_copy():
     """Overrides win over the shared block's layout keys."""
     generation = {
         **_megatron_config(),
-        "mcore_generation_config": {"pipeline_model_parallel_size": 2},
+        "mcore_generation_config": {
+            "pipeline_model_parallel_size": 2,
+            "decode_engine": {"tensor_model_parallel_size": 4},
+        },
     }
     shared = {**MEGATRON_POLICY, "generation": generation}
+    apply_megatron_generation_overrides({"policy": shared})
     before = copy.deepcopy(shared)
 
-    merged = generation_module.role_policy_config(
-        shared, "decode", {"tensor_model_parallel_size": 4}
-    )
+    merged = generation_module.role_policy_config(shared, "decode")
 
     assert _layout(merged) == (4, 2)
+    mcore_generation = merged["generation"]["mcore_generation_config"]
+    assert mcore_generation["tensor_model_parallel_size"] == 4
+    assert mcore_generation["pipeline_model_parallel_size"] == 2
     assert merged["generation"]["_disaggregation_role"] == "decode"
     assert shared == before
     assert merged["generation"] is not shared["generation"]
@@ -696,14 +701,13 @@ def test_prefill_max_requests_caps_only_prefill(role):
         max_requests=64, prefill_engine={"max_requests": 256}
     )
     shared = {**MEGATRON_POLICY, "generation": generation}
+    apply_megatron_generation_overrides({"policy": shared})
 
-    engine_config = generation_module.role_policy_config(
-        shared, role, role_overrides(generation, role)
-    )
+    engine_config = generation_module.role_policy_config(shared, role)
 
     expected = 256 if role == "prefill" else 64
-    mcore_generation_config = engine_config["generation"]["mcore_generation_config"]
-    assert mcore_generation_config["max_requests"] == expected
+    megatron_generation = engine_config["generation"]["mcore_generation_config"]
+    assert megatron_generation["max_requests"] == expected
 
 
 @pytest.mark.parametrize("role", ["prefill", "decode"])
@@ -718,11 +722,11 @@ def test_engine_config_builds_a_plain_engine_of_its_own_width(role):
         "tensor_model_parallel_size": 4
     }
     shared = {**MEGATRON_POLICY, "generation": generation}
+    apply_megatron_generation_overrides({"policy": shared})
 
-    engine_config = generation_module.role_policy_config(
-        shared, role, role_overrides(generation, role)
-    )
+    engine_config = generation_module.role_policy_config(shared, role)
 
+    assert engine_width(shared, role) == (4 if role == "prefill" else 2)
     assert not dynamo_enabled(engine_config["generation"])
     assert dynamo_enabled(shared["generation"])
     assert megatron_generation_cls(engine_config["generation"]) is MegatronGeneration
@@ -838,9 +842,9 @@ def test_mixed_width_replicas_fit_segments_as_wide_as_the_widest_engine(env):
             "num_decode_engines": 1,
         },
     )
-    span = MegatronGeneration.nvlink_domain_span(
-        {**MEGATRON_POLICY, "generation": config}  # type: ignore[arg-type]
-    )
+    policy = {**MEGATRON_POLICY, "generation": config}
+    apply_megatron_generation_overrides({"policy": policy})
+    span = MegatronGeneration.nvlink_domain_span(policy)  # type: ignore[arg-type]
     assert span == 8
     pins = [{f"nvl-{i}": 0.001} for i in range(6)]
     env.nodes = [f"10.0.1.{i}" for i in range(4)]  # one host per engine

@@ -13,15 +13,10 @@
 # limitations under the License.
 import os
 import warnings
-from typing import cast
 
 from transformers import PreTrainedTokenizerBase
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
-from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
-from nemo_rl.models.generation.vllm import VllmConfig
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -75,37 +70,13 @@ def maybe_configure_engine_reaping_env(enabled: bool) -> None:
     os.environ.setdefault("RAY_process_group_cleanup_enabled", "1")
 
 
-def draft_full_refit_enabled(policy_cfg: dict) -> bool:
-    """Whether the trainer streams the drafter's FULL weight set on refit.
-
-    True for Automodel draft co-training (dspark/dflash/eagle3), which
-    exports the drafter's entire state_dict under the ``draft.`` prefix; the
-    megatron eagle3 path streams a partial set instead. Feeds the
-    ``draft_full_refit`` argument of :func:`configure_generation_config`.
-
-    automodel_cfg.enabled alone identifies the Automodel path.
-    """
-    from nemo_rl.models.policy.draft_config import coerce_draft_config
-
-    draft_config = coerce_draft_config(policy_cfg.get("draft"))
-    automodel_cfg = policy_cfg.get("automodel_cfg") or {}
-    return (
-        draft_config is not None
-        and bool(draft_config.enabled)
-        and bool(automodel_cfg.get("enabled", False))
-    )
-
-
-def configure_generation_config(
+def configure_generation_token_ids(
     config: GenerationConfig,
     tokenizer: TokenizerType,
-    is_eval: bool = False,
-    has_refit_draft_weights: bool = False,
-    trains_mtp: bool = False,
-    draft_full_refit: bool = False,
+    *,
+    use_nemo_gym: bool = False,
 ) -> GenerationConfig:
-    """Apply specific configurations to generation config."""
-    # tokenizer setting
+    """Set the padding token ID and use EOS for native rollouts without stop IDs."""
     if "_pad_token_id" in config:
         warnings.warn(
             "'_pad_token_id' found in generation config and will be overridden with tokenizer.pad_token_id. "
@@ -113,73 +84,7 @@ def configure_generation_config(
             UserWarning,
         )
     config["_pad_token_id"] = tokenizer.pad_token_id
-    if config["stop_token_ids"] is None:
+    if not use_nemo_gym and config["stop_token_ids"] is None:
         config["stop_token_ids"] = [tokenizer.eos_token_id]
-
-    if config["backend"] == "vllm":
-        config = cast(VllmConfig, config)
-        # Respect explicit checkpoint-loading overrides. Dummy loading relies
-        # on startup refit to initialize all generator weights, including frozen
-        # vision parameters; freezing alone does not exclude them from refit.
-        config["vllm_cfg"].setdefault("load_format", "auto" if is_eval else "dummy")
-        if dynamo_enabled(config):
-            if not config["vllm_cfg"]["async_engine"]:
-                # Dynamo serves the engine's AsyncLLM, so turning the async engine
-                # on is required even when the user did not request it.
-                print(
-                    "  [Dynamo] policy.generation.dynamo=true: using the async "
-                    "vLLM engine (vllm_cfg.async_engine=true)",
-                    flush=True,
-                )
-                config["vllm_cfg"]["async_engine"] = True
-        # set load_format
-        if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
-            config["vllm_cfg"]["load_format"] = "auto"
-        speculative_config = config.get("vllm_kwargs", {}).get("speculative_config")
-        if speculative_config and not is_eval and not has_refit_draft_weights:
-            # Speculative decoding needs real draft weights at startup, since the
-            # draft is not covered by the initial refit.
-            if speculative_config.get("method") not in ("deepseek_mtp", "mtp"):
-                # Non-MTP methods (e.g. Eagle) must read the drafter's real
-                # weights from the checkpoint, so load everything.
-                warnings.warn(
-                    "Speculative decoding is enabled without draft refit sync. "
-                    "Setting vllm_cfg['load_format'] to 'auto' so the drafter does "
-                    "not start from dummy weights."
-                )
-                config["vllm_cfg"]["load_format"] = "auto"
-
-        # MTP draft weights arrive via refit if the trainer trains the MTP layer.
-        # If the trainer does not train the MTP layer, the weights need to be
-        # loaded from the checkpoint.
-        config["_draft_weights_from_refit"] = has_refit_draft_weights
-        config["_mtp_weights_from_refit"] = trains_mtp
-
-        # Whether the trainer streams the drafter's FULL weight set (incl.
-        # embed_tokens/lm_head) on every refit — true for Automodel draft
-        # co-training. The megatron eagle3 path streams a partial set and
-        # relies on drafter module sharing instead.
-        config["_draft_full_refit"] = draft_full_refit
-
-        # Respect the skip_tokenizer_init setting from the config. VLMs for example, require this to be False.
-        if "skip_tokenizer_init" not in config["vllm_cfg"]:
-            # set skip_tokenizer_init
-            if (
-                is_eval
-                or config["stop_strings"] is not None
-                or config["vllm_cfg"].get("expose_http_server", None)
-            ):
-                config["vllm_cfg"]["skip_tokenizer_init"] = False
-            else:
-                config["vllm_cfg"]["skip_tokenizer_init"] = True
-
-    elif config["backend"] == "trtllm":
-        # Resolve loading before the role engines copy the shared config.
-        trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]
-        trtllm_cfg.setdefault(
-            "load_format",
-            "dummy" if trtllm_cfg.get("precision") == "fp8" or not is_eval else "auto",
-        )
-        config = resolve_role_overrides(cast(TrtllmConfig, config))
 
     return config

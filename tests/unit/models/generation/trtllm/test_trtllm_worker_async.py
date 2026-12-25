@@ -367,9 +367,8 @@ def _engine_kwargs(async_llm, cfg) -> dict:
 
 
 def _disagg_worker_config(trtllm_kwargs=None, *, prefill_trtllm_kwargs=None):
-    # The shape the driver ships: the layout under generation.disaggregation,
-    # the role blocks resolved (configure_generation_config), and this engine's
-    # role stamped into trtllm_cfg._engine_roles.
+    # Startup resolves both role blocks. The driver then marks this engine's
+    # roles in trtllm_cfg._engine_roles before shipping the config.
     cfg = _config()
     cfg["colocated"] = {"enabled": False}
     cfg["disaggregation"] = {"enabled": True}

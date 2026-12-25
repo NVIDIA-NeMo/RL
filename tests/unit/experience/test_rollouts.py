@@ -80,7 +80,7 @@ from nemo_rl.experience.rollouts import (
     run_nemo_gym_rollout_sync,
     run_sample_multi_turn_rollout,
 )
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 # These are all fixtures
@@ -1294,6 +1294,8 @@ base_vllm_test_config: VllmConfig = {
         "disable_log_requests": True,
         "gpu_memory_utilization": 0.6,
         "enforce_eager": "False",
+        "skip_tokenizer_init": False,
+        "load_format": "auto",
     },
     "colocated": {
         "enabled": True,
@@ -1315,16 +1317,13 @@ def multi_step_setup_vllm_sync(
     """Sets up components for multi-step calculator tests using VllmGeneration with sync engine."""
     vllm_generation = None
     task_to_env, _ = multi_step_calculator_environment
-    is_eval = True
     print("Creating VllmGeneration with sync engine for Multi-Step Calculator Test...")
     try:
         vllm_config = deepcopy(base_vllm_test_config)
         vllm_config["tokenizer_name"] = rollout_tokenizer.name_or_path
         if "gpt2" in rollout_tokenizer.name_or_path.lower():
             vllm_config["model_name"] = "gpt2"
-        vllm_config = configure_generation_config(
-            vllm_config, rollout_tokenizer, is_eval=is_eval
-        )
+        vllm_config = configure_generation_token_ids(vllm_config, rollout_tokenizer)
         vllm_generation = VllmGeneration(rollout_cluster, vllm_config)
         vllm_generation.finish_generation()
         yield (
@@ -1356,7 +1355,6 @@ def multi_step_setup_vllm_async(
     """Sets up components for multi-step calculator tests using VllmGeneration with async engine."""
     vllm_generation = None
     task_to_env, _ = multi_step_calculator_environment
-    is_eval = True
     print("Creating VllmGeneration with async engine for Multi-Step Calculator Test...")
     try:
         vllm_config = deepcopy(base_vllm_test_config)
@@ -1364,9 +1362,7 @@ def multi_step_setup_vllm_async(
         vllm_config["tokenizer_name"] = rollout_tokenizer.name_or_path
         if "gpt2" in rollout_tokenizer.name_or_path.lower():
             vllm_config["model_name"] = "gpt2"
-        vllm_config = configure_generation_config(
-            vllm_config, rollout_tokenizer, is_eval=is_eval
-        )
+        vllm_config = configure_generation_token_ids(vllm_config, rollout_tokenizer)
         vllm_generation = VllmGeneration(rollout_cluster, vllm_config)
         vllm_generation.finish_generation()
         yield (
@@ -1723,15 +1719,12 @@ def sliding_puzzle_setup_vllm(
     """Sets up components for sliding puzzle tests using VllmGeneration."""
     vllm_generation = None
     task_to_env, _ = sliding_puzzle_environment
-    is_eval = True
     print("Creating VllmGeneration for Sliding Puzzle Test...")
     try:
         vllm_config = deepcopy(base_vllm_test_config)
         # Qwen model name is already in base config
         vllm_config["tokenizer_name"] = rollout_tokenizer.name_or_path
-        vllm_config = configure_generation_config(
-            vllm_config, rollout_tokenizer, is_eval=is_eval
-        )
+        vllm_config = configure_generation_token_ids(vllm_config, rollout_tokenizer)
         # Ensure max_new_tokens is sufficient
         vllm_config["max_new_tokens"] = 500
         vllm_generation = VllmGeneration(rollout_cluster, vllm_config)

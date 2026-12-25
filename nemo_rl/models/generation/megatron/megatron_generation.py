@@ -54,12 +54,11 @@ class MegatronGeneration(GenerationInterface):
 
     @staticmethod
     def effective_megatron_cfg(config: PolicyConfig) -> dict[str, Any]:
-        """The megatron_cfg the generation workers actually run with.
+        """Return a fresh copy of the settings used by generation workers.
 
-        Colocated generation uses a dedicated inference-layout model when its
-        resolved layout differs from training, and otherwise shares the training
-        model. Non-colocated generation always builds a dedicated policy from
-        mcore_generation_config merged on top. Always returns a fresh dict.
+        Colocated generation reuses the training model when the layout and
+        transformer implementation match. Dedicated models use the inference
+        settings resolved at startup.
         """
         if config["generation"]["colocated"]["enabled"]:
             inference_mcfg = dedicated_inference_megatron_cfg(config)

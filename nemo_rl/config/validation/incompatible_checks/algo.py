@@ -70,10 +70,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dpo and mpo
     if entrypoint in (EntryPoint.DPO, EntryPoint.MPO):
-        # resolve config
-        preference = getattr(config, entrypoint.value)
-
         # stop after step
+        preference = getattr(config, entrypoint.value)
         if (
             preference.stop_after_step is not None
             and preference.stop_after_step > preference.max_num_steps
@@ -89,14 +87,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         algo = get_algo_config(config)
         loss_fn = config.loss_fn
-        scaling = algo.reward_scaling
-        shaping = algo.reward_shaping
         normalization = loss_fn.resolved_normalization
         sequence_ratios = loss_fn.sequence_level_importance_ratios
         correction = loss_fn.use_importance_sampling_correction
         tis_type = loss_fn.truncated_importance_sampling_type
-        tis_max = loss_fn.truncated_importance_sampling_ratio
-        tis_min = loss_fn.truncated_importance_sampling_ratio_min
 
         # group token mean
         if normalization == "group_token_mean":
@@ -153,6 +147,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # ratio bounds
+            tis_max = loss_fn.truncated_importance_sampling_ratio
+            tis_min = loss_fn.truncated_importance_sampling_ratio_min
             if tis_max is None or not tis_max > 0:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio > 0, got {tis_max}."
@@ -193,6 +189,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # reward scaling
+        scaling = algo.reward_scaling
         if scaling.enabled and scaling.source_min >= scaling.source_max:
             raise ValueError(
                 f"{path}.reward_scaling.source_min={scaling.source_min} must be less "
@@ -200,6 +197,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # reward shaping
+        shaping = algo.reward_shaping
         if shaping.enabled:
             coef = shaping.stop_properly_penalty_coef
             if (
@@ -296,11 +294,11 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         algo = get_algo_config(config)
         loss_fn = config.loss_fn
+
+        # importance sampling correction
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
         async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
         async_rl_enabled = async_grpo_enabled or async_ppo_enabled
-
-        # importance sampling correction
         if async_rl_enabled and not loss_fn.use_importance_sampling_correction:
             raise ValueError(
                 f"Async {path.upper()} requires loss_fn.use_importance_sampling_correction=true."
@@ -329,8 +327,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         algo = get_algo_config(config)
         loss_fn = config.loss_fn
-        env = get_env_config(config)
-        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
         # in-loss filtering
         if loss_fn.seq_logprob_error_in_loss:
@@ -393,6 +389,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # native rollouts
+        env = get_env_config(config)
+        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
         if not enable_nemo_gym:
             # message-level advantages
             if (
@@ -421,13 +419,11 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
     ):
         # resolve config
-        loss_fn = config.loss_fn
         estimator = grpo.adv_estimator
-        length_penalty = grpo.length_penalty
-        overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
 
         # length penalty
+        length_penalty = grpo.length_penalty
         if length_penalty is not None:
             profile_band = length_penalty.profile_band
             if profile_band is not None:
@@ -501,12 +497,13 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # agent overrides
-        if overrides is not None:
-            if not overrides:
+        agent_overrides = grpo.agent_overrides
+        if agent_overrides is not None:
+            if not agent_overrides:
                 raise ValueError(
                     "grpo.agent_overrides must name at least one attribution key (or be null)."
                 )
-            for agent, override in overrides.items():
+            for agent, override in agent_overrides.items():
                 if not agent:
                     raise ValueError(
                         "grpo.agent_overrides keys must be non-empty attribution keys."
@@ -547,12 +544,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # on-policy distillation
         if opd is not None and opd.enabled:
-            # resolve config
-            full = opd.full
+            # fallback teacher
             teachers = opd.non_colocated_teachers
             alias = opd.default_teacher_alias
-
-            # fallback teacher
             if (
                 teachers is not None
                 and teachers.enabled
@@ -568,6 +562,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             # opd advantage estimator
             if estimator.name == "opd":
                 # student logprobs
+                loss_fn = config.loss_fn
                 if skip_policy_logprob(loss_fn, config.grpo):
                     raise ValueError(
                         "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
@@ -578,6 +573,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     )
 
                 # trust region
+                full = opd.full
                 if (
                     full is not None
                     and full.enabled
@@ -598,20 +594,15 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint == EntryPoint.PPO or (
         entrypoint == EntryPoint.SINGLE_CONTROLLER and ppo is not None
     ):
-        # resolve config
-        loss_fn = config.loss_fn
-        async_ppo = ppo.async_ppo
-        estimator = ppo.adv_estimator
-        megatron = policy.get("megatron_cfg") if policy else None
-        megatron_enabled = is_megatron_enabled(megatron)
-
         # forcing the ratio to one removes the trust region on later epochs
+        loss_fn = config.loss_fn
         if loss_fn.force_on_policy_ratio and ppo.ppo_epochs != 1:
             raise ValueError(
                 f"loss_fn.force_on_policy_ratio requires ppo.ppo_epochs=1, got {ppo.ppo_epochs}."
             )
 
         # masked rewards
+        estimator = ppo.adv_estimator
         if ppo.masked_reward_policy == "include" and (
             estimator.name != "gae" or not estimator.normalize_advantages
         ):
@@ -620,6 +611,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # policy optimizer state appears after critic warmup and changes the checkpoint layout
+        megatron = policy.get("megatron_cfg") if policy else None
+        megatron_enabled = is_megatron_enabled(megatron)
         if (
             megatron_enabled
             and ppo.policy_training_start_step > 0
@@ -636,6 +629,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # async generation lead
+        async_ppo = ppo.async_ppo
         if async_ppo is not None and async_ppo.warmup_generation_lead_steps is not None:
             if (
                 async_ppo.warmup_generation_lead_steps
@@ -665,7 +659,6 @@ def check_eval(config: EvalMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for evaluation."""
     # resolve config
     evaluation = config.eval
-    generation = config.generation
 
     # samples per prompt
     if evaluation.num_tests_per_prompt < evaluation.k_value:
@@ -674,6 +667,7 @@ def check_eval(config: EvalMasterConfig) -> None:
         )
 
     # sampling
+    generation = config.generation
     if evaluation.num_tests_per_prompt > 1 and not (
         generation["temperature"] > 0 and generation["top_k"] != 1
     ):
@@ -716,14 +710,9 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
 def check_mpo(config: MPOMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for MPO."""
-    # resolve config
+    # pair-safe sequence packing
     policy = config.policy
     packing = policy.get("sequence_packing")
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
-    cluster = config.cluster
-
-    # pair-safe sequence packing
     if packing and packing["enabled"]:
         for key, required in (("pair_grouping_key", "pair_index"), ("fuse_loss", True)):
             if packing.get(key) != required:
@@ -733,6 +722,9 @@ def check_mpo(config: MPOMasterConfig) -> None:
                 )
 
         # one pair per bin requires equal pair counts across data parallel ranks
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+        cluster = config.cluster
         if megatron_enabled and packing.get("max_sequences_per_bin") == 1:
             world_size = cluster.num_nodes * cluster.gpus_per_node
             model_parallel_size = (
@@ -762,20 +754,16 @@ def check_ppo(config: PPOMasterConfig) -> None:
 
     # async ppo
     if config.ppo.async_ppo.enabled:
-        # resolve config
-        loss_fn = config.loss_fn
-
         # on-policy ratio
+        loss_fn = config.loss_fn
         if loss_fn.force_on_policy_ratio:
             raise ValueError("Async PPO requires loss_fn.force_on_policy_ratio=false.")
 
 
 def check_rm(config: RMMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for RM."""
-    # resolve config
-    reward_model = config.policy.get("reward_model_cfg")
-
     # reward model
+    reward_model = config.policy.get("reward_model_cfg")
     if not reward_model or not reward_model["enabled"]:
         raise ValueError("RM requires policy.reward_model_cfg.enabled=true.")
 
@@ -789,23 +777,15 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SFT v2."""
     # resolve config
     data = config.data
-    energon = data.get("energon")
-    packing = energon.task_encoder.packing if energon is not None else None
     max_sequence_length = data.get("max_input_seq_length")
     policy = config.policy
-    worker = policy.get("worker_extension_cls_fqn")
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
-    sequence_packing = policy.get("sequence_packing")
-    packing_enabled = bool(sequence_packing and sequence_packing["enabled"])
-    fuse_loss = bool(sequence_packing and sequence_packing.get("fuse_loss"))
-    dynamic_batching = policy["dynamic_batching"]
 
     # data backend
     if data.get("backend") != "energon":
         raise ValueError("SFTv2 requires data.backend=energon.")
 
     # policy worker
+    worker = policy.get("worker_extension_cls_fqn")
     if worker not in (None, SFT_V2_WORKER):
         raise ValueError(
             f"SFTv2 requires policy.worker_extension_cls_fqn={SFT_V2_WORKER}, got {worker}."
@@ -816,11 +796,17 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
         raise ValueError("SFTv2 requires data.max_input_seq_length.")
 
     # energon packing
+    energon = data.get("energon")
+    packing = energon.task_encoder.packing if energon is not None else None
+    sequence_packing = policy.get("sequence_packing")
+    packing_enabled = bool(sequence_packing and sequence_packing["enabled"])
+    dynamic_batching = policy["dynamic_batching"]
     if packing is None:
         if packing_enabled or dynamic_batching["enabled"]:
             raise ValueError("SFTv2 without Energon packing requires fixed batching.")
     else:
         # fused loss
+        fuse_loss = bool(sequence_packing and sequence_packing.get("fuse_loss"))
         if not packing_enabled or not fuse_loss:
             raise ValueError(
                 "Energon packing requires sequence_packing enabled with fuse_loss."
@@ -840,11 +826,12 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             )
 
         # token alignment
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
         if megatron_enabled:
             # resolve config
             pad_multiple = policy["make_sequence_length_divisible_by"]
             parallel_multiple = get_parallel_token_alignment(megatron)
-            fp8_multiple = get_fp8_token_alignment(megatron) * parallel_multiple
 
             # padding multiple
             if pad_multiple <= 0:
@@ -867,6 +854,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
                 )
 
             # fp8
+            fp8_multiple = get_fp8_token_alignment(megatron) * parallel_multiple
             if (
                 fp8_multiple > parallel_multiple
                 and max_sequence_length % fp8_multiple != 0
@@ -904,31 +892,21 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     grpo = config.grpo
     ppo = config.ppo
     algo = get_algo_config(config)
-    validation_enabled = is_validation_enabled(algo)
     policy = config.policy
     value = config.value
-    privilege = value.get("privileged_value") if value else None
     loss_fn = config.loss_fn
-    automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
     router_replay = policy.get("router_replay")
     router_replay_enabled = bool(router_replay and router_replay.get("enabled"))
     token_capture = config.token_capture
-    forest = token_capture.forest
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     async_rl = config.async_rl
     sampler = async_rl.sampler
-    warmup = getattr(sampler, "warmup_lookahead_versions", None)
     min_groups = async_rl.min_groups_for_streaming_train
-    max_groups = async_rl.max_groups_for_streaming_train
     step_samples = algo.num_prompts_per_step * algo.num_generations_per_prompt
     opd = config.on_policy_distillation
     opd_enabled = opd is not None and opd.enabled
-    full = opd.full if opd_enabled else None
 
     # legacy async settings
     if grpo is not None and grpo.async_grpo is not None:
@@ -943,6 +921,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # streaming chunk bounds
+    automodel = policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
+    max_groups = async_rl.max_groups_for_streaming_train
     if automodel_enabled and min_groups < 1:
         raise ValueError(
             "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
@@ -962,6 +943,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # sampler lookahead during critic warmup
+    warmup = getattr(sampler, "warmup_lookahead_versions", None)
     if warmup is not None:
         if sampler.name == "in_order" and warmup < sampler.max_lookahead_versions:
             raise ValueError(
@@ -1011,11 +993,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # full-vocabulary distillation
+    full = opd.full if opd_enabled else None
     if full is not None and full.enabled:
-        # resolve config
-        temperature = generation["temperature"]
-
         # fused linear logprobs
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
         if megatron_enabled and megatron.get("use_fused_linear_logprobs"):
             raise ValueError(
                 "opd_full requires raw logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false."
@@ -1057,6 +1039,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 )
 
         # teacher temperature
+        temperature = generation["temperature"]
         if full.teacher_payload == "hidden_states" and temperature != 1.0:
             raise ValueError(
                 "on_policy_distillation.full.teacher_payload='hidden_states' does not "
@@ -1155,6 +1138,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # privileged critic
+    privilege = value.get("privileged_value") if value else None
     if (
         ppo is not None
         and value is not None
@@ -1252,6 +1236,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # forest
+    forest = token_capture.forest
     if forest.enabled:
         if not token_capture.enabled:
             raise ValueError(
@@ -1286,6 +1271,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # validation batch size
+    validation_enabled = is_validation_enabled(algo)
     if validation_enabled and grpo is not None:
         if grpo.val_batch_size is None or grpo.val_batch_size < 1:
             raise ValueError("Validation batch size must be positive")
@@ -1297,8 +1283,6 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for XToken off-policy distillation."""
     # resolve config
     policy = config.policy
-    automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
     student_div = policy["make_sequence_length_divisible_by"]
     loss_fn = config.loss_fn
     mode = loss_fn.kd_loss_mode
@@ -1332,6 +1316,8 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
             )
 
     # student context parallelism
+    automodel = policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
     if automodel_enabled:
         student_cp = automodel["context_parallel_size"]
         if student_div % student_cp != 0:
@@ -1342,10 +1328,6 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
 
     # teacher settings
     for index, teacher in enumerate(config.teachers):
-        # resolve config
-        teacher_automodel = getattr(teacher, "automodel_cfg", None)
-        teacher_automodel_enabled = is_automodel_enabled(teacher_automodel)
-
         # per-teacher loss overrides
         if mode == "sum" and teacher.aligner.projection_matrix_path is not None:
             gold = (
@@ -1364,6 +1346,8 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
                 )
 
         # teacher context parallelism
+        teacher_automodel = getattr(teacher, "automodel_cfg", None)
+        teacher_automodel_enabled = is_automodel_enabled(teacher_automodel)
         if teacher_automodel_enabled:
             teacher_cp = teacher_automodel["context_parallel_size"]
 

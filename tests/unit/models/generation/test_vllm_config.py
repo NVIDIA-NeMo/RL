@@ -18,7 +18,11 @@ from typing import cast
 import pytest
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import (
     check_generation as check_generation_support,
 )
@@ -26,7 +30,6 @@ from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     aged_turn_priority,
-    enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
 )
 from tests.unit.models.generation.config_validation import (
@@ -208,14 +211,16 @@ def test_refit_prequantize_rejects_nccl_reshard() -> None:
             "refit_prequantize": True,
         },
     }
-    config = GenerationTestConfig(policy={"generation": generation})
+    config = GenerationTestConfig(
+        policy={"generation": generation, "megatron_cfg": {"enabled": True}}
+    )
     check_generation(config, entrypoint=EntryPoint.NONE)
 
     with pytest.raises(
         ValueError,
         match="refit_prequantize is not supported.*refit_transport=nccl_reshard",
     ):
-        check_generation_support(config, entrypoint=EntryPoint.NONE)
+        check_cross_section_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_refit_prequantize_rejects_native_reload() -> None:
@@ -401,35 +406,7 @@ def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> N
     )
 
 
-@pytest.mark.parametrize(
-    "vllm_kwargs",
-    [
-        {},
-        {"scheduling_policy": "priority"},
-        {"scheduling_policy": "priority", "seed": 3},
-    ],
-)
-def test_turn_priority_serves_the_priority_scheduling_policy(vllm_kwargs: dict) -> None:
-    config = cast(
-        VllmConfig,
-        {"vllm_cfg": {"prioritize_later_turns": True}, "vllm_kwargs": vllm_kwargs},
-    )
-
-    enable_vllm_turn_priority(config)
-
-    assert config["vllm_kwargs"] == {**vllm_kwargs, "scheduling_policy": "priority"}
-    check_vllm(config)
-
-
-def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
-    config = cast(VllmConfig, {"vllm_cfg": {"prioritize_later_turns": True}})
-
-    enable_vllm_turn_priority(config)
-
-    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
-
-
-def test_gym_enables_async_http_and_turn_priority_without_mutating_settings():
+def test_gym_validation_preserves_overridden_settings():
     vllm = {
         "async_engine": False,
         "expose_http_server": False,
@@ -440,6 +417,7 @@ def test_gym_enables_async_http_and_turn_priority_without_mutating_settings():
     config = GenerationTestConfig(
         policy={"generation": generation}, env={"should_use_nemo_gym": True}
     )
+    apply_config_overrides(dict(config), entrypoint=EntryPoint.NONE)
     original = deepcopy(config)
     check_generation(config, entrypoint=EntryPoint.NONE)
     assert config == original
@@ -457,17 +435,6 @@ def test_turn_priority_rejects_another_scheduling_policy() -> None:
     with pytest.raises(ValueError, match="scheduling_policy=.*got 'fcfs'"):
         check_vllm(config)
     assert config["vllm_kwargs"] == {"scheduling_policy": "fcfs"}
-
-
-def test_turn_priority_serves_dynamos_engines_the_priority_scheduling_policy() -> None:
-    config = cast(
-        VllmConfig, {"dynamo": True, "vllm_cfg": {"prioritize_later_turns": True}}
-    )
-
-    enable_vllm_turn_priority(config)
-
-    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
-    check_vllm(config)
 
 
 @pytest.mark.parametrize(

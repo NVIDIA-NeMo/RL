@@ -105,6 +105,12 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.validation.config_overrides import (
+    apply_config_overrides,
+    apply_generation_overrides,
+    apply_megatron_generation_overrides,
+    apply_nemo_gym_overrides,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -160,6 +166,7 @@ from nemo_rl.utils.config import (
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
+from tests.unit.config.validation.opd import resolve_opd_config
 from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller.test_ppo_setup import _ppo_master_config
 
@@ -238,7 +245,11 @@ def _make_master_config(
             "expose_http_server": False,
             "kv_cache_management_mode": "recompute",
         }
+        apply_megatron_generation_overrides({"policy": policy_config})
         policy_config["model_name"] = "test-model"
+        apply_generation_overrides(
+            {"policy": policy_config}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
     if backend == "sglang":
         generation_config["sglang_cfg"] = {
             "sglang_fault_tolerance_config": {"use_fault_tolerance": False}
@@ -429,6 +440,9 @@ def test_build_generation_passes_sglang_config():
     """SGLangGeneration receives the complete generation config by keyword."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    apply_generation_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
     inference_cluster = MagicMock(name="inference_cluster")
 
     with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:
@@ -447,7 +461,7 @@ def test_build_generation_passes_sglang_config():
     generation.finish_generation.assert_called_once_with()
 
 
-def test_build_generation_merges_vllm_hf_overrides():
+def test_build_generation_receives_merged_vllm_hf_overrides():
     """Generation-only vLLM HF overrides survive next to the policy's."""
     master_config = _make_master_config()
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
@@ -455,6 +469,9 @@ def test_build_generation_merges_vllm_hf_overrides():
     master_config.policy["generation"]["vllm_kwargs"] = {
         "hf_overrides": {"generation_only": 1}
     }
+    apply_config_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
     with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
@@ -742,7 +759,7 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
         "gpus_per_node": 8,
         "num_nodes": 1,
     }
-    master_config.on_policy_distillation = OnPolicyDistillationConfig(
+    master_config.on_policy_distillation = resolve_opd_config(
         enabled=True,
         teacher_model_by_agent_name={"default_teacher": "Qwen/Qwen3-1.7B"},
         default_teacher_alias="default_teacher",
@@ -768,7 +785,7 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
 def test_teacher_must_fit_on_one_cluster_node():
     mc = _make_master_config()
     mc.cluster = ClusterConfig(num_nodes=3, gpus_per_node=4)
-    mc.on_policy_distillation = OnPolicyDistillationConfig(
+    mc.on_policy_distillation = resolve_opd_config(
         enabled=True,
         teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
         non_colocated_teachers={
@@ -788,7 +805,7 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
         "gpus_per_node": 4,
         "num_nodes": 1,
     }
-    master_config.on_policy_distillation = OnPolicyDistillationConfig(
+    master_config.on_policy_distillation = resolve_opd_config(
         enabled=True,
         teacher_model_by_agent_name={"default": "/ckpt/teacher"},
         default_teacher_alias="default",
@@ -1163,6 +1180,7 @@ def test_build_clusters_sizes_megatron_dynamo_replicas_from_the_engine_layouts(
     }
     master_config.policy["megatron_cfg"] = dict(MEGATRON_POLICY["megatron_cfg"])
     master_config.policy["generation"] = generation
+    apply_megatron_generation_overrides({"policy": master_config.policy})
     cluster_nodes = 2 + inference_nodes
     master_config.cluster = ClusterConfig(
         num_nodes=cluster_nodes, gpus_per_node=8, segment_size=1
@@ -1636,6 +1654,9 @@ class TestSetup:
             }
         )
 
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         captured = {}
         original_build = patched_factories["_build_generation"].return_value
 
@@ -5760,14 +5781,17 @@ class TestStartupOverlap:
         )
 
     def test_vllm_generation_config_writes_are_idempotent(self):
-        # The early submit applies them before the reserve applies them again.
         mc = _make_master_config(backend="vllm")
         mc.policy["model_name"] = "test-model"
         mc.policy["hf_config_overrides"] = {"rope_theta": 1.0}
 
-        sc_setup_mod._apply_vllm_generation_config(mc)
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         keys_after_first = set(mc.policy["generation"])
-        sc_setup_mod._apply_vllm_generation_config(mc)
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
         assert set(mc.policy["generation"]) == keys_after_first
         assert mc.policy["generation"]["model_name"] == "test-model"
@@ -6034,6 +6058,9 @@ class TestRealQuantSetup:
         mc.policy["model_name"] = "test-model"
         if user_config is not None:
             mc.policy["hf_config_overrides"] = {"quantization_config": user_config}
+        apply_config_overrides(
+            {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
         return mc
 
     @pytest.mark.parametrize("user_config", [None, _REAL_QUANT_CONFIG])
@@ -7631,6 +7658,9 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     )
     mc.token_capture.enabled = True
     mc.policy["generation"]["top_logprobs"] = top_logprobs
+    apply_config_overrides(
+        {"policy": mc.policy}, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
     mc.env = {"should_use_nemo_gym": True, "nemo_gym": {}}
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
 
@@ -7943,7 +7973,7 @@ def _trtllm_sc_config():
                 "expose_http_server": True,
                 "max_model_len": 65536,
                 "tensor_parallel_size": 4,
-                # Role-resolved, as configure_generation_config leaves it.
+                # startup resolves both engine roles
                 "prefill_engine": {"tensor_parallel_size": 2},
                 "decode_engine": {"tensor_parallel_size": 4},
             },
@@ -8125,10 +8155,12 @@ def test_trtllm_unsupported_options_fail_before_resources(option, expected_match
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
+def test_trtllm_gym_enables_omitted_async_and_http_before_validation():
     mc = _trtllm_sc_config()
     mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
     mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
+    apply_nemo_gym_overrides(dict(mc))
+    assert mc.policy["generation"]["trtllm_cfg"]["expose_http_server"]
     check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

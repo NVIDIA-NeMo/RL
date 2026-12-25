@@ -198,33 +198,6 @@ def model_stop_token_ids(model_config: Any, cfg: dict[str, Any]) -> frozenset[in
     return frozenset(stop_token_ids | set(generation_eos or ()))
 
 
-def assert_reload_refit_config_supported(config: VllmConfig) -> None:
-    """Check which draft weights the trainer actually sends during reload refit."""
-    vllm_cfg = config.get("vllm_cfg")
-    if not vllm_cfg or not vllm_cfg.get("refit_with_reload_api"):
-        return
-
-    assert not config.get("_draft_weights_from_refit"), (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-        "supported yet when policy.draft.enabled=true. Support for Eagle "
-        "draft-weight refit with vLLM's reload_weights API will be added "
-        "later. Set policy.draft.enabled=false or set "
-        "refit_with_reload_api=false for now."
-    )
-    vllm_kwargs = config.get("vllm_kwargs") or {}
-    spec_cfg = vllm_kwargs.get("speculative_config")
-    spec_method = None
-    if isinstance(spec_cfg, dict) and spec_cfg.get("num_speculative_tokens") != 0:
-        spec_method = spec_cfg.get("method")
-    if spec_method in ("deepseek_mtp", "mtp") and config.get("_mtp_weights_from_refit"):
-        raise AssertionError(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-            "supported yet when vLLM refit also updates MTP draft weights. "
-            "Support for MTP speculative decoding with reload refit will be "
-            "added later. Set refit_with_reload_api=false for now."
-        )
-
-
 def is_grouped_moe_expert_weight_name(name: str) -> bool:
     """Return whether a checkpoint key is a grouped MoE expert slab."""
     return name.endswith(_GROUPED_MOE_EXPERT_WEIGHT_SUFFIXES)

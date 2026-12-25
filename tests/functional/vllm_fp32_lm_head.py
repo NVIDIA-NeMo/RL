@@ -28,7 +28,7 @@ import torch
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 PROMPTS = ["The capital of France is", "Water boils at a temperature of"]
@@ -83,7 +83,7 @@ def sampled_raw_logits(model_name: str, fp32_lm_head: bool) -> torch.Tensor:
     }
 
     tokenizer = get_tokenizer(config["tokenizer"])
-    config = configure_generation_config(config, tokenizer, is_eval=True)
+    config = configure_generation_token_ids(config, tokenizer)
     encoded = [tokenizer(p, add_special_tokens=False)["input_ids"] for p in PROMPTS]
     lengths = torch.tensor([len(ids) for ids in encoded])
     input_ids = torch.full(

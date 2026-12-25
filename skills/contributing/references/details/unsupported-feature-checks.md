@@ -28,7 +28,9 @@ Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/val
 
 **Identify the feature's owner first.** A feature implemented by only one entrypoint can still belong to a backend or configuration section. For example, SingleController is currently the only entrypoint that uses the generation router and fleet health probes. Keep their checks in `generation.py` and rollout failure and watchdog checks in `other.py`.
 
-Follow these steps in order and stop at the first match.
+**Classify the feature as a whole before placing individual checks.** If the feature already belongs in `cross_section.py`, keep all its checks in the corresponding helper, including backend-specific and entrypoint-specific checks that read only one section. For example, keep SGLang validation sampling checks in `_check_validation_sampling`.
+
+For a new feature, follow these steps in order and stop at the first match.
 
 1. **Check whether the feature is intrinsic to an entrypoint or the entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
 2. **Check whether the feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
@@ -77,11 +79,15 @@ Follow these steps in order and stop at the first match.
 
 Define helpers before callers. Within each function, use the following order and omit any step that does not apply.
 
-1. `# resolve config` — Read the settings the checks need into local variables.
+1. `# resolve config` — Resolve only settings and derived values shared by multiple checks or helpers.
 2. `# dispatch checks` — Call the relevant helpers.
 3. Check the features handled directly by this function. Start each independent block with a short lowercase comment naming the feature or config key, without a final period. Separate blocks with a blank line.
 
+**Keep setup used by only one check block directly under that block's comment.** For example, read and parse `fp4_cfg` in the block that checks FP4. Build the list of policy and OPD teacher Megatron settings immediately before the loop that checks them.
+
 For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
+
+**When a function checks only one optional feature, return at the start if the feature is absent or disabled.** Put the guard before `# resolve config` when possible. Keep checks that require the feature to be enabled. If only one mode or subfeature is disabled, guard its checks with an `if` block so the other checks still run.
 
 **Return early only before the first validation check.** A guard may follow `# resolve config` when it needs the resolved settings to decide whether the checks apply. For example, `_check_validation_sampling` can skip native SingleController validation after reading the backend and environment. Once validation begins, wrap conditional checks in `if` blocks so readers can see which checks run without tracking scattered returns.
 

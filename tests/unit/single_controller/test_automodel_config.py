@@ -28,6 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
@@ -72,9 +73,10 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
     validate_single_controller_config(master)
 
 
-def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
+def test_gym_enables_async_engine_before_validation(config):
     config["env"]["should_use_nemo_gym"] = True
     config["policy"]["generation"]["vllm_cfg"]["async_engine"] = False
+    apply_config_overrides(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_unsupported_feature(
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )

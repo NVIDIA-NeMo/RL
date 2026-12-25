@@ -61,7 +61,6 @@ from nemo_rl.experience.rollouts import (
     run_async_multi_turn_rollout_groups,
 )
 from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
     GenerationInterface,
     should_use_async_rollouts,
 )
@@ -1508,13 +1507,13 @@ class AsyncTrajectoryCollector:
                 should_mask_flagged_samples,
             )
 
-            # NeMo-Gym owns stop criteria. Configuration fills the policy EOS token
-            # automatically, so clear the derived values before validation.
-            generation_config: GenerationConfig = {
-                **self.master_config.policy["generation"],
-                "stop_token_ids": None,
-                "stop_strings": None,
-            }
+            generation_config = self.master_config.policy["generation"]
+            # Preserve legacy PPO's stop criteria for native validation.
+            if isinstance(self.master_config, PPOMasterConfig):
+                generation_config = generation_config.copy()
+                generation_config["stop_token_ids"] = None
+                generation_config["stop_strings"] = None
+
             async for rollout_result in run_async_nemo_gym_rollout(
                 policy_generation=self.policy_generation,
                 input_batch=repeated_batch,

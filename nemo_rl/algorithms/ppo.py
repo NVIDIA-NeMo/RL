@@ -105,15 +105,10 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
-from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
-    normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
-)
+from nemo_rl.models.generation.vllm.config import normalize_nvfp4_pertoken_policy_config
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.models.value import Value, ValueConfig
 from nemo_rl.models.value.interfaces import ValueInterface
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -354,11 +349,8 @@ def setup(
     logger_config = master_config.logger
     cluster_config = master_config.cluster
 
-    configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
-        vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
-        normalize_vllm_refit_config(vllm_config)
     # Set seed for all random number generators
     set_seed(ppo_config.seed)
 
@@ -597,8 +589,6 @@ def setup(
     # ==========================
     print("\n▶ Setting up model and training...", flush=True)
 
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
-
     # Dictionary to store worker initialization timing stats for logging
     worker_init_timing_metrics = {}
 
@@ -742,10 +732,6 @@ def setup(
         # vLLM generation: setup config, then initialize with policy
         generation_config = cast(VllmConfig, generation_config)
 
-        merge_vllm_hf_overrides(
-            generation_config.setdefault("vllm_kwargs", {}), policy_config
-        )
-
         policy_generation, policy, value_model = initialize_generation_with_policy(
             init_generation_fn=init_vllm,
             generation_name="vLLM",
@@ -759,10 +745,6 @@ def setup(
 
     elif backend == "sglang":
         generation_config = cast(SGLangConfig, generation_config)
-
-        # Set model_path if not already set
-        if "model_path" not in generation_config["sglang_cfg"]:
-            generation_config["sglang_cfg"]["model_path"] = policy_config["model_name"]
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
             init_generation_fn=init_sglang,

@@ -32,7 +32,7 @@ from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.policy import AutomodelKwargs, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.utils.checkpoint import CheckpointManager
@@ -2077,7 +2077,7 @@ class TestSingleGPUCluster:
             activation_checkpointing=False,
         )
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -2151,7 +2151,7 @@ class TestSingleGPUCluster:
             activation_checkpointing=False,
         )
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -2215,7 +2215,7 @@ class TestTwoGPUCluster:
 
         config = create_test_config(tiny_llama_model_path, enable_loras=enable_loras)
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -2747,7 +2747,7 @@ class TestTwoGPUCluster:
         # Test with mbs=2, 1 microbatch per GPU
         config = create_test_config(tiny_llama_model_path)
         config["train_micro_batch_size"] = 2
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 
@@ -2793,7 +2793,7 @@ class TestTwoGPUCluster:
         )
 
         tokenizer = get_tokenizer(config["tokenizer"])
-        config["generation"] = configure_generation_config(
+        config["generation"] = configure_generation_token_ids(
             config["generation"], tokenizer
         )
 

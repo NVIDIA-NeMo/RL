@@ -18,7 +18,9 @@ import typing
 
 import pytest
 
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.dynamo.config import (
     DynamoCfg,
     DynamoFrontendArgs,
@@ -59,12 +61,13 @@ def _vllm_config(**overrides) -> dict:
 @pytest.mark.parametrize("dynamo", [False, True])
 def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
     generation = _vllm_config(dynamo=dynamo)
+    apply_config_overrides(
+        {"policy": {"generation": generation}}, entrypoint=EntryPoint.GRPO
+    )
     check_generation(generation)
-    config = configure_generation_config(generation, _Tokenizer())
+    config = configure_generation_token_ids(generation, _Tokenizer())
 
-    # Dynamo serves the AsyncLLM, so the switch selects the async engine.
-    # Rollouts read token IDs only, so the engine skips its tokenizer as natively;
-    # NeMo-Gym runs load it through expose_http_server, which Gym requires.
+    # Native rollouts only need token IDs, even with Dynamo.
     assert config["vllm_cfg"]["async_engine"] is dynamo
     assert config["vllm_cfg"]["skip_tokenizer_init"] is True
     assert "dynamo_cfg" not in config

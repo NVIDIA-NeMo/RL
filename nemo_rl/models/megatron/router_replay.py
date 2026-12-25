@@ -42,16 +42,6 @@ def router_replay_enabled(config: PolicyConfig) -> bool:
     return bool((config.get("router_replay") or {}).get("enabled", False))
 
 
-def configure_vllm_for_router_replay(config: PolicyConfig) -> None:
-    """Apply vLLM settings required for Megatron router replay correctness."""
-    if not router_replay_enabled(config):
-        return
-
-    generation = config.setdefault("generation", {})
-    vllm_kwargs = generation.setdefault("vllm_kwargs", {})
-    vllm_kwargs["enable_return_routed_experts"] = True
-
-
 def setup_router_replay(config: PolicyConfig) -> None:
     """Install the route fallback before building the Megatron model."""
     if router_replay_enabled(config):

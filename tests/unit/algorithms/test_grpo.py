@@ -92,11 +92,15 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_nemo_gym_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.incompatible_checks.other import (
     check_other as check_other_compatibility,
 )
@@ -132,7 +136,7 @@ from nemo_rl.experience.interfaces import (
     TRAINED_TASK_INDICES_KEY,
 )
 from nemo_rl.experience.rollouts import calculate_rewards
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.interfaces import (
     DisaggConfig,
     SamplerReplayConfig,
@@ -148,6 +152,7 @@ from nemo_rl.utils.timer import Timer
 from tests.unit.algorithms.utils import (
     create_mock_batch,
 )
+from tests.unit.config.validation.opd import resolve_opd_config
 
 
 def _mock_policy_generation() -> MagicMock:
@@ -4545,7 +4550,9 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     tokenizer = MagicMock()
     tokenizer.pad_token_id = 0
     tokenizer.eos_token_id = 1
-    config["policy"]["generation"] = configure_generation_config(generation, tokenizer)
+    config["policy"]["generation"] = configure_generation_token_ids(
+        generation, tokenizer
+    )
     master_config = MasterConfig.model_validate(config)
 
     class DummyCluster:
@@ -4675,193 +4682,52 @@ def test_noncolocated_opd_teachers_reject_automodel(grpo_validation_config):
         check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
-    mock_grpo_components,
-):
-    """Reject teacher placement groups wider than a physical cluster node."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.grpo import setup
-    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.cluster.num_nodes = 3
-    master_config.cluster.gpus_per_node = 4
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    master_config.on_policy_distillation = OnPolicyDistillationConfig.model_validate(
-        {
-            "enabled": True,
-            "teacher_model_by_agent_name": {
-                "default_teacher": "/checkpoints/default_teacher"
-            },
-            "non_colocated_teachers": {
-                "enabled": True,
-                "default_teacher_cfg": {
-                    "num_nodes": 1,
-                },
-            },
-        }
-    )
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger"),
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        patch(
-            "nemo_rl.algorithms.grpo.opd_module.reserve_teacher_clusters"
-        ) as mock_reserve_teacher_clusters,
-        pytest.raises(
-            AssertionError,
-            match=(
-                "OPD teacher 'default_teacher' requests gpus_per_node=8 > "
-                "cluster.gpus_per_node=4"
-            ),
-        ),
-    ):
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
-
-    mock_reserve_teacher_clusters.assert_not_called()
-
-
 @pytest.mark.parametrize(
-    "initial_skip_flag",
-    [None, False],
+    "nodes, teacher_gpus, inference_nodes, inference_gpus, deduplicate, error",
+    [
+        (
+            3,
+            8,
+            1,
+            4,
+            True,
+            "OPD teacher 'math' requests gpus_per_node=8 > cluster.gpus_per_node=4",
+        ),
+        (2, 4, 1, 2, True, None),
+        (2, 4, 1, 2, False, "after reserving OPD teacher nodes"),
+        (2, 4, 1, 4, True, "Not enough GPUs for training"),
+        (3, 4, 1, 4, True, None),
+        (3, 4, 2, 4, True, "requires both training and inference resources"),
+        (3, 4, 1, 2, True, "equal to cluster.gpus_per_node"),
+    ],
 )
-def test_setup_auto_enables_skip_reference_logprobs(
-    monkeypatch, mock_grpo_components, initial_skip_flag
+def test_noncolocated_opd_teacher_resources(
+    nodes, teacher_gpus, inference_nodes, inference_gpus, deduplicate, error
 ):
-    from nemo_rl.algorithms import grpo as grpo_mod
-
-    class DummyLogger:
-        base_log_dir = "/tmp/grpo-test-results"
-
-        def log_hyperparams(self, *_args, **_kwargs):
-            pass
-
-        def log_metrics(self, *_args, **_kwargs):
-            pass
-
-    class DummyCheckpointer:
-        def get_latest_checkpoint_path(self):
-            return None
-
-        def load_training_info(self, _path):
-            return None
-
-        def get_resume_paths(self, _path):
-            return None, None
-
-    class DummyLoader:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def __len__(self):
-            return 1
-
-        def load_state_dict(self, _state):
-            pass
-
-    class DummyCluster:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def world_size(self):
-            return 1
-
-        def get_master_address_and_port(self):
-            return "127.0.0.1", 1234
-
-    class DummyPolicy:
-        def __init__(self, cfg):
-            self.cfg = cfg
-
-        def print_node_ip_and_gpu_id(self):
-            pass
-
-        def init_collective(self, *_args, **_kwargs):
-            return []
-
-        def prepare_refit_info(self):
-            return {}
-
-    class DummySGLangGeneration:
-        num_gpus_per_engine = 1
-        pause_generation_mode = "retract"
-        cfg: dict = {}
-        weight_synchronizer = None
-
-        def finish_generation(self):
-            pass
-
-        def prepare_refit_info(self, _state):
-            pass
-
-        def init_collective(self, *_args, **_kwargs):
-            return []
-
-    monkeypatch.setattr(grpo_mod, "Logger", lambda *_args, **_kwargs: DummyLogger())
-    monkeypatch.setattr(
-        grpo_mod, "CheckpointManager", lambda *_args, **_kwargs: DummyCheckpointer()
+    """Reserve physical teachers before splitting the remaining nodes."""
+    opd = resolve_opd_config(
+        enabled=True,
+        deduplicate_shared_teacher_checkpoints=deduplicate,
+        teacher_model_by_agent_name={"math": "/shared", "code": "/shared"},
+        non_colocated_teachers={
+            "enabled": True,
+            "default_teacher_cfg": {"gpus_per_node": 4},
+            "teacher_overrides": {"math": {"gpus_per_node": teacher_gpus}},
+        },
     )
-    monkeypatch.setattr(
-        grpo_mod, "ClippedPGLossFn", lambda *_args, **_kwargs: MagicMock()
+    resources = {"num_nodes": inference_nodes, "gpus_per_node": inference_gpus}
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"async_engine": True},
+        "colocated": {"enabled": False, "resources": resources},
+    }
+    config = MasterConfig.model_construct(
+        cluster=ClusterConfig(num_nodes=nodes, gpus_per_node=4),
+        policy={"generation": generation},
+        on_policy_distillation=opd,
     )
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", DummyLoader)
-    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", DummyCluster)
-    monkeypatch.setattr(grpo_mod, "Policy", lambda **kw: DummyPolicy(kw["config"]))
-    monkeypatch.setattr(
-        grpo_mod,
-        "SGLangGeneration",
-        lambda *_args, **_kwargs: DummySGLangGeneration(),
-    )
-    monkeypatch.setattr(grpo_mod.ray, "get", lambda x: x)
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["model_name"] = "fake-model"
-    master_config.policy["automodel_cfg"] = {"enabled": False}
-    master_config.policy["megatron_cfg"] = {
-        "enabled": False,
-        "pipeline_model_parallel_size": 1,
-    }
-    master_config.policy["generation"]["backend"] = "sglang"
-    master_config.policy["generation"]["colocated"] = {
-        "enabled": True,
-        "resources": {"gpus_per_node": None, "num_nodes": None},
-    }
-    master_config.policy["generation"]["sglang_cfg"] = {
-        "quantization": {"scheme": "bf16"},
-        "gpus_per_server": 1,
-        "dp_size": 1,
-        "pp_size": 1,
-        "ep_size": 1,
-        "sglang_server_config": {},
-    }
-    master_config.loss_fn = ClippedPGLossConfig(reference_policy_kl_penalty=0.0)
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    if initial_skip_flag is not None:
-        master_config.grpo.skip_reference_policy_logprobs_calculation = (
-            initial_skip_flag
-        )
-    master_config.cluster.gpus_per_node = 4
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 0
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=1)
-
-    grpo_mod.setup(master_config, tokenizer, dataset, None)
-
-    assert master_config.grpo.skip_reference_policy_logprobs_calculation is True
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        check_cross_section(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_real_quant_setup_builds_vllm_from_policy_config(
@@ -9204,7 +9070,7 @@ def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
 
 
 @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
-def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backend):
+def test_async_grpo_uses_gym_engine_overrides(grpo_validation_config, backend):
     config = grpo_validation_config
     config.grpo.async_grpo.enabled = True
     generation = config.policy["generation"]
@@ -9217,8 +9083,9 @@ def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backen
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
     config.env["should_use_nemo_gym"] = True
+    apply_nemo_gym_overrides(dict(config))
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
-    assert not generation[f"{backend}_cfg"]["async_engine"]
+    assert generation[f"{backend}_cfg"]["async_engine"]
 
 
 def test_async_grpo_rejects_sglang(grpo_validation_config):

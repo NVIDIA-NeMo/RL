@@ -25,7 +25,10 @@ import torch
 import zmq
 from torch.distributed._tensor import Shard
 
-from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.constants import (
+    MTP_SPECULATIVE_METHODS,
+    REFITTABLE_FP8_KV_CACHE_DTYPES,
+)
 from nemo_rl.config.utils import is_speculator_type
 from nemo_rl.models.generation.vllm.checkpoint_engine import (
     VllmCheckpointEngineMixin,
@@ -1311,7 +1314,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         """
         if not self._mtp_drafter_weights_from_refit:
             return False
-        if self._speculative_method() not in ("deepseek_mtp", "mtp"):
+        if self._speculative_method() not in MTP_SPECULATIVE_METHODS:
             return False
         if self._get_drafter_model() is None:
             # Silently skipping here is how vLLM 0.29's runner rename went

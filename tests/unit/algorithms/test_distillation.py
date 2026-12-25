@@ -38,6 +38,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
@@ -1471,6 +1472,9 @@ def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypat
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
+    apply_config_overrides(
+        {"policy": master_config.policy}, entrypoint=EntryPoint.DISTILLATION
+    )
     generation_checks.check_generation(
         master_config, entrypoint=EntryPoint.DISTILLATION
     )
@@ -1711,10 +1715,9 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
             runner,
-            "configure_generation_config",
-            side_effect=lambda cfg, _: cfg,
+            "configure_generation_token_ids",
+            side_effect=lambda cfg, _, **kwargs: cfg,
         ),
-        patch.object(runner, "setup_nemo_gym_config"),
         patch.object(runner, "should_use_nemo_gym", return_value=True),
         patch.object(runner, "setup_response_data", return_value=(MagicMock(), None)),
         patch.object(runner, "init_ray"),

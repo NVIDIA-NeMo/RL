@@ -33,6 +33,7 @@ import ray.exceptions
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
@@ -44,7 +45,6 @@ from nemo_rl.environments.nemo_gym import (
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
     set_nemo_gym_log_dir,
-    setup_nemo_gym_config,
     spinup_nemo_gym_actor,
 )
 from nemo_rl.environments.nemo_gym_multi_harness import (
@@ -52,78 +52,6 @@ from nemo_rl.environments.nemo_gym_multi_harness import (
     parse_multi_harness,
     resolve_multi_harness,
 )
-
-
-@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
-def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
-    generation = {
-        "backend": backend,
-        "vllm_cfg": {"async_engine": False, "expose_http_server": False},
-        "mcore_generation_config": {"expose_http_server": False},
-        "trtllm_cfg": {"async_engine": False, "expose_http_server": False},
-        "stop_strings": ["stop"],
-        "stop_token_ids": [1],
-    }
-    config = SimpleNamespace(policy={"generation": generation}, data={})
-
-    setup_nemo_gym_config(config, tokenizer=None)
-
-    assert generation["vllm_cfg"] == {
-        "async_engine": backend == "vllm",
-        "expose_http_server": backend == "vllm",
-    }
-    assert generation["mcore_generation_config"] == {
-        "expose_http_server": backend == "megatron"
-    }
-    assert generation["trtllm_cfg"] == {
-        "async_engine": backend == "trtllm",
-        "expose_http_server": backend == "trtllm",
-    }
-    assert generation["stop_strings"] is None
-    assert generation["stop_token_ids"] is None
-
-
-def test_setup_nemo_gym_config_rejects_unsupported_backend() -> None:
-    config = SimpleNamespace(policy={"generation": {"backend": "unsupported"}}, data={})
-
-    with pytest.raises(ValueError, match="got 'unsupported'"):
-        setup_nemo_gym_config(config, tokenizer=None)
-
-
-@pytest.mark.parametrize("capture_enabled", [False, True])
-@pytest.mark.parametrize("tile_cap", [0, 4])
-@pytest.mark.parametrize(
-    "section,as_list",
-    [
-        ("default", False),
-        ("train", False),
-        ("train", True),
-        ("validation", False),
-        ("validation", True),
-    ],
-)
-def test_setup_nemo_gym_config_rejects_image_tile_cap_before_worker_setup(
-    section: str, as_list: bool, tile_cap: int, capture_enabled: bool
-) -> None:
-    dataset = {"image_max_num_tiles": tile_cap}
-    config = SimpleNamespace(
-        data={section: [{}, dataset] if as_list else dataset},
-        token_capture={"enabled": capture_enabled},
-        policy={"generation": {"backend": "vllm", "vllm_cfg": {}}},
-    )
-    with pytest.raises(ValueError, match="image_max_num_tiles is not supported"):
-        setup_nemo_gym_config(config, tokenizer=None)
-    assert config.policy["generation"] == {"backend": "vllm", "vllm_cfg": {}}
-
-
-@pytest.mark.parametrize("tile_option", [{}, {"image_max_num_tiles": None}])
-def test_setup_nemo_gym_config_allows_unset_image_tile_cap(tile_option: dict) -> None:
-    config = SimpleNamespace(
-        data={"default": tile_option, "train": [tile_option], "validation": None},
-        policy={"generation": {"backend": "vllm", "vllm_cfg": {}}},
-    )
-    setup_nemo_gym_config(config, tokenizer=None)
-    assert config.policy["generation"]["vllm_cfg"]["expose_http_server"] is True
 
 
 @pytest.mark.parametrize(
@@ -1496,6 +1424,7 @@ def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(
     from nemo_rl.algorithms.grpo import MasterConfig
 
     env = _shard_env_configs()
+    env["should_use_nemo_gym"] = True
     env["nemo_gym"]["shards"][1]["overrides"] = {
         "policy_model": {
             "responses_api_models": {
@@ -1518,7 +1447,7 @@ def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(
             }
         },
     )
-    setup_nemo_gym_config(config, tokenizer=None)
+    apply_config_overrides(dict(config), entrypoint=EntryPoint.GRPO)
     cluster = _FakeGymCluster()
 
     with _patched_cluster(cluster):
@@ -1556,7 +1485,8 @@ def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(
 
 
 def _turn_priority_config(env: dict, **generation) -> SimpleNamespace:
-    return SimpleNamespace(
+    env.setdefault("should_use_nemo_gym", True)
+    config = SimpleNamespace(
         env=env,
         data={},
         policy={
@@ -1567,6 +1497,8 @@ def _turn_priority_config(env: dict, **generation) -> SimpleNamespace:
             }
         },
     )
+    apply_config_overrides(vars(config), entrypoint=EntryPoint.GRPO)
+    return config
 
 
 def _build_policy_model(config: SimpleNamespace) -> dict:
@@ -1593,8 +1525,6 @@ def test_prioritize_later_turns_sets_the_engine_policy_and_gyms_turn_priority(
     }
     config = _turn_priority_config(env, vllm_kwargs={"seed": 3})
 
-    setup_nemo_gym_config(config, tokenizer=None)
-
     assert config.policy["generation"]["vllm_kwargs"] == {
         "seed": 3,
         "scheduling_policy": "priority",
@@ -1611,10 +1541,9 @@ def test_prioritize_later_turns_sets_the_engine_policy_and_gyms_turn_priority(
 def test_prioritize_later_turns_off_leaves_gym_and_the_engine_alone(
     detected_uv_dirs,
 ):
-    config = _turn_priority_config({"nemo_gym": {}})
-    config.policy["generation"]["vllm_cfg"]["prioritize_later_turns"] = False
-
-    setup_nemo_gym_config(config, tokenizer=None)
+    config = _turn_priority_config(
+        {"nemo_gym": {}}, vllm_cfg={"prioritize_later_turns": False}
+    )
 
     assert "vllm_kwargs" not in config.policy["generation"]
     assert "turn_priority" not in config.env["nemo_gym"]
@@ -1645,7 +1574,6 @@ def test_prioritize_later_turns_rejects_a_conflicting_policy_model(
         }
     }
     config = _turn_priority_config(env)
-    setup_nemo_gym_config(config, tokenizer=None)
 
     with pytest.raises(ValueError, match=match):
         _build_policy_model(config)
@@ -1655,8 +1583,6 @@ def test_prioritize_later_turns_reaches_gym_through_the_dynamo_frontend(
     detected_uv_dirs,
 ):
     config = _turn_priority_config({"nemo_gym": {}}, dynamo=True)
-
-    setup_nemo_gym_config(config, tokenizer=None)
 
     # Dynamo's engines are the worker's own AsyncLLM, built from vllm_kwargs.
     assert config.policy["generation"]["vllm_kwargs"] == {
@@ -1675,7 +1601,6 @@ def test_prioritize_later_turns_writes_only_gym_fields(detected_uv_dirs, dynamo)
     from responses_api_models.vllm_model.app import VLLMModelConfig
 
     config = _turn_priority_config({"nemo_gym": {}}, dynamo=dynamo)
-    setup_nemo_gym_config(config, tokenizer=None)
 
     vllm_model = _build_policy_model(config)
     assert vllm_model["priority_by_turn"] is True
@@ -1687,11 +1612,10 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
     # Both keys set, but nothing sends a priority: NeMo RL's own rollouts send none.
     config = _turn_priority_config(
         {"should_use_nemo_gym": False},
+        vllm_cfg={"prioritize_later_turns": prioritize_later_turns},
         vllm_kwargs={"scheduling_policy": "priority"},
     )
-    config.policy["generation"]["vllm_cfg"]["prioritize_later_turns"] = (
-        prioritize_later_turns
-    )
+    assert "nemo_gym" not in config.env
 
     if prioritize_later_turns:
         with pytest.raises(
@@ -1715,9 +1639,6 @@ def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
     config = _turn_priority_config(
         {"should_use_nemo_gym": True},
         vllm_kwargs={"scheduling_policy": "priority"},
-    )
-    config.policy["generation"]["vllm_cfg"].update(
-        async_engine=True, expose_http_server=True
     )
 
     check_generation(config, entrypoint=EntryPoint.GRPO)
@@ -1744,7 +1665,6 @@ def test_build_nemo_gym_actors_gives_every_actor_the_turn_priority(
         }
     }
     config = _turn_priority_config(env)
-    setup_nemo_gym_config(config, tokenizer=None)
     cluster = _FakeGymCluster()
 
     with _patched_cluster(cluster):

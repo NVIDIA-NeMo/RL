@@ -42,18 +42,10 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.nemo_gym import (
-    setup_nemo_gym_config,
-    should_use_nemo_gym,
-)
+from nemo_rl.environments.nemo_gym import should_use_nemo_gym
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.rollouts import run_nemo_gym_rollout_sync
-from nemo_rl.models.generation import (
-    configure_generation_config,
-    draft_full_refit_enabled,
-)
-from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
-from nemo_rl.models.policy.draft_config import draft_refit_enabled
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -154,7 +146,6 @@ def main() -> None:
         config = validate_config(
             config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
         )
-        materialize_vllm_video_config(config.policy, config.data)
         print("Applied CLI overrides")
 
     # Get the next experiment directory with incremented ID
@@ -175,18 +166,8 @@ def main() -> None:
         assert config.policy["generation"] is not None, (
             "A generation config is required for GRPO"
         )
-        has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
-        trains_mtp = (
-            "megatron_cfg" in config.policy
-            and config.policy["megatron_cfg"]["enabled"]
-            and bool(config.policy["megatron_cfg"].get("mtp_num_layers"))
-        )
-        config.policy["generation"] = configure_generation_config(
-            config.policy["generation"],
-            tokenizer,
-            has_refit_draft_weights=has_refit_draft_weights,
-            trains_mtp=trains_mtp,
-            draft_full_refit=draft_full_refit_enabled(config.policy),
+        config.policy["generation"] = configure_generation_token_ids(
+            config.policy["generation"], tokenizer, use_nemo_gym=True
         )
         if is_vlm and "vllm_cfg" in config.policy["generation"]:
             assert not config.policy["generation"]["vllm_cfg"]["skip_tokenizer_init"], (
@@ -194,10 +175,6 @@ def main() -> None:
                 "so skip_tokenizer_init must be set to False."
             )
 
-        # NeMo-Gym specific config setup.
-        setup_nemo_gym_config(config, tokenizer)
-
-    # We assert here since this is right after the final config has been materialized.
     assert should_use_nemo_gym(config)
 
     # `is_trajectory_collection` is a NeMo-RL-side control-flow knob; pop it

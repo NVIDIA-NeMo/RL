@@ -27,7 +27,6 @@ from typing import (
     AsyncGenerator,
     Optional,
     Union,
-    cast,
 )
 
 import numpy as np
@@ -70,7 +69,6 @@ from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
 from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
 from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
-    assert_reload_refit_config_supported,
     compute_engine_step_metrics,
     compute_spec_decode_metrics,
     resolve_generation_worker_cls,
@@ -93,7 +91,6 @@ from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 from nemo_rl.weight_sync.membership import RefitMembership
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.models.generation.dynamo.managed_runtime import ManagedDynamoRuntime
@@ -211,21 +208,6 @@ class VllmGeneration(GenerationInterface):
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
     dynamo_frontend_urls: tuple[str, ...] = ()
 
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Check vLLM settings derived during SingleController setup."""
-        generation_config = cast(VllmConfig, master_config.policy["generation"])
-        assert_reload_refit_config_supported(generation_config)
-        if dynamo_enabled(generation_config):
-            if master_config.env.get("should_use_nemo_gym") and generation_config[
-                "vllm_cfg"
-            ].get("skip_tokenizer_init"):
-                raise ValueError(
-                    "vllm_cfg.skip_tokenizer_init=true does not work with NeMo-Gym "
-                    "and policy.generation.dynamo=true: the engine detokenizes the "
-                    "replies Gym's chat calls get through the frontend."
-                )
-
     @staticmethod
     def init_cluster_placement_groups(
         cluster: RayVirtualCluster,
@@ -311,17 +293,6 @@ class VllmGeneration(GenerationInterface):
             f"Provided keys: {', '.join(self.cfg.keys())}\n"
             f"Please update your configuration to include all required VLLM parameters."
         )
-
-        discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
-        if discard_weights_on_sleep is True:
-            if self._speculation_blocks_weight_discard():
-                raise ValueError(
-                    "generation.vllm_cfg.discard_weights_on_sleep is not supported "
-                    "with this speculative decoding method and policy refit "
-                    "configuration. Disable discard for this configuration. See #2646."
-                )
-
-        assert_reload_refit_config_supported(self.cfg)
 
         if self.cfg["vllm_cfg"]["async_engine"]:
             worker_cls = "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
@@ -1782,29 +1753,6 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error during policy preparation: {e}")
             return False
-
-    def _speculation_blocks_weight_discard(self) -> bool:
-        """Return whether the speculative decoding and refit setup blocks discard."""
-        vllm_kwargs = self.cfg.get("vllm_kwargs")
-        if not vllm_kwargs:
-            return False
-
-        speculative_config = vllm_kwargs.get("speculative_config")
-        if (
-            not speculative_config
-            or speculative_config.get("num_speculative_tokens") == 0
-        ):
-            return False
-
-        method = speculative_config.get("method")
-        if method in ("deepseek_mtp", "mtp"):
-            return self.cfg.get("_mtp_weights_from_refit") is not True
-
-        # Partial streams can omit draft-private parameters such as embeddings.
-        return (
-            self.cfg.get("_draft_weights_from_refit") is not True
-            or self.cfg.get("_draft_full_refit") is not True
-        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""

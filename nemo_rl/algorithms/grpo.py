@@ -79,6 +79,7 @@ from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
+    get_opd_teachers,
     get_reward_model_config,
     get_reward_model_reservation,
     skip_policy_logprob,
@@ -139,7 +140,6 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
     GenerationInterface,
     GenerationSamplingParams,
     should_use_async_rollouts,
@@ -150,19 +150,11 @@ from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
-from nemo_rl.models.generation.vllm.config import (
-    merge_vllm_hf_overrides,
-    normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
-)
-from nemo_rl.models.megatron.router_replay import (
-    configure_vllm_for_router_replay,
-    router_replay_enabled,
-)
+from nemo_rl.models.generation.vllm.config import normalize_nvfp4_pertoken_policy_config
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.telemetry.instrumentation import (
     RL_ITERATION_ATTR,
@@ -679,17 +671,11 @@ def setup(
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
 
-    checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
-    if checkpointing_pretrained is not None:
-        policy_config["pretrained_checkpoint"] = checkpointing_pretrained
-
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
-    configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="grpo")
-        normalize_vllm_refit_config(cast(VllmConfig, generation_config))
     enable_nemo_gym = should_use_nemo_gym(master_config)
 
     # Set seed for all random number generators
@@ -867,27 +853,11 @@ def setup(
     policy_nodes = total_nodes - rm_nodes
 
     # Reserve nodes for non-colocated OPD teachers so training doesn't claim them.
-    opd_teacher_nodes = 0
     enable_opd_teachers = opd_module.is_non_colocated_teachers_enabled(master_config)
     if enable_opd_teachers:
-        from nemo_rl.models.policy.teacher_worker_group import (
-            create_teacher_configs_from_opd_config,
-        )
-
-        opd_cfg = opd_module._opd_cfg(master_config)
-        teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
-        for tcfg in teacher_configs:
-            assert tcfg.gpus_per_node <= cluster_config.gpus_per_node, (
-                f"OPD teacher '{tcfg.alias}' requests gpus_per_node={tcfg.gpus_per_node} > "
-                f"cluster.gpus_per_node={cluster_config.gpus_per_node}; "
-                "each teacher placement group must fit on one node."
-            )
-            opd_teacher_nodes += tcfg.num_nodes
+        teachers = get_opd_teachers(master_config)
+        opd_teacher_nodes = sum(teacher.num_nodes for teacher in teachers)
         policy_nodes -= opd_teacher_nodes
-        assert policy_nodes > 0, (
-            "policy_nodes must be > 0 after reserving OPD teacher nodes, but got "
-            f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} + opd_teacher_nodes:{opd_teacher_nodes} = total_nodes:{total_nodes}"
-        )
         print(
             f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} + opd_teacher_nodes:{opd_teacher_nodes} = total_nodes:{total_nodes}",
             flush=True,
@@ -939,58 +909,10 @@ def setup(
         )
 
         if policy_nodes == 1:
-            # When policy_nodes == 1, train and inference are on the same node
-            if enable_opd_teachers:
-                assert (
-                    inference_gpus_per_node is not None and inference_gpus_per_node > 0
-                ), (
-                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
-                    "when policy_nodes = 1 and inference is non-colocated, "
-                    f"but got {inference_gpus_per_node}."
-                )
-                configured_nodes = generation_config["colocated"]["resources"][
-                    "num_nodes"
-                ]
-                assert configured_nodes is None or configured_nodes == 1, (
-                    "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
-                    "when policy_nodes = 1 and inference is non-colocated, "
-                    f"but got {configured_nodes}."
-                )
-
+            # training and generation share the remaining node
             train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
-            if enable_opd_teachers:
-                assert train_gpus_per_node > 0, (
-                    "No enough GPUs for training, "
-                    f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
-                    + (
-                        f" - rm_gpus_per_node:{rm_gpus_per_node}"
-                        if rm_gpus_per_node
-                        else ""
-                    )
-                )
         else:
-            # train, inference, and reward model are all on different nodes
-            if enable_opd_teachers:
-                assert inference_nodes is not None and inference_nodes > 0, (
-                    "policy.generation.colocated.resources.num_nodes must be > 0 "
-                    "when cluster.num_nodes > 1 and inference is non-colocated, "
-                    f"but got {inference_nodes}."
-                )
-                assert (
-                    inference_gpus_per_node is not None
-                    and inference_gpus_per_node == cluster_config.gpus_per_node
-                ), (
-                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
-                    "when cluster.num_nodes > 1 and inference is non-colocated, "
-                    f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
-                )
             train_nodes -= inference_nodes
-
-        if enable_opd_teachers:
-            assert train_nodes > 0 and inference_nodes > 0, (
-                f"Non-colocated mode requires train_nodes > 0 and inference_nodes > 0, "
-                f"got train_nodes={train_nodes}, inference_nodes={inference_nodes}"
-            )
 
         # Build topology-aware domain constraints for placement groups.
         # Each selected node's bundles are pinned to a specific NVLink domain so
@@ -1180,8 +1102,6 @@ def setup(
         is True
     )
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
-    generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
     remote_transport = None
     remote_synchronizer_cls = None
     remote_baseline_init_refs: list[Any] = []
@@ -1205,18 +1125,6 @@ def setup(
 
     # Define initialization functions that will be used in all paths
     init_reference_model = loss_config.reference_policy_kl_penalty > 0
-
-    # Auto-enable skip_reference_policy_logprobs_calculation when the reference model is not loaded.
-    if (
-        not init_reference_model
-        and not grpo_config.skip_reference_policy_logprobs_calculation
-    ):
-        grpo_config.skip_reference_policy_logprobs_calculation = True
-        print(
-            "Auto-enabling `grpo.skip_reference_policy_logprobs_calculation=True` "
-            "because `loss_fn.reference_policy_kl_penalty == 0` "
-            "(reference model is not loaded)."
-        )
 
     def init_policy(reserved_http_server_ports: Optional[dict[int, int]] = None):
         """Initialize policy training workers."""
@@ -1388,7 +1296,7 @@ def setup(
 
             def init_nemo_gym():
                 """Spin up NeMo Gym servers against the reserved URLs."""
-                return _spinup_nemo_gym(reserved_urls, generation_config["model_name"])
+                return _spinup_nemo_gym(reserved_urls, policy_config["model_name"])
 
             # Exactly one task adopts the reserved port: the policy when colocated
             # (generation wraps it), else the dedicated generation policy.
@@ -1487,10 +1395,6 @@ def setup(
             checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
             assert checkpoint_engine_config is not None
 
-        configure_vllm_for_router_replay(policy_config)
-        vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
-        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
-
         # Real-quant vLLM loads the policy-exported ModelOpt config, so the
         # policy is built first rather than in parallel with generation.
         real_quant_policy = None
@@ -1539,7 +1443,7 @@ def setup(
                 """Spin up NeMo Gym servers with the pre-assigned vLLM URLs."""
                 return _spinup_nemo_gym(
                     deferred_vllm.client_base_urls,
-                    generation_config["model_name"],
+                    policy_config["model_name"],
                     policy_api_key=deferred_vllm.http_server_api_key,
                 )
 
@@ -1621,10 +1525,6 @@ def setup(
     elif backend == "sglang":
         generation_config = cast(SGLangConfig, generation_config)
 
-        # Set model_path if not already set
-        if "model_path" not in generation_config["sglang_cfg"]:
-            generation_config["sglang_cfg"]["model_path"] = policy_config["model_name"]
-
         policy_generation, policy = initialize_generation_with_policy(
             init_generation_fn=init_sglang,
             colocated_inference=colocated_inference,
@@ -1660,7 +1560,7 @@ def setup(
         if enable_nemo_gym:
             nemo_gym_actor, nemo_gym_time = _spinup_nemo_gym(
                 policy_generation.dp_openai_server_base_urls,
-                generation_config["model_name"],
+                policy_config["model_name"],
             )
             setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
 
@@ -3471,15 +3371,6 @@ def _grpo_train_impl(
                         policy_generation.clear_logger_metrics()
                     # Use NeMo-Gym rollouts if enabled. We cascade NeMo-Gym first since NeMo-Gym requires async rollouts.
                     if should_use_nemo_gym(master_config):
-                        # configure_generation_config auto-fills stop_token_ids from the EOS
-                        # token, but run_async_nemo_gym_rollout asserts these are unset because
-                        # NeMo-Gym manages its own stop criteria. Clear them here so the
-                        # assertion reflects user intent (null in YAML) rather than the auto-fill.
-                        generation_config: GenerationConfig = {
-                            **master_config.policy["generation"],
-                            "stop_token_ids": None,
-                            "stop_strings": None,
-                        }
                         nemo_gym_rollout_result = run_nemo_gym_rollout_sync(
                             policy_generation=policy_generation,
                             input_batch=repeated_batch,
@@ -3488,7 +3379,7 @@ def _grpo_train_impl(
                             max_seq_len=master_config.policy[
                                 "max_total_sequence_length"
                             ],
-                            generation_config=generation_config,
+                            generation_config=master_config.policy["generation"],
                             num_generations_per_prompt=(
                                 master_config.grpo.num_generations_per_prompt
                             ),

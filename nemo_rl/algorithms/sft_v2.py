@@ -37,7 +37,6 @@ from nemo_rl.algorithms.metric_utils import (
 )
 from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.data import DataConfig
 from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
@@ -553,11 +552,6 @@ def setup_sft_v2(
     """Build the V2 cluster, TQPolicy, placement, and resume state."""
     setup_started = time.monotonic()
     set_seed(master_config.sft.seed)
-    pretrained_checkpoint = master_config.checkpointing.pretrained_checkpoint
-    if pretrained_checkpoint is not None:
-        master_config.policy["pretrained_checkpoint"] = pretrained_checkpoint
-    master_config.policy["worker_extension_cls_fqn"] = SFT_V2_WORKER
-
     processor = None
     tokenizer = tokenizer_or_processor
     if not isinstance(tokenizer_or_processor, PreTrainedTokenizerBase):

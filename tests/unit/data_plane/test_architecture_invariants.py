@@ -74,7 +74,7 @@ def test_generic_launchers_reject_nemo_gym_configs(
             "shutdown_telemetry": lambda: None,
             "startup_span": nullcontext,
         },
-        "run_vlm_grpo": {"materialize_vllm_video_config": lambda *_: None},
+        "run_vlm_grpo": {},
     }
     for name, fake in {**common_fakes, **launcher_fakes[launcher]}.items():
         monkeypatch.setattr(module, name, fake)

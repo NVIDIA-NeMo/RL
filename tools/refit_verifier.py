@@ -82,7 +82,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation import configure_generation_token_ids
 from nemo_rl.models.generation.constants import SGLANG_BACKEND
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
@@ -324,7 +324,7 @@ def setup_configs(args, tokenizer):
     }
 
     # Configure vLLM with tokenizer
-    vllm_config = configure_generation_config(vllm_config, tokenizer)
+    vllm_config = configure_generation_token_ids(vllm_config, tokenizer)
 
     config = validate_config(
         {"policy": {**megatron_config, "generation": vllm_config}},
@@ -368,7 +368,7 @@ def setup_clusters_and_policies(args, megatron_config, vllm_config, tokenizer):
     # Create vLLM inference configuration with limited generation
     vllm_inference_config = vllm_config.copy()
     vllm_inference_config["max_new_tokens"] = args.max_new_tokens
-    vllm_inference_config = configure_generation_config(
+    vllm_inference_config = configure_generation_token_ids(
         vllm_inference_config, tokenizer
     )
 
@@ -756,7 +756,7 @@ def main_sglang():
     )
 
     generation_config = cast(
-        SGLangConfig, configure_generation_config(generation_config, tokenizer)
+        SGLangConfig, configure_generation_token_ids(generation_config, tokenizer)
     )
     generation_config["model_name"] = policy_config["model_name"]
     generation_config["sglang_cfg"].setdefault(

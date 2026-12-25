@@ -144,9 +144,6 @@ from nemo_rl.experience.mask_sample_rules import (
     parse_mask_sample_rules,
 )
 from nemo_rl.experience.reward_penalties import scored_text_checks
-from nemo_rl.models.generation.dynamo.config import (
-    dynamo_enabled,
-)
 from nemo_rl.models.generation.interfaces import (
     resolve_routed_experts_dtype_name_for_model,
     should_use_async_rollouts,
@@ -154,7 +151,6 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.score_centering import (
     build_score_centering_request_overrides,
 )
-from nemo_rl.models.generation.vllm.config import enable_vllm_turn_priority
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
@@ -753,7 +749,7 @@ class NemoGymConfig(TypedDict):
     # starts local Gym services first, then waits for every target before it
     # exposes its rollout collection helper to the training driver.
     external_service_readiness: NotRequired[ExternalServiceReadinessConfig | None]
-    # Multimodal fields (populated by `setup_nemo_gym_config` when VLM is enabled).
+    # VLM actors reconstruct the processor from the resolved tokenizer settings.
     tokenizer_config: NotRequired[
         Optional[TokenizerConfig]
     ]  # For processor reconstruction inside the actor
@@ -3225,66 +3221,6 @@ def validate_reward_components_match_scalar(nemo_gym_results: List[dict]) -> Non
 ########################################
 # Global config utils
 ########################################
-
-
-def setup_nemo_gym_config(config, tokenizer) -> None:
-    # Validate before starting any workers. Capture preserves the generated
-    # media tensors but does not make the dynamic tiler honor this option.
-    for section in ("default", "train", "validation"):
-        datasets = config.data.get(section)
-        if datasets is None:
-            continue
-        for dataset in datasets if isinstance(datasets, list) else [datasets]:
-            if dataset.get("image_max_num_tiles") is not None:
-                raise ValueError(
-                    f"data.{section}.image_max_num_tiles is not supported by "
-                    "NeMo Gym, with or without token capture. Remove this "
-                    "setting; per-dataset image tile caps are not implemented."
-                )
-
-    generation_config = config.policy["generation"]
-
-    # Enable the backend's OpenAI-compatible server.
-    if generation_config["backend"] == "vllm":
-        generation_config["vllm_cfg"]["async_engine"] = True
-        generation_config["vllm_cfg"]["expose_http_server"] = True
-        if generation_config["vllm_cfg"].get("prioritize_later_turns"):
-            enable_vllm_turn_priority(generation_config)
-            # Each actor applies it to its own composed config (_apply_turn_priority).
-            config.env.setdefault("nemo_gym", {})["turn_priority"] = True
-    elif generation_config["backend"] == "megatron":
-        # Megatron inference is always async. At startup, outdated_checks.py
-        # rejects an explicit mcore_generation_config.async_engine setting.
-        generation_config["mcore_generation_config"]["expose_http_server"] = True
-    elif generation_config["backend"] == "trtllm":
-        # Must stay in sync with should_use_nemo_gym, which reads
-        # trtllm_cfg.expose_http_server to decide Gym owns the rollouts. Under
-        # disaggregation the server is also what the disagg frontend reaches
-        # each engine on, so there is no non-HTTP Gym path for this backend.
-        generation_config["trtllm_cfg"]["async_engine"] = True
-        generation_config["trtllm_cfg"]["expose_http_server"] = True
-    else:
-        raise ValueError(
-            "NeMo-Gym setup supports vllm, megatron, or trtllm "
-            f"generation; got {generation_config['backend']!r}"
-        )
-
-    # Stop strings or token ids are not supported
-    generation_config["stop_strings"] = None
-    generation_config["stop_token_ids"] = None
-
-    if dynamo_enabled(generation_config):
-        # Gym's policy model calls the Dynamo frontend in Gym's Dynamo dialect.
-        # Each actor applies it to its own composed config (_apply_dynamo_dialect),
-        # so it never becomes a policy_model overlay that a shard must claim.
-        config.env.setdefault("nemo_gym", {})["dynamo_dialect"] = True
-
-    # For VLM runs, plumb the tokenizer config into the gym env config so the
-    # NemoGym actor can reconstruct the processor inside itself (needed for
-    # multi-turn multimodal postprocessing).
-    if config.policy.get("is_vlm"):
-        env_cfg = config.env.setdefault("nemo_gym", {})
-        env_cfg.setdefault("tokenizer_config", dict(config.policy["tokenizer"]))
 
 
 def build_nemo_gym_config(

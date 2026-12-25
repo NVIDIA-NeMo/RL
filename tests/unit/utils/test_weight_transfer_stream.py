@@ -550,7 +550,7 @@ def test_sparse_stream_sends_only_owned_export_chunks() -> None:
     assert sorted(sent) == [0, 1]
 
 
-def test_s3_manifest_transport_validates_configuration(monkeypatch) -> None:
+def test_s3_manifest_transport_requires_receiver_url() -> None:
     tracker = SimpleNamespace(refit_config=_refit_config(s3_bucket="bucket"))
     kwargs = {
         "iterator": (),
@@ -564,12 +564,6 @@ def test_s3_manifest_transport_validates_configuration(monkeypatch) -> None:
     with pytest.raises(ValueError, match="URL is required"):
         weight_transfer_stream.stream_sparse_delta_payloads_via_s3_manifest(
             refit_targets=[], **kwargs
-        )
-
-    tracker.refit_config = _refit_config()
-    with pytest.raises(RuntimeError, match="refit_cfg.sparse.storage.s3_bucket"):
-        weight_transfer_stream.stream_sparse_delta_payloads_via_s3_manifest(
-            refit_targets=["http://receiver"], **kwargs
         )
 
 

@@ -51,8 +51,6 @@ if TYPE_CHECKING:
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support across algorithms."""
     # resolve config
-    grpo = getattr(config, "grpo", None)
-    ppo = getattr(config, "ppo", None)
     opd = getattr(config, "on_policy_distillation", None)
     opd_enabled = opd is not None and opd.enabled
     policy = get_policy_config(config)
@@ -61,10 +59,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
-        # resolve config
-        loss_fn = config.loss_fn
-
         # group token mean
+        ppo = getattr(config, "ppo", None)
+        loss_fn = config.loss_fn
         if loss_fn.resolved_normalization == "group_token_mean":
             if (
                 entrypoint != EntryPoint.SINGLE_CONTROLLER
@@ -80,14 +77,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         # resolve config
-        loss_fn = config.loss_fn
         path = entrypoint.value
-        algo = get_algo_config(config)
-        async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
-        async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
-        async_rl_enabled = async_grpo_enabled or async_ppo_enabled
 
         # score_centering
+        loss_fn = config.loss_fn
         if loss_fn.score_centering:
             raise_unsupported_feature(
                 feature="score centering",
@@ -96,6 +89,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # sampling and rewards
+        algo = get_algo_config(config)
+        async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+        async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+        async_rl_enabled = async_grpo_enabled or async_ppo_enabled
         if async_rl_enabled:
             unsupported = [
                 name
@@ -115,13 +112,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo (legacy and single controller) and ppo (single controller only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
-        # resolve config
-        loss_fn = config.loss_fn
+        # non-colocated opd teachers
         teachers = opd.non_colocated_teachers if opd_enabled else None
         automodel = policy.get("automodel_cfg") if policy else None
         automodel_enabled = is_automodel_enabled(automodel)
-
-        # non-colocated opd teachers
         if (
             teachers is not None
             and teachers.enabled
@@ -135,10 +129,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # in-loss filtering
+        loss_fn = config.loss_fn
         if loss_fn.seq_logprob_error_in_loss:
-            # resolve config
-            draft = get_draft_config(policy) if policy else None
-
             # training backend
             if not megatron_enabled:
                 raise_unsupported_feature(
@@ -148,6 +140,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # auxiliary losses
+            draft = get_draft_config(policy) if policy else None
             if (
                 megatron.get("mtp_num_layers")
                 or (draft is not None and draft.enabled)
@@ -161,15 +154,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
     # grpo (legacy and single controller)
+    grpo = getattr(config, "grpo", None)
     if entrypoint == EntryPoint.GRPO or (
         entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
     ):
-        # resolve config
-        loss_fn = config.loss_fn
-
         # gdpo uses per-objective rewards
         if grpo.adv_estimator.name == "gdpo":
             # reward-side kl
+            loss_fn = config.loss_fn
             if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
                 raise_unsupported_feature(
                     feature="reward-side KL",
@@ -229,11 +221,8 @@ def check_eval(config: BaseModel) -> None:
 
 def check_grpo(config: GRPOMasterConfig) -> None:
     """Reject unsupported configurations for grpo."""
-    # resolve config
-    grpo = config.grpo
-    opd = config.on_policy_distillation
-
     # full-vocabulary distillation
+    opd = config.on_policy_distillation
     if opd is not None and opd.enabled and opd.full is not None and opd.full.enabled:
         raise_unsupported_feature(
             feature="on_policy_distillation.full",
@@ -242,6 +231,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         )
 
     # agent_overrides
+    grpo = config.grpo
     if grpo.agent_overrides:
         raise_unsupported_feature(
             feature="grpo.agent_overrides",
@@ -260,8 +250,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
     # resolve config
     ppo = config.ppo
     loss_fn = config.loss_fn
-    privileged_value = config.value.get("privileged_value")
-    async_ppo_enabled = ppo.async_ppo is not None and ppo.async_ppo.enabled
 
     # dedicated critic
     if config.value.get("dedicated"):
@@ -296,6 +284,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
         )
 
     # privileged value
+    privileged_value = config.value.get("privileged_value")
     if privileged_value is not None and privileged_value.enabled:
         raise_unsupported_feature(
             feature="value.privileged_value",
@@ -312,6 +301,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
         )
 
     # async ppo
+    async_ppo_enabled = ppo.async_ppo is not None and ppo.async_ppo.enabled
     if async_ppo_enabled:
         # epoch limit
         if ppo.max_num_epochs != -1:
@@ -337,34 +327,29 @@ def check_rm(config: RMMasterConfig) -> None:
 
 def check_sft(config: SFTMasterConfig) -> None:
     """Reject unsupported configurations for sft."""
-    # resolve config
-    sft = config.sft
-    policy = config.policy
-    draft = get_draft_config(policy)
-    draft_enabled = draft is not None and draft.enabled
-    dynamic_batching_enabled = policy["dynamic_batching"]["enabled"]
-    router_replay = policy.get("router_replay")
-    router_replay_enabled = bool(router_replay and router_replay["enabled"])
-    packing = policy.get("sequence_packing")
-    fuse_loss = bool(packing and packing.get("fuse_loss"))
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
-    use_fused_linear_logprobs = bool(
-        megatron_enabled and megatron.get("use_fused_linear_logprobs")
-    )
-    # data
+    # direct megatron-lm prepacked sft
     data = config.data
-    data_default = data.get("default")
-    default_dataset_name = data_default.get("dataset_name") if data_default else None
     direct_packing = any(
-        dict(dataset).get("dataset_name", default_dataset_name) == "megatron_sft_packed"
+        dict(dataset).get("dataset_name") == "megatron_sft_packed"
         for split in (data["train"], data.get("validation"))
         if split is not None
         for dataset in (split if isinstance(split, list) else [split])
     )
-
-    # direct megatron-lm prepacked sft
     if direct_packing:
+        sft = config.sft
+        policy = config.policy
+        draft = get_draft_config(policy)
+        draft_enabled = draft is not None and draft.enabled
+        dynamic_batching_enabled = policy["dynamic_batching"]["enabled"]
+        router_replay = policy.get("router_replay")
+        router_replay_enabled = bool(router_replay and router_replay["enabled"])
+        packing = policy.get("sequence_packing")
+        fuse_loss = bool(packing and packing.get("fuse_loss"))
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+        use_fused_linear_logprobs = bool(
+            megatron_enabled and megatron.get("use_fused_linear_logprobs")
+        )
         unsupported = [
             name
             for name, enabled in (
@@ -392,19 +377,14 @@ def check_sft(config: SFTMasterConfig) -> None:
 def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Reject unsupported configurations for sft_v2."""
     # resolve config
-    sft = config.sft
-    policy = config.policy
-    dynamic_batching = policy["dynamic_batching"]
-    megatron = policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
     data = config.data
-    energon = data.get("energon")
-    data_validation = data.get("validation")
-    metric_name = config.checkpointing.metric_name
 
     # energon packing
+    policy = config.policy
+    energon = data.get("energon")
     if energon is not None and energon.task_encoder.packing is not None:
         # dynamic_batching
+        dynamic_batching = policy["dynamic_batching"]
         if dynamic_batching["enabled"]:
             raise_unsupported_feature(
                 feature="dynamic batching",
@@ -413,6 +393,8 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             )
 
         # hybridep
+        megatron = policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
         if (
             megatron_enabled
             and megatron.get("moe_token_dispatcher_type") == "flex"
@@ -425,6 +407,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             )
 
     # validation
+    sft = config.sft
     if sft.val_period != 0 or sft.val_at_start or sft.val_at_end:
         raise_unsupported_feature(
             feature="validation",
@@ -433,6 +416,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
         )
 
     # data.validation
+    data_validation = data.get("validation")
     if data_validation is not None:
         raise_unsupported_feature(
             feature="validation data",
@@ -441,6 +425,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
         )
 
     # checkpointing.metric_name
+    metric_name = config.checkpointing.metric_name
     if metric_name is not None and metric_name.startswith("val:"):
         raise_unsupported_feature(
             feature=f"checkpointing.metric_name={metric_name!r}",
@@ -468,23 +453,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     token_capture = config.token_capture
     forest = token_capture.forest
     on_policy_distillation = config.on_policy_distillation
-    ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
-    automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
     value = config.value
-    value_automodel = value.get("automodel_cfg") if value else None
-    value_automodel_enabled = is_automodel_enabled(value_automodel)
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
     backend = generation["backend"]
-    router_replay = policy.get("router_replay")
     async_rl = config.async_rl
     sampler = async_rl.sampler
     failure = async_rl.rollout_failure
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
-    validation_enabled = is_validation_enabled(algo)
 
     # dedicated critic
     if value and value.get("dedicated") and not megatron_enabled:
@@ -495,6 +473,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # only the Megatron critic implements setup_data_plane via TQWorkerMixin
+    value_automodel = value.get("automodel_cfg") if value else None
+    value_automodel_enabled = is_automodel_enabled(value_automodel)
     if value_automodel_enabled:
         raise_unsupported_feature(
             feature="an Automodel critic",
@@ -503,18 +483,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # automodel training
+    automodel = policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
     if automodel_enabled:
-        # resolve config
-        pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
-        sp_enabled = automodel.get("sequence_parallel", False)
-        packing = policy.get("sequence_packing")
-        packing_enabled = bool(packing and packing["enabled"])
-        lora = automodel.get("lora_cfg")
-        lora_enabled = bool(lora and lora["enabled"])
-        draft = get_draft_config(policy)
-        dapo = grpo is not None and grpo.use_dynamic_sampling
-
         # streaming training
+        pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
         if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
@@ -522,6 +495,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
             )
 
+        # unsupported automodel settings
+        sp_enabled = automodel.get("sequence_parallel", False)
+        packing = policy.get("sequence_packing")
+        packing_enabled = bool(packing and packing["enabled"])
+        lora = automodel.get("lora_cfg")
+        lora_enabled = bool(lora and lora["enabled"])
+        draft = get_draft_config(policy)
+        dapo = grpo is not None and grpo.use_dynamic_sampling
         unsupported = {
             # policy
             "policy.sequence_packing.enabled": packing_enabled,
@@ -616,11 +597,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # streaming ppo
     if ppo is not None and streaming and megatron_enabled:
-        # resolve config
-        ddp = megatron.get("distributed_data_parallel_config")
-        fp8 = megatron.get("fp8_cfg")
-
         # megatron fsdp
+        ddp = megatron.get("distributed_data_parallel_config")
         if ddp and (ddp.get("use_custom_fsdp") or ddp.get("use_megatron_fsdp")):
             raise_unsupported_feature(
                 feature="Megatron FSDP",
@@ -629,6 +607,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
         # mxfp8 parameters share storage with accumulated gradients
+        fp8 = megatron.get("fp8_cfg")
         if (
             fp8
             and fp8.get("enabled")
@@ -643,6 +622,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # validation
+    validation_enabled = is_validation_enabled(algo)
     if validation_enabled and (
         grpo is None
         or backend not in ("vllm", "sglang")
@@ -677,6 +657,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 )
 
             # megatron generation assembles routes in the stager
+            router_replay = policy.get("router_replay")
             if backend == "megatron" and router_replay and router_replay["enabled"]:
                 raise_unsupported_feature(
                     feature="token_capture.defer_routed_experts_to_policy",
@@ -820,6 +801,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # ppo length penalty
+    ppo_length_penalty = getattr(ppo, "length_penalty", None)
     if ppo_length_penalty is not None:
         raise_unsupported_feature(
             feature="ppo.length_penalty",

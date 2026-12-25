@@ -167,8 +167,8 @@ def apply_simulator_overrides(
     raw_config["data"]["validation"] = None
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
-        # Where configure_generation_config would default a training run to
-        # "dummy" (the first refit fills the weights in), there is no refit here.
+        # The simulator has no first refit to replace the dummy weights
+        # selected by apply_vllm_overrides for training.
         generation["vllm_cfg"].setdefault("load_format", "auto")
     nemo_gym = raw_config["env"].get("nemo_gym")
     if isinstance(nemo_gym, dict):

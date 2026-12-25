@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.config_overrides import apply_config_overrides
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
@@ -28,7 +29,13 @@ ConfigT = TypeVar("ConfigT", bound=BaseModel)
 def validate_config(
     config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
 ) -> ConfigT:
-    """Validate a resolved configuration and return the model used by the entrypoint."""
+    """Apply overrides in place and return the validated model for the entrypoint.
+
+    Simulator runs use the same recipe checks as SingleController training.
+    This function skips simulator-specific overrides and checks. Keep them in
+    nemo_rl/algorithms/single_controller_utils/ alongside the simulator.
+    """
+    apply_config_overrides(config, entrypoint=entrypoint)
     # Outdated config checks apply only to training YAML files.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)

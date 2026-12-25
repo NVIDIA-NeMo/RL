@@ -99,7 +99,7 @@ The controlling group is shown for each; a span is emitted whenever its group is
 
 | Algorithm | Spans |
 |---|---|
-| **Startup** (all algorithms) | `rl.startup` and, under it, `rl.setup.ray_init`, `rl.setup.tokenizer`, `rl.setup.data`, `rl.setup.nemo_gym_config`, `rl.setup.workers` — `setup` group; see [Startup](#startup-what-happens-before-the-first-step) |
+| **Startup** (all algorithms) | `rl.startup` and, under it, `rl.setup.ray_init`, `rl.setup.tokenizer`, `rl.setup.data`, `rl.setup.workers` — `setup` group; see [Startup](#startup-what-happens-before-the-first-step) |
 | **GRPO** (sync + async) | `rl.grpo.job`, `rl.grpo.step`, `rl.grpo.data_processing`, `rl.grpo.generation`, `rl.grpo.reward_calculation`, `rl.grpo.policy_and_reference_logprobs`, `rl.grpo.advantage_calculation`, `rl.grpo.policy_training`, `rl.grpo.checkpointing`, `rl.grpo.evaluate` |
 | **GRPO** (async only) | `rl.idle.buffer_starvation`, `rl.idle.refit_bubble` (driver) and `rl.idle.refit_event_wait`, `rl.idle.generation_limit_pause` (collector actor) — `efficiency` group; named after the `Timer` category, not the algorithm |
 | **GRPO / PPO** (async only) | `rl.grpo.generation` / `rl.ppo.generation` — `rollout` group, emitted by the collector actor, one span per rollout batch; the name follows the algorithm the collector was built for |
@@ -297,7 +297,6 @@ rl.startup                                    (launcher)
 ├── rl.setup.ray_init                          rl.ray.cluster_source=started_local
 ├── rl.setup.tokenizer
 ├── rl.setup.data                              (run_grpo.py)
-├── rl.setup.nemo_gym_config                   (single controller, if gym is on)
 └── rl.setup.workers
     ├── rl.vllm.load_model                    (generation worker, separate trace)
     ├── rl.policy.load_model                  (training worker,   separate trace)
