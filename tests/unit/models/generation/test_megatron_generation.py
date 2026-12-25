@@ -24,6 +24,9 @@ import torch
 import nemo_rl.models.policy.lm_policy as lm_policy
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import generation as incompatible
+from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
@@ -40,29 +43,22 @@ from nemo_rl.models.generation.megatron.utils import (
     build_prompt_and_multimodal_data,
     sample_vision_tensors,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import Fp4Config, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.weight_sync.megatron_weight_synchronizer import (
     MegatronWeightSynchronizer,
 )
 from nemo_rl.weight_sync.membership import RefitMembership
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+    check_single_controller_generation,
+    single_controller_config,
+)
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
-
-
-def _master_config_for_megatron_validation(
-    policy_config: PolicyConfig, data: dict
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        policy=policy_config,
-        data=data,
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
-        ),
-    )
 
 
 @pytest.mark.mcore
@@ -72,7 +68,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"model_token": "<video>"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {"video_sampling_style": "nemotron_vl"},
@@ -81,7 +77,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "model_token": "<video>",
@@ -94,11 +90,11 @@ def test_nemotron_video_style_accepts_explicit_megatron_prompt_contract() -> Non
     config["generation"]["mcore_generation_config"]["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config, {"default": {"video_sampling_style": "nemotron_vl"}}
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert config["generation"]["mcore_generation_config"]["multimodal_prompt_config"][
         "video_spec"
@@ -133,7 +129,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {},
@@ -142,7 +138,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "expansion_mode": "single"
@@ -211,18 +207,34 @@ def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
 
 
 @pytest.mark.mcore
+def test_megatron_eval_reports_unsupported_backend() -> None:
+    with pytest.raises(
+        ValueError, match=r"running evaluation.*generation\.backend=vllm"
+    ):
+        check_generation(
+            {"backend": "megatron", "mcore_generation_config": {}}, is_eval=True
+        )
+
+
+@pytest.mark.mcore
 def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["colocated"]["enabled"] = True
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    with pytest.raises(ValueError, match="only supported with non-colocated"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+    master = GenerationTestConfig(
+        policy={
+            "generation": config["generation"],
+            "megatron_cfg": config["megatron_cfg"],
+        }
+    )
+    incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
+
+    with pytest.raises(
+        ValueError, match="nccl_m2n is not supported.*colocated Megatron generation"
+    ):
+        unsupported.check_generation(master, entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
@@ -246,11 +258,7 @@ def test_native_refit_requires_explicit_backend() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
     with pytest.raises(ValueError, match="got None"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -261,11 +269,7 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl"
 
     with pytest.raises(ValueError, match="only read by the native MCore refit"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -296,6 +300,29 @@ def test_inference_optimized_pins_generation_etp_to_one() -> None:
 
 
 @pytest.mark.mcore
+def test_merged_inference_rejects_conflicting_model_overrides() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["generation"]["mcore_generation_config"]["model_overrides"] = {
+        "tensor_model_parallel_size": 2
+    }
+
+    with pytest.raises(
+        ValueError, match="model_overrides.tensor_model_parallel_size conflicts"
+    ):
+        merged_inference_megatron_cfg(config)
+
+
+@pytest.mark.mcore
+def test_merged_inference_rejects_fp8_with_inherited_fp4() -> None:
+    config = deepcopy(basic_megatron_test_config)
+    config["megatron_cfg"]["fp4_cfg"] = Fp4Config(enabled=True, fp4="e2m1")
+    config["generation"]["mcore_generation_config"]["fp8_cfg"] = {"enabled": True}
+
+    with pytest.raises(ValueError, match="fp8_cfg and fp4_cfg cannot both be enabled"):
+        merged_inference_megatron_cfg(config)
+
+
+@pytest.mark.mcore
 def test_merged_inference_megatron_cfg_clears_freeze_params_regex() -> None:
     """Inference-only Megatron generation clears training freeze_params_regex."""
     config = deepcopy(basic_megatron_test_config)
@@ -317,7 +344,28 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
     config["generation"]["mcore_generation_config"]["expert_tensor_parallel_size"] = 2
 
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        merged_inference_megatron_cfg(config)
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
+
+
+def test_megatron_generation_inherits_tp_but_not_cp_or_etp():
+    training = {
+        "enabled": True,
+        "transformer_impl": "inference_optimized",
+        "tensor_model_parallel_size": 2,
+        "context_parallel_size": 2,
+        "expert_tensor_parallel_size": 2,
+        "sequence_parallel": False,
+    }
+    mcore = {}
+    generation = {"backend": "megatron", "mcore_generation_config": mcore}
+    with pytest.raises(ValueError, match="sequence_parallel=true"):
+        check_generation(generation, megatron_cfg=training)
+
+    mcore["sequence_parallel"] = True
+    check_generation(generation, megatron_cfg=training)
+    mcore["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="context_parallel_size=1"):
+        check_generation(generation, megatron_cfg=training)
 
 
 @pytest.mark.mcore
@@ -503,7 +551,13 @@ def test_native_refit_batch_bytes_use_collective_default(monkeypatch) -> None:
     assert resolve_refit_execution_batch_bytes(None) == 456
     assert resolve_refit_execution_batch_bytes(123) == 123
     with pytest.raises(ValueError, match="must be positive or null"):
-        resolve_refit_execution_batch_bytes(0)
+        check_generation(
+            {
+                "backend": "megatron",
+                "mcore_generation_config": {"refit_execution_batch_bytes": 0},
+            },
+            megatron_cfg={"enabled": True},
+        )
 
 
 @pytest.mark.mcore

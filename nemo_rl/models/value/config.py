@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, Field, PositiveInt
 
@@ -79,8 +79,8 @@ class ValueConfig(TypedDict):
 
     # Training batch sizes
     train_global_batch_size: int
-    train_micro_batch_size: int
-    logprob_batch_size: NotRequired[int]  # Used for value inference batch size
+    train_micro_batch_size: Annotated[int, Field(strict=True, gt=0)]
+    logprob_batch_size: NotRequired[Annotated[int, Field(strict=True, gt=0)]]
 
     # Precision
     precision: str

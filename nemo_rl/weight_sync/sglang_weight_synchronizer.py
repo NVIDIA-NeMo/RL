@@ -135,13 +135,8 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
             self._generation.recover_updatable_engines()
 
     def _refit(self, buffer_size_bytes: int) -> None:
-        from nemo_rl.models.generation.sglang.config import (
-            get_sglang_quantization_scheme,
-        )
-
         sglang_quantization_cfg = self._quantization_cfg()
-        # Validating read: a misspelled scheme must raise, not fall back to BF16.
-        target_precision = get_sglang_quantization_scheme(sglang_quantization_cfg)
+        target_precision = sglang_quantization_cfg["scheme"]
 
         (
             rollout_engines,
@@ -201,8 +196,6 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
 
     def _compute_buffer_size(self) -> int:
         if self._refit_buffer_size_gb is not None:
-            if self._refit_buffer_size_gb <= 0:
-                raise ValueError("refit_buffer_size_gb must be > 0")
             return int(self._refit_buffer_size_gb * (1024**3))
 
         memory_ratio_raw = os.getenv("NRL_REFIT_BUFFER_MEMORY_RATIO", "0.3")

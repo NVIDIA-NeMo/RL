@@ -49,7 +49,7 @@ from abc import ABC, abstractmethod
 from typing import Annotated, Callable, ClassVar, Literal, Optional
 
 import torch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import (
@@ -80,25 +80,6 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # OPD specific: subtract the mean advantage over every valid token in the
     # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
     subtract_global_baseline: bool = False
-
-    @model_validator(mode="after")
-    def validate_full_group_std(self) -> "AdvEstimatorConfig":
-        """Reject full_group_std where it would be ignored."""
-        if self.full_group_std and self.name != "grpo":
-            raise ValueError(
-                f"adv_estimator.full_group_std is only supported for name='grpo', got {self.name!r}."
-            )
-        if self.full_group_std and not self.normalize_rewards:
-            raise ValueError(
-                "adv_estimator.full_group_std requires normalize_rewards=true; "
-                "without normalization the group std is never applied."
-            )
-        if self.full_group_std is not None and not self.use_leave_one_out_baseline:
-            raise ValueError(
-                "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
-                "without it the std already covers the whole group."
-            )
-        return self
 
 
 class GAEConfig(BaseModel, extra="allow"):

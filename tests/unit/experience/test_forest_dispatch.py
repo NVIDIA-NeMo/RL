@@ -121,17 +121,12 @@ def test_forest_group_uses_ordinary_retry_budgets(failure_type):
         buffer, retry_policy=policy, on_run=execute_then_lose_response
     )
     manager._forest_training = True
-    if failure_type is ValueError:
-        with pytest.raises(ValueError, match="response lost"):
-            asyncio.run(manager.generate_for_finalization({"idx": 1}))
-        expected_attempts = 4
-    else:
-        assert asyncio.run(manager.generate_for_finalization({"idx": 1})) is None
-        expected_attempts = 5
+    assert asyncio.run(manager.generate_for_finalization({"idx": 1})) is None
+    expected_attempts = 4 if failure_type is ValueError else 5
     assert attempts == ["mutation applied"] * expected_attempts
     assert len(buffer.abort_calls) == expected_attempts
     assert buffer.commit_calls == []
-    assert manager.stats.skipped == (0 if failure_type is ValueError else 1)
+    assert manager.stats.skipped == 1
 
 
 def test_forest_hung_stream_deadline_drops_group_and_cancels_collection():
