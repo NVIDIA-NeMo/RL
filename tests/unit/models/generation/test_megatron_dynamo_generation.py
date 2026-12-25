@@ -29,6 +29,7 @@ import torch
 from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
 from nemo_rl.models.generation.megatron import megatron_generation_cls
@@ -46,6 +47,10 @@ from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.weight_sync.membership import desired_membership
+from tests.unit.models.generation.config_validation import (
+    check_single_controller_generation,
+    single_controller_config,
+)
 from tests.unit.models.generation.test_megatron_dynamo_config import (
     MEGATRON_POLICY,
     _megatron_config,
@@ -536,9 +541,20 @@ def _with_role(policy_config: dict, role: str) -> dict:
     }
 
 
-def _widths(width: int) -> dict[str, int]:
-    """One width for both roles."""
-    return {"prefill": width, "decode": width}
+def _serving_config(**overrides) -> dict[str, Any]:
+    """The generation config with the sampling keys a rollout through the frontend reads."""
+    config = _megatron_config(
+        max_new_tokens=16,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=None,
+        stop_token_ids=[2],
+        stop_strings=None,
+        _pad_token_id=0,
+    )
+    config["mcore_generation_config"].update(max_model_len=5, refit_backend=None)
+    config.update(overrides)
+    return config
 
 
 def _with_layout(prefill: dict | None = None, decode: dict | None = None) -> dict:
@@ -1898,6 +1914,32 @@ def test_rank_offsets_continue_across_replicas(env):
     assert offsets[1:] == ends[:-1] and ends[-1] == 8 + 16
 
 
+def test_frontend_failure_is_generation_unavailable(env, monkeypatch):
+    from nemo_rl.experience.failures import GenerationUnavailable
+    from nemo_rl.models.generation.dynamo import rollout_client
+
+    generation = env.started(generation_config=_serving_config())
+
+    async def fake_post(url, payload, timeout_s):
+        return {"status": "error", "http_status": 503}
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
+    monkeypatch.setattr(rollout_client.asyncio, "sleep", no_sleep)
+    data = BatchedDataDict(
+        {"input_ids": torch.tensor([[1, 2, 3]]), "input_lengths": torch.tensor([3])}
+    )
+
+    async def collect():
+        return [item async for item in generation.generate_async(data)]
+
+    # Retried transport failures are infrastructure, not a bad prompt.
+    with pytest.raises(GenerationUnavailable, match="HTTP 503"):
+        asyncio.run(collect())
+
+
 def test_refit_membership_must_be_every_engine(env):
     generation = env.started()
     generation.set_refit_membership(
@@ -1918,20 +1960,47 @@ def test_refit_membership_must_be_every_engine(env):
 # ---------------------------------------------------------------------------
 
 
-def test_rollouts_are_not_served_yet(env):
-    generation = env.started()
+def test_rollouts_go_through_the_frontend(env, monkeypatch):
+    generation = env.started(generation_config=_serving_config())
+    requests: list[tuple[str, dict[str, Any], Any]] = []
+
+    async def fake_post(url, payload, timeout_s):
+        requests.append((url, payload, timeout_s))
+        return {
+            "choices": [
+                {"finish_reason": "stop", "logprobs": {"token_logprobs": [-0.5]}}
+            ],
+            "nvext": {"completion_token_ids": [8]},
+        }
+
+    from nemo_rl.models.generation.dynamo import rollout_client
+
+    monkeypatch.setattr(rollout_client, "_post_json", fake_post)
     data = BatchedDataDict(
         {"input_ids": torch.tensor([[1, 2, 3, 0]]), "input_lengths": torch.tensor([3])}
     )
-    with pytest.raises(NotImplementedError, match="do not serve rollouts yet"):
+    with pytest.raises(NotImplementedError, match="generate_async"):
         generation.generate(data)
-    assert generation.get_inference_world_size() == 6
 
     async def collect():
         return [item async for item in generation.generate_async(data)]
 
-    with pytest.raises(NotImplementedError, match="do not serve rollouts yet"):
-        asyncio.run(collect())
+    # Each batch goes to one of the frontends, picked at random.
+    picks = iter(["http://10.0.0.2:1313/v1"])
+    monkeypatch.setattr(
+        generation_module.random,
+        "choice",
+        lambda urls: (
+            urls == ("http://10.0.0.1:1313/v1", "http://10.0.0.2:1313/v1")
+            and next(picks)
+        ),
+    )
+    ((index, output),) = asyncio.run(collect())
+    assert index == 0
+    assert output["output_ids"].tolist() == [[1, 2, 3, 8]]
+    assert output["gen_leader_worker_idx"] == [0]
+    assert requests[0][0] == "http://10.0.0.2:1313/v1/completions"
+    assert requests[0][2] is None, "request_timeout_s defaults to no deadline"
     # Called with every keyword setup passes, so a stale override with an
     # older signature would raise TypeError instead of the refusal.
     with pytest.raises(
@@ -1952,3 +2021,144 @@ def test_rollouts_are_not_served_yet(env):
             prefix_writers=1,
             prefix_read_max_rows=1,
         )
+    assert generation.get_inference_world_size() == 6
+
+
+def _master_config(
+    *,
+    megatron_trainer: bool = True,
+    recompute_kv_cache: bool = False,
+    data_plane: dict[str, Any] | None = None,
+    gym: bool = False,
+    is_vlm: bool = False,
+    generation_overrides: dict[str, Any] | None = None,
+) -> MasterConfig:
+    generation = _serving_config(**(generation_overrides or {}))
+    master_config = single_controller_config(
+        {
+            "megatron_cfg": {"enabled": megatron_trainer},
+            "is_vlm": is_vlm,
+            "generation": generation,
+        }
+    )
+    master_config.async_rl.recompute_kv_cache_after_weight_updates = recompute_kv_cache
+    master_config.env = {"should_use_nemo_gym": gym}
+    master_config.data_plane = data_plane or {"backend": "simple"}
+    return master_config
+
+
+_MOONCAKE_UNITS = {"storage_unit_segment_size": 1 << 30}
+_STORAGE_ON_INFERENCE = "storage_unit_placement=.* is not supported"
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        pytest.param({}, None, id="accepted"),
+        pytest.param(
+            {"megatron_trainer": False}, "requires the Megatron trainer", id="trainer"
+        ),
+        # The engines keep their caches (persist), so the recompute flag must be off.
+        pytest.param(
+            {"recompute_kv_cache": True}, "kv_cache_management_mode='persist'", id="kv"
+        ),
+        pytest.param({"gym": True}, "NeMo-Gym rollouts is not supported", id="gym"),
+        pytest.param({"is_vlm": True}, "policy.is_vlm=true is not supported", id="vlm"),
+        pytest.param(
+            {"generation_overrides": {"colocated": {"enabled": True}}},
+            "colocated.enabled must be false",
+            id="colocated",
+        ),
+        # Storage units placed on ``inference`` would reserve the engines' GPUs.
+        pytest.param(
+            {"data_plane": {"backend": "simple", "simple": {"num_storage_units": 2}}},
+            None,
+            id="simple_placement_null",
+        ),
+        pytest.param(
+            {
+                "data_plane": {
+                    "backend": "simple",
+                    "simple": {"num_storage_units": 2, "storage_unit_placement": "all"},
+                }
+            },
+            _STORAGE_ON_INFERENCE,
+            id="simple_all",
+        ),
+        pytest.param(
+            {"data_plane": {"backend": "mooncake_cpu", "mooncake_cpu": {}}},
+            None,
+            id="mooncake_units_off",
+        ),
+        pytest.param(
+            {
+                "data_plane": {
+                    "backend": "mooncake_cpu",
+                    "mooncake_cpu": _MOONCAKE_UNITS,
+                }
+            },
+            _STORAGE_ON_INFERENCE,
+            id="mooncake_all",
+        ),
+        pytest.param(
+            {
+                "data_plane": {
+                    "backend": "mooncake_cpu",
+                    "mooncake_cpu": {
+                        **_MOONCAKE_UNITS,
+                        "storage_unit_placement": ["inference"],
+                    },
+                }
+            },
+            _STORAGE_ON_INFERENCE,
+            id="mooncake_inference",
+        ),
+        pytest.param(
+            {
+                "data_plane": {
+                    "backend": "mooncake_cpu",
+                    "mooncake_cpu": {
+                        **_MOONCAKE_UNITS,
+                        "storage_unit_placement": ["train"],
+                    },
+                }
+            },
+            None,
+            id="mooncake_train",
+        ),
+    ],
+)
+def test_validate_settings(settings, match) -> None:
+    master_config = _master_config(**settings)
+    if match is None:
+        check_single_controller_generation(master_config)
+    else:
+        with pytest.raises(ValueError, match=match):
+            check_single_controller_generation(master_config)
+
+
+@pytest.mark.parametrize(
+    ("set_key", "match"),
+    [
+        pytest.param(
+            lambda policy: policy["generation"].update(ignore_eos=True),
+            "ignore_eos=true is not supported",
+            id="ignore_eos",
+        ),
+        pytest.param(
+            lambda policy: policy.update(router_replay={"enabled": True}),
+            "router_replay.enabled=true is not supported",
+            id="router_replay",
+        ),
+        pytest.param(
+            lambda policy: policy.update(quant_cfg={}),
+            "policy.quant_cfg is not supported",
+            id="quant_cfg",
+        ),
+    ],
+)
+def test_validate_settings_refuses_policy_features(set_key, match) -> None:
+    master_config = _master_config()
+    set_key(master_config.policy)
+    with pytest.raises(ValueError, match=match):
+        check_single_controller_generation(master_config)

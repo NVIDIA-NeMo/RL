@@ -564,14 +564,9 @@ def test_validation_rejects_native_refit_backends_the_engines_cannot_use(
         ),
     ],
 )
-def test_megatron_generation_refuses_the_switch_until_rollouts_are_served(
-    role_layouts,
-) -> None:
+def test_megatron_generation_accepts_the_switch(role_layouts) -> None:
     generation = _megatron_config(**role_layouts)
-    with pytest.raises(ValueError, match="dynamo=true.*SingleController rollouts"):
-        check_single_controller_generation(
-            single_controller_config(_policy(generation))
-        )
+    check_single_controller_generation(single_controller_config(_policy(generation)))
 
 
 def test_megatron_generation_names_an_unservable_shape_first() -> None:
