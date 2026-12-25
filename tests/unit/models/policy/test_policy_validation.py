@@ -315,6 +315,45 @@ def test_automodel_rejects_invalid_fsdp_output_dtype(section):
         check_policy(config, entrypoint=EntryPoint.NONE)
 
 
+def test_automodel_rejects_offload_optimizer_in_train_with_cpu_offload():
+    policy = create_automodel_config("test-model", tp=1)
+    policy["automodel_cfg"]["cpu_offload"] = True
+    policy["automodel_cfg"]["offload_optimizer_in_train"] = True
+
+    with pytest.raises(ValueError, match="offload_optimizer_in_train.*cpu_offload"):
+        check_policy(
+            MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
+        )
+
+
+@pytest.mark.parametrize(
+    ("section", "entrypoint"),
+    [("value", EntryPoint.PPO), ("policy", EntryPoint.SINGLE_CONTROLLER)],
+)
+def test_automodel_offload_optimizer_in_train_unsupported_off_the_train_path(
+    section, entrypoint
+):
+    policy = create_automodel_config("test-model", tp=1)
+    policy["automodel_cfg"]["offload_optimizer_in_train"] = True
+
+    with pytest.raises(
+        ValueError, match=rf"{section}\.automodel_cfg\.offload_optimizer_in_train"
+    ):
+        check_policy_support(
+            MasterConfig.model_construct(**{section: policy}), entrypoint=entrypoint
+        )
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SFT])
+def test_automodel_accepts_offload_optimizer_in_train_on_the_train_path(entrypoint):
+    policy = create_automodel_config("test-model", tp=1)
+    policy["automodel_cfg"]["offload_optimizer_in_train"] = True
+    config = MasterConfig.model_construct(policy=policy)
+
+    check_policy(config, entrypoint=entrypoint)
+    check_policy_support(config, entrypoint=entrypoint)
+
+
 def test_policy_accepts_matched_vllm_and_megatron_fp32_lm_head():
     config = create_megatron_config("test-model", tp=1)
     config["megatron_cfg"]["fp32_lm_head"] = True
