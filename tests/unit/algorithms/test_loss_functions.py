@@ -1834,6 +1834,117 @@ def test_clipped_pg_loss_reports_is_oob_ratio_tis():
     assert metrics["is_oob_ratio"] == pytest.approx(1.0 / 3.0)
 
 
+def test_clipped_pg_loss_preserves_posinf_is_ratio_until_after_tis():
+    """Overflowing +inf IS ratios must be upper-clamped by TIS, flagged OOB by
+    adaptive-ppo-clip/icepop, and still zeroed out when TIS is disabled."""
+    # Token 1 overflows exp(-1 - (-100)) = exp(99) -> +inf in float32; token 2 has ratio 1.0
+    next_logprobs = torch.tensor([[-1.0, -1.0]], requires_grad=True)
+    data = BatchedDataDict(
+        {
+            "prev_logprobs": torch.tensor([[0.0, -1.0, -1.0]]),
+            "generation_logprobs": torch.tensor([[0.0, -100.0, -1.0]]),
+            "advantages": torch.tensor([[0.0, 1.0, 1.0]]),
+            "token_mask": torch.tensor([[0.0, 1.0, 1.0]]),
+            "sample_mask": torch.tensor([1.0]),
+        }
+    )
+
+    tis_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_ratio=2.0,
+            truncated_importance_sampling_type="tis",
+            force_on_policy_ratio=True,
+        )
+    )
+    loss_tis, metrics_tis = tis_fn(
+        next_logprobs,
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    assert metrics_tis["is_oob_ratio"] == pytest.approx(0.5)
+    # Token 1 weight clamped to 2.0 (loss -2.0), token 2 weight 1.0 (loss -1.0) -> mean -1.5
+    assert loss_tis.item() == pytest.approx(-1.5)
+
+    adaptive_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_ratio=5.0,
+            truncated_importance_sampling_ratio_min=0.2,
+            truncated_importance_sampling_type="adaptive-ppo-clip",
+            force_on_policy_ratio=True,
+        )
+    )
+    loss_ad, metrics_ad = adaptive_fn(
+        next_logprobs.detach().requires_grad_(True),
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    assert metrics_ad["is_oob_ratio"] == pytest.approx(0.5)
+    # Token 1 dropped as OOB (0.0), token 2 kept (loss -1.0) -> mean -0.5
+    assert loss_ad.item() == pytest.approx(-0.5)
+
+    icepop_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_ratio=5.0,
+            truncated_importance_sampling_ratio_min=0.0,
+            truncated_importance_sampling_type="icepop",
+            force_on_policy_ratio=True,
+        )
+    )
+    loss_ice, metrics_ice = icepop_fn(
+        next_logprobs.detach().requires_grad_(True),
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    assert metrics_ice["is_oob_ratio"] == pytest.approx(0.5)
+    assert loss_ice.item() == pytest.approx(-0.5)
+
+    seq_tis_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            normalization="sequence_mean",
+            sequence_level_importance_ratios=True,
+            truncated_importance_sampling_ratio=2.0,
+            truncated_importance_sampling_type="tis",
+            force_on_policy_ratio=True,
+        )
+    )
+    loss_seq_tis, metrics_seq_tis = seq_tis_fn(
+        next_logprobs.detach().requires_grad_(True),
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    assert metrics_seq_tis["is_oob_ratio"] == pytest.approx(1.0)
+    assert loss_seq_tis.item() == pytest.approx(-2.0)
+
+    no_tis_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_ratio=None,
+            force_on_policy_ratio=True,
+        )
+    )
+    loss_no_tis, _ = no_tis_fn(
+        next_logprobs.detach().requires_grad_(True),
+        data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    # Without TIS, +inf weight must still be zeroed (not clamped to finfo.max): mean(0.0, -1.0) = -0.5
+    assert loss_no_tis.item() == pytest.approx(-0.5)
+
+
 @pytest.mark.parametrize("tis_type", ["tis", "icepop", "seq-mask-tis"])
 def test_clipped_pg_loss_rejects_tis_min_above_max(tis_type):
     cfg = ClippedPGLossConfig(
