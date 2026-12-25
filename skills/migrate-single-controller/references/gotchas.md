@@ -1,0 +1,47 @@
+# Migration Gotchas
+
+High-leverage silent traps that static schema parsing may not catch. When adding a new entry, follow this template:
+
+```markdown
+### N. <Short Title>
+- **Applies to:** <when this trap triggers>
+- **Trap:** <what goes wrong silently or unexpectedly>
+- **Fix:** <exact migration action>
+```
+
+---
+
+### 1. `in_order` Lookahead Defaults to `1`, Not `0`
+- **Applies to:** Any config using `async_rl.sampler.name: in_order` (especially synchronous v1 migrations).
+- **Trap:** `InOrderSamplerConfig` reads `max_lookahead_versions` (default `1`) and uses `extra="allow"`. Passing `max_staleness_versions: 0` is silently ignored, leaving lookahead at `1` (off-policy async).
+- **Fix:** Always set `async_rl.sampler.max_lookahead_versions: 0` explicitly for strict synchronous parity.
+
+### 2. Controller-Level `in_flight_weight_updates: false` Has No SC Equivalent
+- **Applies to:** Enabled legacy async configs (`async_grpo.enabled: true` / `async_ppo.enabled: true`) whose effective `in_flight_weight_updates` is `false` (the inherited default). Does **not** affect synchronous v1 configs migrated with `in_order` + `max_lookahead_versions: 0`.
+- **Trap:** Legacy GRPO/PPO waits for pending generations to finish before refit when `false`, whereas SingleController has no controller-level drain gate (distinct from TRT-LLM's engine-level drain).
+- **Fix:** Explicitly disclose this refit semantic difference and get user approval before proceeding.
+
+### 3. Broken `${grpo.async_grpo.*}` / `${ppo.async_ppo.*}` Interpolations
+- **Applies to:** Configs inheriting from base YAMLs that interpolate legacy async keys (e.g., `examples/configs/grpo_math_1B_trtllm.yaml`).
+- **Trap:** Setting `grpo.async_grpo: null` (or `ppo.async_ppo: null`) breaks OmegaConf resolution on those interpolated fields.
+- **Fix:** Audit resolved interpolations before nulling and override every affected field explicitly (e.g., under `trtllm_cfg`, replace both `in_flight_weight_updates` and `recompute_kv_cache_after_weight_updates`; if interpolating `${async_rl.recompute_kv_cache_after_weight_updates}`, also define that key explicitly in YAML because OmegaConf resolves interpolations before schema defaults).
+
+### 4. VLM Multimodal Processor Flag (`policy.is_vlm: true`)
+- **Applies to:** Multimodal / VLM configs migrated from `examples/run_vlm_grpo.py`.
+- **Trap:** Legacy `run_vlm_grpo.py` loads the multimodal processor unconditionally, whereas SingleController takes the text-only tokenizer branch unless `policy.is_vlm` is truthy.
+- **Fix:** Set `policy.is_vlm: true` based on the original entrypoint / VLM intent — never infer it from model architecture fields (text-only runs of hybrid models should keep it unset/`false`).
+
+### 5. Inherited `val_period > 0` on Validation-Unsupported Backends
+- **Applies to:** Configs using backends/algorithms where SingleController forbids validation (e.g., Megatron generation, TRT-LLM, PPO, colocated mode).
+- **Trap:** Base YAMLs (e.g., `grpo_math_1B.yaml`) inherit `val_period: 10`, which never ran in short v1 jobs (`max_num_steps < val_period`) but fails SingleController startup validation. Disabling validation without clearing `val:*` checkpoint ranking or validation early stopping also fails validation.
+- **Fix:** If validation was genuinely unreachable in v1 (`max_num_steps < val_period`, `val_at_start: false`, `val_at_end: false`, no validation assertions/early stopping), explicitly set `val_period: 0` and clear any `val:*` `checkpointing.metric_name` (preserve `train:*` rankings). If validation actually ran or is asserted, stop for user approval or report `UNSUPPORTED` per Core Principle #1.
+
+### 6. Non-Colocated Native MCore Refit Rejects Default `refit_timeout_s: 300.0`
+- **Applies to:** Non-colocated Megatron generation (`policy.generation.backend: megatron`, `colocated.enabled: false`) using native MCore refit (`refit_transport: mcore`).
+- **Trap:** Static CPU config validation passes, but weight-synchronizer construction fails at setup time because `async_rl.generation_fleet_health.refit_timeout_s` defaults to `300.0`.
+- **Fix:** Explicitly set `async_rl.generation_fleet_health.refit_timeout_s: null`.
+
+### 7. Missing `data_plane.simple.num_storage_units` on Non-`grpo_math_1B` Base Chains
+- **Applies to:** Configs whose inheritance chain does not inherit the `data_plane` block from `examples/configs/grpo_math_1B.yaml` (e.g., certain NeMo-Gym base configs).
+- **Trap:** Setting `data_plane.enabled: true` with `backend: simple` passes static `validate_single_controller_config()`, because `SimpleStorageConfig` is only validated when `nemo_rl.data_plane.interfaces.backend_config(cfg.data_plane)` runs at TransferQueue startup — where `num_storage_units` has no default and fails.
+- **Fix:** Check the expanded `data_plane` block; if `simple.num_storage_units` is absent, set `data_plane.simple.num_storage_units: ${mul:2, ${cluster.num_nodes}}` (or match the target backend's sizing block) and verify `nemo_rl.data_plane.interfaces.backend_config(master_config.data_plane)` during local CPU validation.
