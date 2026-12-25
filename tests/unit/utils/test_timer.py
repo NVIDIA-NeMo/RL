@@ -15,10 +15,12 @@
 import logging
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+import torch
 
 from nemo_rl.utils.timer import ThreadSafeTimer, TimeoutChecker, Timer
 
@@ -688,3 +690,94 @@ class TestTimeoutChecker:
         checker.mark_iteration()
         assert len(checker.iteration_times) == 1
         assert checker.iteration_times[0] > 0
+
+
+@pytest.fixture
+def fake_cuda(monkeypatch):
+    """CUDA events on a fake device clock; a device-wide synchronize fails the test."""
+    device = SimpleNamespace(now_ms=0.0, synchronized=[])
+
+    class FakeEvent:
+        def __init__(self, enable_timing: bool = False):
+            assert enable_timing
+            self.recorded_ms = None
+
+        def record(self):
+            self.recorded_ms = device.now_ms
+
+        def synchronize(self):
+            device.synchronized.append(self)
+
+        def elapsed_time(self, end):
+            return end.recorded_ms - self.recorded_ms
+
+    def refuse_device_sync(*args, **kwargs):
+        raise AssertionError("the timer must not synchronize the device")
+
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "Event", FakeEvent)
+    monkeypatch.setattr(torch.cuda, "synchronize", refuse_device_sync)
+    return device
+
+
+class TestCudaEventTimer:
+    @pytest.fixture
+    def timer(self):
+        from nemo_rl.utils import timer as timer_module
+
+        return timer_module.CudaEventTimer()
+
+    def test_sums_event_time_and_waits_only_on_the_last_event(self, fake_cuda, timer):
+        with timer.time():
+            fake_cuda.now_ms += 1500.0
+        fake_cuda.now_ms += 10_000.0  # outside any segment
+        with timer.time():
+            fake_cuda.now_ms += 250.0
+        assert fake_cuda.synchronized == []
+
+        assert timer.drain() == pytest.approx(1.75)
+        assert len(fake_cuda.synchronized) == 1
+        assert fake_cuda.synchronized[0].recorded_ms == 11_750.0
+        assert timer.drain() == 0.0
+
+    def test_a_raising_segment_is_still_counted(self, fake_cuda, timer):
+        with pytest.raises(KeyError):
+            with timer.time():
+                fake_cuda.now_ms += 3000.0
+                raise KeyError("x")
+        assert timer.drain() == pytest.approx(3.0)
+
+    @patch("time.perf_counter")
+    def test_without_cuda_measures_host_time(
+        self, mock_perf_counter, monkeypatch, timer
+    ):
+        def no_events(*args, **kwargs):
+            raise AssertionError("no CUDA event without an initialized CUDA context")
+
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+        monkeypatch.setattr(torch.cuda, "Event", no_events)
+        mock_perf_counter.side_effect = [10.0, 12.5, 20.0, 20.5]
+        with timer.time():
+            pass
+        with timer.time():
+            pass
+        assert timer.drain() == 3.0
+        assert timer.drain() == 0.0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="No CUDA GPU available")
+    def test_cuda_segments_add_no_device_sync(self, monkeypatch, timer):
+        x = torch.randn(1024, 1024, device="cuda")
+        torch.cuda.synchronize()
+
+        def refuse_device_sync(*args, **kwargs):
+            raise AssertionError("the timer must not synchronize the device")
+
+        with monkeypatch.context() as m:
+            m.setattr(torch.cuda, "synchronize", refuse_device_sync)
+            with timer.time():
+                y = x @ x
+            with timer.time():
+                z = y @ x
+        z.sum().item()  # the step's own host sync
+        assert timer.drain() > 0.0
+        assert timer.drain() == 0.0
