@@ -55,29 +55,27 @@ To use a downloaded base checkpoint, append `policy.model_name=/path/to/DeepSeek
 
 ## Reference Results
 
-The 100-step run used commit `815d1c03d`, which preserved additional FP32 parameters during refit. We have yet to verify these results with the default refit precision used by the current recipe.
-
 ### Training curves (100 steps, 3K context)
 
-The run resumed from step 88 and completed all 100 steps without a skipped update. The mean unfiltered pass rate rose from **64.22%** over steps 1–10 to **75.00%** over steps 91–100. Mean response length fell from 1,360 to 1,119 tokens over the same windows.
+We trained for 100 steps at commit `c22d2a850` using the recipe's default refit precision. Training resumed from the step-87 checkpoint and completed without a skipped update. The mean unfiltered pass rate rose from **64.53%** over steps 1–10 to **75.94%** over steps 91–100. Mean response length fell from 1,369 to 1,059 tokens over the same windows.
 
-Median `gen_kl_error` was 0.00316. The final ten steps averaged 169.3 seconds per step, including 90.9 seconds for weight synchronization.
+Median `gen_kl_error` was 0.00453 across all 100 steps and 0.00546 over the final ten steps. Those ten steps averaged 164.9 seconds per step, including 90.8 seconds for weight synchronization.
 
-![Six training curves for DeepSeek V4.1 Flash MoE LoRA showing unfiltered pass rate, response length, approximate entropy, loss, generation KL error and shaped reward. Thin lines show each step, bold lines show an exponential moving average with alpha 0.15, and the dashed line marks resume after step 88.](../../../assets/deepseek/deepseek-v4.1-flash-3k-grpo-sc-lora-training-curves.png)
+![DeepSeek V4.1 Flash MoE LoRA training curves for unfiltered pass rate, response length, approximate entropy, loss, generation KL error and shaped reward. Thin lines show individual steps, bold lines show an exponential moving average with alpha 0.15, and the dashed line marks the restart after step 87.](../../../assets/deepseek/deepseek-v4.1-flash-3k-grpo-sc-lora-training-curves.png)
 
 ### Offline AIME-2024 evaluation (3K context)
 
-We evaluated the base model and the step-100 adapter merged into the same base weights on all 30 problems from `BytedTsinghua-SIA/AIME-2024`. Both runs used `enable_thinking=False`, `max_model_len=3072`, `max_tokens=2048` and `dapo_math_verify`.
+We merged the step-100 adapter into the base weights and evaluated it on all 30 problems from `BytedTsinghua-SIA/AIME-2024`. We reused the base model's responses from an earlier evaluation with the same checkpoint, prompts, sampling settings and seeds. Both evaluations used `enable_thinking=False`, `max_model_len=3072` and `max_tokens=2048`. We scored all responses with `dapo_math_verify`.
 
 For each model, we sampled 32 responses per problem at temperature 1.0 and top-p 1.0. We also generated one greedy response per problem at temperature 0. **avg@32** measures accuracy across all 960 samples. **pass@32** counts problems with at least one correct sample. Truncated responses count toward the totals.
 
 | Metric | Base | MoE LoRA (step 100) |
 | --- | ---: | ---: |
-| AIME-2024 avg@32 | 42.71% (410/960) | **59.58% (572/960)** |
+| AIME-2024 avg@32 | 42.71% (410/960) | **60.52% (581/960)** |
 | AIME-2024 pass@32 | 76.67% (23/30) | **93.33% (28/30)** |
-| AIME-2024 greedy | 50.00% (15/30) | **66.67% (20/30)** |
-| Mean generated tokens per sampled response | 1,659 | **1,392** |
-| Sampled responses reaching the token limit | 53.23% (511/960) | **20.31% (195/960)** |
+| AIME-2024 greedy | 50.00% (15/30) | **63.33% (19/30)** |
+| Mean generated tokens per sampled response | 1,659 | **1,338** |
+| Sampled responses reaching the token limit | 53.23% (511/960) | **17.08% (164/960)** |
 
 ## Known Limitations
 
