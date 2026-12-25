@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
@@ -31,6 +30,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models import policy as policy_schema
+from nemo_rl.models.policy.draft_config import MegatronBlockDraftConfig
 
 if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
@@ -189,6 +189,12 @@ def _check_automodel(
 
     # draft training
     if draft is not None and draft.enabled:
+        if isinstance(draft, MegatronBlockDraftConfig):
+            raise_unsupported_feature(
+                feature=f"{path}.draft.target_hidden_state_layer_ids",
+                condition="using Automodel",
+                suggestion="remove the explicit layer IDs to load the Automodel drafter from its checkpoint.",
+            )
         unsupported_draft_options = [
             name
             for name, enabled in (
@@ -383,28 +389,47 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
 
     # draft training
     if draft is not None and draft.enabled:
-        # block drafters
-        if draft.speculator_type in BLOCK_DRAFT_ALGOS:
+        if isinstance(
+            draft, (policy_schema.DFlashDraftConfig, policy_schema.DSparkDraftConfig)
+        ):
             raise_unsupported_feature(
-                feature=f"{path}.draft.speculator_type={draft.speculator_type}",
+                feature=f"{path}.draft.speculator_type={draft.speculator_type} without target_hidden_state_layer_ids",
                 condition="using Megatron",
-                suggestion="use Automodel or switch to eagle3.",
+                suggestion="set target_hidden_state_layer_ids for Megatron or use Automodel.",
             )
 
-        # draft shifts need each complete sequence on one rank
-        if megatron["context_parallel_size"] > 1:
+        cp = megatron["context_parallel_size"]
+        if cp > 1 and not draft.supports_context_parallel:
             raise_unsupported_feature(
                 feature="draft training + context parallel",
                 condition=f"using Megatron for {path}",
                 suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
             )
-
-        # packed drafts need the first stage's embedding on the last stage
-        if packing_enabled and pp_enabled:
+        if cp > 1 and (
+            cp not in (2, 4)
+            or not packing_enabled
+            or entrypoint != EntryPoint.SINGLE_CONTROLLER
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.megatron_cfg.context_parallel_size={cp}",
+                condition="training a draft without the supported packed layout",
+                suggestion="use SingleController with sequence packing and CP2 or CP4, or use CP1.",
+            )
+        if megatron.get("sequence_parallel") and (
+            not draft.supports_target_sequence_parallel or not packing_enabled
+        ):
+            raise_unsupported_feature(
+                feature="target sequence parallelism",
+                condition=f"training a {draft.speculator_type} draft with this layout",
+                suggestion="disable sequence parallelism or use a packed DFlash or DSpark draft.",
+            )
+        if pp_enabled and (
+            packing_enabled or isinstance(draft, MegatronBlockDraftConfig)
+        ):
             raise_unsupported_feature(
                 feature="pipeline parallelism",
-                condition=f"training a packed Megatron draft for {path}",
-                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1 or disable {path}.sequence_packing.",
+                condition=f"training a packed or block draft for {path}",
+                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1.",
             )
 
         # the fused path never materializes the teacher logits

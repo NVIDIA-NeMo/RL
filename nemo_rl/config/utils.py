@@ -335,3 +335,15 @@ def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
 def is_ppo_run(config: BaseModel) -> bool:
     """Return whether the run has a PPO block."""
     return getattr(config, "ppo", None) is not None
+
+
+def vllm_context_parallel_sizes(
+    generation: GenerationConfig,
+) -> Iterator[tuple[str, int]]:
+    """Yield explicitly configured vLLM context parallel sizes and their paths."""
+    for section in ("vllm_cfg", "vllm_kwargs"):
+        options = generation.get(section) or {}
+        for key in ("decode_context_parallel_size", "prefill_context_parallel_size"):
+            size = options.get(key)
+            if size is not None:
+                yield f"policy.generation.{section}.{key}", size

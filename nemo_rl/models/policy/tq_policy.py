@@ -513,6 +513,8 @@ class TQPolicy(TQDriverMixin, Policy):
             meta: Data-plane metadata for the samples in this chunk.
             timer: Optional timer for nested policy-training measurements.
             train_fields: Columns produced for this step and fetched by workers.
+                May omit columns the driver intentionally skipped, such as
+                ``prev_logprobs`` under force-on-policy training.
         """
         spa, dba = self._packing_args("train_mb_tokens")
         train_meta = self._with_route_fields(

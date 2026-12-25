@@ -28,14 +28,17 @@ The transfer kernel (``xferdtensor``) and its ``DTensorRef`` src/dst wrapper
 live in ``nemo_rl/weight_sync/xferdtensor.py`` — import both from there.
 """
 
+import hashlib
 import re
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Iterable, Optional, Protocol, runtime_checkable
 
 import torch
 from torch.distributed._tensor import Shard
 from torch.distributed.tensor.placement_types import Replicate
+
+from nemo_rl.distributed.collectives import all_reduce_min_max
 
 # =========================================================================
 # MeshInfo — lightweight mesh wrapper type
@@ -350,10 +353,12 @@ def build_mesh_info(
     tp_size: int = 1,
     ep_size: int = 1,
     pp_size: int = 1,
-) -> tuple:
+    *,
+    cp_size: int = 1,
+) -> tuple[MeshInfo, dict[str, int]]:
     """Build a ``MeshInfo`` and *dim_map* from a parallelism config.
 
-    Dims are emitted in the order ``(tp, ep, dp, pp)``, size-1 dims are
+    Dims are emitted in the order ``(tp, cp, ep, dp, pp)``, size-1 dims are
     dropped, and the survivors are reversed into the row-major rank tensor
     (outer->inner).  So the *first* surviving dim in that order becomes the
     **innermost** (rightmost, fastest-varying) axis — consecutive global ranks
@@ -371,17 +376,34 @@ def build_mesh_info(
         matching Megatron-Core's expert rank generator.
 
     Returns:
-        ``(MeshInfo, dim_map)`` where *dim_map* maps ``"tp"``/``"ep"``/``"dp"``/``"pp"``
-        to the corresponding mesh-tensor axis index.
+        ``(MeshInfo, dim_map)`` where *dim_map* maps parallelism dimensions to
+        their corresponding mesh-tensor axis indices.
     """
-    dp_size = num_gpus // (tp_size * ep_size * pp_size)
-    assert dp_size * tp_size * ep_size * pp_size == num_gpus, (
-        f"Cannot divide {num_gpus} GPUs into TP={tp_size} EP={ep_size} PP={pp_size} DP={dp_size}"
-    )
+    sizes = (tp_size, ep_size, cp_size, pp_size)
+    if num_gpus <= 0 or any(size <= 0 for size in sizes):
+        raise ValueError(
+            f"Cannot divide {num_gpus} GPUs into TP={tp_size} EP={ep_size} "
+            f"CP={cp_size} PP={pp_size}; all sizes must be positive."
+        )
+    parallel_size = tp_size * ep_size * cp_size * pp_size
+    if num_gpus % parallel_size != 0:
+        raise ValueError(
+            f"Cannot divide {num_gpus} GPUs into TP={tp_size} EP={ep_size} "
+            f"CP={cp_size} PP={pp_size}."
+        )
+    dp_size = num_gpus // parallel_size
 
-    dim_sizes = {"tp": tp_size, "ep": ep_size, "dp": dp_size, "pp": pp_size}
+    dim_sizes = {
+        "tp": tp_size,
+        "cp": cp_size,
+        "ep": ep_size,
+        "dp": dp_size,
+        "pp": pp_size,
+    }
     active_dims = [
-        (n, dim_sizes[n]) for n in ("tp", "ep", "dp", "pp") if dim_sizes[n] > 1
+        (name, dim_sizes[name])
+        for name in ("tp", "cp", "ep", "dp", "pp")
+        if dim_sizes[name] > 1
     ]
 
     if not active_dims:
@@ -599,6 +621,32 @@ def check_trtllm_nccl_reshard_bulk_params(refit_info: dict[str, Any]) -> None:
         )
 
 
+def assert_refit_weight_manifest_rank_agreement(
+    ordered_manifest: Iterable[tuple[str, str, tuple[int, ...], str]],
+    *,
+    group: torch.distributed.ProcessGroup,
+) -> None:
+    """Fail on every rank when ranks disagree on refit names, order, or shapes.
+
+    Each rank reduces a fixed-size digest of its ``(route, name, shape, dtype)``
+    manifest, so the check costs two small all-reduces for any model size.
+    """
+    manifest = tuple(ordered_manifest)
+    encoded = repr(manifest).encode("utf-8")
+    digest = hashlib.sha256(encoded).digest()
+    descriptor = [
+        len(manifest),
+        len(encoded),
+        *(
+            int.from_bytes(digest[offset : offset + 8], "big", signed=True)
+            for offset in range(0, len(digest), 8)
+        ),
+    ]
+    minimum, maximum = all_reduce_min_max(descriptor, group=group)
+    if minimum != maximum:
+        raise ValueError("refit weight manifest differs across ranks")
+
+
 def build_nccl_reshard_refit_info(
     state_dict_metadata: dict[str, dict[str, Any]],
     train_parallelism: dict[str, int],
@@ -613,7 +661,7 @@ def build_nccl_reshard_refit_info(
         state_dict_metadata: ``{hf_param_name: {"shape": list, "dtype": str}}``
             The input ``state_dict_metadata`` has a global view of the parameters
         train_parallelism / gen_parallelism:
-            ``{"tp_size", "ep_size", "etp_size", "pp_size"}``
+            ``{"tp_size", "ep_size", "etp_size", "cp_size", "pp_size"}``
         train_world_size / gen_world_size: number of GPUs per side
         layer_to_pp_stage: optional mapping from layer name to PP stage index.
             When provided (PP>1), per-stage meshes are built so each PP stage's
@@ -637,6 +685,12 @@ def build_nccl_reshard_refit_info(
     tp_size = train_parallelism.get("tp_size", 1)
     ep_size = train_parallelism.get("ep_size", 1)
     etp_size = train_parallelism.get("etp_size", 1)
+    cp_size = train_parallelism.get("cp_size", 1)
+    if train_world_size <= 0 or pp_size <= 0 or train_world_size % pp_size != 0:
+        raise ValueError(
+            f"Cannot divide train_world_size={train_world_size} into TP={tp_size} "
+            f"EP={ep_size} CP={cp_size} PP={pp_size}."
+        )
     use_per_stage = pp_size > 1
     if use_per_stage:
         assert layer_to_pp_stage is not None, (
@@ -651,13 +705,22 @@ def build_nccl_reshard_refit_info(
             rank_offset=rank_offset,
             tp_size=tp_size,
             ep_size=1,
+            cp_size=cp_size,
             pp_size=stage_pp,
         )
+        # cp_size=1 on purpose: Megatron-Core lays experts out with a separate
+        # rank generator whose CP size is 1, folding the CP ranks into the
+        # expert data-parallel dim.  Emitting a CP axis here would make CP -
+        # not EP - the innermost dim, so `global_rank % ep_size` would recover
+        # the wrong EP coord (e.g. TP1/PP1/EP2/CP2 would yield EP [0,0,1,1]
+        # instead of MCore's [0,1,0,1]).  Training CP is unchanged; only the
+        # expert mesh drops the axis.
         expert_mesh, expert_dim_map = build_mesh_info(
             num_gpus,
             rank_offset=rank_offset,
             tp_size=etp_size,
             ep_size=ep_size,
+            cp_size=1,
             pp_size=stage_pp,
         )
         return (non_expert_mesh, non_expert_dim_map), (expert_mesh, expert_dim_map)
@@ -679,6 +742,7 @@ def build_nccl_reshard_refit_info(
             rank_offset=rank_offset,
             tp_size=gen_tp,
             ep_size=1,
+            cp_size=1,
             pp_size=gen_pp,
         )
         expert = build_mesh_info(
@@ -686,6 +750,7 @@ def build_nccl_reshard_refit_info(
             rank_offset=rank_offset,
             tp_size=gen_etp,
             ep_size=gen_ep,
+            cp_size=1,
             pp_size=gen_pp,
         )
         return non_expert, expert

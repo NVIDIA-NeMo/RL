@@ -14,10 +14,15 @@
 
 import pytest
 
-from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
-from nemo_rl.models.policy.draft_config import DSparkDraftConfig, Eagle3DraftConfig
+from nemo_rl.models.policy.draft_config import (
+    DSparkDraftConfig,
+    Eagle3DraftConfig,
+    MegatronDFlashDraftConfig,
+    MegatronDSparkDraftConfig,
+)
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def _draft_config(
@@ -40,7 +45,7 @@ def _draft_config(
 
 
 def _check_draft_policy(policy):
-    config = MasterConfig.model_construct(policy=policy)
+    config = GenerationTestConfig(policy=policy)
     check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
@@ -86,3 +91,69 @@ def test_automodel_dspark_draft_config_passes_backend_guards():
         "sequence_packing": {"enabled": False},
     }
     _check_draft_policy(policy)
+
+
+@pytest.fixture(params=["dflash", "dspark"])
+def block_draft(
+    request: pytest.FixtureRequest,
+) -> MegatronDFlashDraftConfig | MegatronDSparkDraftConfig:
+    if request.param == "dflash":
+        return MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=5,
+            anchors_per_sample=2,
+            mask_token_id=151669,
+            target_hidden_state_layer_ids=[1, 9],
+        )
+    return MegatronDSparkDraftConfig(
+        enabled=True,
+        block_size=7,
+        anchors_per_sample=2,
+        mask_token_id=151669,
+        target_hidden_state_layer_ids=[1, 9],
+    )
+
+
+def test_packed_block_draft_requires_split_training(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    policy = _draft_config(context_parallel_size=2)
+    policy["megatron_cfg"]["sequence_parallel"] = True
+    policy["draft"] = block_draft
+    config = GenerationTestConfig(policy=policy)
+
+    check_policy(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="SingleController"):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+    config.policy["sequence_packing"]["enabled"] = False
+    with pytest.raises(ValueError, match="packing"):
+        check_policy(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_megatron_draft_rejects_automodel(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    policy = _draft_config(sequence_packing_enabled=False)
+    policy["megatron_cfg"] = {"enabled": False}
+    policy["automodel_cfg"] = {
+        "enabled": True,
+        "context_parallel_size": 1,
+        "cpu_offload": False,
+    }
+    policy["draft"] = block_draft
+    with pytest.raises(ValueError, match="target_hidden_state_layer_ids"):
+        _check_draft_policy(policy)
+
+
+def test_automodel_draft_rejects_megatron() -> None:
+    policy = _draft_config()
+    policy["draft"] = DSparkDraftConfig(enabled=True, model_name="test/draft")
+    with pytest.raises(ValueError, match="Automodel"):
+        _check_draft_policy(policy)
+
+
+def test_eagle3_rejects_sequence_parallel_shards() -> None:
+    policy = _draft_config()
+    policy["megatron_cfg"]["sequence_parallel"] = True
+    with pytest.raises(ValueError, match="sequence parallelism"):
+        _check_draft_policy(policy)

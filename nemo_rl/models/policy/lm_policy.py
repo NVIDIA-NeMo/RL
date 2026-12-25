@@ -45,7 +45,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
 )
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
-from nemo_rl.models.policy.draft_config import coerce_draft_config
+from nemo_rl.models.policy.draft_config import coerce_draft_config, draft_refit_enabled
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
     LogprobOutputSpec,
@@ -549,7 +549,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 or not self.cfg["megatron_cfg"]["enabled"]
             ):
                 raise ValueError("Direct packed SFT rows require the Megatron backend")
-            if "draft" in self.cfg and self.cfg["draft"]["enabled"]:
+            if draft_refit_enabled(self.cfg.get("draft")):
                 raise NotImplementedError(
                     "Direct packed SFT rows do not support draft training"
                 )

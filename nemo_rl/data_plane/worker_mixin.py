@@ -71,6 +71,8 @@ from nemo_rl.experience.route_assembly import (
     RouteLayout,
     execute_route_plan,
 )
+from nemo_rl.models.policy.draft_config import draft_needs_sample_ids
+from nemo_rl.models.policy.draft_sample_ids import stable_draft_sample_ids
 from nemo_rl.telemetry.instrumentation import accepts_trace_context
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.r3_trace import trace_tq_fetch_payload
@@ -148,6 +150,27 @@ def _unpack_route_fragments(
         }
         for entries in index
     ]
+
+
+def _attach_draft_sample_ids(
+    data: BatchedDataDict[Any],
+    sample_ids: list[str],
+    row_order: Optional[list[int]] = None,
+) -> BatchedDataDict[Any]:
+    """Attach deterministic numeric IDs that follow the rows of ``data``.
+
+    ``row_order[j]`` is the ``sample_ids`` index of row ``j`` after a local repack.
+    """
+    if row_order is not None:
+        sample_ids = [sample_ids[i] for i in row_order]
+    if data["input_ids"].shape[0] != len(sample_ids):
+        raise ValueError("stable sample-ID count must match the fetched training batch")
+    data["draft_sample_ids"] = torch.tensor(
+        stable_draft_sample_ids(sample_ids),
+        dtype=torch.int64,
+        device=data["input_ids"].device,
+    )
+    return data
 
 
 def _broadcast_batched_data_dict(
@@ -1383,6 +1406,8 @@ class TQWorkerMixin:
         """
         data = self._fetch(meta)
         data, row_order = self._attach_or_repack_with_order(data, meta)
+        if draft_needs_sample_ids(getattr(self, "cfg", {}).get("draft")):
+            data = _attach_draft_sample_ids(data, meta.sample_ids, row_order)
         row_outputs = self.train_microbatch(  # type: ignore[attr-defined]
             data=data,
         )

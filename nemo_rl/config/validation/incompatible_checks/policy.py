@@ -192,9 +192,8 @@ def _check_automodel(
 
     # dflash has no confidence head
     if (
-        draft
+        isinstance(draft, policy_schema.DFlashDraftConfig)
         and draft.enabled
-        and draft.speculator_type == "dflash"
         and draft.confidence_loss_alpha != 0
     ):
         raise ValueError(
