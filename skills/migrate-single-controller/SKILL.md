@@ -19,15 +19,15 @@ when_to_use: Migrating a legacy v1 GRPO/PPO/DAPO/MOPD/VLM/Gym YAML config to Sin
 
 ### Step 1: Inspect the Effective v1 Config & Check Compatibility
 
-1. Expand inheritance to inspect the effective v1 config:
+1. Snapshot the resolved v1 config with actual launch CLI overrides:
 
    ```bash
-   uv run python tools/config_cli.py expand <yaml>
+   uv run python skills/migrate-single-controller/scripts/sc_config.py dump -o /tmp/v1.json <yaml> [overrides...]
    ```
 
-   Note: `expand` merges `defaults:` inheritance but leaves `${...}` interpolations unresolved (add `--no-sync` if your venv is already provisioned). Account for all actual launch CLI overrides (e.g., cluster size, checkpointing, step limits) to evaluate the true effective config.
-2. Check compatibility (algorithm, generation backend, parallelism/placement, batch math, validation/feature constraints) against `fern/versions/nightly/pages/guides/single-controller.md` before editing. If blocked, stop and explain why.
-3. Before nulling legacy async blocks, record effective legacy async settings (including inherited defaults) and check for `${grpo.async_grpo.*}` or `${ppo.async_ppo.*}` interpolations.
+   Add `--no-sync` to `uv run` if your venv is already provisioned. Use `uv run python tools/config_cli.py expand <yaml>` only when inspecting raw `${...}` interpolations.
+2. Check compatibility (algorithm, generation backend, parallelism/placement, batch math, validation/feature constraints) against `fern/versions/nightly/pages/guides/single-controller.md`. If blocked, stop and explain why.
+3. Read effective legacy async settings from `/tmp/v1.json` and check raw YAML / `expand` output for `${grpo.async_grpo.*}` or `${ppo.async_ppo.*}` interpolations before nulling those blocks.
 
 ### Step 2: Convert the YAML
 
@@ -40,18 +40,32 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 5. If checkpointing is enabled (in YAML or CLI), set `checkpointing.save_data_plane: true` (except `msc://` paths).
 6. Check [references/gotchas.md](references/gotchas.md) for high-leverage silent traps.
 
-### Step 3: Validate Locally (Know What Each Check Covers)
+### Step 3: Compare & Validate Locally
 
-1. **Inspect inheritance & diffs:** `tools/config_cli.py expand` / `compare` check YAML inheritance only (no SingleController validation; `compare` exits `0` even on diffs — always read stdout).
-2. **Run CPU config validation (with actual CLI overrides):** Trace the loading/validation path of `examples/run_single_controller.py`: register resolvers → load YAML + apply real CLI overrides → resolve interpolations → SC `validate_config` → `validate_single_controller_config` → generation backend `validate_settings` + loss build. (If you edited a shared parent YAML, also validate any affected child configs.)
-3. **Coverage boundary:** CPU checks do **not** cover setup-time resource placement or weight-synchronizer construction (e.g., native MCore refit deadline), so a static pass is not runtime or convergence proof.
+1. **Compare resolved `key: value` configs (before vs. after):**
+
+   ```bash
+   uv run python skills/migrate-single-controller/scripts/sc_config.py diff /tmp/v1.json <yaml> [overrides...]
+   ```
+
+   Use the intended v2 launch overrides and clean up `/tmp/v1.json` afterward. Audit every `Added`, `Removed`, and `Changed` line; investigate any unintended change. (Report as **not run** if `.venv` is unavailable; resolved diffs do not catch omitted-key schema defaults.)
+
+2. **Run SingleController CPU static validation (with v2 CLI overrides):**
+
+   ```bash
+   uv run python skills/migrate-single-controller/scripts/sc_config.py validate <yaml> [overrides...]
+   ```
+
+   If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to an upstream refactor — or if the recipe uses setup-specific features (e.g., LoRA, NVFP4, `rollout_recovery`, `token_capture`, `mask_sample_rules`) — cross-check `examples/run_single_controller.py` (`entrypoint_utils.py` / `setup.py`) for extra CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to notify the repository developers if the helper has drifted.
+
+3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement or weight-synchronizer construction (e.g., native MCore refit timeout), so a local pass is not runtime or convergence proof.
 
 ### Step 4: Switch Launcher & Offer Smoke Comparison
-
-Launch with:
 
 ```bash
 uv run examples/run_single_controller.py --config <yaml> [overrides...]
 ```
 
-Report what changed and any semantic caveats. Ask the user whether they want to run a quick smoke comparison against v1 (e.g., temporarily scaling down batch size, nodes, or steps for fast turnaround). If comparing runs in W&B, align on `nemo_rl/step` and inspect full step-by-step trajectories across all relevant metrics (not just averages or endpoints). Never claim convergence is verified if E2E runs were not executed.
+- Summarize the resolved config diff and any semantic caveats.
+- Offer a short v1 vs. v2 smoke comparison (e.g., scaled-down batch size, nodes, or steps).
+- For W&B comparisons, align runs on `nemo_rl/step` and inspect full metric trajectories, not just averages or endpoints. Never claim convergence without E2E runs.
