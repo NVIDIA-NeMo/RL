@@ -127,6 +127,8 @@ Shared across all three:
 | `confidence_loss_alpha` | `1.0` (dspark) / `0.0` (dflash) | Confidence-head BCE weight; `dflash` has no confidence head, so its default is `0.0`. |
 | `loss_decay_gamma` | `4.0` | Exponential per-block-position decay on the loss mask. |
 | `train_embed_and_head` | `true` | Train the draft's `embed_tokens`/`lm_head` instead of keeping the checkpoint copies frozen. Megatron backends handle embedding/lm_head ownership differently; see [NVIDIA-NeMo/RL#4691](https://github.com/NVIDIA-NeMo/RL/issues/4691). |
+| `train_interval` | `1` | Duty-cycle window, in GRPO updates; see [Train the Drafter on a Duty Cycle](#train-the-drafter-on-a-duty-cycle). |
+| `train_burst` | `1` | Updates at the end of each `train_interval` window that train the draft; at most `train_interval`. |
 
 `speculator_type: "eagle3"`:
 
@@ -139,13 +141,41 @@ Shared across all three:
 
 Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe.
 
+### Train the Drafter on a Duty Cycle
+
+By default the drafter trains on every GRPO update. A `dspark` or `dflash` drafter can train on a duty cycle instead: GRPO update `u` (counted from 1) trains the drafter only when `(u - 1) % train_interval >= train_interval - train_burst`, that is, on the last `train_burst` updates of every `train_interval`-update window. The updates in between skip the drafter's training work.
+
+```yaml
+policy:
+  draft:
+    enabled: true
+    speculator_type: "dflash"
+    model_name: <draft checkpoint>
+    train_interval: 12  # train the drafter on updates 12, 24, 36, ...
+    train_burst: 1
+```
+
+`train_interval` is the window length in GRPO updates and `train_burst` (from `1` to `train_interval`) is the number of updates at the end of each window that train the drafter. On an update outside the duty cycle:
+
+- The policy trains as usual.
+- The drafter runs no hidden-state capture, forward, loss, backward or gradient clipping.
+- The shared optimizer steps with the draft group held: the drafter's weights, Adam moments and group-level Adam step stay unchanged, so Adam's bias correction counts drafter training steps only.
+- The learning-rate scheduler still steps once for both groups, so a training update uses the draft learning rate scheduled for its own update index.
+- The (unchanged) drafter is still sent to the generation workers at every refit.
+- `draft_grad_norm` and the draft loss metrics are logged on training updates only; `draft_lr` is logged on every update.
+
+The schedule follows the GRPO update index, so it continues across a checkpoint resume. `train_interval: 1`, or `train_burst` equal to `train_interval`, trains every update exactly as without the keys.
+
+Duty cycles work with synchronous and async GRPO. Other algorithms do not pass the update index, so config validation rejects a `train_burst` below `train_interval` for them, and `speculator_type: "eagle3"` rejects both keys.
+
 ### Limitations
 
 - Not compatible with `policy.automodel_cfg.sequence_parallel`, `policy.automodel_cfg.lora_cfg.enabled`, or `policy.sequence_packing.enabled`.
+- Drafter duty cycles (`train_interval`, `train_burst`) need `dspark` or `dflash` and a GRPO run.
 
 ## How It Works
 
-Speculative decoding needs a small drafter that stays well-aligned with the serving policy to get useful acceptance rates. A drafter trained once and never updated drifts out of sync as RL moves the policy's distribution, degrading acceptance length over training. Co-training closes that loop: the drafter is trained every step on the same data the policy trains on, and refit alongside the policy so rollout always speculates with an up-to-date drafter.
+Speculative decoding needs a small drafter that stays well-aligned with the serving policy to get useful acceptance rates. A drafter trained once and never updated drifts out of sync as RL moves the policy's distribution, degrading acceptance length over training. Co-training closes that loop: the drafter is trained every step (or on a [duty cycle](#train-the-drafter-on-a-duty-cycle)) on the same data the policy trains on, and refit alongside the policy so rollout always speculates with an up-to-date drafter.
 
 ```text
 rollout (policy samples responses)

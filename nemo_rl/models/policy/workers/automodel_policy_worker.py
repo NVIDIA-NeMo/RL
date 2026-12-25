@@ -59,6 +59,10 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.draft.duty_cycle import (
+    draft_trains_at_update,
+    step_without_draft_group,
+)
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -1014,8 +1018,14 @@ class AutomodelPolicyWorkerImpl(
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
         check_dim_skip_keys: Optional[Iterable[str]] = None,
+        draft_update: Optional[int] = None,
     ) -> dict[str, Any]:
-        """Train the policy on a batch of data with a given loss function."""
+        """Train the policy on a batch of data with a given loss function.
+
+        Args:
+            draft_update: The 1-based GRPO update index; a duty-cycled draft
+                trains only on its scheduled updates and is held on the rest.
+        """
         self.timer.start("train")
         if gbs is None:
             gbs = self.cfg["train_global_batch_size"]
@@ -1036,6 +1046,12 @@ class AutomodelPolicyWorkerImpl(
         # Draft co-training is active only for real training steps; eval and
         # logprob forwards never run capture hooks or the draft loss.
         draft_runtime = self.draft_runtime if not eval_mode else None
+        # Outside its duty cycle the draft skips capture, loss, clip and its optimizer step.
+        hold_draft = draft_runtime is not None and not draft_trains_at_update(
+            self.cfg.get("draft"), draft_update
+        )
+        if hold_draft:
+            draft_runtime = None
 
         if eval_mode:
             ctx: AbstractContextManager[Any] = torch.no_grad()
@@ -1185,7 +1201,12 @@ class AutomodelPolicyWorkerImpl(
                         )
 
                     # Update parameters and the non-gradient MoE routing bias.
-                    self.optimizer.step()
+                    if hold_draft:
+                        step_without_draft_group(
+                            cast(torch.optim.Optimizer, self.optimizer)
+                        )
+                    else:
+                        self.optimizer.step()
                     self._update_moe_gate_bias_if_supported()
 
                 losses.append(torch.tensor(mb_losses).sum().item())
