@@ -82,6 +82,35 @@ def test_metadata_only_yields_meta_tensors(
         assert actual.shape == wanted.shape and actual.dtype == wanted.dtype
 
 
+def test_custom_exporter_replaces_eagle_default(
+    pp1: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_default(_model: object) -> None:
+        raise AssertionError("custom exporter must replace the EAGLE default")
+
+    _patch_exporter(monkeypatch, fail_default)
+    custom = [("block.weight", torch.zeros(2))]
+
+    result = list(
+        pp1.stream_draft_weights_for_refit(
+            torch.nn.Linear(1, 1), None, export_weights=lambda _model: custom
+        )
+    )
+
+    assert [name for name, _ in result] == ["draft.block.weight"]
+    assert result[0][1] is custom[0][1]
+
+
+def test_non_eagle_draft_requires_its_own_exporter(
+    pp1: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_exporter(monkeypatch, lambda _model: iter(_WEIGHTS))
+    config = {"speculator_type": "dflash", "enabled": True, "model_name": "draft"}
+
+    with pytest.raises(ValueError, match="EXPORTER_ERROR.*dflash"):
+        list(pp1.stream_draft_weights_for_refit(torch.nn.Linear(1, 1), config))
+
+
 def test_disabled_draft_without_model_yields_nothing(
     pp1: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
