@@ -53,13 +53,16 @@ def load_draft_hf_config(
 ) -> Any:
     """Load a draft config for ``algo``, adapting speculators-format checkpoints.
 
-    Two checkpoint families exist:
+    Three checkpoint families exist:
     - Flat qwen3-style configs (e.g. deepseek-ai/dspark_qwen3_8b_block7 and
       its dflash sibling): loadable via AutoConfig, drafter fields at the top
       level. Their ``target_layer_ids`` already use the trainer's
       output-of-layer convention and their blocks use the next-token
       supervision layout (they were produced by the trainer this code is
       vendored from), so no convention shifts apply.
+    - z-lab DFlash configs (e.g. z-lab/Qwen3.5-9B-DFlash): flat qwen3
+      configs whose drafter fields nest under ``dflash_config``; see
+      ``_adapt_zlab_dflash_config``.
     - Speculators-format configs (e.g. RedHatAI/*-speculator.*): no top-level
       model_type (AutoConfig fails), the draft transformer fields nest under
       ``transformer_layer_config``, and layer/block conventions follow
@@ -98,10 +101,59 @@ def load_draft_hf_config(
             config_dict, model_name, target_num_hidden_layers
         )
     flat_config = AutoConfig.from_pretrained(model_name)
+    if "dflash_config" in config_dict:
+        return _adapt_zlab_dflash_config(
+            flat_config, config_dict["dflash_config"], model_name
+        )
     if not hasattr(flat_config, "sample_from_anchor"):
         # Flat checkpoints come from the vendored trainer itself, whose blocks
         # always use the next-token supervision layout.
         flat_config.sample_from_anchor = True
+    return flat_config
+
+
+def _adapt_zlab_dflash_config(
+    flat_config: Any, dflash_config: dict[str, Any], model_name: str
+) -> Any:
+    """Lift a z-lab DFlash config's nested ``dflash_config`` fields to the top level.
+
+    Values pass through unchanged: z-lab ``target_layer_ids`` already mean
+    "output of decoder layer i" (vLLM adds 1 for its aux capture indexing).
+    """
+    missing = [
+        field
+        for field in DSPARK_REQUIRED_CONFIG_FIELDS
+        if dflash_config.get(field) is None
+    ]
+    if missing:
+        raise ValueError(
+            f"z-lab DFlash checkpoint {model_name}: dflash_config is missing "
+            f"required fields {missing}."
+        )
+    for field in DSPARK_REQUIRED_CONFIG_FIELDS:
+        top_level = getattr(flat_config, field, None)
+        if top_level is not None and top_level != dflash_config[field]:
+            raise ValueError(
+                f"z-lab DFlash checkpoint {model_name}: top-level {field}="
+                f"{top_level!r} conflicts with dflash_config.{field}="
+                f"{dflash_config[field]!r}."
+            )
+        setattr(flat_config, field, dflash_config[field])
+    # vLLM's DFlash proposer serves only the bonus-anchor layout: the anchor slot
+    # is unsupervised and each mask slot predicts the token at its own position.
+    if dflash_config.get("sample_from_anchor") or getattr(
+        flat_config, "sample_from_anchor", False
+    ):
+        raise ValueError(
+            f"z-lab DFlash checkpoint {model_name} declares sample_from_anchor=true, "
+            "but DFlash uses the bonus-anchor block layout."
+        )
+    flat_config.sample_from_anchor = False
+    # Qwen3DSparkModel requires both fields; a DFlash draft has neither head.
+    if not hasattr(flat_config, "markov_rank"):
+        flat_config.markov_rank = 0
+    if not hasattr(flat_config, "enable_confidence_head"):
+        flat_config.enable_confidence_head = False
     return flat_config
 
 

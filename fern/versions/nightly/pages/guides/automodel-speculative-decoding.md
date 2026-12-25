@@ -10,7 +10,7 @@ This is the Automodel counterpart to the [Eagle3 Speculative Decoding](/guides/e
 | `policy.draft.speculator_type` | Drafter family | Checkpoint examples | Requires |
 | --- | --- | --- | --- |
 | `"dspark"` | DSpark block drafter (multi-token block proposal) | `deepseek-ai/dspark_qwen3_8b_block7` | `policy.automodel_cfg.enabled=true` |
-| `"dflash"` | DFlash block drafter (markov-free, confidence-free variant of DSpark) | `RedHatAI/*-speculator.dflash` | same as `dspark` |
+| `"dflash"` | DFlash block drafter (markov-free, confidence-free variant of DSpark) | `RedHatAI/*-speculator.dflash`, z-lab DFlash checkpoints (e.g. `z-lab/Qwen3.5-9B-DFlash`) | same as `dspark` |
 | `"eagle3"` | EAGLE3 TTT (test-time-training) drafter | `RedHatAI/*-speculator.eagle3`, SGLang SpecForge native-flat checkpoints (e.g. `lmsys/SGLang-EAGLE3-*`) | Automodel (this guide) **or** Megatron (see the [Eagle3 guide](/guides/eagle3-speculative-decoding)) |
 
 All three algorithms train alongside the policy on the same rollout batch, using the policy's own in-flight logits/hidden states as the distillation teacher (not a separate frozen verifier), and stream `draft.*` weights into vLLM on every refit so the next rollout speculates with the freshest drafter.
@@ -137,7 +137,7 @@ Shared across all three:
 | `ttt_step_loss_decay` | `1.0` | Per-unroll-step loss decay factor. |
 | `train_embed_and_head` | `true` | Train the draft's `embed_tokens`/`lm_head`. |
 
-Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe.
+Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe. z-lab DFlash checkpoints, which nest `block_size`, `mask_token_id` and `target_layer_ids` under `dflash_config` and ship no `embed_tokens`/`lm_head`, load as published.
 
 ### Limitations
 
