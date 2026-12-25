@@ -398,10 +398,10 @@ def _ppo_setup(
     ctrl._algo_cfg = stage._algo_cfg
     ctrl._is_ppo = True
     ctrl._streaming_ppo = streaming
-    # Forest PPO takes any group count (see resolve_ppo_chunk_alignment).
+    # Forest PPO takes any group count (see resolve_chunk_alignment).
     min_groups = ctrl._async_cfg.min_groups_for_streaming_train
-    ctrl._ppo_group_multiple = 1
-    ctrl._ppo_min_remaining_groups = (
+    ctrl._group_multiple = 1
+    ctrl._min_remaining_groups = (
         (min_groups + 1) // 2 if min_groups < ctrl._algo_cfg.num_prompts_per_step else 0
     )
     ctrl._ppo_epochs = ppo_epochs

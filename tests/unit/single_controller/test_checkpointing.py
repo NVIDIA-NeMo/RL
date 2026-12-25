@@ -1171,7 +1171,7 @@ def _make_actor_args(
     bootstrap_identity: Optional[BootstrapCompatibilityIdentity] = None,
     rollout_checkpoint_load_metrics: Optional[dict[str, float]] = None,
     loss_fn: Optional[Any] = None,
-    grpo_group_multiple: int = 1,
+    group_multiple: int = 1,
 ) -> SingleControllerActorArgs:
     return SingleControllerActorArgs(
         gen_handle=gen if gen is not None else _FakeGeneration(),
@@ -1202,7 +1202,7 @@ def _make_actor_args(
         data_plane_checkpoint_metadata=data_plane_checkpoint_metadata,
         bootstrap_identity=bootstrap_identity,
         rollout_checkpoint_load_metrics=rollout_checkpoint_load_metrics,
-        grpo_group_multiple=grpo_group_multiple,
+        group_multiple=group_multiple,
     )
 
 
@@ -1706,7 +1706,7 @@ def test_grpo_pump_trains_only_chunks_that_shard_across_policy_dp(tmp_path) -> N
 
     _run_train_pump(
         mc,
-        _make_actor_args(trainer=trainer, grpo_group_multiple=2),
+        _make_actor_args(trainer=trainer, group_multiple=2),
         seed=ready_groups_arrive_in_waves,
     )
 
@@ -1733,7 +1733,7 @@ def test_windowed_eof_tail_below_group_multiple(
 
     actor = _run_train_pump(
         mc,
-        _make_actor_args(trainer=trainer, grpo_group_multiple=2),
+        _make_actor_args(trainer=trainer, group_multiple=2),
         seed=seed_exhausted_tail,
     )
 
