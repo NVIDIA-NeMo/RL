@@ -1718,23 +1718,18 @@ def flatten_dict(
     """
     result: dict[str, Any] = {}
 
-    def _flatten(d: Mapping[str, Any], parent_key: str = "") -> None:
-        for key, value in d.items():
-            new_key = f"{parent_key}{sep}{key}" if parent_key else key
+    def _flatten(value: Any, key: str) -> None:
+        if isinstance(value, dict):
+            for name, child in value.items():
+                _flatten(child, f"{key}{sep}{name}")
+        elif expand_lists and isinstance(value, list):
+            for index, child in enumerate(value):
+                _flatten(child, f"{key}{sep}{index}")
+        else:
+            result[key] = value
 
-            if isinstance(value, dict):
-                _flatten(value, new_key)
-            elif isinstance(value, list) and expand_lists:
-                for i, item in enumerate(value):
-                    list_key = f"{new_key}{sep}{i}"
-                    if isinstance(item, dict):
-                        _flatten(item, list_key)
-                    else:
-                        result[list_key] = item
-            else:
-                result[new_key] = value
-
-    _flatten(d)
+    for key, value in d.items():
+        _flatten(value, key)
     return result
 
 
