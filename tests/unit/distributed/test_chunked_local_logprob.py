@@ -50,6 +50,7 @@ def test_chunked_local_logprob_fwd_bwd_matches_unchunked(
 
     assert logits_chk.grad is not None and logits_ref.grad is not None
     assert logits_chk.grad.dtype == dtype
+    assert float(logits_chk.grad[:, -1, :].abs().max().item()) == 0.0
     atol = 1e-5 if dtype == torch.float32 else 1e-2
     rtol = 1e-5 if dtype == torch.float32 else 1e-2
     torch.testing.assert_close(
@@ -72,3 +73,37 @@ def test_select_logprob_backend_fallback_and_validation(monkeypatch) -> None:
     monkeypatch.setenv("NRL_LOGPROB_KERNEL_BACKEND", "cutile")
     with pytest.raises(RuntimeError, match="cuda.tile"):
         select_logprob_backend(cpu, torch.bfloat16)
+    monkeypatch.setenv("NRL_LOGPROB_KERNEL_BACKEND", "cute")
+    with pytest.raises(RuntimeError, match="CuTe DSL"):
+        select_logprob_backend(cpu, torch.bfloat16)
+
+
+def test_select_logprob_backend_auto_prefers_cute_over_cutile(monkeypatch) -> None:
+    """Auto dispatch prefers CuTe DSL over cuTile when both are available."""
+    import nemo_rl.distributed.logprob_kernels as lk
+
+    monkeypatch.delenv("NRL_LOGPROB_KERNEL_BACKEND", raising=False)
+    monkeypatch.setattr(lk, "cute_logprob_available", lambda d, dt: True)
+    monkeypatch.setattr(lk, "cutile_logprob_available", lambda d, dt: True)
+    assert lk.select_logprob_backend(torch.device("cpu"), torch.bfloat16) == "cute"
+
+    monkeypatch.setattr(lk, "cute_logprob_available", lambda d, dt: False)
+    assert lk.select_logprob_backend(torch.device("cpu"), torch.bfloat16) == "cutile"
+
+    monkeypatch.setattr(lk, "cutile_logprob_available", lambda d, dt: False)
+    assert lk.select_logprob_backend(torch.device("cpu"), torch.bfloat16) == "torch"
+
+
+def test_select_cute_vec_alignment() -> None:
+    """Vector width dispatch chooses 32B -> 16B -> scalar based on V and pointer alignment."""
+    from nemo_rl.distributed.logprob_kernels import _select_cute_vec
+
+    x16 = torch.empty((2, 32), dtype=torch.bfloat16)
+    vec16, align16 = _select_cute_vec(x16)
+    if x16.data_ptr() % 32 == 0:
+        assert (vec16, align16) == (16, 32)
+    else:
+        assert (vec16, align16) == (8, 16)
+
+    x_odd = torch.empty((2, 137), dtype=torch.bfloat16)
+    assert _select_cute_vec(x_odd) == (1, 2)

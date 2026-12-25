@@ -1830,9 +1830,11 @@ def get_logprobs_from_vocab_parallel_logits(
 class ChunkedLocalLogprob(torch.autograd.Function):
     """Memory-efficient differentiable log-prob computation for non-TP (local) logits.
 
+    Accepts the unsliced ``[B, S, V]`` logits directly (computing next-token logprobs
+    on positions ``0..S-2`` and zeroing ``grad_input[:, -1, :]`` in backward) so PyTorch
+    does not insert a ``SliceBackward0`` full-tensor copy on ``logits[:, :-1]``.
     Dispatches to single-pass fused online-softmax kernels when available
-    (cuTile -> CuTe DSL >= 4.6 -> chunked PyTorch fallback), avoiding full
-    ``[B, S, V]`` FP32 logits and ``log_softmax`` buffers during training.
+    (CuTe DSL >= 4.6 -> cuTile -> chunked PyTorch fallback).
     """
 
     @staticmethod
@@ -1849,24 +1851,37 @@ class ChunkedLocalLogprob(torch.autograd.Function):
         )
 
         backend = select_logprob_backend(logits.device, logits.dtype)
-        bsz, seq_size, vocab = logits.shape
+        bsz, full_seq, vocab = logits.shape
+        seq_size = full_seq - 1
+        active_logits = logits[:, :seq_size, :]
+
         if backend in ("cute", "cutile"):
-            flat_logits = logits.reshape(bsz * seq_size, vocab)
-            flat_target = target.reshape(bsz * seq_size)
             fwd_fn = (
                 online_logprob_fwd_cute
                 if backend == "cute"
                 else online_logprob_fwd_cutile
             )
-            flat_lp, flat_lse = fwd_fn(flat_logits, flat_target)
-            log_probs = flat_lp.view(bsz, seq_size)
-            lse = flat_lse.view(bsz, seq_size)
+            if bsz == 1:
+                flat_lp, flat_lse = fwd_fn(
+                    active_logits.view(seq_size, vocab), target.view(seq_size)
+                )
+                log_probs = flat_lp.view(1, seq_size)
+                lse = flat_lse.view(1, seq_size)
+            else:
+                lp_rows = []
+                lse_rows = []
+                for b in range(bsz):
+                    r_lp, r_lse = fwd_fn(active_logits[b], target[b])
+                    lp_rows.append(r_lp)
+                    lse_rows.append(r_lse)
+                log_probs = torch.stack(lp_rows, dim=0)
+                lse = torch.stack(lse_rows, dim=0)
         else:
             all_log_probs = []
             all_lse = []
             for chunk_start in range(0, seq_size, chunk_size):
                 chunk_end = min(seq_size, chunk_start + chunk_size)
-                chunk_logits = logits[:, chunk_start:chunk_end, :].to(
+                chunk_logits = active_logits[:, chunk_start:chunk_end, :].to(
                     dtype=torch.float32
                 )
                 chunk_lse = torch.logsumexp(chunk_logits, dim=-1)
@@ -1900,24 +1915,37 @@ class ChunkedLocalLogprob(torch.autograd.Function):
         logits, target, lse = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         backend = ctx.backend
-        bsz, seq_size, vocab = logits.shape
+        bsz, full_seq, vocab = logits.shape
+        seq_size = full_seq - 1
+
+        grad_input = torch.empty_like(logits)
+        grad_input[:, -1, :].zero_()
 
         if backend in ("cute", "cutile"):
-            flat_logits = logits.reshape(bsz * seq_size, vocab)
-            flat_target = target.reshape(bsz * seq_size)
-            flat_lse = lse.reshape(bsz * seq_size)
-            flat_grad = grad_output.reshape(bsz * seq_size)
             bwd_fn = (
                 online_logprob_bwd_cute
                 if backend == "cute"
                 else online_logprob_bwd_cutile
             )
-            grad_input = bwd_fn(flat_logits, flat_target, flat_lse, flat_grad).view(
-                bsz, seq_size, vocab
-            )
+            if bsz == 1:
+                bwd_fn(
+                    logits[0, :seq_size],
+                    target[0],
+                    lse[0],
+                    grad_output[0],
+                    out=grad_input[0, :seq_size],
+                )
+            else:
+                for b in range(bsz):
+                    bwd_fn(
+                        logits[b, :seq_size],
+                        target[b],
+                        lse[b],
+                        grad_output[b],
+                        out=grad_input[b, :seq_size],
+                    )
             return grad_input, None, None
 
-        grad_input = torch.empty_like(logits)
         for chunk_start in range(0, seq_size, chunk_size):
             chunk_end = min(seq_size, chunk_start + chunk_size)
             chunk_grad = logits[:, chunk_start:chunk_end, :].to(
@@ -2035,7 +2063,7 @@ def get_next_token_logprobs_from_logits(
         if use_chunked_local:
             assert chunk_size is not None
             logprobs = ChunkedLocalLogprob.apply(
-                next_token_logits_wo_last, next_tokens, chunk_size
+                next_token_logits, next_tokens, chunk_size
             )
         else:
             # Apply top-k and top-p filtering
