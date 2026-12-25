@@ -29,6 +29,7 @@ import os
 import pickle
 import warnings
 from dataclasses import dataclass, field, fields
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,6 +38,26 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 import yaml
+
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
+from nemo_rl.models.policy import Fp4Config
+from tests.unit.models.generation.config_validation import GenerationTestConfig
+
+
+def _check_megatron_policy(config):
+    config["megatron_cfg"]["enabled"] = True
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
+
 
 # The BF16 decoder-layer boundary a 48-layer model with 2 start / 4 end layers
 # resolves to. The driver derives this and writes it into the rollout config;
@@ -105,6 +126,21 @@ class _SerializableModelConfig:
 
     def finalize(self) -> None:
         self.finalized = True
+
+
+@pytest.mark.mcore
+def test_mcore_dcp_metadata_unpickler_accepts_this_pythons_posix_path():
+    """DCP ``.metadata`` with this Python's PosixPath loads through Megatron-core's restricted unpickler."""
+    import io
+
+    # Importing nemo_rl installs the allowlist extension for Megatron-core.
+    from megatron.core.safe_globals import SafeDCPUnpickler
+
+    payload = pickle.dumps({"path": Path("/ckpt/__0_0.distcp")})
+
+    assert SafeDCPUnpickler(io.BytesIO(payload)).load() == {
+        "path": Path("/ckpt/__0_0.distcp")
+    }
 
 
 @pytest.mark.mcore
@@ -185,6 +221,14 @@ def test_load_checkpoint_checkpoint_state_migration_hook_dne():
 class TestValidateModelPaths:
     """Tests for validate_model_paths function."""
 
+    @pytest.fixture(autouse=True)
+    def _fixed_conversion_cache_tag(self):
+        with patch(
+            "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+            return_value="mbridge_test",
+        ):
+            yield
+
     def test_model_name_is_hf_model(self, tmp_path):
         """Test with a HuggingFace model name (not a local path)."""
         from nemo_rl.models.megatron.setup import validate_model_paths
@@ -200,7 +244,7 @@ class TestValidateModelPaths:
             )
 
         assert hf_model_name == "meta-llama/Llama-3.2-1B"
-        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B"
+        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B__mbridge_test"
         assert pt_checkpoint_exists is False
 
     def test_model_name_is_local_path(self, tmp_path):
@@ -225,13 +269,42 @@ class TestValidateModelPaths:
         assert "model_" in pretrained_path
         assert pt_checkpoint_exists is False
 
+    def test_local_path_aliases_share_one_conversion(self, tmp_path):
+        """A symlink and its target key the same conversion cache directory.
+
+        MOPD names teachers that share one checkpoint through distinct links,
+        so keying by the path as written would convert it once per alias.
+        """
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        target = tmp_path / "sft_ckpt"
+        target.mkdir()
+        alias = tmp_path / "teachers" / "rlhf"
+        alias.parent.mkdir()
+        alias.symlink_to(target)
+
+        with patch(
+            "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+            return_value=str(tmp_path / "checkpoints"),
+        ):
+            alias_name, alias_path, _ = validate_model_paths({"model_name": str(alias)})
+            _, target_path, _ = validate_model_paths({"model_name": str(target)})
+
+        # The configured name is untouched; only the cache key is resolved.
+        assert alias_name == str(alias)
+        assert alias_path == target_path
+        assert target_path == (
+            f"{tmp_path}/checkpoints/model_{str(target.resolve()).replace('/', '_')}"
+            "__mbridge_test"
+        )
+
     @pytest.mark.parametrize("complete", [True, False])
     def test_checkpoint_exists(self, tmp_path, complete):
         """Only a completed conversion counts; a bare iter_0000000/ (interrupted) must not."""
         from nemo_rl.models.megatron.setup import validate_model_paths
 
         # Create the checkpoint directory structure
-        checkpoint_dir = tmp_path / "checkpoints" / "test-model"
+        checkpoint_dir = tmp_path / "checkpoints" / "test-model__mbridge_test"
         iter_dir = checkpoint_dir / "iter_0000000"
         iter_dir.mkdir(parents=True)
         if complete:
@@ -282,14 +355,41 @@ class TestValidateModelPaths:
                 yarn_config
             )
 
-        assert base_pretrained_path == f"{tmp_path}/checkpoints/test-model"
+        assert (
+            base_pretrained_path == f"{tmp_path}/checkpoints/test-model__mbridge_test"
+        )
         assert "__hfovr_" not in base_pretrained_path
         assert yarn_pretrained_path.startswith(
             f"{tmp_path}/checkpoints/test-model__hfovr_"
         )
+        assert yarn_pretrained_path.endswith("__mbridge_test")
         assert yarn_pretrained_path != base_pretrained_path
         assert base_checkpoint_exists is False
         assert yarn_checkpoint_exists is False
+
+    def test_megatron_bridge_build_keys_the_conversion_cache(self, tmp_path):
+        """A conversion written by one Megatron-Bridge build is not reused by another."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        config = {"model_name": "test-model"}
+        paths = []
+        for tag in ("mbridge_0.9.0_aaaaaaa", "mbridge_0.9.0_bbbbbbb"):
+            with (
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+                    return_value=str(tmp_path / "checkpoints"),
+                ),
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+                    return_value=tag,
+                ),
+            ):
+                paths.append(validate_model_paths(config)[1])
+
+        assert paths == [
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_aaaaaaa",
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_bbbbbbb",
+        ]
 
     def test_pretrained_checkpoint_megatron_bridge_valid(self, tmp_path):
         """megatron_bridge format: path must be an iter dir containing run_config.yaml."""
@@ -726,21 +826,12 @@ class TestApplyModelOverrides:
             _merge_model_overrides(model_cfg, overrides)
 
     def test_rejects_first_class_megatron_config_conflict(self):
-        """A first-class field cannot also be supplied through model_overrides."""
-        from nemo_rl.models.megatron.setup import (
-            _validate_model_override_conflicts,
-        )
-
         with pytest.raises(
             ValueError,
-            match=(
-                "policy.megatron_cfg.model_overrides.tensor_model_parallel_size "
-                "conflicts with policy.megatron_cfg.tensor_model_parallel_size"
-            ),
+            match="policy.megatron_cfg.model_overrides.tensor_model_parallel_size conflicts with policy.megatron_cfg.tensor_model_parallel_size",
         ):
-            _validate_model_override_conflicts(
-                {"model_overrides": {"tensor_model_parallel_size": 2}},
-                {"tensor_model_parallel_size": 2},
+            _check_megatron_policy(
+                {"megatron_cfg": {"model_overrides": {"tensor_model_parallel_size": 2}}}
             )
 
 
@@ -773,26 +864,13 @@ class TestApplyParallelismConfig:
         assert model_cfg.context_parallel_size == 1
 
     def test_context_parallel_requires_sequence_packing(self):
-        """Test that context parallelism > 1 requires sequence packing."""
-        from nemo_rl.models.megatron.setup import _apply_parallelism_config
-
-        model_cfg = MagicMock()
-        config = {
-            "megatron_cfg": {
-                "tensor_model_parallel_size": 1,
-                "pipeline_model_parallel_size": 1,
-                "num_layers_in_first_pipeline_stage": None,
-                "num_layers_in_last_pipeline_stage": None,
-                "sequence_parallel": False,
-                "context_parallel_size": 2,
-            },
-            "sequence_packing": {"enabled": False},
-        }
-
-        with pytest.raises(AssertionError) as exc_info:
-            _apply_parallelism_config(model_cfg, config)
-
-        assert "Sequence Packing must be enabled" in str(exc_info.value)
+        with pytest.raises(ValueError, match="policy.sequence_packing.enabled=true"):
+            _check_megatron_policy(
+                {
+                    "megatron_cfg": {"context_parallel_size": 2},
+                    "sequence_packing": {"enabled": False},
+                }
+            )
 
     def test_context_parallel_with_sequence_packing(self):
         """Test context parallelism with sequence packing enabled."""
@@ -969,6 +1047,32 @@ class TestApplyMoeConfig:
 
         assert model_cfg.moe_grouped_gemm is moe_grouped_gemm
 
+    def test_moe_router_enable_expert_bias_is_applied_only_when_configured(self):
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        # An omitted key keeps the checkpoint's value, whatever it is.
+        model_cfg = SimpleNamespace(moe_router_enable_expert_bias=True)
+        config = {"megatron_cfg": self._base_moe_megatron_cfg()}
+
+        _apply_moe_config(model_cfg, config)
+        assert model_cfg.moe_router_enable_expert_bias is True
+
+        config["megatron_cfg"]["moe_router_enable_expert_bias"] = False
+        _apply_moe_config(model_cfg, config)
+        assert model_cfg.moe_router_enable_expert_bias is False
+
+    def test_moe_router_enable_expert_bias_skips_teachers_without_allowlist(self):
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        model_cfg = SimpleNamespace(moe_router_enable_expert_bias=True)
+        megatron_cfg = self._base_moe_megatron_cfg()
+        megatron_cfg["moe_router_enable_expert_bias"] = False
+        megatron_cfg["_provider_override_allowlist"] = []
+
+        _apply_moe_config(model_cfg, {"megatron_cfg": megatron_cfg})
+
+        assert model_cfg.moe_router_enable_expert_bias is True
+
     def test_moe_grouped_gemm_absent_keeps_default(self):
         """Absent key leaves the attr unset on the model cfg."""
         from nemo_rl.models.megatron.setup import _apply_moe_config
@@ -1007,6 +1111,34 @@ class TestApplyMoeConfig:
         _apply_moe_config(model_cfg, config)
 
         assert model_cfg.inference_flashinfer_mxfp8_token_capacity == 512
+
+    @pytest.mark.parametrize(
+        "transformer_impl", ["inference_optimized", "transformer_engine"]
+    )
+    @pytest.mark.parametrize(
+        ("num_groups", "group_topk", "expected"),
+        [(1, 1, (None, None)), (8, 4, (8, 4)), (None, None, (None, None))],
+    )
+    def test_single_router_group_is_cleared_on_every_model(
+        self, transformer_impl, num_groups, group_topk, expected
+    ):
+        """Training and generation must both drop a single group, or they route on different kernels."""
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        model_cfg = MagicMock()
+        model_cfg.num_moe_experts = 128
+        model_cfg.moe_router_num_groups = num_groups
+        model_cfg.moe_router_group_topk = group_topk
+        megatron_cfg = self._base_moe_megatron_cfg()
+        megatron_cfg["transformer_impl"] = transformer_impl
+        megatron_cfg["moe_router_dtype"] = "fp32"
+
+        _apply_moe_config(model_cfg, {"megatron_cfg": megatron_cfg})
+
+        assert (
+            model_cfg.moe_router_num_groups,
+            model_cfg.moe_router_group_topk,
+        ) == expected
 
     @pytest.mark.parametrize(
         ("transformer_impl", "num_moe_experts", "moe_router_dtype", "raises"),
@@ -1086,58 +1218,6 @@ class TestApplyMoeConfig:
 
         megatron_cfg.validate.assert_called_once_with()
         assert model_cfg.moe_hybridep_pad_uneven_dispatch_inputs is True
-
-    def test_hybridep_input_prepadding_requires_flex_dispatcher(self, monkeypatch):
-        from nemo_rl.models.megatron.setup import _apply_moe_config
-
-        monkeypatch.setenv("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", "8")
-        monkeypatch.setenv("USE_MNNVL", "0")
-        model_cfg = SimpleNamespace(
-            moe_hybridep_pad_uneven_dispatch_inputs=True,
-        )
-        config = self._base_moe_cfg(
-            expert_model_parallel_size=8,
-            moe_token_dispatcher_type="alltoall",
-            moe_flex_dispatcher_backend="hybridep",
-            moe_hybridep_prepad_packed_inputs=True,
-            pipeline_model_parallel_size=1,
-            mtp_num_layers=0,
-        )
-        config["sequence_packing"] = {"enabled": True}
-
-        with pytest.raises(ValueError, match="flex token dispatcher"):
-            _apply_moe_config(model_cfg, config)
-
-    @pytest.mark.parametrize(
-        ("overrides", "message"),
-        [
-            ({"pipeline_model_parallel_size": 8}, "pipeline parallel size 1"),
-            ({"mtp_num_layers": 1}, "MTP disabled"),
-        ],
-    )
-    def test_hybridep_input_prepadding_rejects_unsupported_layouts(
-        self, monkeypatch, overrides, message
-    ):
-        from nemo_rl.models.megatron.setup import _apply_moe_config
-
-        monkeypatch.setenv("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", "8")
-        monkeypatch.setenv("USE_MNNVL", "0")
-        model_cfg = SimpleNamespace(
-            moe_hybridep_pad_uneven_dispatch_inputs=True,
-        )
-        megatron_overrides = {
-            "expert_model_parallel_size": 8,
-            "moe_flex_dispatcher_backend": "hybridep",
-            "moe_hybridep_prepad_packed_inputs": True,
-            "pipeline_model_parallel_size": 1,
-            "mtp_num_layers": 0,
-            **overrides,
-        }
-        config = self._base_moe_cfg(**megatron_overrides)
-        config["sequence_packing"] = {"enabled": True}
-
-        with pytest.raises(ValueError, match=message):
-            _apply_moe_config(model_cfg, config)
 
     def test_non_hybridep_preserves_uneven_dispatch_padding_default(self):
         from nemo_rl.models.megatron.setup import _apply_moe_config
@@ -1889,11 +1969,12 @@ class TestApplyPrecisionConfig:
 
     def test_fp4_param_rejects_generation_refit(self):
         """Reject FP4 parameter storage when generation requires weight refit."""
-        from nemo_rl.models.megatron.setup import _apply_precision_config
 
         config = {
             "generation": {"backend": "vllm"},
             "megatron_cfg": {
+                "enabled": True,
+                "pipeline_model_parallel_size": 1,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -1903,8 +1984,12 @@ class TestApplyPrecisionConfig:
             },
         }
 
-        with pytest.raises(ValueError, match="no FP4 parameter-and-scale export path"):
-            _apply_precision_config(SimpleNamespace(), config, torch.bfloat16)
+        with pytest.raises(
+            ValueError, match="fp4_param=true.*generation is configured"
+        ):
+            check_policy_support(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     def test_fp4_param_allows_training_without_refit(self):
         """Allow FP4 parameter storage when no generation refit is configured."""
@@ -1927,39 +2012,20 @@ class TestApplyPrecisionConfig:
         assert model_cfg.fp4_param is True
 
     def test_fp8_and_fp4_are_mutually_exclusive(self):
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         with pytest.raises(ValueError, match="cannot both"):
-            _apply_precision_config(
-                SimpleNamespace(),
+            _check_megatron_policy(
                 {
                     "megatron_cfg": {
-                        "pipeline_dtype": "bfloat16",
-                        "fp8_cfg": {
-                            "enabled": True,
-                            "fp8": "e4m3",
-                            "fp8_recipe": "default",
-                            "fp8_param": False,
-                        },
-                        "fp4_cfg": {"enabled": True},
+                        "fp8_cfg": {"enabled": True},
+                        "fp4_cfg": Fp4Config(enabled=True, fp4="e2m1"),
                     }
-                },
-                torch.bfloat16,
+                }
             )
 
     def test_fp4_requires_format_when_enabled(self):
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
-        with pytest.raises(KeyError, match="'fp4'"):
-            _apply_precision_config(
-                SimpleNamespace(),
-                {
-                    "megatron_cfg": {
-                        "pipeline_dtype": "bfloat16",
-                        "fp4_cfg": {"enabled": True},
-                    }
-                },
-                torch.bfloat16,
+        with pytest.raises(ValueError, match="fp4_cfg.fp4"):
+            _check_megatron_policy(
+                {"megatron_cfg": {"fp4_cfg": Fp4Config(enabled=True)}}
             )
 
     def test_fp4_rejects_unknown_fields(self):
@@ -2008,8 +2074,6 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_validated_training_contract(self, policy_update):
         from pathlib import Path
 
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         config = {
             "precision": "bfloat16",
             "generation": {
@@ -2017,6 +2081,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2046,7 +2111,9 @@ class TestApplyPrecisionConfig:
                     config["megatron_cfg"][key] = value
 
         with pytest.raises(ValueError, match="requires policy.precision"):
-            _apply_precision_config(_nvfp4_model_config(), config, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     @patch("nemo_rl.models.megatron.setup.load_quantization_recipe")
     def test_nvfp4_pertoken_accepts_complete_training_contract(self, mock_load_recipe):
@@ -2115,6 +2182,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {"enabled": True, "fp4": "e2m1"},
                 "te_precision_config_file": str(recipe_path),
@@ -2140,14 +2208,14 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_each_env_variable(
         self, nvfp4_policy: dict[str, Any], variable: str, value: str | None
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         env_vars = nvfp4_policy["megatron_cfg"]["env_vars"]
         expected = env_vars.pop(variable)
         if value is not None:
             env_vars[variable] = value
         with pytest.raises(ValueError, match="invalid env values") as exc_info:
-            _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+            )
         message = str(exc_info.value)
         assert f"{variable}={expected}" in message
         assert f"invalid env values: {{{variable!r}: {value!r}}}" in message
@@ -2158,13 +2226,13 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_stochastic_rounding_flag_is_optional(
         self, nvfp4_policy: dict[str, Any]
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         assert (
             "NVTE_NVFP4_DISABLE_STOCHASTIC_ROUNDING"
             not in nvfp4_policy["megatron_cfg"]["env_vars"]
         )
-        _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+        check_cross_section(
+            GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+        )
 
     @pytest.mark.parametrize("evaluation", [False, True])
     def test_nvfp4_pertoken_accepts_arbitrary_recipe_keys(
@@ -2673,57 +2741,29 @@ class TestApplyPerformanceConfig:
         assert model_cfg.fine_grained_activation_offloading is False
         assert model_cfg.offload_modules == []
 
-    @pytest.mark.parametrize(
-        "offload_modules",
-        [[], None, "moe_act", 42],
-        ids=["empty_list", "none", "string", "int"],
-    )
+    @pytest.mark.parametrize("offload_modules", [[], None, "moe_act", 42])
     def test_fine_grained_activation_offloading_invalid_modules_raises(
         self, offload_modules
     ):
-        """offload_modules must be a non-empty list when feature is enabled."""
-        from nemo_rl.models.megatron.setup import _apply_performance_config
-
-        model_cfg = MagicMock()
-        model_cfg.gated_linear_unit = True
-        config = {
-            "megatron_cfg": {
-                "activation_checkpointing": False,
-                "apply_rope_fusion": False,
-                "bias_activation_fusion": False,
-                "gradient_accumulation_fusion": False,
-                "use_fused_weighted_squared_relu": False,
-                "fine_grained_activation_offloading": True,
-                "offload_modules": offload_modules,
-            }
-        }
-
         with pytest.raises(
             ValueError, match="offload_modules must be a non-empty list"
         ):
-            _apply_performance_config(model_cfg, config)
+            _check_megatron_policy(
+                {
+                    "megatron_cfg": {
+                        "fine_grained_activation_offloading": True,
+                        "offload_modules": offload_modules,
+                    }
+                }
+            )
 
     def test_fine_grained_activation_offloading_missing_modules_raises(self):
-        """When enabled but offload_modules key is absent, defaults to None → raises."""
-        from nemo_rl.models.megatron.setup import _apply_performance_config
-
-        model_cfg = MagicMock()
-        model_cfg.gated_linear_unit = True
-        config = {
-            "megatron_cfg": {
-                "activation_checkpointing": False,
-                "apply_rope_fusion": False,
-                "bias_activation_fusion": False,
-                "gradient_accumulation_fusion": False,
-                "use_fused_weighted_squared_relu": False,
-                "fine_grained_activation_offloading": True,
-            }
-        }
-
         with pytest.raises(
             ValueError, match="offload_modules must be a non-empty list"
         ):
-            _apply_performance_config(model_cfg, config)
+            _check_megatron_policy(
+                {"megatron_cfg": {"fine_grained_activation_offloading": True}}
+            )
 
     @pytest.mark.parametrize(
         "offload_module",
@@ -2839,13 +2879,11 @@ class TestApplyPerformanceConfig:
 
 @pytest.mark.mcore
 class TestValidateOptimizerConfig:
-    """Tests for _validate_optimizer_config function."""
+    """Megatron optimizer requirements."""
 
     @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
     def test_cpu_offload_accepts_fractional_offload(self, optimizer):
         """Supported optimizers delegate fractional offload to MCore."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2858,13 +2896,11 @@ class TestValidateOptimizerConfig:
             }
         }
 
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize("fraction", [-0.1, 0.0, 1.1])
     def test_cpu_offload_rejects_invalid_fraction(self, fraction):
         """Enabled CPU offload requires a fraction in the interval (0, 1]."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2876,12 +2912,10 @@ class TestValidateOptimizerConfig:
         }
 
         with pytest.raises(ValueError, match=r"0 < optimizer_offload_fraction <= 1"):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     def test_cpu_offload_with_full_fraction(self):
         """Test that CPU offload works with full fraction."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2895,12 +2929,10 @@ class TestValidateOptimizerConfig:
         }
 
         # Should not raise
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_cpu_offload_requires_distributed_optimizer(self):
         """CPU offload is unsupported by the non-distributed BF16 wrapper."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2916,15 +2948,13 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="optimizer_cpu_offload=True requires use_distributed_optimizer=True",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     @pytest.mark.parametrize("optimizer", ["lion", "muon"])
     def test_cpu_offload_rejects_optimizers_without_hybrid_device_support(
         self, optimizer
     ):
         """Pinned MCore only constructs HybridDeviceOptimizer for Adam and SGD."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2941,12 +2971,10 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="optimizer_cpu_offload=True requires optimizer to be adam or sgd",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     def test_no_cpu_offload(self):
         """Test configuration without CPU offload."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2958,12 +2986,10 @@ class TestValidateOptimizerConfig:
         }
 
         # Should not raise
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_missing_transfer_overlap_uses_disabled_default(self):
         """Older configs may omit the newly exposed transfer-overlap setting."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2974,12 +3000,10 @@ class TestValidateOptimizerConfig:
             }
         }
 
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_transfer_overlap_requires_cpu_offload(self):
         """Transfer overlap is invalid when CPU offload is disabled."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2994,17 +3018,15 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
 
 @pytest.mark.mcore
 class TestValidateChunkingConfig:
-    """Tests for _validate_chunking_config function."""
+    """Megatron chunking requirements."""
 
     def test_logprob_chunk_requires_defer_fp32_logits(self):
         """Test that logprob chunking requires defer_fp32_logits=True."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": 1024,
             "megatron_cfg": {
@@ -3012,15 +3034,13 @@ class TestValidateChunkingConfig:
             },
         }
 
-        with pytest.raises(AssertionError) as exc_info:
-            _validate_chunking_config(config)
+        with pytest.raises(ValueError) as exc_info:
+            _check_megatron_policy(config)
 
         assert "defer_fp32_logits must be True" in str(exc_info.value)
 
     def test_logprob_chunk_with_defer_fp32_logits(self):
         """Test that logprob chunking works with defer_fp32_logits=True."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": 1024,
             "megatron_cfg": {
@@ -3029,7 +3049,7 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize(
         "logprob_chunk_size",
@@ -3038,8 +3058,6 @@ class TestValidateChunkingConfig:
     )
     def test_no_chunking_skips_validation(self, logprob_chunk_size):
         """Test that validation is skipped when chunking is disabled."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": logprob_chunk_size,
             "megatron_cfg": {
@@ -3048,12 +3066,10 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     def test_missing_logprob_chunk_size(self):
         """Test that missing logprob_chunk_size is handled."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "megatron_cfg": {
                 "defer_fp32_logits": False,
@@ -3061,7 +3077,7 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @staticmethod
     def _reuse_config(**overrides):
@@ -3074,9 +3090,7 @@ class TestValidateChunkingConfig:
         return config
 
     def test_logits_storage_reuse_with_fused_chunked_packing(self):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
-        _validate_chunking_config(self._reuse_config())
+        _check_megatron_policy(self._reuse_config())
 
     @pytest.mark.parametrize(
         "overrides",
@@ -3090,18 +3104,14 @@ class TestValidateChunkingConfig:
         ids=["no-chunk", "zero-chunk", "no-packing", "unfused", "fuse-unset"],
     )
     def test_logits_storage_reuse_rejects_paths_that_ignore_it(self, overrides):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(**overrides)
         with pytest.raises(ValueError, match="reuse_logits_storage=true requires"):
-            _validate_chunking_config(config)
+            _check_megatron_policy(config)
 
     def test_logits_storage_reuse_off_skips_its_checks(self):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(sequence_packing={"enabled": False})
         config["megatron_cfg"]["reuse_logits_storage"] = False
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize(
         "generation",
@@ -3109,22 +3119,18 @@ class TestValidateChunkingConfig:
         ids=["top-k", "top-p"],
     )
     def test_logits_storage_reuse_rejects_training_filtering(self, generation):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(generation=generation)
         with pytest.raises(ValueError, match="top-k/top-p filtering"):
-            _validate_chunking_config(config)
+            _check_megatron_policy(config)
 
         # Filtering alone is fine when the reuse is off.
         config["megatron_cfg"]["reuse_logits_storage"] = False
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize("top_k", [None, -1], ids=["none", "negative"])
     def test_logits_storage_reuse_with_unfiltered_generation(self, top_k):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(generation={"top_k": top_k, "top_p": 1.0})
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
 
 @pytest.mark.mcore
@@ -3932,32 +3938,14 @@ class TestValidateAndSetConfig:
     """Tests for validate_and_set_config function."""
 
     def test_reward_model_not_supported(self):
-        """Test that reward models are not supported."""
-        from nemo_rl.models.megatron.setup import validate_and_set_config
-
-        config = {
+        policy = {
             "reward_model_cfg": {"enabled": True},
-            "precision": "bfloat16",
-            "megatron_cfg": {
-                "optimizer": {
-                    "optimizer_cpu_offload": False,
-                },
-            },
-            "offload_optimizer_for_logprob": False,
-            "offload_optimizer_for_refit": True,
+            "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
         }
-
-        with pytest.raises(NotImplementedError) as exc_info:
-            validate_and_set_config(
-                config=config,
-                rank=0,
-                hf_model_name="test-model",
-                pretrained_path="/path/to/model",
-                weights_path=None,
-                optimizer_path=None,
+        with pytest.raises(ValueError, match="reward model training is not supported"):
+            check_policy_support(
+                MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.RM
             )
-
-        assert "Reward models are not yet supported" in str(exc_info.value)
 
     @pytest.mark.parametrize(
         ("backend", "colocated", "expected_cumem"),
@@ -4165,8 +4153,6 @@ class TestSetupModelConfig:
         "nemo_rl.models.megatron.setup._create_megatron_config",
         "nemo_rl.models.megatron.setup._validate_training_config",
         "nemo_rl.models.megatron.setup._create_checkpoint_config",
-        "nemo_rl.models.megatron.setup._validate_chunking_config",
-        "nemo_rl.models.megatron.setup._validate_optimizer_config",
         "nemo_rl.models.megatron.setup._validate_dtype_config",
         "nemo_rl.models.megatron.setup._apply_performance_config",
         "nemo_rl.models.megatron.setup._apply_precision_config",
@@ -4564,6 +4550,86 @@ class TestSetupModelConfig:
         mock_load_model_config.assert_called_once_with(str(iteration_dir))
 
 
+def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None:
+    """Check that both ranks act the same after each probed the cache by itself.
+
+    - "lagging": rank 0 saw the cache, rank 1 did not yet but can read it: both skip.
+    - "fresh": no rank saw a cache: both import and nobody waits.
+    - "missing": rank 1 never sees rank 0's cache: both raise, naming rank 1.
+    - "all_seen": every rank saw a cache: both skip and nobody waits.
+    - "force_reconvert": force_reconvert_from_hf is set: both import and nobody waits.
+    """
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        from nemo_rl.models.megatron import community_import, setup
+
+        for case in ("lagging", "fresh", "missing", "all_seen", "force_reconvert"):
+            pretrained_path = tmp_path / case / "model"
+            # "all_seen" and "force_reconvert" write no files, so a wait would raise.
+            if rank == 0 and case in ("lagging", "missing"):
+                iter_dir = pretrained_path / "iter_0000000"
+                iter_dir.mkdir(parents=True)
+                (iter_dir / "run_config.yaml").write_text("{}\n")
+                (iter_dir / "__0_0.distcp").write_bytes(b"model shard")
+                metadata = SimpleNamespace(
+                    storage_data={
+                        "weight": SimpleNamespace(relative_path="__0_0.distcp")
+                    }
+                )
+                (iter_dir / ".metadata").write_bytes(pickle.dumps(metadata))
+            torch.distributed.barrier()
+            # In "missing", rank 1 reads a path that stays empty, like a node whose
+            # view of the shared filesystem never updates.
+            if case == "missing" and rank == 1:
+                pretrained_path = tmp_path / case / "stale-view"
+
+            imported = []
+            megatron_cfg = (
+                {"force_reconvert_from_hf": True} if case == "force_reconvert" else {}
+            )
+            pt_checkpoint_exists = case == "all_seen" or (rank == 0 and case != "fresh")
+
+            def run_import() -> None:
+                setup.handle_model_import(
+                    {"model_name": "test-model", "megatron_cfg": megatron_cfg},
+                    "test-model",
+                    str(pretrained_path),
+                    pt_checkpoint_exists=pt_checkpoint_exists,
+                )
+
+            with (
+                patch.object(
+                    setup,
+                    "import_model_from_hf_name",
+                    lambda *args, **kwargs: imported.append(rank),
+                ),
+                # Timeout 0: a rank that misses the cache on its first check fails at once.
+                patch.object(
+                    setup,
+                    "_wait_for_published_conversion",
+                    partial(
+                        community_import._wait_for_published_conversion,
+                        timeout_seconds=0,
+                    ),
+                ),
+            ):
+                if case == "missing":
+                    with pytest.raises(RuntimeError, match="rank 1 on "):
+                        run_import()
+                else:
+                    run_import()
+            should_import = case in ("fresh", "force_reconvert")
+            assert imported == ([rank] if should_import else []), case
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 @pytest.mark.mcore
 class TestHandleModelImport:
     """Tests for handle_model_import function."""
@@ -4683,6 +4749,15 @@ class TestHandleModelImport:
         )
         mock_ps.destroy_model_parallel.assert_not_called()
 
+    def test_ranks_agree_when_one_rank_sees_existing_checkpoint(self, tmp_path):
+        """A rank that does not see the cache yet waits for it instead of importing."""
+        torch.multiprocessing.spawn(
+            _handle_import_with_one_rank_seeing_cache,
+            args=(tmp_path,),
+            nprocs=2,
+            join=True,
+        )
+
 
 @pytest.mark.mcore
 class TestSetupModelAndOptimizer:
@@ -4718,6 +4793,8 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
+        from megatron.core.transformer.module import Float16Module
+
         from nemo_rl.models.megatron.setup import setup_model_and_optimizer
 
         # Setup mocks
@@ -4754,28 +4831,208 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_config": {"unfreeze_indexer": True},
+                "freeze_params_regex": r"^decoder\.indexer\.",
             }
         }
+
+        def _replace_indexer(megatron_model):
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
+            )
+            for model_module in chunks:
+                target = (
+                    model_module.module
+                    if isinstance(model_module, Float16Module)
+                    else model_module
+                )
+                target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
 
         result = setup_model_and_optimizer(
             policy_cfg=policy_cfg,
             megatron_cfg=mock_megatron_cfg,
             load_optimizer=True,
+            additional_pre_wrap_hooks=[_replace_indexer],
         )
 
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        hooks = call_kwargs.get("pre_wrap_hook", [])
+        assert len(hooks) == 4
+
+        # Verify hooks handle both production list-of-unwrapped-chunks and Float16Module
+        # inputs, unwrap inner_layer, and run freeze_params_regex last.
+        def _make_fake_model():
+            def _router_layer():
+                layer = torch.nn.Module()
+                layer.mlp = torch.nn.Module()
+                layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+                return layer
+
+            direct_layer = _router_layer()
+            wrapped_layer = torch.nn.Module()
+            wrapped_layer.inner_layer = _router_layer()
+            model = torch.nn.Module()
+            model.decoder = torch.nn.Module()
+            model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
+            model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+            model.proj = torch.nn.Linear(4, 4, bias=False)
+            model.freeze = lambda unfreeze_indexer=False: (
+                model.decoder.indexer.weight.requires_grad_(True)
+                if unfreeze_indexer
+                else None
+            )
+            return model, direct_layer, wrapped_layer
+
+        chunk_specs = [_make_fake_model(), _make_fake_model()]
+        chunk_list = [m for m, _, _ in chunk_specs]
+        for hook in hooks:
+            hook(chunk_list)
+        for model, direct_layer, wrapped_layer in chunk_specs:
+            assert direct_layer.mlp.router.weight.requires_grad is False
+            assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+            assert model.decoder.indexer.weight.requires_grad is False
+            assert model.proj.weight.requires_grad is True
+
+        wrapped_model, direct_layer, wrapped_layer = _make_fake_model()
+        fp16_wrapped = Float16Module.__new__(Float16Module)
+        torch.nn.Module.__init__(fp16_wrapped)
+        fp16_wrapped.module = wrapped_model
+        for hook in hooks:
+            hook(fp16_wrapped)
+        assert direct_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_model.decoder.indexer.weight.requires_grad is False
+        assert wrapped_model.proj.weight.requires_grad is True
+
+        # A pattern matching zero parameters across all ranks fails loud.
+        from nemo_rl.models.megatron.setup import _create_freeze_params_regex_hook
+
+        no_match_hook = _create_freeze_params_regex_hook(r"^does_not_exist\.")
+        with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
+            no_match_hook([wrapped_model])
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
+        """MoEFloat16Module.re_enable_float32_expert_bias reaches direct, wrapped, VLM, and MTP routers."""
+        from nemo_rl.models.megatron.setup import MoEFloat16Module
+
+        def _make_router():
+            router = torch.nn.Module()
+            router._maintain_float32_expert_bias = MagicMock()
+            return router
+
+        def _make_layer():
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.router = _make_router()
+            return layer
+
+        direct_layer = _make_layer()
+        wrapped_layer = torch.nn.Module()
+        wrapped_layer.inner_layer = _make_layer()
+        mtp_router = _make_router()
+
+        fake_model = torch.nn.Module()
+        fake_model.thinker = torch.nn.Module()
+        fake_model.thinker.language_model = torch.nn.Module()
+        fake_model.thinker.language_model.decoder = torch.nn.Module()
+        fake_model.thinker.language_model.decoder.layers = torch.nn.ModuleList(
+            [direct_layer, wrapped_layer]
+        )
+        fake_model.thinker.language_model.mtp = torch.nn.Module()
+        fake_model.thinker.language_model.mtp.router = mtp_router
+
+        moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
+        torch.nn.Module.__init__(moe_fp16)
+        moe_fp16.module = fake_model
+        moe_fp16.re_enable_float32_expert_bias()
+        direct_layer.mlp.router._maintain_float32_expert_bias.assert_called_once()
+        wrapped_router = wrapped_layer.inner_layer.mlp.router
+        wrapped_router._maintain_float32_expert_bias.assert_called_once()
+        mtp_router._maintain_float32_expert_bias.assert_called_once()
+
+    def test_freeze_params_regex_rejects_asymmetric_tied_embedding_freeze_under_pp(
+        self, monkeypatch
+    ):
+        """Under PP > 1 with tied embeddings, freezing only one side fails fast."""
+        from nemo_rl.models.megatron import setup as setup_mod
+
+        embd_group = object()
+
+        def _fake_model(*, share_tied: bool = True):
+            model = torch.nn.Module()
+            model.embedding = torch.nn.Module()
+            model.embedding.word_embeddings = torch.nn.Linear(4, 4, bias=False)
+            model.share_embeddings_and_output_weights = share_tied
+            model.config = SimpleNamespace(mtp_num_layers=0)
+            model.shared_embedding_or_output_weight = (
+                lambda: model.embedding.word_embeddings.weight
+            )
+            return model
+
+        def _run_with_peer_state(*, peer_has_weight: int, peer_frozen: int):
+            model = _fake_model()
+
+            def _fake_all_reduce(tensor, op=None, group=None):
+                if group is embd_group:
+                    tensor[0] += peer_has_weight
+                    tensor[1] += peer_frozen
+
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "is_initialized", lambda: True
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "get_backend", lambda: "gloo"
+            )
+            monkeypatch.setattr(setup_mod.torch.distributed, "get_rank", lambda: 0)
+            monkeypatch.setattr(
+                setup_mod.torch.distributed,
+                "get_world_size",
+                lambda group=None: 2 if group is embd_group else 2,
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed,
+                "get_process_group_ranks",
+                lambda group: [0, 1],
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "all_reduce", _fake_all_reduce
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state, "model_parallel_is_initialized", lambda: True
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state,
+                "get_embedding_group",
+                lambda check_initialized=False: embd_group,
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state,
+                "is_pipeline_first_stage",
+                lambda ignore_virtual=True: True,
+            )
+            hook = setup_mod._create_freeze_params_regex_hook(
+                r"^embedding\.word_embeddings\."
+            )
+            hook([model])
+
+        # Stage 0 froze word_embeddings while stage 1 left output_layer unfrozen -> fail fast.
+        with pytest.raises(ValueError, match="only a subset of pipeline stages"):
+            _run_with_peer_state(peer_has_weight=1, peer_frozen=0)
+
+        # Both stages froze their side of the tied embedding -> allowed.
+        _run_with_peer_state(peer_has_weight=1, peer_frozen=1)
 
 
 @pytest.mark.mcore
 class TestSetupReferenceModelState:
     """Tests for setup_reference_model_state function."""
 
+    @pytest.mark.parametrize("peft_enabled", [False, True])
+    @patch("nemo_rl.models.megatron.setup._create_peft_pre_wrap_hook")
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup.init_checkpointing_context")
     @patch("nemo_rl.models.megatron.setup.GlobalState")
@@ -4793,6 +5050,8 @@ class TestSetupReferenceModelState:
         mock_global_state,
         mock_init_ckpt_context,
         mock_pg_collection,
+        mock_create_peft_pre_wrap_hook: MagicMock,
+        peft_enabled: bool,
         capsys,
     ):
         """Test setup_reference_model_state when checkpoint exists."""
@@ -4808,8 +5067,12 @@ class TestSetupReferenceModelState:
         # Create mock model with state dict
         mock_model = MagicMock()
         mock_model.state_dict.return_value = {
-            "layer1.weight": torch.tensor([1.0, 2.0]),
-            "layer1.bias": torch.tensor([0.1]),
+            "layer1.weight": torch.nn.Parameter(
+                torch.tensor([1.0, 2.0]), requires_grad=False
+            ),
+            "layer1.adapter.weight": torch.nn.Parameter(torch.tensor([3.0])),
+            "expert_bias": torch.tensor([0.1]),
+            "_extra_state": {"step": 4},
         }
         mock_get_model.return_value = [mock_model]
 
@@ -4818,6 +5081,17 @@ class TestSetupReferenceModelState:
         config = {
             "megatron_cfg": {
                 "freeze_moe_router": False,
+                "peft": {
+                    "enabled": peft_enabled,
+                    "dim": 8,
+                    "alpha": 16,
+                    "target_modules": [],
+                    "exclude_modules": [],
+                    "dropout": 0.0,
+                    "dropout_position": "pre",
+                    "a2a_experimental": False,
+                    "lora_dtype": None,
+                },
             }
         }
 
@@ -4828,18 +5102,28 @@ class TestSetupReferenceModelState:
         )
 
         # Verify checkpoint was loaded
-        mock_load_checkpoint.assert_called_once()
+        assert mock_load_checkpoint.call_count == int(not peft_enabled)
 
         # Verify model was set to eval mode
         mock_model.eval.assert_called_once()
 
         # Verify state dict is returned
         assert isinstance(result, dict)
-        assert "layer1.weight" in result
-        assert "layer1.bias" in result
+        assert ("layer1.weight" in result) == (not peft_enabled)
+        assert "layer1.adapter.weight" in result
+        assert "expert_bias" in result
+        assert result["_extra_state"] == {"step": 4}
+        mock_model.state_dict.assert_called_once_with(keep_vars=True)
 
         # Verify tensors are on CPU
-        assert result["layer1.weight"].device.type == "cpu"
+        adapter = result["layer1.adapter.weight"]
+        assert adapter.device.type == "cpu"
+        assert not adapter.requires_grad
+        torch.testing.assert_close(adapter, torch.tensor([3.0]))
+        assert (
+            adapter.data_ptr()
+            != mock_model.state_dict.return_value["layer1.adapter.weight"].data_ptr()
+        )
 
         captured = capsys.readouterr()
         assert "Reference model loaded" in captured.out
@@ -4885,6 +5169,7 @@ class TestSetupReferenceModelState:
 class TestFinalizeMegatronSetup:
     """Tests for finalize_megatron_setup function."""
 
+    @pytest.mark.parametrize("use_gigatoken", [None, False, True])
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
@@ -4897,6 +5182,7 @@ class TestFinalizeMegatronSetup:
         mock_build_tokenizer,
         mock_update_model_config,
         mock_pg_collection,
+        use_gigatoken,
     ):
         """Test basic finalize_megatron_setup."""
         from nemo_rl.models.megatron.setup import finalize_megatron_setup
@@ -4930,6 +5216,8 @@ class TestFinalizeMegatronSetup:
                 },
             }
         }
+        if use_gigatoken is not None:
+            config["tokenizer"] = {"use_gigatoken": use_gigatoken}
 
         result = finalize_megatron_setup(
             config=config,
@@ -4952,6 +5240,9 @@ class TestFinalizeMegatronSetup:
         mock_get_model_config.assert_called_once_with(mock_model)
         assert mock_update_model_config.call_args.args[1] is runtime_model_config
         mock_build_tokenizer.assert_called_once()
+        assert mock_build_tokenizer.call_args.args[0].use_gigatoken is bool(
+            use_gigatoken
+        )
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
         )
@@ -5974,44 +6265,10 @@ class TestPeftWarmStart:
         ]
 
     def test_restore_from_without_peft_enabled_raises(self):
-        """restore_from with PEFT disabled must fail loudly, not silently no-op."""
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        mock_state = MagicMock()
-        mock_state.start_time = 0.0
-
-        megatron_cfg = MagicMock()
-        megatron_cfg.ft = None
-        megatron_cfg.model.vocab_size = 32000
-        megatron_cfg.model.make_vocab_size_divisible_by = 128
-        megatron_cfg.model.tensor_model_parallel_size = 1
-
-        policy_cfg = {
-            "megatron_cfg": {
-                "peft": {"enabled": False, "restore_from": "/donor"},
-            }
-        }
-
-        with (
-            patch.object(setup_mod, "GlobalState", return_value=mock_state),
-            patch.object(setup_mod, "_patch_bridge_signal_handler_for_worker_threads"),
-            patch.object(setup_mod, "initialize_megatron"),
-            patch.object(setup_mod, "set_jit_fusion_options"),
-            patch.object(setup_mod, "init_checkpointing_context"),
-            patch.object(setup_mod, "build_tokenizer"),
-            patch("torch.distributed.barrier"),
-            patch("torch.distributed.all_reduce"),
-            patch("torch.tensor") as mock_tensor,
-        ):
-            mock_tensor_instance = MagicMock()
-            mock_tensor_instance.item.return_value = 0.0
-            mock_tensor.return_value = mock_tensor_instance
-
-            with pytest.raises(ValueError, match="peft.restore_from is set"):
-                setup_mod.setup_model_and_optimizer(
-                    policy_cfg=policy_cfg,
-                    megatron_cfg=megatron_cfg,
-                )
+        with pytest.raises(ValueError, match="peft.restore_from is set"):
+            _check_megatron_policy(
+                {"megatron_cfg": {"peft": {"enabled": False, "restore_from": "/donor"}}}
+            )
 
     def test_bridge_peft_resume_filters_adapters_and_loads_non_strict(self):
         """Exercise both Bridge behaviors required by the warm-start hook."""

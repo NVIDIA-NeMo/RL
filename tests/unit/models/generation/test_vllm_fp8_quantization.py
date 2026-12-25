@@ -20,6 +20,8 @@ from typing import Literal
 import pytest
 import torch
 
+from tests.unit.models.generation.config_validation import check_vllm
+
 pytestmark = pytest.mark.vllm
 
 
@@ -665,56 +667,26 @@ def test_init_fp8_excludes_lm_head_from_regular_fp8(fp8_module, monkeypatch):
     assert Fp8Config.from_config(quant_config).ignored_layers == ["lm_head"]
 
 
-@pytest.mark.parametrize("patterns", ["lm_head", 1, {"lm_head"}])
-def test_init_fp8_rejects_non_list_modelopt_ignore_patterns(
-    fp8_module, monkeypatch, patterns
-):
-    fp8 = fp8_module
-
-    monkeypatch.setattr(
-        fp8.AutoConfig,
-        "from_pretrained",
-        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
-    )
-
-    with pytest.raises(ValueError, match="list of strings"):
-        fp8.init_fp8(
+@pytest.mark.parametrize(
+    ("patterns", "error"),
+    [
+        ("lm_head", "list of strings"),
+        (1, "list of strings"),
+        ({"lm_head"}, "list of strings"),
+        ([""], "non-empty strings"),
+        (["   "], "non-empty strings"),
+    ],
+)
+def test_mxfp8_rejects_invalid_ignore_patterns(patterns, error):
+    with pytest.raises(ValueError, match=error):
+        check_vllm(
             {
-                "precision": "fp8",
-                "kv_cache_dtype": "auto",
-                "async_engine": False,
-                "is_mx": True,
-                "quantization_ignore_patterns": patterns,
-            },
-            "dummy-model",
-            model_parallel_size=1,
-        )
-
-
-@pytest.mark.parametrize("pattern", ["", "   "])
-def test_init_fp8_rejects_empty_modelopt_ignore_pattern(
-    fp8_module, monkeypatch, pattern
-):
-    fp8 = fp8_module
-
-    monkeypatch.setattr(
-        fp8.AutoConfig,
-        "from_pretrained",
-        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
-    )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
-    with pytest.raises(ValueError, match="non-empty strings"):
-        fp8.init_fp8(
-            {
-                "precision": "fp8",
-                "kv_cache_dtype": "auto",
-                "async_engine": False,
-                "is_mx": True,
-                "quantization_ignore_patterns": [pattern],
-            },
-            "dummy-model",
-            model_parallel_size=1,
+                "vllm_cfg": {
+                    "precision": "fp8",
+                    "is_mx": True,
+                    "quantization_ignore_patterns": patterns,
+                }
+            }
         )
 
 
@@ -763,53 +735,28 @@ def test_init_fp8_combines_legacy_and_modelopt_ignore_patterns(fp8_module, monke
     assert quant_config["ignore"].count("lm_head") == 1
 
 
-def test_init_fp8_rejects_modelopt_ignore_patterns_for_regular_fp8(
-    fp8_module, monkeypatch
-):
-    fp8 = fp8_module
-
-    monkeypatch.setattr(
-        fp8.AutoConfig,
-        "from_pretrained",
-        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
-    )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
+def test_regular_fp8_rejects_modelopt_ignore_patterns():
     with pytest.raises(ValueError, match="requires is_mx=True"):
-        fp8.init_fp8(
+        check_vllm(
             {
-                "precision": "fp8",
-                "kv_cache_dtype": "auto",
-                "async_engine": False,
-                "is_mx": False,
-                "quantization_ignore_patterns": ["lm_head"],
-            },
-            "dummy-model",
-            model_parallel_size=1,
+                "vllm_cfg": {
+                    "precision": "fp8",
+                    "is_mx": False,
+                    "quantization_ignore_patterns": ["lm_head"],
+                }
+            }
         )
 
 
 @pytest.mark.parametrize("precision", [None, "auto", "bf16", "bfloat16"])
-def test_init_fp8_rejects_mxfp8_without_fp8_precision(
-    fp8_module, monkeypatch, precision
-):
-    fp8 = fp8_module
-    monkeypatch.setattr(
-        fp8.AutoConfig,
-        "from_pretrained",
-        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
-    )
-
+def test_mxfp8_requires_fp8_precision(precision):
     with pytest.raises(ValueError, match="is_mx=True requires precision='fp8'"):
-        fp8.init_fp8(
-            {
-                "precision": precision,
-                "kv_cache_dtype": "auto",
-                "is_mx": True,
-            },
-            "dummy-model",
-            model_parallel_size=1,
-        )
+        check_vllm({"vllm_cfg": {"precision": precision, "is_mx": True}})
+
+
+def test_fp8_rejects_unknown_kv_cache_dtype():
+    with pytest.raises(ValueError, match="kv_cache_dtype must be one of"):
+        check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "unknown"}})
 
 
 def test_quantize_mxfp8_weight_restores_grouped_expert_shape(fp8_module, monkeypatch):
@@ -1144,7 +1091,15 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         weight_block_size=[32, 32],
         get_fused_moe_quant_config=make_quant_config,
     )
-    kernel = object()
+    hook_calls = []
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: hook_calls.append(
+                ("process_weights_after_loading", layer)
+            ),
+            keep_constants=lambda layer: hook_calls.append(("keep_constants", layer)),
+        )
+    )
     kernel_calls = []
     shuffle_calls = []
 
@@ -1170,6 +1125,11 @@ def test_process_mxfp8_moe_initializes_kernel_once(
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)
 
     fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    # vLLM 0.35's MXFP8 MoE methods run keep_constants last, unlike NVFP4.
+    assert hook_calls == [
+        ("process_weights_after_loading", layer),
+        ("keep_constants", layer),
+    ]
 
     runtime_parameters = (
         layer.w13_weight,
@@ -1302,7 +1262,12 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         intermediate_size=32 * tp_size,
         moe_parallel_config=types.SimpleNamespace(tp_size=tp_size),
     )
-    kernel = object()
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: None,
+            keep_constants=lambda layer: None,
+        )
+    )
     kernel_configs = []
     quant_method = types.SimpleNamespace(
         moe=moe_config,
@@ -1570,32 +1535,11 @@ def test_apply_monolithic_mxfp8_moe_rejects_hidden_size_mismatch(fp8_module):
 
 
 @pytest.mark.parametrize(
-    ("field", "error"),
-    [
-        ("pow2_weight_scaling_factors", "only pow2 weight scaling factors"),
-        ("pow2_activation_scaling_factors", "only pow2 activation scaling factors"),
-    ],
+    "field", ["pow2_weight_scaling_factors", "pow2_activation_scaling_factors"]
 )
-def test_init_fp8_rejects_non_pow2_mxfp8_scales(fp8_module, monkeypatch, field, error):
-    fp8 = fp8_module
-
-    monkeypatch.setattr(
-        fp8.AutoConfig,
-        "from_pretrained",
-        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
-    )
-    with pytest.raises(ValueError, match=error):
-        fp8.init_fp8(
-            {
-                "precision": "fp8",
-                "kv_cache_dtype": "auto",
-                "async_engine": False,
-                "is_mx": True,
-                field: False,
-            },
-            "dummy-model",
-            model_parallel_size=1,
-        )
+def test_mxfp8_rejects_non_pow2_scales(field):
+    with pytest.raises(ValueError, match=f"{field}=false is not supported"):
+        check_vllm({"vllm_cfg": {"precision": "fp8", "is_mx": True, field: False}})
 
 
 def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
@@ -2223,7 +2167,6 @@ def test_dsv4_routed_experts_refit_uses_immediate_raw_storage(fp8_module, monkey
     import torch
     from vllm.model_executor.model_loader.reload import meta
 
-    fp8 = fp8_module
     from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
     process_calls = []
@@ -2566,16 +2509,20 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
         converted[name] = torch.ones(target_shape, dtype=target_dtype)
     layer.w13_input_scale = None
     layer.w2_input_scale = None
-    monkeypatch.setattr(
-        vllm_fp8,
-        "convert_to_fp8_moe_kernel_format",
-        lambda **_kwargs: tuple(value.clone() for value in converted.values()),
-    )
+    import inspect
+
+    signature = inspect.signature(vllm_fp8.convert_to_fp8_moe_kernel_format)
+
+    def convert(**kwargs):
+        signature.bind(**kwargs)  # TypeError on any kwarg the installed vLLM lacks
+        return tuple(value.clone() for value in converted.values())
+
+    monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     kernel = object()
     quant_config = object()
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=kernel,
         get_fused_moe_quant_config=lambda _layer: quant_config,
     )
@@ -2584,11 +2531,12 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
 
     fp8_module.process_weights_after_loading_moe(method, layer)
     if change_layout != "none":
-        # On a layout change vLLM keeps the parameter object and gives it new
-        # storage; later refits must then reuse that storage.
+        # On a layout change vLLM keeps the parameter object; later refits must
+        # then reuse its storage. Since vLLM 0.34 a converted tensor no larger
+        # than the loaded one is copied into the existing storage instead of
+        # rebinding, so the first conversion may or may not move it.
         for name, param in params.items():
             assert getattr(layer, name) is param
-            assert param.data_ptr() != pointers[name]
         pointers = {name: param.data_ptr() for name, param in params.items()}
     for _ in range(2):
         fp8_module.process_weights_after_loading_moe(method, layer)
@@ -2622,7 +2570,7 @@ def test_process_fp8_moe_rejects_non_dsv4_layout_change(
     layer.w13_input_scale = None
     layer.w2_input_scale = None
     method = types.SimpleNamespace(
-        weight_scale_name="weight_scale_inv", fp8_backend=object()
+        weight_scale_name="weight_scale_inv", experts_cls=object()
     )
 
     def convert(**_kwargs):
@@ -2675,7 +2623,7 @@ def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch
     )
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=object(),
         get_fused_moe_quant_config=lambda _layer: object(),
     )
@@ -2713,7 +2661,11 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
 
     def make_kernel(*, moe_quant_config, **_kwargs):
         kernel = types.SimpleNamespace(
-            fused_experts=types.SimpleNamespace(quant_config=moe_quant_config)
+            fused_experts=types.SimpleNamespace(
+                quant_config=moe_quant_config,
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
+            )
         )
         kernels.append(kernel)
         return kernel
@@ -3556,7 +3508,7 @@ def test_mxfp8_linear_kernel_names_resolve_on_installed_vllm(fp8_module):
         ModelOptLinearMethod,
     )
 
-    from nemo_rl.models.generation.vllm.config import NATIVE_MXFP8_LINEAR_KERNELS
+    from nemo_rl.config.constants import NATIVE_MXFP8_LINEAR_KERNELS
 
     for kernel_name in (
         *NATIVE_MXFP8_LINEAR_KERNELS.values(),

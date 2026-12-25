@@ -96,13 +96,19 @@ class Span:
     is_embed: torch.Tensor | None = None
 
 
-def engine_prompt(tokens, images=()):
-    """Images are ordered (span, CHW pixels) pairs, like vLLM processor outputs."""
+def engine_prompt(tokens, images=(), patch_size=1):
+    """Images are ordered (span, CHW pixels) pairs.
+
+    Each image is handed over patch-packed, as vLLM's dynamic-resolution tiler does.
+    """
     items = []
     for span, pixels in images:
+        sizes = list(pixels.shape[-2:])
         data = {
-            "pixel_values_flat": pixels,
-            "imgs_sizes": list(pixels.shape[-2:]),
+            "pixel_values_flat": pack_images(
+                pixels.unsqueeze(0), torch.tensor([sizes]), patch_size=patch_size
+            )[0],
+            "imgs_sizes": sizes,
             "num_tokens_per_image": span.length
             if span.is_embed is None
             else int(span.is_embed.sum()),
@@ -408,10 +414,10 @@ def test_patch_order_matches_bridge_dynamic_images():
 def test_pixel_snapshot_owns_storage_and_preserves_dtype(dtype):
     a = torch.arange(18, dtype=dtype).reshape(3, 2, 3)
     original = packed(a.clone())
-    media = capture_processed_media(
-        engine_prompt([18, 18], [(Span(0, 2), a)]), prev_len=0
-    )
-    a.zero_()
+    prompt = engine_prompt([18, 18], [(Span(0, 2), a)])
+    media = capture_processed_media(prompt, prev_len=0)
+    # Zero the tensor the capture actually read; the CHW input `a` was copied by packing.
+    prompt["mm_kwargs"]["image"][0].get_data()["pixel_values_flat"].zero_()
     torch.testing.assert_close(media.tensors["imgs"][0], original, rtol=0, atol=0)
 
 
@@ -827,11 +833,10 @@ def _stage_media_prefix(dp, tokens, prompt):
             worker, SimpleNamespace(media=media)
         ),
     )
-    staged = sink.stage_generation_prefix(
-        record, checkpoint_id="checkpoint-1", chunk_sequence=0
+    [staged_key] = sink.stage_generation_prefix_batch(
+        [record], checkpoint_id="checkpoint-1", chunk_sequences=[0]
     )
-    assert staged.ok
-    return worker, media, staged.staging_key
+    return worker, media, staged_key
 
 
 @pytest.mark.parametrize(
@@ -932,13 +937,7 @@ def test_generation_cut_rebuild_rejects_extras_after_the_first_chunk(dp):
     _, chunk = _media_prefix_chunk(dp)
     later = replace(chunk, extras={MEDIA_SPANS_FIELD: []})
     recovery = SimpleNamespace(
-        _parts=SimpleNamespace(
-            staging_source=SimpleNamespace(
-                fetch_for_finalization=lambda keys, **include: [chunk, later]
-            ),
-            router_replay=False,
-            sampler_top_k=0,
-        )
+        _parts=SimpleNamespace(router_replay=False, sampler_top_k=0)
     )
     admission = SimpleNamespace(
         generation_cut=SimpleNamespace(staging_keys=("chunk-0", "chunk-1"))
@@ -946,7 +945,7 @@ def test_generation_cut_rebuild_rejects_extras_after_the_first_chunk(dp):
 
     # The check runs before the admission or recovery state is consulted.
     with pytest.raises(RuntimeError, match="only the first generation-cut chunk"):
-        PrefixRecovery._rebuild_prefix(recovery, admission, [])
+        PrefixRecovery._rebuild_prefix(recovery, admission, [], [chunk, later])
 
 
 def _image_media() -> CapturedMedia:
@@ -1224,6 +1223,58 @@ def test_video_requires_every_committed_column(dp, column, reason):
     )
 
 
+def test_prepacked_image_is_captured_as_is():
+    """vLLM 0.35 hands over dynamic-resolution images already patch-packed."""
+    from nemo_rl.data import captured_media
+
+    chw = torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24)
+    expected = pack_images(chw.unsqueeze(0), torch.tensor([[16, 24]]), patch_size=8)
+
+    def tensors(pixels):
+        return captured_media._processed_omni_tensors(
+            {"pixel_values_flat": pixels, "imgs_sizes": [16, 24]},
+            "image",
+            patch_size=8,
+        )
+
+    from_packed, packed_sizes = tensors(expected[0])
+    torch.testing.assert_close(from_packed, expected, rtol=0, atol=0)
+    assert packed_sizes.tolist() == [[16, 24]]
+    with pytest.raises(MediaCaptureRejected, match="patch layout"):
+        tensors(expected[0][:-1])
+    with pytest.raises(MediaCaptureRejected, match="patch-packed"):
+        tensors(chw)
+
+
+@pytest.mark.vllm
+def test_real_vllm_packed_image_layout_matches_pack_images():
+    """vLLM's own image packing must match pack_images element for element.
+
+    Capture stores vLLM's packed pixels as-is, and the trainer reads them in
+    pack_images' layout, so a reordered patch axis would scramble every image.
+    """
+    from vllm.transformers_utils.processors.nano_nemotron_vl import (
+        DynamicResolutionImageTiler,
+    )
+
+    images = [
+        torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24),
+        torch.rand(3, 8, 32),
+    ]
+    # The processor packs each request's images with this static method.
+    packed = DynamicResolutionImageTiler.stack(images, 8)
+    expected = torch.cat(
+        [
+            pack_images(
+                image.unsqueeze(0), torch.tensor([list(image.shape[-2:])]), patch_size=8
+            )
+            for image in images
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+
+
 def test_native_video_rejects_inconsistent_frame_count():
     prompt = video_prompt([18, 18], [(Span(0, 2), torch.ones(4, 3, 2, 2))])
     prompt["mm_kwargs"]["video"][0].get_data()["video_num_patches"] = torch.tensor(2)
@@ -1262,9 +1313,11 @@ def test_real_vllm_video_replacement_round_trips(dp, temporal_patch_size):
     tokens = replacement.full
     frames = torch.arange(48, dtype=torch.float32).reshape(4, 3, 2, 2)
     processor = object.__new__(NanoNemotronVLMultiModalProcessor)
+    # As vLLM 0.35's processor emits them: one pixel tensor per video.
     hf_inputs = BatchFeature(
         data={
-            "pixel_values_flat_video": frames,
+            "pixel_values_flat_video": [frames],
+            "video_frame_sizes": torch.tensor([[2, 2]]),
             "video_num_patches": torch.tensor([4]),
             "frames_indices": torch.tensor([[0, 3, 6, 9]]),
             "frame_duration_ms": torch.tensor([100]),
@@ -1781,15 +1834,12 @@ async def test_retained_media_rejection_precedes_inference_and_survives_gym(
     restored_request = chat_request(
         restored_capture, max_tokens=8, max_completion_tokens=None, min_tokens=None
     )
+
     # resolve_restore's verified prefix.
-    monkeypatch.setattr(
-        worker._prefix_recovery,
-        "resolve_restore",
-        lambda admission, prefix_token_ids: (
-            admission,
-            _ResolvedGenerationCut(snapshot=cut),
-        ),
-    )
+    async def resolve_restore(admission, prefix_token_ids):
+        return admission, _ResolvedGenerationCut(snapshot=cut)
+
+    monkeypatch.setattr(worker._prefix_recovery, "resolve_restore", resolve_restore)
     monkeypatch.setattr(
         renderer, "model_config", SimpleNamespace(max_model_len=64), raising=False
     )
@@ -1897,19 +1947,15 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
         prompt_idx=0,
         canonical_sample_ids=["g_g0"],
         logical_selections=[selection],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 2 and result.meta.sample_ids == [
         "g_g0_s0",
         "g_g0_s1",
-        "g_pad0",
-        "g_pad1",
     ]
     fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
     reassemble_packed_multimodal(fields, result.meta.tags)
-    assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1, 1, 1]
-    # Padding has a borrowed execution layout and zero loss; it owns no action.
-    assert fields["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+    assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1]
+    assert fields["sample_mask"].tolist() == [1.0, 1.0]
     assert (
         fields["token_mask"][0].tolist()
         == [0.0] * 4 + [1.0] * 2 + [0.0] * 3 + [1.0] * 2
@@ -2204,7 +2250,6 @@ def test_bad_media_masks_all_segments_of_owner_and_keeps_healthy_sibling(dp, dam
         fallback_weight_version=3,
         prompt_idx=0,
         canonical_sample_ids=["g_g0", "g_g1"],
-        execution_row_multiple=4,
         logical_selections=[
             RolloutSelection(
                 tuple(record.response_id for record in records),
@@ -2214,10 +2259,10 @@ def test_bad_media_masks_all_segments_of_owner_and_keeps_healthy_sibling(dp, dam
         ],
     )
     assert result.valid_row_count == 1
-    assert result.meta.sample_ids == ["g_g0_s0", "g_g0_s1", "g_g1_s0", "g_pad0"]
+    assert result.meta.sample_ids == ["g_g0_s0", "g_g0_s1", "g_g1_s0"]
     fields = dp.get_samples(result.meta.sample_ids, "train", result.meta.fields)
-    assert fields["sample_mask"].tolist() == [0, 0, 1, 0]
-    assert [int(mask.sum()) for mask in fields["token_mask"].unbind()] == [0, 0, 2, 0]
+    assert fields["sample_mask"].tolist() == [0, 0, 1]
+    assert [int(mask.sum()) for mask in fields["token_mask"].unbind()] == [0, 0, 2]
     assert result.canonical_output_tokens == 2
     assert not dp.list_sample_ids("staging")
 
@@ -2264,7 +2309,7 @@ def test_media_column_spec_rejects_malformed_geometry(
         MediaColumnSpec(pixel_dtype=pixel_dtype, patch_size=patch_size)
 
 
-def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
+def test_text_only_forest_keeps_pinned_media_columns(dp):
     from nemo_rl.experience.rollout_reassembler import (
         ActionOutputFlags,
         RolloutSelection,
@@ -2283,10 +2328,9 @@ def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
         logical_selections=[
             RolloutSelection((record.response_id,), (ActionOutputFlags(False, False),))
         ],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 1
-    assert result.meta.sample_ids == ["g_g0_s0", "g_pad0", "g_pad1", "g_pad2"]
+    assert result.meta.sample_ids == ["g_g0_s0"]
     fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
     # The in-memory plane stacks equal-length empty wire rows into a rectangle.
     # The shape tags still preserve every row's zero-patch geometry for TQ.
@@ -2295,10 +2339,10 @@ def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
         ("imgs_sizes", [0, 2]),
         ("num_frames", [0]),
     ):
-        assert fields[field].shape == (4, 0)
+        assert fields[field].shape == (1, 0)
         assert all(
             tag[row_shapes_key(field)]["shapes"] == [shape] for tag in result.meta.tags
         )
     assert fields["pixel_values"].dtype == torch.float32
-    assert fields["sample_mask"].tolist() == [1.0, 0.0, 0.0, 0.0]
+    assert fields["sample_mask"].tolist() == [1.0]
     assert dp.list_sample_ids("staging") == []

@@ -20,6 +20,11 @@ import torch
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms.loss import NLLLossFn
+from nemo_rl.algorithms.metric_utils import (
+    TOTAL_FLOPS_KEY,
+    TRAIN_FLOPS_PER_GPU_KEY,
+    TRAIN_FP_UTILIZATION_KEY,
+)
 from nemo_rl.algorithms.sft import (
     MasterConfig,
     SFTConfig,
@@ -30,10 +35,16 @@ from nemo_rl.algorithms.sft import (
     sft_train,
     validate,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.timer import Timer
 
 
 def test_get_sft_save_state_handles_legacy_checkpoint_and_filters_metrics():
@@ -368,51 +379,103 @@ def test_ft_save_period_triggers_periodic_saves(mock_components):
     assert saved_steps == [2, 4, 5]
 
 
-def test_setup_rejects_deferred_checkpoint_finalize(mock_components):
-    master_config = mock_components["master_config"]
-    master_config.sft.defer_async_checkpoint_finalize = True
+def test_sft_rejects_deferred_checkpoint_finalize():
+    config = MasterConfig.model_construct(
+        sft=SFTConfig.model_construct(defer_async_checkpoint_finalize=True),
+        data={"train": {"dataset_name": "sft"}},
+        policy={
+            "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
+            "dynamic_batching": {"enabled": False},
+        },
+    )
+    with pytest.raises(ValueError, match="defer_async_checkpoint_finalize.*SFT v1"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="only supported by SFT v2"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+
+@pytest.mark.parametrize(
+    ("policy", "message"),
+    [
+        (
+            {
+                "automodel_cfg": {"enabled": True, "context_parallel_size": 2},
+                "sequence_packing": {"enabled": True},
+            },
+            r"context parallel \+ sequence packing.*Automodel",
+        ),
+        (
+            {
+                "megatron_cfg": {
+                    "enabled": True,
+                    "pipeline_model_parallel_size": 1,
+                    "context_parallel_size": 2,
+                },
+                "draft": Eagle3DraftConfig(enabled=True),
+            },
+            r"draft training \+ context parallel.*Megatron",
+        ),
+    ],
+)
+def test_sft_rejects_unsupported_context_parallelism(policy, message):
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
 
 
-def test_setup_rejects_only_unmask_final_for_direct_packed_sft_before_side_effects(
-    mock_components,
+@pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])
+def test_sft_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
+    mock_components, val_micro_batch_size, raises
 ):
-    master_config = mock_components["master_config"]
-    master_config.sft.only_unmask_final = True
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy["megatron_cfg"] = {
-        "enabled": True,
-        "context_parallel_size": 1,
-    }
-    master_config.policy["train_micro_batch_size"] = 1
-    master_config.policy["dynamic_batching"] = {"enabled": False}
-    master_config.policy["sequence_packing"] = {"enabled": False}
-    master_config.policy["draft"] = {"enabled": False}
-    master_config.policy["router_replay"] = {"enabled": False}
-    train_dataset = MagicMock()
-    train_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
+    config = mock_components["master_config"]
+    config.sft.val_micro_batch_size = val_micro_batch_size
+    config.data = {"train": {}}
+    config.policy.update(
+        {
+            "automodel_cfg": {
+                "enabled": True,
+                "pipeline_parallel_size": 2,
+                "pipeline": {"microbatches_per_step": 2},
+                "defer_fsdp_grad_sync": False,
+            },
+            "train_micro_batch_size": 2,
+        }
+    )
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(
-            ValueError,
-            match=r"sft\.only_unmask_final=true.*direct Megatron-LM prepacked SFT",
-        ):
-            setup(
-                master_config,
-                mock_components["tokenizer"],
-                train_dataset,
-                None,
-            )
+    if raises:
+        with pytest.raises(ValueError, match=r"sft\.val_micro_batch_size to equal"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SFT)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT)
+
+
+@pytest.mark.parametrize(
+    ("section", "value", "message"),
+    [
+        ("draft", Eagle3DraftConfig(enabled=True), "policy.draft.enabled"),
+        ("dynamic_batching", {"enabled": True}, "dynamic_batching"),
+        ("router_replay", {"enabled": True}, "router_replay"),
+        ("sequence_packing", {"fuse_loss": True}, "fuse_loss"),
+        (
+            "megatron_cfg",
+            {"enabled": True, "use_fused_linear_logprobs": True},
+            "policy.megatron_cfg.use_fused_linear_logprobs",
+        ),
+        ("only_unmask_final", True, "sft.only_unmask_final"),
+    ],
+)
+def test_direct_packed_sft_rejects_unsupported_options(
+    mock_components, section, value, message
+):
+    config = mock_components["master_config"]
+    train = {"dataset_name": "megatron_sft_packed"}
+    config.data = {"train": train}
+    config.policy["dynamic_batching"] = {"enabled": False}
+    if section == "only_unmask_final":
+        config.sft.only_unmask_final = value
+    else:
+        config.policy[section] = value
+
+    with pytest.raises(ValueError, match=message):
+        check_sft(config)
 
 
 def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
@@ -442,21 +505,10 @@ def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
     ("policy_update", "sft_update", "message"),
     [
         ({"megatron_cfg": {"enabled": False}}, {}, "requires the Megatron backend"),
-        ({"draft": {"enabled": True}}, {}, "does not support draft training"),
-        (
-            {"dynamic_batching": {"enabled": True}},
-            {},
-            "requires dynamic batching to be disabled",
-        ),
         (
             {"train_micro_batch_size": 2},
             {},
             "requires policy.train_micro_batch_size=1",
-        ),
-        (
-            {"router_replay": {"enabled": True}},
-            {},
-            "does not support router replay",
         ),
         ({}, {"val_micro_batch_size": 2}, "requires sft.val_micro_batch_size=1"),
     ],
@@ -789,3 +841,47 @@ def test_sft_train_keeps_repacking_legacy_online_message_batches(mock_components
     assert "message_log" not in trained_batch and torch.equal(
         trained_batch["input_ids"][0, :3], torch.tensor([1, 2, 3])
     )
+
+
+def test_sft_train_logs_the_flop_rates_over_the_policy_training_timer(mock_components):
+    """The FLOP rates reach the Logger, and over policy_training, not the step."""
+    mock_components["master_config"].sft.max_num_steps = 1
+    mock_components["policy"].train.return_value = {
+        "loss": torch.tensor(0.5),
+        "grad_norm": torch.tensor(1.0),
+        "all_mb_metrics": {"global_valid_toks": [10]},
+        TOTAL_FLOPS_KEY: 32e12,
+        "num_ranks": 2,
+        "theoretical_tflops": 80.0,
+    }
+
+    with patch.object(
+        Timer,
+        "get_timing_metrics",
+        side_effect=lambda *_args, **_kwargs: {
+            "policy_training": 4.0,
+            "total_step_time": 16.0,
+        },
+    ):
+        sft_train(
+            mock_components["policy"],
+            mock_components["train_dataloader"],
+            mock_components["val_dataloader"],
+            mock_components["tokenizer"],
+            mock_components["loss_fn"],
+            mock_components["master_config"],
+            mock_components["logger"],
+            mock_components["checkpointer"],
+            _initial_sft_save_state(),
+        )
+
+    train_metrics = [
+        call
+        for call in mock_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "train"
+    ][-1].args[0]
+
+    # 32e12 FLOP over 4s is 8 TFLOPS, so 4 per GPU across two ranks, and 10% of
+    # the 80 TFLOPS the two ranks peak at.
+    assert train_metrics[TRAIN_FLOPS_PER_GPU_KEY] == pytest.approx(4.0)
+    assert train_metrics[TRAIN_FP_UTILIZATION_KEY] == pytest.approx(0.1)

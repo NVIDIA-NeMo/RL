@@ -20,18 +20,27 @@ the world_size compatibility validation that prevents confusing reshape errors
 when the cluster size is insufficient for the specified parallelism configuration.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from nemo_rl.models.generation.vllm.config import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
-from nemo_rl.models.policy import PolicyConfig
-from nemo_rl.models.policy.draft_config import (
-    Eagle3DraftConfig,
-    MegatronDFlashDraftConfig,
-    MegatronDSparkDraftConfig,
+from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import is_megatron_enabled
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
 )
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
 
 
@@ -129,6 +138,7 @@ def create_automodel_config(
             "activation_checkpointing": False,
             "tensor_parallel_size": tp,
             "context_parallel_size": cp,
+            "pipeline_parallel_size": pp,
         },
         "dynamic_batching": {
             "enabled": True,
@@ -202,80 +212,44 @@ def create_megatron_config(
     }
 
 
-def _dflash_config() -> MegatronDFlashDraftConfig:
-    return MegatronDFlashDraftConfig(
-        enabled=True,
-        gamma=5,
-        anchors_per_sample=2,
-        mask_token_id=151669,
-        target_hidden_state_layer_ids=[1, 9, 17, 25, 33],
-    )
-
-
-def _dspark_config() -> MegatronDSparkDraftConfig:
-    return MegatronDSparkDraftConfig(
-        enabled=True,
-        block_size=6,
-        anchors_per_sample=2,
-        mask_token_id=151669,
-        target_hidden_state_layer_ids=[1, 9, 17, 25, 33],
-    )
-
-
-@pytest.mark.parametrize("draft_config", [_dflash_config(), _dspark_config()])
-@patch.dict("os.environ", {"TORCH_CUDA_ARCH_LIST": "10.0"})
-@patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup")
-def test_megatron_packed_policy_accepts_capable_draft_provider(
-    mock_ray_worker_group,
-    draft_config,
-) -> None:
-    config = create_megatron_config("test-model", tp=2, cp=2)
-    config["dynamic_batching"]["enabled"] = False
-    config["sequence_packing"] = {
-        "enabled": True,
-        "algorithm": "modified_first_fit_decreasing",
-    }
-    config["make_sequence_length_divisible_by"] = 16
-    config["megatron_cfg"]["sequence_parallel"] = True
-    config["draft"] = draft_config
-
-    with patch(
-        "nemo_rl.models.policy.lm_policy.get_hf_config",
-        side_effect=ValueError("unsupported test model"),
+@pytest.mark.parametrize(
+    "make_policy", [create_automodel_config, create_megatron_config]
+)
+def test_dynamic_batching_conflicts_with_sequence_packing(make_policy):
+    policy = make_policy("test-model", tp=1)
+    policy["precision"] = "bfloat16"
+    policy["sequence_packing"]["enabled"] = True
+    with pytest.raises(
+        ValueError, match="policy.dynamic_batching and policy.sequence_packing"
     ):
-        Policy(
-            cluster=create_mock_cluster(world_size=4),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+        check_policy(
+            MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
         )
 
-    mock_ray_worker_group.assert_called_once()
 
-
-# EAGLE-3 gained a packed path upstream, so force the capability off to keep
-# the provider-capability guard itself under test.
-@patch.object(Eagle3DraftConfig, "supports_sequence_packing", False)
-@patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup")
-def test_megatron_packed_policy_rejects_draft_without_packing_capability(
-    mock_ray_worker_group,
-) -> None:
-    config = create_megatron_config("test-model", tp=2)
-    config["dynamic_batching"]["enabled"] = False
-    config["sequence_packing"] = {
-        "enabled": True,
-        "algorithm": "modified_first_fit_decreasing",
-    }
-    config["make_sequence_length_divisible_by"] = 16
-    config["draft"] = Eagle3DraftConfig(enabled=True)
-
-    with pytest.raises(ValueError, match="provider does not support sequence packing"):
-        Policy(
-            cluster=create_mock_cluster(world_size=2),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
-        )
-
-    mock_ray_worker_group.assert_not_called()
+@pytest.mark.parametrize(
+    ("dispatcher", "packing", "pp", "mtp", "error"),
+    [
+        ("alltoall", True, 1, 0, "moe_token_dispatcher_type=flex"),
+        ("flex", False, 1, 0, "sequence_packing.enabled=true"),
+        ("flex", True, 2, 0, "pipeline_model_parallel_size=1"),
+        ("flex", True, 1, 1, "mtp_num_layers=0"),
+    ],
+)
+def test_hybridep_prepadding_requirements(dispatcher, packing, pp, mtp, error):
+    policy = create_megatron_config("test-model", tp=1, pp=pp)
+    policy["dynamic_batching"] = {"enabled": False}
+    policy["sequence_packing"]["enabled"] = packing
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+    megatron["moe_flex_dispatcher_backend"] = "hybridep"
+    megatron["moe_hybridep_prepad_packed_inputs"] = True
+    megatron["moe_token_dispatcher_type"] = dispatcher
+    megatron["mtp_num_layers"] = mtp
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=error):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+        check_policy_support(config, entrypoint=EntryPoint.GRPO)
 
 
 def set_vllm_generation(
@@ -330,11 +304,25 @@ def construct_policy_with_mocks(config: PolicyConfig) -> Policy:
         )
 
 
+@pytest.mark.parametrize("section", ["teacher", "reward_model"])
+def test_automodel_rejects_invalid_fsdp_output_dtype(section):
+    policy = {"automodel_cfg": {"enabled": True, "fsdp_output_dtype": "bf16"}}
+    if section == "teacher":
+        config = DistillationMasterConfig.model_construct(teacher=policy)
+    else:
+        config = MasterConfig.model_construct(env={"reward_model": policy})
+    with pytest.raises(ValueError, match="fsdp_output_dtype: bf16"):
+        check_policy(config, entrypoint=EntryPoint.NONE)
+
+
 def test_policy_accepts_matched_vllm_and_megatron_fp32_lm_head():
     config = create_megatron_config("test-model", tp=1)
     config["megatron_cfg"]["fp32_lm_head"] = True
     set_vllm_generation(config, {"fp32_lm_head": True})
 
+    check_cross_section(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
+    )
     policy = construct_policy_with_mocks(config)
 
     assert policy.worker_group is not None
@@ -354,60 +342,32 @@ def test_policy_rejects_mismatched_vllm_and_megatron_fp32_lm_head(
     config["megatron_cfg"]["fp32_lm_head"] = trainer_fp32
     set_vllm_generation(config, {"fp32_lm_head": vllm_fp32})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="both Megatron training and vLLM generation"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="both Megatron training and vLLM generation"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_rejects_vllm_fp32_lm_head_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {"fp32_lm_head": True})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="Automodel has no matching"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="fp32_lm_head=true.*Automodel"):
+        check_cross_section_support(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_accepts_vllm_fp32_lm_head_disabled_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {})
 
+    check_cross_section_support(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
+    )
     policy = construct_policy_with_mocks(config)
 
     assert policy.worker_group is not None
-
-
-def test_policy_rejects_legacy_fp32_lm_head_env_var():
-    config = create_automodel_config("test-model", tp=1)
-    set_vllm_generation(config, {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}})
-
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="no longer read"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
-        )
-
-    worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize("where", ["hf_config_overrides", "vllm_kwargs"])
@@ -421,49 +381,25 @@ def test_policy_rejects_head_dtype_hf_override(where):
             "hf_overrides": {"head_dtype": "float32"}
         }
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="head_dtype is not supported"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="head_dtype is not supported"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
 
-    worker_group.assert_not_called()
 
-
-def test_policy_rejects_megatron_fp32_lm_head_with_fused_logprobs():
+@pytest.mark.parametrize("with_generation", [True, False])
+def test_policy_rejects_megatron_fp32_lm_head_with_fused_logprobs(with_generation):
     config = create_megatron_config("test-model", tp=1)
     config["megatron_cfg"]["fp32_lm_head"] = True
     config["megatron_cfg"]["use_fused_linear_logprobs"] = True
-    set_vllm_generation(config, {"fp32_lm_head": True})
-
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="use_fused_linear_logprobs"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
-        )
-
-    worker_group.assert_not_called()
-
-
-def test_validate_fp32_lm_head_rejects_fused_logprobs_without_generation():
-    from nemo_rl.models.policy.utils import validate_fp32_lm_head_config
-
-    config = create_megatron_config("test-model", tp=1)
-    del config["generation"]
-    config["megatron_cfg"]["fp32_lm_head"] = True
-    config["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    if with_generation:
+        set_vllm_generation(config, {"fp32_lm_head": True})
+    else:
+        del config["generation"]
 
     with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        validate_fp32_lm_head_config(
-            config, megatron_enabled=True, automodel_enabled=False
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
 
 
@@ -472,17 +408,10 @@ def test_policy_rejects_non_bool_megatron_fp32_lm_head():
     config["megatron_cfg"]["fp32_lm_head"] = "tf32"
     set_vllm_generation(config, {"fp32_lm_head": True})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="true or false"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="true or false"):
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_accepts_megatron_fp32_lm_head_with_megatron_generation():
@@ -519,23 +448,15 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     mock_from_config.assert_called_once_with("test/model", model_config)
 
 
-@patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup")
-def test_nvfp4_pertoken_rejects_automodel_training_backend(
-    mock_ray_worker_group,
-    tiny_llama_model_path,
-):
-    config = create_automodel_config(tiny_llama_model_path, tp=1)
+def test_nvfp4_pertoken_rejects_automodel_training_backend():
+    config = create_automodel_config("test-model", tp=1)
     config["generation"]["backend"] = "vllm"
     config["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
 
-    with pytest.raises(ValueError, match="requires the Megatron training backend"):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="nvfp4_pertoken_rollout.*Megatron"):
+        check_cross_section_support(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    mock_ray_worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -566,6 +487,9 @@ def test_policy_selects_worker_extension_from_config_or_constructor(
         ),
         patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
         patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
+        pytest.warns(DeprecationWarning, match="constructor|deprecated")
+        if explicit_extension_fqn is not None
+        else nullcontext(),
     ):
         Policy(
             cluster=create_mock_cluster(world_size=1),
@@ -575,23 +499,125 @@ def test_policy_selects_worker_extension_from_config_or_constructor(
         )
 
     assert worker_builder.call_args.args[0] == "tests.extensions.CustomPolicyWorker"
+    assert config["worker_extension_cls_fqn"] == "tests.extensions.CustomPolicyWorker"
 
 
-def test_policy_constructor_worker_extension_allows_quantization() -> None:
-    """The constructor argument may extend the quant-resolved worker; the config field may not."""
-    config = create_automodel_config("test-model", tp=1)
+@pytest.mark.parametrize(
+    ("backend", "expected_worker"),
+    [
+        (
+            "automodel",
+            "nemo_rl.modelopt.models.policy.workers.automodel_quant_policy_worker.AutomodelQuantPolicyWorker",
+        ),
+        (
+            "megatron",
+            "nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker.MegatronQuantPolicyWorker",
+        ),
+    ],
+)
+@pytest.mark.parametrize("source", ["implicit", "config", "constructor"])
+def test_policy_quant_worker_is_selected_from_config(
+    backend: str, expected_worker: str, source: str, monkeypatch
+) -> None:
+    """Legacy recipes and explicit FQNs must launch the same registered worker."""
+    monkeypatch.setenv("TORCH_CUDA_ARCH_LIST", "9.0")
+    config = (
+        create_megatron_config("test-model", tp=1)
+        if backend == "megatron"
+        else create_automodel_config("test-model", tp=1)
+    )
+
     config["quant_cfg"] = "NVFP4"
+    if source == "config":
+        config["worker_extension_cls_fqn"] = expected_worker
 
     with (
         patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        pytest.warns(UserWarning, match="setting it automatically")
+        if source == "implicit"
+        else pytest.warns(DeprecationWarning, match="deprecated")
+        if source == "constructor"
+        else nullcontext(),
+    ):
+        Policy(
+            cluster=create_mock_cluster(world_size=1),
+            config=config,
+            tokenizer=create_mock_tokenizer(),
+            worker_extension_cls_fqn=expected_worker
+            if source == "constructor"
+            else None,
+        )
+
+    assert worker_builder.call_args.args[0] == expected_worker
+    assert (
+        worker_builder.call_args.args[1]["worker_extension_cls_fqn"] == expected_worker
+    )
+    assert config["worker_extension_cls_fqn"] == expected_worker
+
+
+_MEGATRON_WORKERS = "nemo_rl.models.policy.workers.megatron_policy_worker."
+
+
+def _construct_megatron_policy(config: PolicyConfig) -> tuple[MagicMock, MagicMock]:
+    """Build a Policy with the Ray side mocked; return the worker builder and group mocks."""
+    with (
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch.dict("os.environ", {"TORCH_CUDA_ARCH_LIST": "9.0"}),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
+    ):
+        Policy(
+            cluster=create_mock_cluster(world_size=1),
+            config=config,
+            tokenizer=create_mock_tokenizer(),
+        )
+    return worker_builder, worker_group
+
+
+@pytest.mark.parametrize("role", [None, "prefill", "decode"])
+def test_every_megatron_engine_role_uses_the_one_policy_worker(
+    role: str | None,
+) -> None:
+    """A prefill or decode engine behind Dynamo is a plain MegatronPolicyWorker.
+
+    Its Dynamo hooks act on ``generation._disaggregation_role`` inside the worker, so
+    there is no second actor class (or venv) to pick.
+    """
+    config = create_megatron_config("test-model", tp=1)
+    config["generation"]["backend"] = "megatron"
+    if role is not None:
+        config["generation"]["_disaggregation_role"] = role
+
+    worker_builder, _ = _construct_megatron_policy(config)
+
+    assert (
+        worker_builder.call_args.args[0] == _MEGATRON_WORKERS + "MegatronPolicyWorker"
+    )
+
+
+def test_a_worker_extension_is_kept_for_a_dynamo_engine() -> None:
+    """An extension built on MegatronPolicyWorkerImpl keeps the Dynamo hooks."""
+    config = create_megatron_config("test-model", tp=1)
+    config["generation"]["backend"] = "megatron"
+    config["generation"]["_disaggregation_role"] = "decode"
+
+    with (
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch.dict("os.environ", {"TORCH_CUDA_ARCH_LIST": "9.0"}),
         patch.dict(
             "nemo_rl.distributed.ray_actor_environment_registry.ACTOR_ENVIRONMENT_REGISTRY",
             {"tests.extensions.CustomPolicyWorker": "python"},
         ),
         patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
         patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup"),
-        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
-        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
     ):
         Policy(
             cluster=create_mock_cluster(world_size=1),
@@ -612,7 +638,12 @@ def test_policy_constructor_worker_extension_allows_quantization() -> None:
                 "quant_cfg": "NVFP4",
             },
             None,
-            "worker_extension_cls_fqn and quant_cfg are mutually exclusive",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
+        ),
+        (
+            {"quant_cfg": "NVFP4"},
+            "tests.extensions.CustomPolicyWorker",
+            "quantization requires worker_extension_cls_fqn=.*AutomodelQuantPolicyWorker",
         ),
         (
             {"worker_extension_cls_fqn": "tests.extensions.ConfigWorker"},
@@ -629,13 +660,18 @@ def test_policy_rejects_invalid_worker_extension_config(
     config = create_automodel_config("test-model", tp=1)
     config.update(config_updates)
 
-    with pytest.raises(ValueError, match=error_match):
+    cluster = create_mock_cluster(world_size=1)
+    with (
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerBuilder") as worker_builder,
+        pytest.raises(ValueError, match=error_match),
+    ):
         Policy(
-            cluster=create_mock_cluster(world_size=1),
+            cluster=cluster,
             config=config,
             tokenizer=create_mock_tokenizer(),
             worker_extension_cls_fqn=explicit_extension_fqn,
         )
+    worker_builder.assert_not_called()
 
 
 @pytest.mark.parametrize("from_config", [False, True])
@@ -658,13 +694,34 @@ def test_policy_rejects_unregistered_worker_extension(from_config: bool) -> None
         )
 
     worker_group.assert_not_called()
-    cluster._init_placement_groups.assert_not_called()
+
+
+def test_policy_rejects_unregistered_resolved_worker_without_worker_extension() -> None:
+    """The resolved worker is checked even when the config names no extension."""
+    config = create_automodel_config("test-model", tp=1)
+    cluster = create_mock_cluster(world_size=1)
+
+    with (
+        patch(
+            "nemo_rl.models.policy.lm_policy.resolve_policy_worker_cls",
+            return_value="tests.extensions.UnregisteredPolicyWorker",
+        ),
+        patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
+        patch("nemo_rl.models.policy.lm_policy.FLOPTracker"),
+        patch("nemo_rl.models.policy.lm_policy.RayQueue"),
+        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
+        pytest.raises(ValueError, match="No actor environment registered"),
+    ):
+        Policy(cluster=cluster, config=config, tokenizer=create_mock_tokenizer())
+
+    assert config.get("worker_extension_cls_fqn") is None
+    worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize(
     "world_size,tp,cp,should_pass,expected_error_type,description",
     [
-        # Valid cases - Automodel backend (PP is always 1 for Automodel)
+        # Valid cases - Automodel backend (all cases here use PP=1)
         (8, 8, 1, True, None, "Valid: DP=1, TP=8, PP=1, CP=1"),
         (16, 8, 1, True, None, "Valid: DP=2, TP=8, PP=1, CP=1"),
         (8, 4, 2, True, None, "Valid: DP=1, TP=4, PP=1, CP=2"),
@@ -693,14 +750,12 @@ def test_world_size_validation_automodel(
 ):
     """Test world_size validation with Automodel backend.
 
-    Note: Automodel backend always uses PP=1 (no pipeline parallelism support).
+    Note: all cases here use PP=1.
     Tests the constraint: world_size = DP * PP * CP * TP where DP >= 1 and DP must be integer.
     """
     cluster = create_mock_cluster(world_size)
     tokenizer = create_mock_tokenizer()
-    config = create_automodel_config(
-        tiny_llama_model_path, tp, pp=1, cp=cp
-    )  # Automodel always has PP=1
+    config = create_automodel_config(tiny_llama_model_path, tp, pp=1, cp=cp)
 
     # Mock RayWorkerGroup to prevent actual worker creation
     mock_worker_group_instance = MagicMock()
@@ -711,7 +766,7 @@ def test_world_size_validation_automodel(
         try:
             policy = Policy(cluster=cluster, config=config, tokenizer=tokenizer)
             # Verify the calculated DP makes sense
-            expected_dp = world_size // (1 * cp * tp)  # PP=1 for Automodel
+            expected_dp = world_size // (1 * cp * tp)  # PP=1
             assert expected_dp >= 1, f"Expected DP should be >= 1, got {expected_dp}"
             # Verify that worker group was created (validation passed)
             mock_ray_worker_group.assert_called_once()
@@ -872,7 +927,7 @@ def test_world_size_validation_megatron(
 ):
     """Test world_size validation with Megatron backend.
 
-    Megatron backend supports pipeline parallelism (PP > 1) unlike Automodel.
+    Megatron backend supports pipeline parallelism (PP > 1).
     Tests the constraint: world_size = DP * PP * CP * TP where DP >= 1 and DP must be integer.
     Note: Expert Parallelism (EP) is handled internally by Megatron-Core, not at the worker level.
     """

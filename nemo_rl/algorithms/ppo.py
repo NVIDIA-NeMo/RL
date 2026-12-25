@@ -21,7 +21,7 @@ from typing import Any, Literal, NotRequired, Optional, TypedDict, TypeVar, cast
 import numpy as np
 import ray
 import torch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -49,7 +49,11 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig, MseValueLossFn
-from nemo_rl.algorithms.metric_utils import SETUP_TIMING_PREFIX
+from nemo_rl.algorithms.metric_utils import (
+    PERFORMANCE_PREFIX,
+    SETUP_TIMING_PREFIX,
+    TOTAL_FLOPS_KEY,
+)
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
@@ -58,6 +62,13 @@ from nemo_rl.algorithms.utils import (
     print_efficiency_summary,
     print_performance_metrics,
     set_seed,
+)
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import (
+    get_inference_resources,
+    get_reward_model_config,
+    get_reward_model_reservation,
+    uses_reward_model,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -69,7 +80,6 @@ from nemo_rl.data.llm_message_utils import (
     get_keys_from_message_log,
 )
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     save_dataloader_state,
 )
@@ -90,18 +100,17 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.utils import configure_lora_refit
@@ -141,7 +150,6 @@ from nemo_rl.utils.timer import TimeoutChecker, Timer
 from nemo_rl.utils.venvs import make_actor_runtime_env
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
 
@@ -168,18 +176,6 @@ class AsyncPPOConfig(BaseModel, extra="allow"):
     # Drops partial restored targets; replacement rollouts use subsequent prompts.
     drop_incomplete_targets_on_restore: bool = False
 
-    @model_validator(mode="after")
-    def validate_settings(self) -> "AsyncPPOConfig":
-        if (
-            self.warmup_generation_lead_steps is not None
-            and self.warmup_generation_lead_steps < self.max_trajectory_age_steps
-        ):
-            raise ValueError(
-                "warmup_generation_lead_steps must be greater than or equal "
-                "to max_trajectory_age_steps"
-            )
-        return self
-
     @property
     def resolved_warmup_generation_lead_steps(self) -> int:
         """Resolve the optional warmup generation lead."""
@@ -204,6 +200,10 @@ class PPOConfig(BaseModel, extra="allow"):
     skip_reference_policy_logprobs_calculation: bool = True
     seed: int = 42
     overlong_filtering: bool = False
+    masked_reward_policy: Literal["include", "exclude"] = Field(
+        default="exclude",
+        description="SingleController PPO whitening: exclude loss-masked rows or include all real response tokens; loss masks are unchanged.",
+    )
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
     use_dynamic_sampling: bool = False
@@ -214,10 +214,12 @@ class PPOConfig(BaseModel, extra="allow"):
     # num_prompts_per_step * batch_multiplier
     batch_multiplier: float = 1.0
     # Number of actor (policy) passes over each rollout batch.
-    ppo_epochs: int = 4
+    ppo_epochs: PositiveInt = 4
     # Number of critic (value) passes over each rollout batch. Defaults to
-    # ppo_epochs (see validate_epoch) unless explicitly set.
-    critic_ppo_epochs: int = 4
+    # ppo_epochs unless explicitly set.
+    critic_ppo_epochs: PositiveInt = Field(
+        default_factory=lambda data: data["ppo_epochs"]
+    )
     # SingleController only: split accumulates chunks; whole_batch uses train_from_meta.
     value_training_mode: Literal["split", "whole_batch"] = "whole_batch"
     reward_shaping: RewardShapingConfig = Field(default_factory=RewardShapingConfig)
@@ -242,29 +244,6 @@ class PPOConfig(BaseModel, extra="allow"):
     # Asynchronous PPO uses a replay buffer with non-colocated generation.
     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
     async_ppo: AsyncPPOConfig | None = Field(default_factory=AsyncPPOConfig)
-
-    @model_validator(mode="after")
-    def validate_epoch(self) -> "PPOConfig":
-        if "critic_ppo_epochs" not in self.model_fields_set:
-            self.critic_ppo_epochs = self.ppo_epochs
-        if self.ppo_epochs < 1:
-            raise ValueError("ppo.ppo_epochs must be at least 1")
-        if self.critic_ppo_epochs < 1:
-            raise ValueError("ppo.critic_ppo_epochs must be at least 1")
-        return self
-
-    @model_validator(mode="after")
-    def validate_async_warmup(self) -> "PPOConfig":
-        if (
-            self.async_ppo is not None
-            and self.async_ppo.enabled
-            and self.policy_training_start_step == 0
-            and self.async_ppo.warmup_generation_lead_steps is not None
-        ):
-            raise ValueError(
-                "warmup_generation_lead_steps requires policy_training_start_step > 0"
-            )
-        return self
 
 
 class PPOSaveState(TypedDict):
@@ -368,91 +347,18 @@ def setup(
     # Extract individual configs for easier access
     policy_config = master_config.policy
     value_config = master_config.value
-    if value_config.get("dedicated"):
-        raise ValueError(
-            "value.dedicated=true requires the SingleController PPO entrypoint"
-        )
     generation_config = master_config.policy["generation"]
-    env_configs = master_config.env
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if loss_config.score_centering or sampler_replay_enabled(generation_config):
-        raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
-        )
     ppo_config = master_config.ppo
     data_config = master_config.data
     logger_config = master_config.logger
     cluster_config = master_config.cluster
 
-    if loss_config.seq_logprob_error_in_loss:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss is not supported by the legacy PPO "
-            "trainer. Use the SingleController trainer with ppo.ppo_epochs=1."
-        )
-
-    assert generation_config is not None, (
-        "A generation config in the PolicyConfig is required for PPO"
-    )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
-        normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
+        normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         normalize_vllm_refit_config(vllm_config)
-        refit_transport = vllm_config.get("refit_transport")
-        if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-            raise ValueError(
-                "Remote sparse refit is currently supported only by GRPO; PPO "
-                "support is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/3275."
-            )
-        if refit_transport is not None:
-            raise ValueError(
-                f"policy.generation.refit_transport={refit_transport!r} is not yet "
-                "supported by PPO (colocated or non-colocated); PPO refits over the "
-                "default collective path. Set policy.generation.refit_transport=null. "
-                "Tracked in https://github.com/NVIDIA-NeMo/RL/issues/3275."
-            )
-
-    if "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]:
-        policy_megatron_config = cast(MegatronConfig, policy_config["megatron_cfg"])
-
-        # Policy optimizer state first appears after critic warmup, so a cached
-        # checkpoint layout cannot represent both the warmup and training states.
-        assert not (
-            ppo_config.policy_training_start_step > 0
-            and master_config.checkpointing.enabled
-            and master_config.checkpointing.save_optimizer
-            and "checkpoint" in policy_megatron_config
-            and policy_megatron_config["checkpoint"].get(
-                "ckpt_assume_constant_structure"
-            )
-        ), (
-            "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
-            "is incompatible with PPO critic warmup when optimizer checkpointing "
-            "is enabled. Set ckpt_assume_constant_structure=false, "
-            "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
-        )
-
-    if value_config["megatron_cfg"]["enabled"]:
-        # Context parallelism for the Megatron value model requires sequence packing,
-        # matching Megatron-Core (CP shards are produced/reassembled per packed sequence).
-        if value_config["megatron_cfg"]["context_parallel_size"] > 1:
-            assert value_config["sequence_packing"]["enabled"], (
-                "Context parallelism (CP>1) for the Megatron PPO value model requires "
-                "value.sequence_packing.enabled=true."
-            )
-    else:
-        assert (value_config.get("automodel_cfg") or {}).get("enabled"), (
-            "Exactly one of value.megatron_cfg.enabled or value.automodel_cfg.enabled "
-            "must be true for the PPO value model."
-        )
-        if value_config["automodel_cfg"]["context_parallel_size"] > 1:
-            assert not value_config["sequence_packing"]["enabled"], (
-                "Automodel context parallelism is incompatible with value sequence "
-                "packing. Set value.sequence_packing.enabled=false when "
-                "value.automodel_cfg.context_parallel_size>1."
-            )
-
     # Set seed for all random number generators
     set_seed(ppo_config.seed)
 
@@ -476,15 +382,9 @@ def setup(
     # ==========================
     #           Data
     # ==========================
-    # Validate batch_multiplier
-    batch_multiplier = ppo_config.batch_multiplier
     dataloader_batch_size = ppo_config.num_prompts_per_step
-    if not ppo_config.use_dynamic_sampling:
-        assert batch_multiplier == 1, (
-            "batch_multiplier>1 can only be used if use_dynamic_sampling=True"
-        )
-    else:
-        dataloader_batch_size = int(dataloader_batch_size * batch_multiplier)
+    if ppo_config.use_dynamic_sampling:
+        dataloader_batch_size = int(dataloader_batch_size * ppo_config.batch_multiplier)
 
     dataloader = StatefulDataLoader(
         dataset,
@@ -522,26 +422,9 @@ def setup(
     #        Loss Function
     # ==========================
     loss_fn = ClippedPGLossFn(loss_config)
-    if loss_fn.has_adaptive_loss_state():
-        raise ValueError(
-            "loss_fn.truncated_importance_sampling_type='adaptive-ppo-clip' needs "
-            "a trainer that advances its entropy controller; use GRPO or the "
-            "single controller instead of the legacy PPO trainer."
-        )
     value_loss_fn = MseValueLossFn(master_config.value_loss_fn)
 
-    # Validate force_on_policy_ratio
     if loss_config.force_on_policy_ratio:
-        assert (
-            ppo_config.num_prompts_per_step * ppo_config.num_generations_per_prompt
-            == policy_config["train_global_batch_size"]
-        ), (
-            "force_on_policy_ratio requires train_global_batch_size == num_prompts_per_step * num_generations_per_prompt"
-        )
-        # Later epochs on the same batch would train without any trust region.
-        assert ppo_config.ppo_epochs == 1, (
-            f"force_on_policy_ratio requires ppo.ppo_epochs=1, got {ppo_config.ppo_epochs}"
-        )
         os.environ["NRL_IGNORE_TP_ACCURACY_CHECK"] = "1"
         print("  ✓ force_on_policy_ratio enabled")
 
@@ -552,53 +435,21 @@ def setup(
     colocated_inference = generation_config["colocated"]["enabled"]
     backend = generation_config["backend"]
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    validate_offload_policy_before_refit(
-        enabled=offload_policy_before_refit,
-        megatron_enabled=bool(
-            (policy_config.get("megatron_cfg") or {}).get("enabled", False)
-        ),
-        generation_backend=backend,
-        colocated=colocated_inference,
-        refit_transport=generation_config.get("refit_transport"),
-    )
-    if not colocated_inference and backend != "vllm":
-        raise NotImplementedError(
-            "Non-colocated PPO generation currently supports only vLLM; "
-            f"got backend={backend!r}. SGLang does not yet implement the "
-            "cross-cluster collective weight update path."
-        )
 
-    reward_model_enabled = "reward_model" in extract_necessary_env_names(data_config)
     segment_size = cluster_config.segment_size
 
-    total_nodes = cluster_config.num_nodes
-    if reward_model_enabled:
-        rm_resource = env_configs["reward_model"]["resources"]
-        rm_nodes = rm_resource["num_nodes"]
-        rm_gpus_per_node = rm_resource["gpus_per_node"]
-    else:
-        rm_nodes = 0
-        rm_gpus_per_node = 0
-
-    if total_nodes == 1:
-        policy_nodes = total_nodes
-    else:
-        policy_nodes = total_nodes - rm_nodes
-        assert policy_nodes > 0, (
-            "policy_nodes must be > 0, but got "
-            f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} = total_nodes:{total_nodes}"
-        )
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.PPO)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(
+        reward_model, cluster_config.num_nodes
+    )
+    policy_nodes = cluster_config.num_nodes - rm_nodes
 
     if colocated_inference:
-        if total_nodes == 1:
-            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
-            assert policy_gpus_per_node > 0, (
-                "policy.generation.colocated.resources.gpus_per_node must be > 0 "
-                "when cluster.num_nodes = 1, "
-                f"but got {policy_gpus_per_node}."
-            )
-        else:
-            policy_gpus_per_node = cluster_config.gpus_per_node
+        policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
 
         cluster = RayVirtualCluster(
             name="ppo_policy_cluster",
@@ -617,58 +468,15 @@ def setup(
         train_gpus_per_node = cluster_config.gpus_per_node
         train_nodes = policy_nodes
 
-        inference_resources = generation_config["colocated"]["resources"]
-        inference_gpus_per_node = inference_resources["gpus_per_node"]
-        inference_nodes = inference_resources["num_nodes"]
+        inference_nodes, inference_gpus_per_node = get_inference_resources(
+            generation_config
+        )
         shared_node_inference = policy_nodes == 1
 
         if shared_node_inference:
-            assert (
-                inference_gpus_per_node is not None and inference_gpus_per_node > 0
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
-                "when policy_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_gpus_per_node}."
-            )
-            assert inference_nodes is None or inference_nodes == 1, (
-                "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
-                "when policy_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-
-            inference_nodes = 1
-            reward_gpus_to_subtract = rm_gpus_per_node if total_nodes == 1 else 0
-            train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
-            assert train_gpus_per_node > 0, (
-                "Not enough GPUs for PPO training after reserving non-colocated "
-                "generation resources: "
-                f"train_gpus_per_node={train_gpus_per_node}, "
-                f"cluster.gpus_per_node={cluster_config.gpus_per_node}, "
-                f"inference_gpus_per_node={inference_gpus_per_node}, "
-                f"reward_gpus_per_node={reward_gpus_to_subtract}."
-            )
+            train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
         else:
-            assert inference_nodes is not None and inference_nodes > 0, (
-                "policy.generation.colocated.resources.num_nodes must be > 0 "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-            assert (
-                inference_gpus_per_node is not None
-                and inference_gpus_per_node == cluster_config.gpus_per_node
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got inference_gpus_per_node={inference_gpus_per_node}, "
-                f"cluster.gpus_per_node={cluster_config.gpus_per_node}."
-            )
             train_nodes -= inference_nodes
-
-        assert train_nodes > 0 and inference_nodes > 0, (
-            "Non-colocated PPO requires both training and inference resources, "
-            f"but got train_nodes={train_nodes}, inference_nodes={inference_nodes}."
-        )
-        assert inference_gpus_per_node is not None
 
         node_resource_constraints = None
         inference_node_resource_constraints = None
@@ -930,38 +738,12 @@ def setup(
 
         return policy_generation, policy, value_model
 
-    assert backend in ("vllm", "sglang"), (
-        f"PPO requires vllm or sglang generation backend; got {backend!r}. "
-        "The megatron generation backend is not supported."
-    )
-
     if backend == "vllm":
         # vLLM generation: setup config, then initialize with policy
         generation_config = cast(VllmConfig, generation_config)
-        if generation_config["vllm_cfg"]["precision"] == "fp8":
-            assert loss_config.use_importance_sampling_correction is True, (
-                "Importance sampling must be enabled for vLLM FP8 generation for good convergence!"
-            )
-        if generation_config["vllm_cfg"]["kv_cache_dtype"].startswith("fp8"):
-            # FP8 KV cache requires FP8 model precision
-            assert generation_config["vllm_cfg"]["precision"] == "fp8", (
-                f"kv_cache_dtype='{generation_config['vllm_cfg']['kv_cache_dtype']}' requires precision='fp8'. "
-                "FP8 KV cache can only be used together with FP8 model weights."
-            )
-            # FP8 KV cache compatibility checks
-            assert not (policy_config.get("automodel_cfg") or {}).get("enabled"), (
-                "Automodel backend is not supported with kv cache fp8 enabled."
-            )
-            assert not should_use_async_rollouts(generation_config), (
-                "Async rollouts is not supported with kv cache fp8 enabled."
-            )
-            assert policy_config["megatron_cfg"]["pipeline_model_parallel_size"] == 1, (
-                "Currently when using FP8 KV cache in generation, then in megatron we only support pipeline_model_parallel_size=1. We will add more support in future."
-            )
 
-        ## make vllm hf overrides match the training policy
-        generation_config["vllm_kwargs"]["hf_overrides"] = policy_config.get(
-            "hf_config_overrides", {}
+        merge_vllm_hf_overrides(
+            generation_config.setdefault("vllm_kwargs", {}), policy_config
         )
 
         policy_generation, policy, value_model = initialize_generation_with_policy(
@@ -992,6 +774,9 @@ def setup(
             f"  ✓ Using SGLang backend for generation with {policy_config['model_name']}",
             flush=True,
         )
+
+    else:
+        raise AssertionError(f"Unexpected PPO generation backend: {backend}")
 
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time
@@ -1213,9 +998,6 @@ def dynamic_sampling(
                 dynamic_sampling_max_gen_batches = (
                     master_config.ppo.dynamic_sampling_max_gen_batches
                 )
-                assert dynamic_sampling_max_gen_batches > 0, (
-                    "When using ppo.use_dynamic_sampling, ppo.dynamic_sampling_max_gen_batches must be > 0"
-                )
                 if dynamic_sampling_num_gen_batches <= dynamic_sampling_max_gen_batches:
                     print(
                         f"Generation sample buffer size: {filtered_prompts_size} is smaller than train_prompts_size: {train_prompts_size}. Processed {dynamic_sampling_num_gen_batches} batches so far out of {dynamic_sampling_max_gen_batches}."
@@ -1321,6 +1103,24 @@ def _compute_critic_metrics(value_results: dict[str, Any]) -> dict[str, Any]:
     return critic_metrics
 
 
+def _accumulate_epoch_flops(
+    totals: dict[str, float], train_results: Optional[dict[str, Any]]
+) -> None:
+    """Add one actor epoch's FLOP count and worker GPU time into ``totals``.
+
+    ``policy_training`` sums every epoch while ``Policy.train`` resets the tracker
+    per call, so without this both rates read 1/``ppo_epochs`` of the truth.
+    ``train_elapsed_seconds``, the Megatron fallback's denominator, is last-epoch
+    only for the same reason.
+    """
+    if train_results is None:
+        return
+    for key in (TOTAL_FLOPS_KEY, "train_elapsed_seconds"):
+        value = train_results.get(key)
+        if value is not None:
+            totals[key] = totals.get(key, 0.0) + float(value)
+
+
 # ===============================================================================
 # Training & Validation
 # ===============================================================================
@@ -1372,7 +1172,6 @@ def ppo_train(
     assert policy_generation is not None  # for mypy type check
 
     if master_config.ppo.skip_reference_policy_logprobs_calculation:
-        assert master_config.loss_fn.reference_policy_kl_penalty == 0
         print(
             "Reference policy logprob calculation will be skipped since `ppo.skip_reference_policy_logprobs_calculation` is set to True and `loss_fn.reference_policy_kl_penalty` is 0."
         )
@@ -1850,6 +1649,7 @@ def ppo_train(
                         POLICY_GENERATION_STALE = True
 
                     print("▶ Training policy...", flush=True)
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(
                             f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...",
@@ -1868,6 +1668,9 @@ def ppo_train(
                                 loss_fn,
                                 timer=timer,
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 if train_results is not None:
                     print(
@@ -2196,7 +1999,7 @@ def ppo_train(
 
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             logger.log_metrics(
                 timing_metrics,
@@ -2322,13 +2125,6 @@ def async_ppo_train(
     # PPO async always uses non-colocated vLLM generation, so a refit is always
     # required and the generation engine is a real (non-None) actor.
     assert policy_generation is not None
-
-    if master_config.ppo.skip_reference_policy_logprobs_calculation:
-        if master_config.loss_fn.reference_policy_kl_penalty != 0:
-            raise ValueError(
-                "Skipping reference logprobs requires "
-                "loss_fn.reference_policy_kl_penalty=0"
-            )
 
     # ------------------------------------------------------------------
     # Training state. `step` is the global monotonic training step; it is what
@@ -2852,12 +2648,16 @@ def async_ppo_train(
                         )
                     with timer.time("training_prep"):
                         policy.prepare_for_training()
+                    epoch_flops: dict[str, float] = {}
                     for policy_epoch in range(ppo_epochs):
                         print(f"▶ Policy epoch {policy_epoch + 1}/{ppo_epochs}...")
                         with timer.time("policy_training"):
                             train_results = policy.train(
                                 train_data, loss_fn, timer=timer
                             )
+                        _accumulate_epoch_flops(epoch_flops, train_results)
+                    if train_results is not None:
+                        train_results.update(epoch_flops)
 
                 # ---- 8. Refit once after all PPO epochs ----
                 # Warmup still advances the replay-buffer version, but skips the
@@ -3216,7 +3016,7 @@ def async_ppo_train(
                 merged_efficiency, total_wall_time, step + 1
             )
 
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             logger.log_metrics(

@@ -31,8 +31,7 @@ from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
     _attach_grpo_draft_sample_ids,
-    _draft_needs_sample_ids,
-    _get_effort_config,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import (
     MasterConfig as GRPOMasterConfig,
@@ -59,6 +58,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import (
     RolloutGroupResult,
     attach_initial_nemo_gym_image_payloads,
+    get_effort_config,
     run_async_multi_turn_rollout_groups,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -66,6 +66,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     should_use_async_rollouts,
 )
+from nemo_rl.models.policy.draft_config import draft_needs_sample_ids
 from nemo_rl.telemetry.instrumentation import (
     efficiency_span,
     remote_trace_context,
@@ -204,7 +205,9 @@ class AsyncTrajectoryCollector:
         self._num_prompts_per_step = int(algorithm_config.num_prompts_per_step)
         self._num_generations_per_prompt = algorithm_config.num_generations_per_prompt
         self._max_rollout_turns = algorithm_config.max_rollout_turns
-        self._draft_needs_sample_ids = _draft_needs_sample_ids(master_config.policy)
+        self._draft_needs_sample_ids = draft_needs_sample_ids(
+            master_config.policy.get("draft")
+        )
         self.replay_buffer = replay_buffer
         self.teacher_worker_groups = teacher_worker_groups or {}
         self.alias_to_group_alias = alias_to_group_alias or {}
@@ -1536,7 +1539,7 @@ class AsyncTrajectoryCollector:
                 max_rollout_turns=None,
                 greedy=False,
                 effort_config=(
-                    _get_effort_config(self.master_config)
+                    get_effort_config(self.master_config.env)
                     if isinstance(self.master_config, GRPOMasterConfig)
                     else None
                 ),
@@ -1549,6 +1552,11 @@ class AsyncTrajectoryCollector:
                 thinking_tags=get_nemo_gym_thinking_tags(self.master_config.env),
                 mask_env_flagged_samples=should_mask_flagged_samples(
                     self.master_config.env
+                ),
+                policy_failure_kinds=exclude_infra_policy_kinds(
+                    self.master_config.grpo
+                    if isinstance(self.master_config, GRPOMasterConfig)
+                    else None
                 ),
                 deduplicate_multimodal_data=self._deduplicate_multimodal_data,
                 debug_payload_metrics=self._debug_payload_metrics,

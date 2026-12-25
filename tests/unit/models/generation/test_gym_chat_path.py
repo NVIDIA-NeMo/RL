@@ -26,6 +26,7 @@ and its gated checkpoint.
 
 import asyncio
 import base64
+import copy
 import io
 import json
 import shutil
@@ -44,16 +45,13 @@ pytest.importorskip("vllm")
 pytest.importorskip("nemo_gym.token_id_capture.staging")
 
 import httpx  # noqa: E402
-from dynamo.llm.exceptions import HttpError  # noqa: E402
+from dynamo.llm.exceptions import HttpError, InvalidArgument  # noqa: E402
 from fastapi import FastAPI  # noqa: E402
 from nemo_gym._checkpoint.generation_cut import (  # noqa: E402
     GenerationCutInventory,
     GenerationCutPrefix,
 )
 from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter  # noqa: E402
-from nemo_gym.token_id_capture.external_capture import (  # noqa: E402
-    split_dynamo_capture_refusal,
-)
 from nemo_gym.token_id_capture.protocols import CAPTURE_REFUSAL_HEADER  # noqa: E402
 from nemo_gym.token_id_capture.replay import (  # noqa: E402
     replay_context,
@@ -74,14 +72,19 @@ from vllm.exceptions import QueueOverflowError, VLLMValidationError  # noqa: E40
 from vllm.logprobs import Logprob  # noqa: E402
 from vllm.outputs import CompletionOutput, RequestOutput  # noqa: E402
 from vllm.renderers.registry import renderer_from_config  # noqa: E402
+from vllm.sampling_params import RequestOutputKind  # noqa: E402
 from vllm.v1.engine.input_processor import InputProcessor  # noqa: E402
 
 from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     ChainPrefixCache,
     StagedPrefix,
 )
+from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
+    ChatProcessorOptions,
+)
 from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.adapter import (  # noqa: E402
+    PROGRESS_INTERVAL_TOKENS,
     DynamoVllmAdapter,
     chat_runtime_data,
 )
@@ -253,9 +256,11 @@ class _Engine:
         self.errored = False
         self._kit = kit
         self._refuse = refuse
-        self.runs: list[tuple[list[int], Any, Any]] = []
+        self.runs: list[tuple[list[int], Any, Any, Any]] = []
         # The reasoning_ended each run was handed.
         self.reasoning_ended: list[Optional[bool]] = []
+        # The priority each run was handed.
+        self.priorities: list[int] = []
         # How many of REPLY's tokens the prompt already ends with: a call
         # resumed from a checkpoint cut generates only the rest.
         self.resumed = 0
@@ -266,8 +271,10 @@ class _Engine:
         # As the worker's engine client does before it submits the call.
         take_reasoning_ended(sampling_params, kwargs)
         prompt_token_ids = list(prompt["prompt_token_ids"])
-        self.runs.append((prompt_token_ids, sampling_params, _media(prompt)))
+        salt = prompt.get("cache_salt")
+        self.runs.append((prompt_token_ids, sampling_params, _media(prompt), salt))
         self.reasoning_ended.append(kwargs.get("reasoning_ended"))
+        self.priorities.append(kwargs.get("priority", 0))
         if self._refuse is not None and self._refuse[0] == "running":
             raise self._refuse[1]
         terminal = restored_terminal()
@@ -278,11 +285,17 @@ class _Engine:
             return
         reply_ids = self._kit.ids(REPLY)[self.resumed :]
         logprobs = None
-        if sampling_params.logprobs is not None:
+        if sampling_params.num_logprobs is not None:
             decode = self._kit.tokenizer.decode
+            # The tokens a logprob_token_ids call asks for, at every position.
+            asked = {
+                token_id: Logprob(-3.0, 3, decode([token_id]))
+                for token_id in sampling_params.logprob_token_ids or ()
+            }
             # The sampled token, and the runner-up a top_logprobs > 0 call sees.
             logprobs = [
                 {
+                    **asked,
                     token_id: Logprob(-0.5, 1, decode([token_id])),
                     token_id + 1: Logprob(-2.0, 2, decode([token_id + 1])),
                 }
@@ -295,6 +308,30 @@ class _Engine:
             # vLLM routes every token but the last sampled one: [tokens, layers, k].
             tokens = len(prompt_token_ids) + len(reply_ids) - 1
             routes = np.arange(tokens * 4, dtype=np.int16).reshape(tokens, 2, 2)
+        # Asked for deltas, vLLM emits the first token, then the rest at the end.
+        first = int(
+            sampling_params.output_kind == RequestOutputKind.DELTA
+            and len(reply_ids) > 1
+        )
+        if first:
+            yield RequestOutput(
+                request_id=request_id,
+                prompt=None,
+                prompt_token_ids=prompt_token_ids,
+                prompt_logprobs=None,
+                outputs=[
+                    CompletionOutput(
+                        index=0,
+                        text="",
+                        token_ids=reply_ids[:first],
+                        cumulative_logprob=None,
+                        logprobs=None if logprobs is None else logprobs[:first],
+                        finish_reason=None,
+                    )
+                ],
+                finished=False,
+                num_cached_tokens=0,
+            )
         output = RequestOutput(
             request_id=request_id,
             prompt=None,
@@ -306,9 +343,9 @@ class _Engine:
                     text=self._kit.tokenizer.decode(reply_ids)
                     if self.resumed
                     else REPLY,
-                    token_ids=reply_ids,
+                    token_ids=reply_ids[first:],
                     cumulative_logprob=None,
-                    logprobs=logprobs,
+                    logprobs=None if logprobs is None else logprobs[first:],
                     finish_reason="stop",
                     routed_experts=None
                     if routes is None
@@ -334,7 +371,7 @@ class _Engine:
 
 
 def _media(prompt) -> Any:
-    """The processed media an engine prompt runs: its token ranges and tensors."""
+    """The processed media an engine prompt runs: its token ranges, tensors and keys."""
     if "mm_kwargs" not in prompt:
         return None
     return (
@@ -346,7 +383,19 @@ def _media(prompt) -> Any:
             modality: [{key: elem.data for key, elem in item.items()} for item in items]
             for modality, items in prompt["mm_kwargs"].items()
         },
+        prompt["mm_hashes"],
     )
+
+
+def _assert_same_sampling_params(dynamo, native) -> None:
+    """Both paths' SamplingParams, but for the output mode the Dynamo engine asks."""
+    # Through Dynamo the engine emits the first token ahead of the rest.
+    assert dynamo.output_kind == RequestOutputKind.DELTA
+    assert dynamo.stream_interval == PROGRESS_INTERVAL_TOKENS
+    as_native = copy.copy(dynamo)
+    as_native.output_kind = native.output_kind
+    as_native.stream_interval = native.stream_interval
+    assert as_native == native
 
 
 def _assert_same_media(dynamo, native) -> None:
@@ -391,13 +440,17 @@ class _Outcome:
     # None when the client went away: nobody is answered.
     status: Optional[int]
     reply: dict[str, Any]
-    runs: list[tuple[list[int], Any, Any]]
+    runs: list[tuple[list[int], Any, Any, Any]]
     staged: list[tuple[Any, Any]]
     failed: list[str] = field(default_factory=list)
     # The capture call Gym is told was refused before it was staged, if any.
     acknowledged: Optional[str] = None
     # What the engine was told of each run's reasoning.
     reasoning_ended: list[Optional[bool]] = field(default_factory=list)
+    # The priority the engine scheduled each run by.
+    priorities: list[int] = field(default_factory=list)
+    # The request Dynamo's router was handed, on the Dynamo path.
+    routed: Optional[dict[str, Any]] = None
 
 
 def _host(
@@ -467,6 +520,7 @@ async def _native(kit, host, sink, failed, body, *, measure: bool) -> _Outcome:
         failed,
         response.headers.get(CAPTURE_REFUSAL_HEADER),
         host.llm.reasoning_ended,
+        host.llm.priorities,
     )
 
 
@@ -476,9 +530,10 @@ class _Router:
     def __init__(self, adapter: DynamoVllmAdapter, *, stopped: bool) -> None:
         self._adapter = adapter
         self._stopped = stopped
+        self.routed: Optional[dict[str, Any]] = None
 
     async def generate(self, request, context=None):
-        wire = json.loads(json.dumps(request))
+        wire = self.routed = json.loads(json.dumps(request))
         context = _Context(self._stopped)
 
         async def stream():
@@ -495,12 +550,20 @@ class _Router:
 class _Context:
     def __init__(self, stopped: bool) -> None:
         self._stopped = stopped
+        self.response_headers: dict[str, str] = {}
 
     def id(self) -> str:
         return "chatcmpl-0"
 
     def is_stopped(self) -> bool:
         return self._stopped
+
+    def trace_headers(self) -> None:
+        return None
+
+    def set_response_header(self, name: str, value: str) -> bool:
+        self.response_headers[name] = value
+        return True
 
 
 class SimpleItem:
@@ -521,30 +584,40 @@ async def _dynamo(
     request["nvext"] = {
         "annotations": [GYM_EXTRAS_ANNOTATION_PREFIX + json.dumps(extras)]
     }
-    capture = chat_engine._CaptureSource()
+    capture = chat_engine._CaptureSource(
+        ChatProcessorOptions(
+            render_workers=1,
+            ray_address="",
+            capture_file="",
+            chat_settings_file=None,
+        )
+    )
     capture._prefix_cache = host._chain_prefix
+    # The frontend's request context, which carries the response headers.
+    context = _Context(stopped)
+    router = _Router(DynamoVllmAdapter(host, leader_worker_idx=0), stopped=stopped)
     engine = chat_engine.NemoRLChatEngine(
         pool=kit.pool,
-        routed_engine=_Router(
-            DynamoVllmAdapter(host, leader_worker_idx=0), stopped=stopped
-        ),
+        routed_engine=router,
         spec=json.loads(json.dumps(chat_runtime_data(host)))[
             chat_engine.RUNTIME_DATA_KEY
         ],
+        kv_block_size=16,
         capture=capture,
     )
     try:
-        (chunk,) = [chunk async for chunk in engine.generate(request, None)]
-    except HttpError as error:
-        message, acknowledged = split_dynamo_capture_refusal(error.message)
+        (chunk,) = [chunk async for chunk in engine.generate(request, context)]
+    except (HttpError, InvalidArgument) as error:
+        # Dynamo answers InvalidArgument with HTTP 400 and its message.
+        refused = isinstance(error, InvalidArgument)
         return _Outcome(
             # The frontend's answer to a client that went away reaches nobody.
-            None if stopped else error.code,
-            {"error": message},
+            None if stopped else (400 if refused else error.code),
+            {"error": str(error) if refused else error.message},
             host.llm.runs,
             sink.staged,
             failed,
-            acknowledged,
+            context.response_headers.get(CAPTURE_REFUSAL_HEADER),
         )
     return _Outcome(
         200,
@@ -553,6 +626,8 @@ async def _dynamo(
         sink.staged,
         failed,
         reasoning_ended=host.llm.reasoning_ended,
+        priorities=host.llm.priorities,
+        routed=router.routed,
     )
 
 
@@ -632,7 +707,7 @@ KITS = {
 }
 
 
-def _build_kit(kit_spec: _KitSpec, path: str) -> _Kit:
+def _build_kit(kit_spec: _KitSpec, path: str, snapshot: Path) -> _Kit:
     generation = kit_spec.generation
     # No processor cache: each case's engine gets the media itself, not a handle
     # to media an earlier case processed.
@@ -653,8 +728,11 @@ def _build_kit(kit_spec: _KitSpec, path: str) -> _Kit:
             )
         )
     )[chat_engine.RUNTIME_DATA_KEY]
+    # The frontend renders from its own copy of the model's files, under
+    # another path than the engine's model.
+    snapshot.symlink_to(path)
     pool = RenderPool(workers=1)
-    pool.build(spec, path)
+    pool.build(spec, str(snapshot))
     return _Kit(
         path=path,
         generation=generation,
@@ -677,7 +755,9 @@ def kits(tiny_qwen3_model_path, tmp_path_factory):
         if name not in built:
             spec = KITS[name]
             built[name] = _build_kit(
-                spec, spec.checkpoint(tiny_qwen3_model_path, tmp_path_factory)
+                spec,
+                spec.checkpoint(tiny_qwen3_model_path, tmp_path_factory),
+                tmp_path_factory.mktemp("frontend") / "snapshot",
             )
         return built[name]
 
@@ -751,6 +831,8 @@ class _Case:
     turn_1_reply: str = TURN_1_REPLY
     # What the engine is told of the call's reasoning; unchecked when None.
     reasoning_ended: Optional[bool] = None
+    # The priority the engine schedules the call by.
+    priority: int = 0
 
 
 def _off_policy(name: str, value: Any) -> _Case:
@@ -841,8 +923,8 @@ CASES = [
         status=400,
         kit="vlm",
     ),
-    # An image after the echoed turn 1: processed once in the frontend, both
-    # engines run the same pixels, and the splice moves its tokens.
+    # An image after the echoed turn 1: both paths run the same pixels, and the
+    # splice moves its tokens.
     _Case(
         "image_after_echoed_turn",
         messages=[*HISTORY, IMAGE_TURN],
@@ -961,6 +1043,20 @@ CASES = [
         mode="text",
         kit="router_replay",
     ),
+    _Case("cache_salt", fields={"cache_salt": "tenant-a"}),
+    # Gym's turn priority: a request field natively, the annotation's through
+    # Dynamo, whose frontend refuses it as a top-level field.
+    _Case("turn_priority", extras=lambda kit: {"priority": -2}, priority=-2),
+    # vLLM's token-level fields, which the frontend hands over as the client
+    # sent them: the engine samples with them as it does natively.
+    _Case(
+        "token_level_fields",
+        fields={
+            "stop_token_ids": [7],
+            "allowed_token_ids": [1, 2, 3],
+            "logprob_token_ids": [5, 9],
+        },
+    ),
 ]
 
 
@@ -1023,16 +1119,30 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
         assert native.acknowledged == dynamo.acknowledged == acknowledged
         return
     # The engine ran the same prompt, media and SamplingParams.
-    ((native_prompt, native_params, native_media),) = native.runs
-    ((dynamo_prompt, dynamo_params, dynamo_media),) = dynamo.runs
+    ((native_prompt, native_params, native_media, native_salt),) = native.runs
+    ((dynamo_prompt, dynamo_params, dynamo_media, dynamo_salt),) = dynamo.runs
     assert dynamo_prompt == native_prompt
+    assert dynamo_salt == native_salt
     _assert_same_media(dynamo_media, native_media)
     assert (native_media is not None) == (case.kit == "vlm")
-    assert dynamo_params == native_params
+    if dynamo_media is not None:
+        # The router is told each image by the ID in the key vLLM got for it.
+        # vLLM's own hash covers the model's path, and the engine's is not the
+        # frontend's.
+        keys = dynamo_media[2]["image"]
+        assert all(key[16:] == "0" * 48 for key in keys)
+        assert {
+            item["mm_hash"]
+            for block in dynamo.routed["mm_routing_info"]["block_mm_infos"]
+            for item in (block or {"mm_objects": []})["mm_objects"]
+        } == {int(key[:16], 16) for key in keys}
+    _assert_same_sampling_params(dynamo_params, native_params)
     # ...and was told the same of the call's reasoning, read from its template.
     assert dynamo.reasoning_ended == native.reasoning_ended
     if case.reasoning_ended is not None:
         assert native.reasoning_ended == [case.reasoning_ended]
+    # ...and scheduled it by the same priority.
+    assert native.priorities == dynamo.priorities == [case.priority]
     # Capture staged the same record and tensors, in the expected mode.
     assert [record.mode for record, _ in native.staged] == (
         [case.mode] if case.mode else []
@@ -1226,7 +1336,7 @@ def test_a_call_cut_at_a_checkpoint_resumes_to_the_uninterrupted_reply(
     # Each path in a task of its own, as each request has on a server: a
     # finished prefix is marked in a context variable.
     whole = asyncio.run(_native(kit, *_host(kit, {}, 0), body, measure=False))
-    ((prompt, params, _),) = whole.runs
+    ((prompt, params, _, _),) = whole.runs
     ((whole_record, _),) = whole.staged
     records, continuation = _cut_call(
         kit, prompt, saved, output_limit=params.max_tokens
@@ -1252,10 +1362,10 @@ def test_a_call_cut_at_a_checkpoint_resumes_to_the_uninterrupted_reply(
 
     assert (native.status, dynamo.status) == (200, 200), (native.reply, dynamo.reply)
     # The engine ran the saved rows as its prompt, with the budget that is left.
-    ((native_prompt, native_params, _),) = native.runs
-    ((dynamo_prompt, dynamo_params, _),) = dynamo.runs
+    ((native_prompt, native_params, _, _),) = native.runs
+    ((dynamo_prompt, dynamo_params, _, _),) = dynamo.runs
     assert native_prompt == dynamo_prompt == prompt + reply_ids[:resumed]
-    assert dynamo_params == native_params
+    _assert_same_sampling_params(dynamo_params, native_params)
     if resumed < len(reply_ids):
         assert native_params.max_tokens == params.max_tokens - resumed
     # Capture staged one row for the call: the saved tokens, then the rest.

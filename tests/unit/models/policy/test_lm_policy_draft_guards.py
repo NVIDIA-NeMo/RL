@@ -12,11 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from unittest.mock import MagicMock
-
 import pytest
 
-from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.models.policy.draft_config import (
+    DSparkDraftConfig,
+    Eagle3DraftConfig,
+    MegatronDFlashDraftConfig,
+    MegatronDSparkDraftConfig,
+)
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def _draft_config(
@@ -24,7 +30,6 @@ def _draft_config(
     pipeline_model_parallel_size=1,
     sequence_packing_enabled=True,
     use_fused_linear_logprobs=False,
-    sequence_parallel=False,
 ):
     return {
         "megatron_cfg": {
@@ -32,60 +37,31 @@ def _draft_config(
             "context_parallel_size": context_parallel_size,
             "pipeline_model_parallel_size": pipeline_model_parallel_size,
             "use_fused_linear_logprobs": use_fused_linear_logprobs,
-            "sequence_parallel": sequence_parallel,
         },
         "automodel_cfg": {"enabled": False},
-        "draft": {"enabled": True, "speculator_type": "eagle3"},
+        "draft": Eagle3DraftConfig(enabled=True),
         "sequence_packing": {"enabled": sequence_packing_enabled},
     }
 
 
-def _init_policy(config):
-    return Policy(
-        cluster=MagicMock(),
-        config=config,
-        tokenizer=MagicMock(),
-    )
-
-
-def test_draft_with_context_parallelism_is_rejected():
-    """Online draft training must reject CP>1 at setup."""
-    with pytest.raises(ValueError, match="context parallelism"):
-        _init_policy(_draft_config(context_parallel_size=2))
-
-
-@pytest.mark.parametrize("sequence_packing_enabled", [True, False])
-def test_draft_with_target_sequence_parallelism_is_rejected(sequence_packing_enabled):
-    """EAGLE-3 shifts its captured target states as whole sequences, so it
-    must reject target SP in both layouts."""
-    with pytest.raises(ValueError, match="target sequence parallelism"):
-        _init_policy(
-            _draft_config(
-                sequence_packing_enabled=sequence_packing_enabled,
-                sequence_parallel=True,
-            )
-        )
+def _check_draft_policy(policy):
+    config = GenerationTestConfig(policy=policy)
+    check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_draft_with_packing_and_pipeline_parallelism_is_rejected():
-    """Packed EAGLE-3 training is not validated at PP>1 yet."""
+    """Packed draft training must reject PP>1: the re-embed of the shifted
+    token ids needs the model embedding, which MCore constructs only on the
+    first pipeline stage while the draft runs on the last."""
     with pytest.raises(ValueError, match="pipeline parallelism"):
-        _init_policy(_draft_config(pipeline_model_parallel_size=2))
+        _check_draft_policy(_draft_config(pipeline_model_parallel_size=2))
 
 
-def test_draft_without_packing_allows_pipeline_parallelism_past_guard():
-    """PP>1 without packing must not trip the packed-PP guard (it fails later
-    on unrelated config plumbing, not with the guard's ValueError)."""
+def test_draft_without_packing_allows_pipeline_parallelism():
     config = _draft_config(
         pipeline_model_parallel_size=2, sequence_packing_enabled=False
     )
-    try:
-        _init_policy(config)
-    except ValueError as e:
-        assert "pipeline parallelism" not in str(e)
-    except Exception:
-        # Reaching config plumbing beyond the draft guards is sufficient.
-        pass
+    _check_draft_policy(config)
 
 
 @pytest.mark.parametrize("sequence_packing_enabled", [True, False])
@@ -93,7 +69,7 @@ def test_draft_with_fused_linear_logprobs_is_rejected(sequence_packing_enabled):
     """Draft training must reject use_fused_linear_logprobs in both layouts:
     the fused path never materializes the teacher's full next-token logits."""
     with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        _init_policy(
+        _check_draft_policy(
             _draft_config(
                 sequence_packing_enabled=sequence_packing_enabled,
                 use_fused_linear_logprobs=True,
@@ -101,60 +77,83 @@ def test_draft_with_fused_linear_logprobs_is_rejected(sequence_packing_enabled):
         )
 
 
-def _automodel_dspark_config():
-    return {
+def test_automodel_dspark_draft_config_passes_backend_guards():
+    policy = {
         "megatron_cfg": {"enabled": False},
-        "automodel_cfg": {"enabled": True},
-        "draft": {
+        "automodel_cfg": {
             "enabled": True,
-            "speculator_type": "dspark",
-            "model_name": "deepseek-ai/dspark_qwen3_8b_block7",
+            "context_parallel_size": 1,
+            "cpu_offload": False,
         },
+        "draft": DSparkDraftConfig(
+            enabled=True, model_name="deepseek-ai/dspark_qwen3_8b_block7"
+        ),
         "sequence_packing": {"enabled": False},
     }
+    _check_draft_policy(policy)
 
 
-def test_automodel_dspark_draft_config_passes_backend_guards():
-    """dspark on the Automodel backend must clear the
-    "requires the Automodel backend" guard in lm_policy.py -- every other test
-    in this file only covers the Megatron backend, so a regression like
-    automodel_enabled silently keying off a removed/renamed config field
-    (which made this guard reject every valid Automodel draft config) would
-    not have been caught here."""
-    try:
-        _init_policy(_automodel_dspark_config())
-    except ValueError as e:
-        assert "requires the Automodel backend" not in str(e)
-    except Exception:
-        # Reaching config plumbing beyond the draft guards is sufficient.
-        pass
+@pytest.fixture(params=["dflash", "dspark"])
+def block_draft(
+    request: pytest.FixtureRequest,
+) -> MegatronDFlashDraftConfig | MegatronDSparkDraftConfig:
+    if request.param == "dflash":
+        return MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=5,
+            anchors_per_sample=2,
+            mask_token_id=151669,
+            target_hidden_state_layer_ids=[1, 9],
+        )
+    return MegatronDSparkDraftConfig(
+        enabled=True,
+        block_size=7,
+        anchors_per_sample=2,
+        mask_token_id=151669,
+        target_hidden_state_layer_ids=[1, 9],
+    )
 
 
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
-def test_megatron_block_draft_on_automodel_is_rejected(speculator_type):
-    """target_hidden_state_layer_ids selects the Megatron provider, which must
-    not reach the Automodel backend."""
-    config = _automodel_dspark_config()
-    config["draft"] = {
+def test_packed_block_draft_requires_split_training(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    policy = _draft_config(context_parallel_size=2)
+    policy["megatron_cfg"]["sequence_parallel"] = True
+    policy["draft"] = block_draft
+    config = GenerationTestConfig(policy=policy)
+
+    check_policy(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match="SingleController"):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+    config.policy["sequence_packing"]["enabled"] = False
+    with pytest.raises(ValueError, match="packing"):
+        check_policy(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_megatron_draft_rejects_automodel(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    policy = _draft_config(sequence_packing_enabled=False)
+    policy["megatron_cfg"] = {"enabled": False}
+    policy["automodel_cfg"] = {
         "enabled": True,
-        "speculator_type": speculator_type,
-        "anchors_per_sample": 2,
-        "mask_token_id": 1,
-        "target_hidden_state_layer_ids": [1, 3],
-        **({"gamma": 5} if speculator_type == "dflash" else {"block_size": 6}),
+        "context_parallel_size": 1,
+        "cpu_offload": False,
     }
-    with pytest.raises(ValueError, match="selects the Megatron draft provider"):
-        _init_policy(config)
+    policy["draft"] = block_draft
+    with pytest.raises(ValueError, match="target_hidden_state_layer_ids"):
+        _check_draft_policy(policy)
 
 
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
-def test_automodel_block_draft_on_megatron_is_rejected(speculator_type):
-    """A block draft without target taps selects the Automodel provider."""
-    config = _draft_config(sequence_packing_enabled=False)
-    config["draft"] = {
-        "enabled": True,
-        "speculator_type": speculator_type,
-        "model_name": "test/draft",
-    }
-    with pytest.raises(ValueError, match="requires the Automodel backend"):
-        _init_policy(config)
+def test_automodel_draft_rejects_megatron() -> None:
+    policy = _draft_config()
+    policy["draft"] = DSparkDraftConfig(enabled=True, model_name="test/draft")
+    with pytest.raises(ValueError, match="Automodel"):
+        _check_draft_policy(policy)
+
+
+def test_eagle3_rejects_sequence_parallel_shards() -> None:
+    policy = _draft_config()
+    policy["megatron_cfg"]["sequence_parallel"] = True
+    with pytest.raises(ValueError, match="sequence parallelism"):
+        _check_draft_policy(policy)

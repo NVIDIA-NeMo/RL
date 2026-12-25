@@ -25,7 +25,7 @@ from torch import Tensor
 
 from nemo_rl.distributed.collectives import collective_device
 from nemo_rl.models.megatron.pipeline_parallel import broadcast_obj_from_pp_rank
-from nemo_rl.models.policy.draft_config import draft_refit_enabled
+from nemo_rl.models.policy.draft_config import DraftConfig, draft_refit_enabled
 
 DRAFT_REFIT_PREFIX = "draft."
 
@@ -88,7 +88,7 @@ def _export_owner_manifest(
 
 def stream_draft_weights_for_refit(
     draft_model: torch.nn.Module | None,
-    draft_cfg: Mapping[str, Any] | None,
+    draft_cfg: DraftConfig | Mapping[str, Any] | None,
     *,
     export_weights: DraftWeightExporter | None = None,
     metadata_only: bool = False,

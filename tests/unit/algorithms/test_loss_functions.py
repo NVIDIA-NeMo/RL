@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import itertools
+import math
 import pickle
 
 import pytest
 import torch
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
@@ -29,20 +31,27 @@ from nemo_rl.algorithms.loss import (
     NLLLossFn,
     prepare_loss_input,
 )
-from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
-from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
-from nemo_rl.algorithms.utils import calculate_kl, masked_mean
-from nemo_rl.algorithms.x_token.loss_utils import (
+from nemo_rl.algorithms.loss.clipped_pg import clipped_pg_diagnostic_metrics
+from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
     build_exact_token_map,
     chunk_average_log_probs,
     localize_alignment,
     valid_chunk_mask,
 )
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
+    CrossTokenizerDistillationLossConfig,
+    CrossTokenizerDistillationLossFn,
+)
+from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
+from nemo_rl.algorithms.utils import calculate_kl
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     cp_shift_next,
     vocab_parallel_gather_columns,
 )
+from nemo_rl.utils.tensor_ops import masked_mean
 
 
 def setup_dpo_loss_test_data(vocab_size=16, batch_size=1):
@@ -585,9 +594,9 @@ def test_clipped_pg_loss_reinforce_mode():
 @pytest.mark.parametrize("force_on_policy_ratio", [False, True])
 @pytest.mark.parametrize("reference_policy_kl_penalty", [0.0, 0.01])
 @pytest.mark.parametrize("metrics_level", ["full", "minimal"])
-@pytest.mark.parametrize("token_level_loss", [False, True])
+@pytest.mark.parametrize("normalization", ["sequence_mean", "global_token_mean"])
 def test_clipped_pg_loss_sanitizes_masked_operands(
-    force_on_policy_ratio, reference_policy_kl_penalty, metrics_level, token_level_loss
+    force_on_policy_ratio, reference_policy_kl_penalty, metrics_level, normalization
 ):
     data, _, _, _ = _setup_clipped_pg_test_data(seq_len=5, device="cpu")
     data["advantages"][:, 1:] = 1.0
@@ -604,7 +613,7 @@ def test_clipped_pg_loss_sanitizes_masked_operands(
             reference_policy_kl_penalty=reference_policy_kl_penalty,
             force_on_policy_ratio=force_on_policy_ratio,
             metrics_level=metrics_level,
-            token_level_loss=token_level_loss,
+            normalization=normalization,
         )
     )
     counts = dict(global_valid_seqs=torch.tensor(2), global_valid_toks=torch.tensor(4))
@@ -636,14 +645,59 @@ def test_clipped_pg_loss_sanitizes_masked_operands(
         assert curr.grad[0, 2] == 0
     if reference_policy_kl_penalty == 0:
         num_valid_tokens = 3 if force_on_policy_ratio else 2
-        expected_loss_value = -num_valid_tokens / 4 if token_level_loss else -0.5
-        expected_gradient = -0.25 if token_level_loss else -1 / (2 * num_valid_tokens)
+        expected_loss_value = (
+            -num_valid_tokens / 4 if normalization == "global_token_mean" else -0.5
+        )
+        expected_gradient = (
+            -0.25
+            if normalization == "global_token_mean"
+            else -1 / (2 * num_valid_tokens)
+        )
         assert loss.item() == pytest.approx(expected_loss_value)
         assert curr.grad[0, 0].item() == pytest.approx(expected_gradient)
     if metrics_level == "full":
         assert metrics["gen_kl_error"] == pytest.approx(0.0)
     assert all(torch.isfinite(torch.tensor(value)) for value in metrics.values())
     assert metrics == pytest.approx(expected_metrics)
+
+
+@pytest.mark.parametrize("metrics_level", ["full", "minimal"])
+@pytest.mark.parametrize(
+    "difference", [0.0, -torch.finfo(torch.float32).eps, float("nan")]
+)
+def test_clipped_pg_counts_valid_logprob_mismatches(
+    metrics_level: str, difference: float
+) -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=5, device="cpu")
+    data["prev_logprobs"].fill_(-1.0)
+    data["generation_logprobs"].fill_(-1.0)
+    data["generation_logprobs"][0, 1] += difference
+    data["generation_logprobs"][0, 3] = float("nan")
+    data["generation_logprobs"][1, :] = float("nan")
+    data["token_mask"][0, 3:] = 0
+    data["sample_mask"][1] = 0
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            metrics_level=metrics_level,
+            use_importance_sampling_correction=False,
+        )
+    )
+
+    _, metrics = loss_fn(
+        next_token_logprobs=data["prev_logprobs"][:, 1:],
+        data=data,
+        global_valid_seqs=torch.tensor(1),
+        global_valid_toks=torch.tensor(2),
+    )
+
+    assert metrics["gen_prev_logprob_mismatch_tokens"] == (difference != 0)
+    assert (
+        loss_fn.metric_normalizations["gen_prev_logprob_mismatch_tokens"]
+        is MetricNormalizer.NONE
+    )
+    if difference != 0 and math.isfinite(difference) and metrics_level == "full":
+        assert metrics["gen_kl_error"] == 0
 
 
 @pytest.mark.parametrize("seq_logprob_error_in_loss", [False, True])
@@ -672,6 +726,52 @@ def test_clipped_pg_loss_tokenless_rows_are_not_survivors(seq_logprob_error_in_l
     if seq_logprob_error_in_loss:
         assert metrics["seq_logprob_error_valid_tokens"] == 0
         assert metrics["seq_logprob_error_valid_seqs"] == 0
+
+
+def _clipped_pg_diagnostics(
+    ratios: torch.Tensor, mask: torch.Tensor
+) -> dict[str, torch.Tensor]:
+    logprobs = torch.zeros_like(ratios)
+    return clipped_pg_diagnostic_metrics(
+        curr_logprobs=logprobs,
+        prev_logprobs=logprobs,
+        generation_logprobs=logprobs,
+        ratios=ratios,
+        ratios_clamped=ratios.clamp(0.8, 1.2),
+        mask=mask,
+        global_valid_toks=torch.tensor(1.0),
+        reference_policy_kl_type="k3",
+    )
+
+
+def test_clipped_pg_diagnostics_take_an_empty_microbatch() -> None:
+    """A rank whose microbatch is only a failed rollout's empty placeholder row
+    gets zero-size ratios; min/max must not raise on them."""
+    empty = torch.zeros(1, 0)
+
+    metrics = _clipped_pg_diagnostics(empty, empty)
+
+    assert metrics["probs_ratio_min"].item() == float("inf")
+    assert metrics["probs_ratio_max"].item() == float("-inf")
+    assert metrics["probs_ratio_clamped_min"].item() == float("inf")
+    assert metrics["probs_ratio_clamped_max"].item() == float("-inf")
+
+
+def test_clipped_pg_diagnostics_min_max_follow_the_mask() -> None:
+    ratios = torch.tensor([[0.5, 1.1, 3.0, 9.0]])
+    mask = torch.tensor([[1.0, 1.0, 1.0, 0.0]])
+
+    metrics = _clipped_pg_diagnostics(ratios, mask)
+
+    assert metrics["probs_ratio_min"].item() == pytest.approx(0.5)
+    assert metrics["probs_ratio_max"].item() == pytest.approx(3.0)
+    assert metrics["probs_ratio_clamped_min"].item() == pytest.approx(0.8)
+    assert metrics["probs_ratio_clamped_max"].item() == pytest.approx(1.2)
+
+    # A fully masked microbatch yields the same sentinels as an empty one.
+    masked_out = _clipped_pg_diagnostics(ratios, torch.zeros_like(mask))
+    assert masked_out["probs_ratio_min"].item() == float("inf")
+    assert masked_out["probs_ratio_max"].item() == float("-inf")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -833,10 +933,10 @@ def test_clipped_pg_loss_config_rejects_unknown_types(setting):
         {"disable_ppo_ratio": True},
         {"force_on_policy_ratio": True},
         {"ratio_clip_c": 3.0},
-        {"sequence_level_importance_ratios": True, "token_level_loss": False},
+        {"sequence_level_importance_ratios": True, "normalization": "sequence_mean"},
     ],
 )
-def test_clipped_pg_loss_cispo_incompatibility_asserts(incompatible_config):
+def test_clipped_pg_loss_rejects_incompatible_cispo(incompatible_config):
     """CISPO must reject configs that conflict with its semantics.
 
     - disable_ppo_ratio removes the pi_theta / pi_theta_old ratio that CISPO
@@ -852,8 +952,11 @@ def test_clipped_pg_loss_cispo_incompatibility_asserts(incompatible_config):
         use_cispo=True,
         **incompatible_config,
     )
-    with pytest.raises(AssertionError):
-        ClippedPGLossFn(cfg)
+    with pytest.raises(ValueError, match="cispo"):
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1539,7 +1642,7 @@ def test_clipped_pg_loss_on_policy_truncated_importance_sampling(
     )
     if sequence_level_importance_ratios:
         cfg.sequence_level_importance_ratios = True
-        cfg.token_level_loss = False
+        cfg.normalization = "sequence_mean"
     loss_fn = ClippedPGLossFn(cfg)
 
     adv_masked = torch.tensor([[1.0, -1.0, 2.0]], device=device)
@@ -1741,13 +1844,16 @@ def test_clipped_pg_loss_rejects_tis_min_above_max(tis_type):
     )
 
     with pytest.raises(
-        AssertionError,
+        ValueError,
         match=(
             "truncated_importance_sampling_ratio_min must be <= "
             "truncated_importance_sampling_ratio"
         ),
     ):
-        ClippedPGLossFn(cfg)
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.parametrize(
@@ -2034,7 +2140,7 @@ def test_clipped_pg_loss_gspo():
     cfg = ClippedPGLossConfig(
         reference_policy_kl_penalty=0.0,
         sequence_level_importance_ratios=True,
-        token_level_loss=False,
+        normalization="sequence_mean",
     )
     loss_fn = ClippedPGLossFn(cfg)
 
@@ -2117,7 +2223,7 @@ def test_clipped_pg_loss_gspo_batch_size_2():
     cfg = ClippedPGLossConfig(
         reference_policy_kl_penalty=0.0,
         sequence_level_importance_ratios=True,
-        token_level_loss=False,
+        normalization="sequence_mean",
     )
     loss_fn = ClippedPGLossFn(cfg)
 
@@ -2219,7 +2325,7 @@ def test_clipped_pg_loss_sequence_importance_ratio_averages_per_sample():
             reference_policy_kl_penalty=0.0,
             use_importance_sampling_correction=True,
             sequence_level_importance_ratios=True,
-            token_level_loss=False,
+            normalization="sequence_mean",
         )
     )
     _, metrics = loss_fn(
@@ -2246,7 +2352,7 @@ def test_clipped_pg_loss_gspo_importance_sampling_correction():
         reference_policy_kl_penalty=0.0,
         use_importance_sampling_correction=True,
         sequence_level_importance_ratios=True,
-        token_level_loss=False,
+        normalization="sequence_mean",
     )
     loss_fn = ClippedPGLossFn(cfg)
 
@@ -2662,30 +2768,32 @@ def _write_ct_projection(tmp_path):
     return str(path)
 
 
-def _ct_loss_cfg(projection_path, *, gold_loss):
-    # Per-teacher metadata as ``setup`` injects it: parallel lists, one entry
+def _ct_loss_fn(projection_path, *, gold_loss, teacher_weights=(1.0,)):
+    # Per-teacher metadata as ``setup`` passes it: parallel lists, one entry
     # per teacher (here a single teacher).
-    return {
-        "gold_loss": gold_loss,
-        "xtoken_loss": False,
-        "temperature": _CT_TEMPERATURE,
-        "vocab_topk": 4,
-        "uncommon_topk": 8192,
-        "reverse_kl": False,
-        "exact_token_match_only": False,
-        "kl_loss_weight": 1.0,
-        "ce_loss_scale": 1.0,
-        "dynamic_loss_scaling": False,
-        "kd_loss_mode": "sum",
-        "alpha": 1.0,
-        "normalize_teacher_by_vocab": False,
-        "student_vocab_size": _CT_V_STUDENT,
-        "projection_matrix_paths": [projection_path],
-        "teacher_vocab_sizes": [_CT_V_TEACHER],
-        "teacher_weights": [1.0],
-        "teacher_gold_loss": [None],
-        "teacher_xtoken_loss": [None],
-    }
+    return CrossTokenizerDistillationLossFn(
+        CrossTokenizerDistillationLossConfig(
+            gold_loss=gold_loss,
+            xtoken_loss=False,
+            temperature=_CT_TEMPERATURE,
+            vocab_topk=4,
+            uncommon_topk=8192,
+            reverse_kl=False,
+            exact_token_match_only=False,
+            kl_loss_weight=1.0,
+            ce_loss_scale=1.0,
+            dynamic_loss_scaling=False,
+            kd_loss_mode="sum",
+            alpha=1.0,
+            normalize_teacher_by_vocab=False,
+        ),
+        student_vocab_size=_CT_V_STUDENT,
+        projection_matrix_paths=[projection_path],
+        teacher_vocab_sizes=[_CT_V_TEACHER],
+        teacher_weights=list(teacher_weights),
+        teacher_gold_loss=[None],
+        teacher_xtoken_loss=[None],
+    )
 
 
 def _ct_gold_data(student_chunk_id, teacher_chunk_id, pair_valid, sample_mask):
@@ -2731,7 +2839,7 @@ def test_cross_tokenizer_gold_loss_matches_reference(tmp_path):
     """
     torch.manual_seed(0)
     path = _write_ct_projection(tmp_path)
-    loss_fn = CrossTokenizerDistillationLossFn(_ct_loss_cfg(path, gold_loss=True))
+    loss_fn = _ct_loss_fn(path, gold_loss=True)
 
     student_chunk_id = torch.tensor([[0, 0, 1]], dtype=torch.long)
     teacher_chunk_id = torch.tensor([[0, 0, 1]], dtype=torch.long)
@@ -2791,7 +2899,7 @@ def test_cross_tokenizer_gold_loss_all_samples_masked_is_zero(tmp_path):
     """sample_mask all-zero -> zero loss and zero valid chunks (the gold path
     consults sample_mask, not just the geometric chunk mask)."""
     path = _write_ct_projection(tmp_path)
-    loss_fn = CrossTokenizerDistillationLossFn(_ct_loss_cfg(path, gold_loss=True))
+    loss_fn = _ct_loss_fn(path, gold_loss=True)
 
     student_chunk_id = torch.tensor([[0, 0, 1]], dtype=torch.long)
     data = _ct_gold_data(
@@ -2818,27 +2926,16 @@ def test_cross_tokenizer_gold_loss_all_samples_masked_is_zero(tmp_path):
 
 def test_cross_tokenizer_mismatched_per_teacher_lists_raises(tmp_path):
     """Unequal-length per-teacher lists fail loudly at construction."""
-    cfg = _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
     # Two weights but a single entry in every other per-teacher list.
-    cfg["teacher_weights"] = [1.0, 1.0]
     with pytest.raises(ValueError, match="per-teacher lists must be equal length"):
-        CrossTokenizerDistillationLossFn(cfg)
-
-
-def test_normalize_teacher_by_vocab_rejected_outside_sum_mode(tmp_path):
-    """normalize_teacher_by_vocab is a no-op outside sum mode, so reject it there."""
-    cfg = _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    cfg["kd_loss_mode"] = "averaged_logits"
-    cfg["normalize_teacher_by_vocab"] = True
-    with pytest.raises(ValueError, match="normalize_teacher_by_vocab"):
-        CrossTokenizerDistillationLossFn(cfg)
+        _ct_loss_fn(
+            _write_ct_projection(tmp_path), gold_loss=False, teacher_weights=[1.0, 1.0]
+        )
 
 
 def test_cross_tokenizer_ce_uniform_logits_equals_log_vocab(tmp_path):
     """_compute_ce on uniform logits equals log(V_student) per valid token."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     b, t_s = 1, 5
     logits = torch.zeros(b, t_s, _CT_V_STUDENT)  # uniform -> CE == log(V)
     data = BatchedDataDict(
@@ -2856,9 +2953,7 @@ def test_cross_tokenizer_ce_uniform_logits_equals_log_vocab(tmp_path):
 def test_cross_tokenizer_ce_respects_sample_mask(tmp_path):
     """A masked sample must not contribute to _compute_ce: the B=2 result with
     sample 1 masked equals the CE over sample 0 alone."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     b, t_s = 2, 5
     torch.manual_seed(0)
     logits = torch.randn(b, t_s, _CT_V_STUDENT)
@@ -2892,9 +2987,7 @@ def test_cross_tokenizer_prepare_loss_input_partitions_canonical_ce(
     tmp_path, monkeypatch
 ):
     """Automodel CP assigns one disjoint canonical CE window to each rank."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     full_logprobs = torch.tensor([[-1.0, -2.0, -3.0]], requires_grad=True)
     token_mask = torch.tensor([[1.0, 1.0, 0.0, 1.0]])
     cp_group = object()
@@ -2938,9 +3031,7 @@ def test_cross_tokenizer_prepare_loss_input_rejects_nondivisible_cp_window(
     tmp_path, monkeypatch
 ):
     """Automodel CP rejects canonical CE windows that cannot partition evenly."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     next_token_logprobs = torch.tensor(
         [[-1.0, -2.0, -3.0, -4.0, -5.0]], requires_grad=True
     )
@@ -2977,9 +3068,7 @@ def test_cross_tokenizer_precomputed_ce_reduces_partitioned_cp_window(
     tmp_path, monkeypatch
 ):
     """Precomputed CE sums CP-window values while preserving local gradients."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     data = BatchedDataDict({"sample_mask": torch.ones(1)})
     next_token_logprobs = torch.tensor([[-1.0, -2.0]], requires_grad=True)
     next_token_mask = torch.ones_like(next_token_logprobs)
@@ -2991,7 +3080,7 @@ def test_cross_tokenizer_precomputed_ce_reduces_partitioned_cp_window(
         return value
 
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.loss_functions.group_all_reduce_sum_with_grad",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.group_all_reduce_sum_with_grad",
         reduce_sum,
     )
 
@@ -3017,9 +3106,7 @@ def test_cross_tokenizer_precomputed_ce_reduces_partitioned_cp_window(
 
 def test_cross_tokenizer_partitioned_cp_ce_matches_cp1_value_and_gradient(tmp_path):
     """Summed CP2 CE windows are numerically identical to the CP1 full CE."""
-    loss_fn = CrossTokenizerDistillationLossFn(
-        _ct_loss_cfg(_write_ct_projection(tmp_path), gold_loss=False)
-    )
+    loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
     data = BatchedDataDict(
         {
             "token_mask": torch.tensor([[1.0, 1.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]]),
@@ -3079,14 +3166,15 @@ class TestMetricNormalizationAdvertisement:
 
     def test_default_grpo_config(self):
         norms = ClippedPGLossFn(ClippedPGLossConfig()).metric_normalizations
-        # token_level_loss=True default → gradient normalizer is TOKENS
-        assert norms["loss"] is MetricNormalizer.TOKENS
-        assert norms["kl_penalty"] is MetricNormalizer.TOKENS
+        # loss/KL follow the objective reduction's divisor
+        assert norms["loss"] is MetricNormalizer.LOSS_DIVISOR
+        assert norms["kl_penalty"] is MetricNormalizer.LOSS_DIVISOR
         assert norms["sampling_importance_ratio"] is MetricNormalizer.TOKENS
         for key in (
             "probs_ratio",
             "probs_ratio_clamped",
             "token_mult_prob_error",
+            "token_abs_logprob_error",
             "gen_kl_error",
             "policy_kl_error",
             "js_divergence_error",
@@ -3104,32 +3192,32 @@ class TestMetricNormalizationAdvertisement:
     def test_gspo_config_keys_on_sequence_flags(self):
         norms = ClippedPGLossFn(
             ClippedPGLossConfig(
-                token_level_loss=False,
+                normalization="sequence_mean",
                 sequence_level_importance_ratios=True,
                 use_importance_sampling_correction=True,
             )
         ).metric_normalizations
-        assert norms["loss"] is MetricNormalizer.SEQUENCES
-        assert norms["kl_penalty"] is MetricNormalizer.SEQUENCES
+        assert norms["loss"] is MetricNormalizer.LOSS_DIVISOR
+        assert norms["kl_penalty"] is MetricNormalizer.LOSS_DIVISOR
         assert norms["sampling_importance_ratio"] is MetricNormalizer.SEQUENCES
         # the always-token diagnostics do NOT follow loss_type
         assert norms["token_mult_prob_error"] is MetricNormalizer.TOKENS
         assert norms["probs_ratio"] is MetricNormalizer.TOKENS
 
-    def test_seq_mask_tis_with_token_level_loss(self):
+    def test_seq_mask_tis_with_global_token_mean(self):
         """is_oob_ratio keys on the TIS type, not loss_type: seq-mask-tis
         reduces it by global_valid_seqs even under a token-level loss
         (PR #2683 review, F-SEQ)."""
         norms = ClippedPGLossFn(
             ClippedPGLossConfig(
-                token_level_loss=True,
+                normalization="global_token_mean",
                 use_importance_sampling_correction=True,
                 truncated_importance_sampling_type="seq-mask-tis",
                 truncated_importance_sampling_ratio=2.0,
                 truncated_importance_sampling_ratio_min=0.5,
             )
         ).metric_normalizations
-        assert norms["loss"] is MetricNormalizer.TOKENS
+        assert norms["loss"] is MetricNormalizer.LOSS_DIVISOR
         assert norms["is_oob_ratio"] is MetricNormalizer.SEQUENCES
 
     def test_tis_under_sequence_level_loss_stays_tokens(self):
@@ -3137,13 +3225,13 @@ class TestMetricNormalizationAdvertisement:
         when the loss itself is sequence-level."""
         norms = ClippedPGLossFn(
             ClippedPGLossConfig(
-                token_level_loss=False,
+                normalization="sequence_mean",
                 use_importance_sampling_correction=True,
                 truncated_importance_sampling_type="tis",
                 truncated_importance_sampling_ratio=2.0,
             )
         ).metric_normalizations
-        assert norms["loss"] is MetricNormalizer.SEQUENCES
+        assert norms["loss"] is MetricNormalizer.LOSS_DIVISOR
         assert norms["is_oob_ratio"] is MetricNormalizer.TOKENS
 
     def test_nll_loss_advertises_counts_as_none(self):
@@ -3153,15 +3241,19 @@ class TestMetricNormalizationAdvertisement:
         assert norms["num_valid_samples"] is MetricNormalizer.NONE
 
     @pytest.mark.parametrize(
-        "token_level_loss,sequence_level_importance_ratios",
-        [(True, False), (False, False), (False, True)],
+        "normalization,sequence_level_importance_ratios",
+        [
+            ("global_token_mean", False),
+            ("sequence_mean", False),
+            ("sequence_mean", True),
+        ],
     )
     @pytest.mark.parametrize(
         "correction", [None, "untruncated", "tis", "icepop", "seq-mask-tis"]
     )
     def test_minimal_metrics_preserve_loss_and_drop_diagnostics(
         self,
-        token_level_loss: bool,
+        normalization: str,
         sequence_level_importance_ratios: bool,
         correction: str | None,
     ) -> None:
@@ -3186,7 +3278,7 @@ class TestMetricNormalizationAdvertisement:
 
         config = ClippedPGLossConfig(
             reference_policy_kl_penalty=0.0,
-            token_level_loss=token_level_loss,
+            normalization=normalization,
             sequence_level_importance_ratios=sequence_level_importance_ratios,
             use_importance_sampling_correction=correction is not None,
         )
@@ -3213,16 +3305,15 @@ class TestMetricNormalizationAdvertisement:
         torch.testing.assert_close(full_loss, minimal_loss)
         assert "gen_kl_error" in full_metrics
         assert "gen_kl_error" not in minimal_metrics
-        grad_normalizer = (
-            MetricNormalizer.TOKENS if token_level_loss else MetricNormalizer.SEQUENCES
-        )
         expected_normalizations = {
-            "loss": grad_normalizer,
-            "kl_penalty": grad_normalizer,
+            "loss": MetricNormalizer.LOSS_DIVISOR,
+            "kl_penalty": MetricNormalizer.LOSS_DIVISOR,
             "num_valid_samples": MetricNormalizer.NONE,
             "policy_support_excluded_tokens": MetricNormalizer.NONE,
             "positive_nll_loss": MetricNormalizer.NONE,
             "token_mult_prob_error": MetricNormalizer.TOKENS,
+            "gen_prev_logprob_mismatch_tokens": MetricNormalizer.NONE,
+            "token_abs_logprob_error": MetricNormalizer.TOKENS,
         }
         if correction is not None:
             expected_normalizations["sampling_importance_ratio"] = (
@@ -3249,6 +3340,14 @@ class TestMetricNormalizationAdvertisement:
         )
         assert minimal_metrics["token_mult_prob_error"] == pytest.approx(
             expected_mismatch.item()
+        )
+        expected_abs_diff = (
+            (data["generation_logprobs"][0, 1:4] - data["prev_logprobs"][0, 1:4])
+            .abs()
+            .mean()
+        )
+        assert minimal_metrics["token_abs_logprob_error"] == pytest.approx(
+            expected_abs_diff.item()
         )
 
     def test_clipped_pg_metrics_use_one_host_transfer(self, monkeypatch):
@@ -3286,7 +3385,7 @@ class TestMetricNormalizationAdvertisement:
             .float(),
         )
 
-        assert len(stacked_values) == 6
+        assert len(stacked_values) == 8
         assert cpu_calls == 1
 
     @pytest.mark.parametrize("metrics_level", ["full", "minimal"])
@@ -3336,7 +3435,8 @@ class TestMetricNormalizationAdvertisement:
         }
 
 
-def test_split_rescale_matches_sync_normalization():
+@pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
+def test_split_rescale_matches_sync_normalization(normalization):
     """Metric parity of split-API rescale vs sync normalization.
 
     Sync path: the loss runs per microbatch with the TRUE global valid
@@ -3344,12 +3444,12 @@ def test_split_rescale_matches_sync_normalization():
     loss runs per microbatch with placeholder global_valid_*=1 (raw sums)
     and the trainer rescales the summed fragments by the advertised
     denominator at finish. The two must agree for every advertised metric
-    (PR #2683 review, F-TESTGAP — metric half; uses seq-mask-tis + token
-    level loss so the flag-keyed F-SEQ metrics are exercised too).
+    (PR #2683 review, F-TESTGAP — metric half; uses seq-mask-tis so the
+    flag-keyed F-SEQ metrics are exercised too).
     """
     torch.manual_seed(1234)
     cfg = ClippedPGLossConfig(
-        token_level_loss=True,
+        normalization=normalization,
         use_importance_sampling_correction=True,
         truncated_importance_sampling_type="seq-mask-tis",
         truncated_importance_sampling_ratio=1.5,
@@ -3396,11 +3496,22 @@ def test_split_rescale_matches_sync_normalization():
             raw_totals[key] = raw_totals.get(key, 0.0) + value
 
     norms = loss_fn.metric_normalizations
+    # Per microbatch: rows 0-2 kept (5 + 7 + 7 response tokens), row 3 dropped.
+    assert total_toks.item() == 38.0
+    assert total_seqs.item() == 6.0
+    denominators = {
+        MetricNormalizer.TOKENS: 38.0,
+        MetricNormalizer.SEQUENCES: 6.0,
+        # The gradient divides by valid tokens or valid sequences.
+        MetricNormalizer.LOSS_DIVISOR: 38.0
+        if normalization == "global_token_mean"
+        else 6.0,
+    }
     for key, kind in norms.items():
         if kind is MetricNormalizer.NONE:
             continue  # extrema/counts: identical fragments in both styles
-        denom = total_toks if kind is MetricNormalizer.TOKENS else total_seqs
-        assert raw_totals[key] / denom.item() == pytest.approx(
+        denom = denominators[kind]
+        assert raw_totals[key] / denom == pytest.approx(
             sync_totals[key], rel=1e-5, abs=1e-7
         ), f"metric {key!r} (normalizer={kind}) diverges between sync and split"
     # counts pass through unchanged in both styles
@@ -3563,9 +3674,9 @@ def _expected_gradient_under_sampler(loss_fn, z, q, head, advantage=1.0):
     return expected, metrics
 
 
-@pytest.mark.parametrize("token_level_loss", [True, False])
+@pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
 @pytest.mark.parametrize("mode", ["off", "is", "tis", "icepop", "adaptive-ppo-clip"])
-def test_score_centering_cancels_the_drift_under_the_sampler(mode, token_level_loss):
+def test_score_centering_cancels_the_drift_under_the_sampler(mode, normalization):
     """With the switch on, the sampler-expected update is zero under a constant advantage.
 
     That is the paper's defining property: a constant advantage carries no
@@ -3575,7 +3686,7 @@ def test_score_centering_cancels_the_drift_under_the_sampler(mode, token_level_l
     truncated = mode in ("tis", "icepop", "adaptive-ppo-clip")
     common = dict(
         reference_policy_kl_penalty=0.0,
-        token_level_loss=token_level_loss,
+        normalization=normalization,
         use_importance_sampling_correction=mode != "off",
         truncated_importance_sampling_type=mode if truncated else None,
         truncated_importance_sampling_ratio=5.0 if truncated else None,
@@ -3675,14 +3786,16 @@ def test_score_centering_cancels_the_adaptive_ppo_clip_drift(advantage, tail_rat
         dict(
             use_importance_sampling_correction=True,
             sequence_level_importance_ratios=True,
-            token_level_loss=False,
+            normalization="sequence_mean",
         ),
     ],
 )
 def test_score_centering_rejects_unsupported_importance_sampling(overrides):
-    with pytest.raises(AssertionError, match="score_centering composes only"):
-        ClippedPGLossFn(
-            ClippedPGLossConfig(
-                reference_policy_kl_penalty=0.0, score_centering=True, **overrides
-            )
+    cfg = ClippedPGLossConfig(
+        reference_policy_kl_penalty=0.0, score_centering=True, **overrides
+    )
+    with pytest.raises(ValueError, match="score_centering"):
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
         )

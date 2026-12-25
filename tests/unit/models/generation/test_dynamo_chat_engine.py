@@ -18,8 +18,12 @@ here they are replaced by what they return, so each test checks what the
 engine does between the render and the reply.
 """
 
+import ast
 import asyncio
+import importlib.util
 import json
+from collections.abc import Sequence
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,20 +32,31 @@ pytestmark = pytest.mark.vllm
 pytest.importorskip("dynamo._core")
 pytest.importorskip("vllm")
 
-from dynamo.llm.exceptions import HttpError, InvalidArgument  # noqa: E402
+from dynamo._core import _convert_preprocessed_request  # noqa: E402
+from dynamo.llm.exceptions import (  # noqa: E402
+    HttpError,
+    InvalidArgument,
+    RoutedEngineError,
+)
 
-from nemo_rl.models.generation.dynamo import managed_runtime  # noqa: E402
+from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
+    ChatProcessorOptions,
+)
 from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.render_pool import (  # noqa: E402
+    MediaFeature,
     RenderedCall,
 )
 from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
     GymCallResult,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 EOS = 2
 MAX_MODEL_LEN = 16
+# The size of the blocks the engines' KV events are hashed in.
+KV_BLOCK = 2
 GENERATION = {
     "temperature": 0.7,
     "top_p": 0.9,
@@ -75,7 +90,9 @@ def _rendered(**fields) -> RenderedCall:
             "admission": None,
             "serving_admission": None,
             "verify_retained_media": False,
-            "multimodal": None,
+            "rewritten_history": False,
+            "has_media": False,
+            "media_features": {},
             "request": {"model": "model", "max_tokens": None},
             "request_max_tokens": None,
             "reasoning_ended": None,
@@ -101,7 +118,11 @@ class _Pool:
         self.error: Exception | None = None
 
     async def info(self) -> dict:
-        return {"turn_end_token_ids": [EOS], "max_model_len": MAX_MODEL_LEN}
+        return {
+            "turn_end_token_ids": [EOS],
+            "thinking_markers": ThinkTagIds(open=71, close=72, turn_end=EOS),
+            "max_model_len": MAX_MODEL_LEN,
+        }
 
     async def render(self, body: dict, *, measure: bool = False) -> RenderedCall:
         self.bodies.append(body)
@@ -140,11 +161,22 @@ class _Router:
             if isinstance(self.error, Exception):
                 raise self.error
             if self.error is not None:
-                # Dynamo's binding raises an engine's error frame as a ValueError.
+                # An engine error Dynamo did not classify reaches us as a ValueError.
                 raise ValueError(self.error)
             yield _Item({"token_ids": [10], "engine_data": self.engine_data})
 
         return stream()
+
+
+class _Context:
+    """Dynamo's request context: keeps the response headers the engine sets."""
+
+    def __init__(self) -> None:
+        self.response_headers: dict[str, str] = {}
+
+    def set_response_header(self, name: str, value: str) -> bool:
+        self.response_headers[name] = value
+        return True
 
 
 class _Capture:
@@ -189,16 +221,29 @@ def _call(extras: dict | None = None, **fields) -> dict:
     }
 
 
-def _serve(pool, router, request, capture=None) -> list[dict]:
+def _options(chat_settings_file: str | None = None) -> dict:
+    """The chat processor config Dynamo hands the provider, as parsed JSON."""
+    return ChatProcessorOptions(
+        render_workers=3,
+        ray_address="10.0.0.1:6379",
+        capture_file="/chat/capture.pkl",
+        chat_settings_file=chat_settings_file,
+    )._asdict()
+
+
+def _serve(pool, router, request, capture=None, context=None) -> list[dict]:
     engine = chat_engine.NemoRLChatEngine(
         pool=pool,
         routed_engine=router,
         spec={"generation": GENERATION},
+        kv_block_size=KV_BLOCK,
         capture=capture or _Capture(),
     )
 
     async def run():
-        return [chunk async for chunk in engine.generate(request, None)]
+        return [
+            chunk async for chunk in engine.generate(request, context or _Context())
+        ]
 
     return asyncio.run(run())
 
@@ -242,12 +287,15 @@ def test_a_gym_call_is_rendered_spliced_and_routed_with_its_capture_plan() -> No
         _call(
             {"required_prefix_token_ids": PREFIX},
             chat_template_args={"enable_thinking": True},
+            stop_token_ids=[7],
         ),
     )
 
     # The worker renders the call without Dynamo's None fields, with the
     # profile's exact sampling and Gym's extras as the native request fields.
     (body,) = pool.bodies
+    # A vLLM token-level field the frontend passes through is rendered as sent.
+    assert body["stop_token_ids"] == [7]
     assert body["messages"][0]["content"][1] == {
         "type": "image_url",
         "image_url": {"url": "u"},
@@ -293,6 +341,193 @@ def test_a_gym_call_is_rendered_spliced_and_routed_with_its_capture_plan() -> No
     assert choice["finish_reason"] == "tool_calls"
     assert chunk["nvext"] == {"nemo_rl": router.engine_data["result"]}
     assert chunk["usage"]["prompt_tokens"] == 6
+
+
+@pytest.mark.parametrize("priority", [None, 0, -2])
+def test_gyms_turn_priority_is_rendered_as_the_requests_priority(priority) -> None:
+    pool = _Pool(_rendered())
+    # The frontend refuses a top-level priority, so Gym's rides in the annotation.
+    extras = {} if priority is None else {"priority": priority}
+
+    _serve(pool, _Router(), _call(extras))
+
+    (body,) = pool.bodies
+    assert body.get("priority") == priority
+
+
+def test_a_media_call_forwards_the_request_it_rendered() -> None:
+    pool, router = _Pool(_rendered(has_media=True)), _Router()
+
+    _serve(pool, router, _call({}))
+
+    # The engine renders this body again and must get these template ids.
+    (body,) = pool.bodies
+    (routed,) = router.requests
+    assert routed["extra_args"][chat_engine.CALL_KEY]["multimodal"] == {
+        "body": body,
+        "template_token_ids": [1, 3, 4],
+        "mm_hashes": {},
+    }
+
+
+@pytest.mark.parametrize("rewritten_history", [False, True])
+def test_a_root_forwards_rewritten_history(rewritten_history: bool) -> None:
+    pool = _Pool(_rendered(rewritten_history=rewritten_history))
+    router = _Router()
+    _serve(pool, router, _call({}), _Capture())
+    (routed,) = router.requests
+    plan = routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]
+    assert plan["rewritten_history"] is rewritten_history
+
+
+# Images as the render pool reports them, by vLLM's hash.
+CAT, DOG, BIRD = "0a" * 32, "0b" * 32, "0c" * 32
+CAT_ID, DOG_ID, BIRD_ID = (int(mm_hash[:16], 16) for mm_hash in (CAT, DOG, BIRD))
+
+
+def _dynamos_media_marker():
+    # Read from source: dynamo.vllm.multimodal_utils imports Dynamo's vLLM integration.
+    package = Path(importlib.util.find_spec("dynamo.vllm").origin).parent
+    tree = ast.parse((package / "multimodal_utils/request_processor.py").read_text())
+    (function,) = [
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "mark_forwarded_mm_hashes_for_routing"
+    ]
+    namespace: dict = {}
+    code = compile(ast.Module([function], []), "request_processor.py", "exec")
+    exec(code, {"Sequence": Sequence}, namespace)
+    return namespace["mark_forwarded_mm_hashes_for_routing"]
+
+
+@pytest.mark.parametrize(
+    "mm_hash,media_id",
+    [
+        (CAT, CAT_ID),
+        # vLLM 0.35 tags the digest of an item's content...
+        ("content:" + CAT, CAT_ID),
+        # ...and a caller's own ID, which the router does not know, even a hex one.
+        ("uuid:" + CAT, None),
+        ("0123456789abcdef-photo", None),
+    ],
+)
+def test_the_router_reads_a_media_id_from_vllms_hash(mm_hash, media_id) -> None:
+    assert chat_engine.media_router_id(mm_hash) == media_id
+
+
+def _named(*media_ids: int) -> dict:
+    """A block of the prompt, as the router is told it holds these images."""
+    return {"mm_objects": [{"mm_hash": i, "offsets": []} for i in media_ids]}
+
+
+def test_a_media_call_tells_the_router_which_blocks_hold_which_image() -> None:
+    # Images of one size render to the same placeholder ids (9).
+    template = [1, *[9] * 12]
+    # A caller's own id for an image is not one the router knows it by, even
+    # one that starts with 16 hex digits.
+    own_id = "0123456789abcdef-photo"
+    images = [
+        MediaFeature(own_id, offset=1, length=2),
+        # Ends on the last id of a block.
+        MediaFeature(CAT, offset=3, length=5),
+        MediaFeature(DOG, offset=8, length=1),
+        # Reaches the 13th id, which is in no whole block.
+        MediaFeature(BIRD, offset=9, length=4),
+    ]
+    pool = _Pool(
+        _rendered(
+            template_token_ids=template,
+            has_media=True,
+            media_features={"image": images},
+        )
+    )
+    router = _Router()
+
+    _serve(pool, router, _call({}))
+
+    (routed,) = router.requests
+    routing_info = {
+        # The prompt's own ids, in whole blocks of two.
+        "routing_token_ids": template,
+        "block_mm_infos": [
+            None,
+            _named(CAT_ID),
+            _named(CAT_ID),
+            _named(CAT_ID),
+            _named(DOG_ID, BIRD_ID),
+            _named(BIRD_ID),
+        ],
+        "expanded_prompt_len": len(template),
+    }
+    assert routed["mm_routing_info"] == routing_info
+    assert routed["token_ids"] == template
+    # Dynamo's own conversion of the request drops a key it does not know.
+    for fast_path in (False, True):
+        converted = _convert_preprocessed_request(routed, fast_path)
+        assert converted["mm_routing_info"] == routing_info
+    # The engine gives vLLM these keys, which carry the same IDs, marked as
+    # Dynamo's own code marks them.
+    media = routed["extra_args"][chat_engine.CALL_KEY]["multimodal"]
+    assert media["mm_hashes"] == {
+        "image": [own_id, *_dynamos_media_marker()([CAT, DOG, BIRD])]
+    }
+
+
+@pytest.mark.parametrize(
+    "offset,block_mm_infos",
+    [
+        # After the splice point the image moves with the template's tail.
+        (len(HISTORY), [None, None, _named(CAT_ID)]),
+        # A range the final prompt does not have: the engine fails this call.
+        (1, None),
+    ],
+)
+def test_a_spliced_media_call_tells_the_router_its_image_in_the_final_prompt(
+    offset, block_mm_infos
+) -> None:
+    pool = _Pool(
+        _rendered(
+            template_token_ids=TEMPLATE,
+            history_token_ids=HISTORY,
+            admission=_admission(TOKEN_IN),
+            serving_admission=_admission(TOKEN_IN),
+            has_media=True,
+            media_features={"image": [MediaFeature(CAT, offset=offset, length=1)]},
+        )
+    )
+    router = _Router()
+
+    _serve(pool, router, _call({"ng_capture": TOKEN_IN}), _Capture())
+
+    (routed,) = router.requests
+    assert routed["token_ids"] == SPLICED
+    assert (routed.get("mm_routing_info") or {}).get("block_mm_infos") == (
+        block_mm_infos
+    )
+
+
+def test_remote_renderer_preserves_thinking_close_and_budget() -> None:
+    prefix = [70, 42, 71, 80]
+    history = [70, 42, 71, 88, 72, EOS, 198]
+    pool = _Pool(
+        _rendered(
+            template_token_ids=history + [70, 83],
+            history_token_ids=history,
+            required_prefix_token_ids=prefix,
+            request={"model": "model", "max_tokens": 20, "max_completion_tokens": None},
+            request_max_tokens=20,
+        )
+    )
+    router = _Router()
+    _serve(pool, router, _call({"required_prefix_token_ids": prefix}))
+    (routed,) = router.requests
+    assert routed["token_ids"] == prefix + [72, EOS, 198, 70, 83]
+    assert routed["stop_conditions"] == {"max_tokens": MAX_MODEL_LEN - 9}
+    assert routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]["splice"] == [
+        4,
+        4,
+    ]
 
 
 def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:
@@ -373,10 +608,10 @@ def test_gym_calls_nemo_rl_cannot_serve_are_refused_with_a_400(
     router = _Router()
     request_fields = {"extras": {}, **request_fields}
 
-    with pytest.raises(HttpError, match=error) as refused:
+    # Dynamo answers InvalidArgument with HTTP 400 and its message.
+    with pytest.raises(InvalidArgument, match=error):
         _serve(pool, router, _call(**request_fields))
 
-    assert refused.value.code == 400
     assert router.requests == []
 
 
@@ -398,9 +633,7 @@ def test_an_untrained_callers_call_keeps_its_own_sampling() -> None:
 def test_a_call_refused_before_it_runs_acknowledges_its_capture_to_gym(
     captured, refused_by
 ) -> None:
-    from nemo_gym.token_id_capture.external_capture import (
-        split_dynamo_capture_refusal,
-    )
+    from nemo_gym.token_id_capture.protocols import CAPTURE_REFUSAL_HEADER
     from vllm.exceptions import VLLMValidationError
 
     pool = _Pool(_rendered())
@@ -419,14 +652,15 @@ def test_a_call_refused_before_it_runs_acknowledges_its_capture_to_gym(
             }
         }
     extras = {"ng_capture": TOKEN_IN} if captured else {}
+    context = _Context()
 
-    with pytest.raises(HttpError) as refused:
-        _serve(pool, router, _call(extras))
+    with pytest.raises(InvalidArgument, match="maximum context length"):
+        _serve(pool, router, _call(extras), context=context)
 
-    # Gym reads the acknowledgement off the message, as natively off the header.
-    message, refused_call = split_dynamo_capture_refusal(refused.value.message)
-    assert (refused.value.code, "maximum context length" in message) == (400, True)
-    assert refused_call == (TOKEN_IN["model_call_id"] if captured else None)
+    # Gym reads the acknowledgement off the header, as from the native server.
+    assert context.response_headers == (
+        {CAPTURE_REFUSAL_HEADER: TOKEN_IN["model_call_id"]} if captured else {}
+    )
 
 
 @pytest.mark.parametrize(
@@ -468,16 +702,12 @@ def test_an_engine_that_does_not_serve_the_call_fails_it(router, status, message
     assert failed.value.code == status
 
 
-def test_dynamos_frontend_still_builds_its_entrypoint_by_the_name_nemo_rl_wraps():
-    import dynamo.frontend.main as frontend_main
+def test_an_engine_error_dynamo_classified_keeps_its_status() -> None:
+    router = _Router(error=RoutedEngineError("worker gone"))
 
-    # frontend.main() swaps this module global for one that adds NeMo RL's
-    # chat_engine_factory; if Dynamo stops reading it there, Dynamo's own
-    # preprocessor serves chat and every NeMo-Gym call is refused.
-    assert "EntrypointArgs" in frontend_main.async_main.__code__.co_names
-    # It swaps this one to serve NeMo-Gym's generation cuts from the frontend's
-    # runtime; if Dynamo stops reading it there, every cut gets a 404.
-    assert "DistributedRuntime" in frontend_main.async_main.__code__.co_names
+    # Raised as it came: the frontend answers with the status the error maps to.
+    with pytest.raises(RoutedEngineError, match="worker gone"):
+        _serve(_Pool(_rendered()), router, _call({}))
 
 
 def test_only_nemo_rls_engines_are_served() -> None:
@@ -488,9 +718,7 @@ def test_only_nemo_rls_engines_are_served() -> None:
     )
 
     async def build():
-        return await chat_engine.ChatEngineFactory().chat_engine_factory(
-            0, model, _Router()
-        )
+        return await chat_engine.provider(None, _options())(0, model, _Router())
 
     with pytest.raises(RuntimeError, match="without NeMo RL's chat settings"):
         asyncio.run(build())
@@ -513,7 +741,6 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
             started.append(self._workers)
 
     monkeypatch.setattr(chat_engine, "RenderPool", _StartedPool)
-    monkeypatch.setenv(chat_engine.RENDER_WORKERS_ENV, "3")
     # NeMo-Gym needs the flag, and the native worker starts its server on it.
     generation = {**GENERATION, "vllm_cfg": {"expose_http_server": exposes_chat}}
     spec = {"engine_args": {}, "generation": generation}
@@ -521,10 +748,12 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/model",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def register() -> None:
-        await chat_engine.ChatEngineFactory().chat_engine_factory(0, model, _Router())
+        # No chat settings file: the run serves no chat, so launch starts none.
+        await chat_engine.provider(None, _options())(0, model, _Router())
         # The start runs in the background; registration never waits for it.
         await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
 
@@ -568,9 +797,7 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
 
     monkeypatch.setattr(chat_engine, "RenderPool", _Pool)
     monkeypatch.setattr(chat_engine, "weight_free_model_path", early_model_dir)
-    monkeypatch.setenv(chat_engine.RENDER_WORKERS_ENV, "3")
     settings_file = tmp_path / "chat_settings.json"
-    monkeypatch.setenv(managed_runtime.CHAT_SETTINGS_FILE_ENV, str(settings_file))
     generation = {
         **GENERATION,
         "model_name": "model",
@@ -591,14 +818,15 @@ def test_registration_keeps_render_workers_built_from_the_same_settings(
         runtime_config=lambda: {"runtime_data": {chat_engine.RUNTIME_DATA_KEY: spec}},
         name=lambda: "model",
         local_dir=lambda: "/snapshots/registered",
+        to_json_str=lambda: json.dumps({"kv_cache_block_size": KV_BLOCK}),
     )
 
     async def launch_then_register() -> None:
-        factory = chat_engine.ChatEngineFactory()
-        factory.start_render_workers()
+        # Dynamo calls the provider at launch, on the frontend's loop.
+        chat_engine_factory = chat_engine.provider(None, _options(str(settings_file)))
         while sent_early is not None and not pools[0].built:
             await asyncio.sleep(0.01)
-        await factory.chat_engine_factory(0, model, _Router())
+        await chat_engine_factory(0, model, _Router())
 
     asyncio.run(launch_then_register())
 

@@ -6,7 +6,7 @@
 # only wired up on the Gym rollout path. Math keeps the reward variance the
 # zero-variance filter needs so it does not saturate.
 # Launch with:
-#   uv run examples/run_grpo_single_controller.py \
+#   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-async-gym-single-controller-token_capture.yaml
 defaults: ./dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-single-controller.yaml
 token_capture:

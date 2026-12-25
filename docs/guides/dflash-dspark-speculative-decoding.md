@@ -24,10 +24,7 @@ training.
 | DFlash/DSpark body sequence parallelism | Disabled |
 | Generation topology | CP1 and PP1 |
 
-Set `use_fused_linear_logprobs: false`. For CP2 or CP4, use the split
-begin/microbatch/finish training path. Run `examples/run_grpo.py` with
-`data_plane.enabled=true` to select the synchronous TransferQueue trainer,
-which uses that path.
+Set `use_fused_linear_logprobs: false`. CP2 and CP4 require the SingleController split training API and sequence packing.
 
 ## Configure DFlash
 
@@ -35,8 +32,8 @@ The `target_hidden_state_layer_ids` key selects the Megatron draft provider.
 Without this key, `speculator_type: dflash` or `dspark` selects the Automodel
 provider. Refer to [Automodel Speculative Decoding](automodel-speculative-decoding.md).
 
-The repository includes a one-node Qwen3-8B recipe at
-`examples/configs/recipes/llm/grpo-qwen3-8b-1n8g-megatron-dflash.yaml`.
+The repository includes a two-node Qwen3-8B recipe at
+`examples/configs/recipes/llm/grpo-qwen3-8b-2n4g-megatron-single-controller-dflash.yaml`.
 The core DFlash configuration is:
 
 ```yaml
@@ -49,7 +46,7 @@ policy:
     context_parallel_size: 1
     sequence_parallel: false
     use_fused_linear_logprobs: false
-  dtensor_cfg:
+  automodel_cfg:
     enabled: false
   sequence_packing:
     enabled: false
@@ -97,7 +94,7 @@ policy:
     context_parallel_size: 1
     sequence_parallel: false
     use_fused_linear_logprobs: false
-  dtensor_cfg:
+  automodel_cfg:
     enabled: false
   sequence_packing:
     enabled: false
@@ -138,26 +135,14 @@ online remapping path is not supported.
 
 ## Enable Packed Context Parallel Training
 
-The following command runs the DFlash recipe with TP2 and CP4 on eight training
-GPUs. It enables sequence packing and target sequence parallelism. Colocated
-vLLM generation uses CP1 and PP1.
+The two-node recipes use one four-GPU node for TP2 × CP2 training and one for vLLM generation. The sampler waits for the current weights at each step.
 
 ```bash
-uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3-8b-1n8g-megatron-dflash.yaml \
-  data_plane.enabled=true \
-  policy.megatron_cfg.tensor_model_parallel_size=2 \
-  policy.megatron_cfg.pipeline_model_parallel_size=1 \
-  policy.megatron_cfg.context_parallel_size=4 \
-  policy.megatron_cfg.sequence_parallel=true \
-  policy.sequence_packing.enabled=true \
-  policy.make_sequence_length_divisible_by=16
+uv run examples/run_single_controller.py \
+  --config examples/configs/recipes/llm/grpo-qwen3-8b-2n4g-megatron-single-controller-dflash.yaml
 ```
 
-For TP2 x CP2, set `context_parallel_size=2` and
-`make_sequence_length_divisible_by=8`. Set the latter to a multiple of
-`2 * TP * CP`. Keep packing enabled for CP2 or CP4. Target sequence
-parallelism is optional with packing, but requires packing when enabled.
+Use `grpo-qwen3-8b-2n4g-megatron-single-controller-dspark.yaml` for DSpark. TP2 × CP4 needs eight training GPUs plus separate generation GPUs. Set `make_sequence_length_divisible_by` to a multiple of `2 * TP * CP`. Target sequence parallelism requires packing.
 
 Packed sequences carry sample IDs and sequence boundaries. NeMo RL uses them
 to reconstruct target sequence-parallel captures, gather projected key/value
@@ -209,8 +194,7 @@ If `optimizer` is `null`, draft parameters use the policy optimizer settings.
 ## Common Configuration Errors
 
 - `context_parallel_size > 1` with packing disabled
-- `context_parallel_size > 1` without `data_plane.enabled=true`, or with
-  `grpo.async_grpo.enabled=true`
+- `context_parallel_size > 1` outside SingleController
 - target sequence parallelism with packing disabled
 - target TP that does not divide the draft dimensions (attention heads, KV
   heads, hidden size, intermediate size, and vocabulary), or training PP/virtual

@@ -15,12 +15,13 @@
 import math
 import os
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
+from unittest.mock import call as mock_call
 
 import numpy as np
 import pytest
@@ -30,14 +31,15 @@ from omegaconf import OmegaConf
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms import grpo as grpo_mod
-from nemo_rl.algorithms import grpo_sync as grpo_sync_mod
 from nemo_rl.algorithms.advantage_estimator import (
     GDPOAdvantageEstimator,
     GRPOAdvantageEstimator,
     ReinforcePlusPlusAdvantageEstimator,
 )
+from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.grpo import (
     AdvEstimatorConfig,
+    AgentOverrideConfig,
     AsyncGRPOConfig,
     GRPOConfig,
     MasterConfig,
@@ -51,7 +53,6 @@ from nemo_rl.algorithms.grpo import (
     _attach_grpo_draft_sample_ids,
     _baseline_valid_mask,
     _binary_participation,
-    _draft_needs_sample_ids,
     _dynamic_sampling_valid_mask,
     _get_grpo_save_state,
     _initial_grpo_save_state,
@@ -61,19 +62,11 @@ from nemo_rl.algorithms.grpo import (
     _maybe_restore_async_replay_buffer_checkpoint,
     _needs_hf_refit_handshake,
     _preserve_draft_sample_ids,
-    _raise_if_length_penalty_enabled_without_nemo_gym,
-    _raise_if_reward_penalties_enabled_without_nemo_gym,
     _resolve_logprob_skip_flags,
-    _resolve_message_level_advantage_penalties,
     _restore_adaptive_loss_state,
     _save_async_replay_buffer_checkpoint,
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
-    _validate_draft_trainer_entrypoint,
-    _validate_multimodal_dedup_capability,
-    _validate_seq_logprob_error_in_loss,
-    _validate_use_kl_in_reward_compat,
-    _validate_val_sampling,
     aggregate_rollout_metrics,
     async_grpo_train,
     compute_and_apply_seq_logprob_error_masking,
@@ -81,19 +74,20 @@ from nemo_rl.algorithms.grpo import (
     grpo_train,
     refit_policy_generation,
     setup,
+    uses_fused_linear_logprobs,
     validate,
 )
-from nemo_rl.algorithms.grpo_sync import (
-    _log_completed_draft_refit,
-    _should_use_split_draft_training,
-    _train_fields_for_step,
-    _train_policy_from_meta,
-    grpo_train_sync,
-)
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
+)
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+)
+from nemo_rl.algorithms.single_controller_utils.config import (
+    MasterConfig as SingleControllerMasterConfig,
 )
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
@@ -101,12 +95,27 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
     sum_metric_values,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks import (
+    generation as generation_checks,
+)
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_other as check_other_compatibility,
+)
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_common as check_common_support,
+)
+from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.dataloader import CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
-from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.column_io import read_columns
-from nemo_rl.data_plane.schema import GROUP_ID_TAG
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.interfaces import (
@@ -114,8 +123,10 @@ from nemo_rl.environments.interfaces import (
     EnvironmentReturn,
 )
 from nemo_rl.environments.nemo_gym import should_use_nemo_gym
-from nemo_rl.experience import sync_rollout_actor as sync_rollout_mod
+from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
+from nemo_rl.experience import rollouts as rollouts_mod
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -127,11 +138,12 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import calculate_rewards
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
+    DisaggConfig,
     SamplerReplayConfig,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
-from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig, draft_needs_sample_ids
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
@@ -169,89 +181,6 @@ def test_save_async_replay_buffer_checkpoint(tmp_path):
     replay_buffer.save_to_path.remote.assert_called_once_with(
         str(tmp_path / "replay_buffer.pt")
     )
-
-
-def test_grpo_dflash_sample_ids_are_stable_across_prompt_group_order() -> None:
-    forward = BatchedDataDict(
-        {
-            "idx": [17, 17, 23, 23],
-            "task_name": ["math"] * 4,
-        }
-    )
-    reverse = BatchedDataDict(
-        {
-            "idx": [23, 23, 17, 17],
-            "task_name": ["math"] * 4,
-        }
-    )
-
-    _attach_grpo_draft_sample_ids(forward, num_generations_per_prompt=2)
-    _attach_grpo_draft_sample_ids(reverse, num_generations_per_prompt=2)
-
-    forward_ids = forward["draft_sample_ids"]
-    reverse_ids = reverse["draft_sample_ids"]
-    assert forward_ids.dtype == torch.int64
-    assert torch.equal(forward_ids, reverse_ids.roll(2))
-    assert torch.unique(forward_ids).numel() == 4
-
-
-def test_grpo_draft_sample_ids_match_for_list_and_tensor_idx() -> None:
-    as_list = BatchedDataDict({"idx": [17, 17, 23, 23], "task_name": ["math"] * 4})
-    as_tensor = BatchedDataDict(
-        {"idx": torch.tensor([17, 17, 23, 23]), "task_name": ["math"] * 4}
-    )
-
-    _attach_grpo_draft_sample_ids(as_list, num_generations_per_prompt=2)
-    _attach_grpo_draft_sample_ids(as_tensor, num_generations_per_prompt=2)
-
-    assert torch.equal(as_list["draft_sample_ids"], as_tensor["draft_sample_ids"])
-
-
-def _gym_style_rebuilt_batch(num_rows: int) -> BatchedDataDict:
-    """A Gym final_batch: rebuilt from result rows, draft columns dropped."""
-    return BatchedDataDict(
-        {
-            "message_log": [[] for _ in range(num_rows)],
-            "length": torch.arange(num_rows, dtype=torch.int64),
-            "loss_multiplier": torch.ones(num_rows),
-            "total_reward": torch.zeros(num_rows),
-            "truncated": torch.zeros(num_rows, dtype=torch.bool),
-        }
-    )
-
-
-def test_preserve_draft_sample_ids_survives_nemo_gym_batch_rebuild() -> None:
-    """Sync Gym replaces repeated_batch with a rebuild that has no draft IDs."""
-    repeated_batch = BatchedDataDict(
-        {
-            "idx": [17, 17, 23, 23],
-            "task_name": ["math"] * 4,
-        }
-    )
-    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
-    gym_final_batch = _gym_style_rebuilt_batch(4)
-    assert "draft_sample_ids" not in gym_final_batch
-
-    _preserve_draft_sample_ids(gym_final_batch, repeated_batch)
-
-    # Gym restores input row order, so the IDs carry over positionally.
-    assert torch.equal(
-        gym_final_batch["draft_sample_ids"], repeated_batch["draft_sample_ids"]
-    )
-
-
-def test_preserve_draft_sample_ids_rejects_row_count_mismatch() -> None:
-    """Silently relabelled rows would poison the draft plan; fail instead."""
-    repeated_batch = BatchedDataDict(
-        {
-            "idx": [17, 17, 23, 23],
-            "task_name": ["math"] * 4,
-        }
-    )
-    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
-
-    with pytest.raises(ValueError, match="draft_sample_ids carries 4 rows"):
-        _preserve_draft_sample_ids(_gym_style_rebuilt_batch(3), repeated_batch)
 
 
 def test_restore_async_replay_buffer_checkpoint_by_default(tmp_path):
@@ -459,6 +388,59 @@ def test_refit_returns_empty_metrics_when_synchronizer_returns_none() -> None:
 
     assert refit_policy_generation(policy, generation, colocated_inference=False) == {}
     policy.sync_params_before_refit.assert_called_once_with()
+
+
+def test_exclude_infra_votes_like_include_on_rows_ingestion_keeps() -> None:
+    """Apart from the rows ingestion zeroes, exclude_infra votes the same rows as include.
+
+    Rows: unmasked, policy-kind mask, truncated, fractional weight, over-length prompt, infra failure.
+    """
+    batch = BatchedDataDict(
+        {
+            "total_reward": torch.tensor([1.0, 0.0, 1.0, 0.0, 0.0, 0.0]),
+            "loss_multiplier": torch.tensor([1.0, 1.0, 1.0, 0.5, 0.0, 0.0]),
+            "mask_sample": torch.tensor([False, True, False, False, False, True]),
+            "truncated": torch.tensor([False, False, True, False, False, False]),
+        }
+    )
+    final_sample_mask = torch.tensor([1.0, 0.0, 0.0, 0.5, 0.0, 0.0])
+    expected = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+    for policy in ("include", "exclude_infra"):
+        config = GRPOConfig(masked_reward_policy=policy, overlong_filtering=True)
+        torch.testing.assert_close(
+            grpo_mod._dynamic_sampling_valid_mask(batch, config), expected
+        )
+        for helper in (grpo_mod._advantage_valid_mask, grpo_mod._logprob_sample_mask):
+            torch.testing.assert_close(
+                helper(final_sample_mask, config, batch["loss_multiplier"]), expected
+            )
+
+
+@pytest.mark.nemo_gym
+def test_default_policy_failure_kinds_follow_gyms_shared_kind_list() -> None:
+    """A model-fault kind that Gym adds must reach the default or fail here."""
+    from nemo_gym.core import failure_kinds
+
+    assert frozenset(DEFAULT_POLICY_FAILURE_KINDS) == (
+        failure_kinds.MODEL_FAULT_KINDS & failure_kinds.FAILURE_KINDS
+    ) - {failure_kinds.MODEL_REQUEST_ERROR, failure_kinds.MODEL_POLICY_RESPONSE_TIMEOUT}
+
+
+def test_exclude_infra_policy_kinds_only_under_exclude_infra() -> None:
+    """Only exclude_infra asks the rollout builders to zero infra-failed rows."""
+    kinds = grpo_mod.exclude_infra_policy_kinds(
+        GRPOConfig(
+            masked_reward_policy="exclude_infra",
+            policy_failure_kinds=["agent_timeout", "critpt:response_incomplete"],
+        )
+    )
+    assert kinds == frozenset({"agent_timeout", "critpt:response_incomplete"})
+    for policy in ("include", "exclude"):
+        assert (
+            grpo_mod.exclude_infra_policy_kinds(GRPOConfig(masked_reward_policy=policy))
+            is None
+        )
+    assert grpo_mod.exclude_infra_policy_kinds(None) is None
 
 
 class TestStatisticsParticipation:
@@ -690,7 +672,6 @@ def test_dynamic_sampling_uses_masked_reward_policy(
     assert torch.equal(batch["loss_multiplier"], original_loss_mask)
 
 
-@pytest.mark.parametrize("use_tq", [False, True], ids=["legacy", "tq"])
 @pytest.mark.parametrize("policy", ["exclude", "include"])
 @pytest.mark.parametrize(
     "mask_source", ["environment", "overlong", "preexisting", "fractional"]
@@ -700,13 +681,12 @@ def test_dynamic_sampling_uses_masked_reward_policy(
 def test_trainers_dynamic_sampling_honors_masked_reward_policy(
     mock_grpo_components: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
-    use_tq: bool,
     policy: str,
     mask_source: str,
     leave_one_out: bool,
     reward_shaping: bool,
 ) -> None:
-    """Exercise each trainer's real admission decision, including raw shaped rewards."""
+    """Exercise the trainer's real admission decision, including raw shaped rewards."""
     components = mock_grpo_components
     cfg = components["master_config"]
     cfg.grpo.max_num_steps = 1
@@ -739,68 +719,42 @@ def test_trainers_dynamic_sampling_honors_masked_reward_policy(
         row.append(
             {"role": "assistant", "content": "answer", "token_ids": torch.arange(i + 1)}
         )
-    meta = KVBatchMeta(
-        partition_id="train",
-        task_name=None,
-        sample_ids=[str(i) for i in range(4)],
-        tags=[{GROUP_ID_TAG: "group"} for _ in range(4)],
-    )
     rollout_metrics = {"mean_gen_tokens_per_sample": 2.5}
     decisions = []
-    real_tq_sampling = grpo_sync_mod._apply_dynamic_sampling
 
     def capture_legacy(*args: Any, **kwargs: Any) -> None:
         result, complete, _, _ = dynamic_sampling(*args, **kwargs)
         decisions.append((complete, result.size if complete else 0))
         raise RuntimeError("captured dynamic-sampling decision")
 
-    def capture_tq(**kwargs: Any) -> None:
-        result_meta, _, _, complete, _, _ = real_tq_sampling(**kwargs)
-        decisions.append((complete, result_meta.size if complete else 0))
-        raise RuntimeError("captured dynamic-sampling decision")
-
-    with ExitStack() as stack:
-        if use_tq:
-            cfg.data_plane = {"enabled": True}
-            stack.enter_context(mock_sync_grpo_infrastructure(components["policy"]))
-            grpo_sync_mod.SyncRolloutActor.options.return_value.remote.return_value.rollout_to_tq.remote.return_value = (
-                meta,
-                batch,
-                rollout_metrics,
-                {},
-            )
-            monkeypatch.setattr(grpo_sync_mod, "_apply_dynamic_sampling", capture_tq)
-            train = grpo_train_sync
-        else:
-            monkeypatch.setattr(
-                grpo_mod, "should_use_async_rollouts", lambda *_args, **_kwargs: False
-            )
-            monkeypatch.setattr(
-                grpo_mod,
-                "run_multi_turn_rollout",
-                lambda **kwargs: (batch, rollout_metrics),
-            )
-            monkeypatch.setattr(
-                grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
-            )
-            monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
-            monkeypatch.setattr(grpo_mod, "dynamic_sampling", capture_legacy)
-            train = grpo_train
-        with pytest.raises(RuntimeError, match="captured dynamic-sampling decision"):
-            train(
-                components["policy"],
-                _mock_policy_generation(),
-                components["train_dataloader"],
-                components["val_dataloader"],
-                components["tokenizer"],
-                components["loss_fn"],
-                components["task_to_env"],
-                components["val_task_to_env"],
-                components["logger"],
-                components["checkpointer"],
-                _initial_grpo_save_state(),
-                cfg,
-            )
+    monkeypatch.setattr(
+        grpo_mod, "should_use_async_rollouts", lambda *_args, **_kwargs: False
+    )
+    monkeypatch.setattr(
+        grpo_mod,
+        "run_multi_turn_rollout",
+        lambda **kwargs: (batch, rollout_metrics),
+    )
+    monkeypatch.setattr(
+        grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
+    monkeypatch.setattr(grpo_mod, "dynamic_sampling", capture_legacy)
+    with pytest.raises(RuntimeError, match="captured dynamic-sampling decision"):
+        grpo_train(
+            components["policy"],
+            _mock_policy_generation(),
+            components["train_dataloader"],
+            components["val_dataloader"],
+            components["tokenizer"],
+            components["loss_fn"],
+            components["task_to_env"],
+            components["val_task_to_env"],
+            components["logger"],
+            components["checkpointer"],
+            _initial_grpo_save_state(),
+            cfg,
+        )
     # A fractional weight always votes; a pre-existing zero weight (the
     # dataset's over-length mark) never does, so that group is trivial under
     # include too.
@@ -812,13 +766,6 @@ def test_trainers_dynamic_sampling_honors_masked_reward_policy(
     if reward_shaping:
         assert batch["total_reward"][:3].unique().numel() > 1
         assert batch["unshaped_total_reward"][:3].unique().numel() == 1
-    if use_tq:
-        if admitted:
-            components["policy"].discard_samples.assert_not_called()
-        else:
-            components["policy"].discard_samples.assert_called_once_with(
-                meta.sample_ids, "train"
-            )
 
 
 class TestMaskSampleFilter:
@@ -1232,7 +1179,10 @@ def mock_grpo_components():
                 use_importance_sampling_correction=True  # Required for async mode
             ),
             "checkpointing": CheckpointingConfig.model_construct(
-                enabled=False, checkpoint_must_save_by=None, save_period=10
+                enabled=False,
+                checkpoint_dir="results/test",
+                checkpoint_must_save_by=None,
+                save_period=10,
             ),
             "cluster": ClusterConfig(num_nodes=1, gpus_per_node=2),
             "logger": LoggerConfig.model_construct(num_val_samples_to_print=5),
@@ -1508,14 +1458,9 @@ def test_apply_configured_message_level_advantage_penalties_uses_config(
     master_config.grpo.invalid_tool_call_advantage = -4.0
     master_config.grpo.malformed_thinking_advantage = -6.0
 
-    with patch(
-        "nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True
-    ) as should_use_nemo_gym:
-        _apply_configured_message_level_advantage_penalties(
-            train_data, message_logs, master_config, log_config=True
-        )
-
-    should_use_nemo_gym.assert_called_once_with(master_config)
+    _apply_configured_message_level_advantage_penalties(
+        train_data, message_logs, master_config, log_config=True
+    )
     torch.testing.assert_close(
         train_data["advantages"], torch.tensor([[0.0, -4.0, -4.0]])
     )
@@ -1524,26 +1469,14 @@ def test_apply_configured_message_level_advantage_penalties_uses_config(
     assert "Malformed thinking advantage: -6.0" in captured.out
 
 
-def test_resolve_message_level_advantage_penalties_requires_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.invalid_tool_call_advantage = -5.0
-
-    with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=False):
-        with pytest.raises(ValueError, match="NeMo-Gym path"):
-            _resolve_message_level_advantage_penalties(master_config)
+def test_message_level_advantage_penalties_require_nemo_gym(grpo_validation_config):
+    grpo_validation_config.grpo.invalid_tool_call_advantage = -5.0
+    with pytest.raises(ValueError, match="NeMo-Gym path"):
+        check_incompatible_config(grpo_validation_config, entrypoint=EntryPoint.GRPO)
 
 
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_noops_when_all_flags_false(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.reward_penalties = RewardPenaltyConfig()
-
-    _raise_if_reward_penalties_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=False
-    )
+def test_default_penalties_allow_native_rollouts(grpo_validation_config):
+    check_incompatible_config(grpo_validation_config, entrypoint=EntryPoint.GRPO)
 
 
 def test_completed_nemo_gym_startup_is_shutdown_after_sibling_failure():
@@ -1565,421 +1498,170 @@ def test_completed_nemo_gym_startup_is_shutdown_after_sibling_failure():
         "penalize_malformed_think_tag",
     ],
 )
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_raises(
-    mock_grpo_components,
-    penalty_flag,
-):
-    master_config = mock_grpo_components["master_config"]
-    penalty_kwargs: dict[str, Any] = {penalty_flag: True}
+def test_reward_penalties_require_nemo_gym(grpo_validation_config, penalty_flag):
+    config = grpo_validation_config
+    penalty_kwargs = {penalty_flag: True}
     if penalty_flag == "penalize_unwanted_tokens":
         penalty_kwargs["token_ids"] = {"unwanted": [2]}
-    master_config.reward_penalties = RewardPenaltyConfig(**penalty_kwargs)
-
+    config.reward_penalties = RewardPenaltyConfig(**penalty_kwargs)
     with pytest.raises(ValueError, match="reward_penalties require the NeMo-Gym path"):
-        _raise_if_reward_penalties_enabled_without_nemo_gym(
-            master_config, enable_nemo_gym=False
-        )
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_allows_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.reward_penalties = RewardPenaltyConfig(
-        penalize_empty_final_answer=True
-    )
-
-    _raise_if_reward_penalties_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=True
-    )
-
-
-def test_raise_if_length_penalty_enabled_without_nemo_gym_noops_when_unset(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = None
-
-    _raise_if_length_penalty_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=False
-    )
-
-
-def test_raise_if_length_penalty_enabled_without_nemo_gym_raises(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = LengthPenaltyConfig.model_validate(
-        {"default": {"total_bonus": 0.1}}
-    )
-
-    with pytest.raises(ValueError, match="grpo.length_penalty requires the NeMo-Gym"):
-        _raise_if_length_penalty_enabled_without_nemo_gym(
-            master_config, enable_nemo_gym=False
-        )
-
-
-def test_raise_if_length_penalty_enabled_without_nemo_gym_allows_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = LengthPenaltyConfig.model_validate(
-        {"default": {"total_bonus": 0.1}}
-    )
-
-    _raise_if_length_penalty_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=True
-    )
-
-
-def test_raise_if_message_level_advantage_penalties_enabled_noops_when_unset(
-    mock_grpo_components,
-):
-    from nemo_rl.algorithms.grpo_sync import (
-        _raise_if_message_level_advantage_penalties_enabled,
-    )
-
-    master_config = mock_grpo_components["master_config"]
-    _raise_if_message_level_advantage_penalties_enabled(master_config)
-
-
-def test_raise_if_message_level_advantage_penalties_enabled_raises_when_set(
-    mock_grpo_components,
-):
-    from nemo_rl.algorithms.grpo_sync import (
-        _raise_if_message_level_advantage_penalties_enabled,
-    )
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.invalid_tool_call_advantage = -5.0
-    with pytest.raises(NotImplementedError, match="data_plane.enabled=true"):
-        _raise_if_message_level_advantage_penalties_enabled(master_config)
-
-
-def test_log_completed_draft_refit_marks_only_post_update_refits(capsys) -> None:
-    master_config = MagicMock()
-    master_config.policy = {"draft": MagicMock(enabled=True)}
-
-    _log_completed_draft_refit(master_config, pending_step=None)
-    assert capsys.readouterr().out == ""
-
-    _log_completed_draft_refit(master_config, pending_step=1)
-    assert capsys.readouterr().out == "draft_post_update_refit=complete step=1\n"
-
-
-def test_log_completed_draft_refit_skips_non_draft_training(capsys) -> None:
-    master_config = MagicMock()
-    master_config.policy = {}
-
-    _log_completed_draft_refit(master_config, pending_step=1)
-
-    assert capsys.readouterr().out == ""
-
-
-@pytest.mark.parametrize(
-    ("speculator_type", "context_parallel_size", "sequence_parallel"),
-    [
-        ("dflash", 2, True),
-        ("dspark", 4, True),
-        ("dflash", 2, False),
-        ("custom", 2, False),
-    ],
-)
-def test_split_draft_training_requires_supported_packed_cp_layout(
-    speculator_type: str, context_parallel_size: int, sequence_parallel: bool
-) -> None:
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(
-            enabled=True,
-            speculator_type=speculator_type,
-            supports_context_parallel=True,
-            supports_sequence_packing=True,
-            supports_target_sequence_parallel=True,
-        ),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": context_parallel_size,
-            "sequence_parallel": sequence_parallel,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-
-    assert _should_use_split_draft_training(master_config)
-
-
-@pytest.mark.parametrize(
-    ("draft", "megatron_cfg", "sequence_packing"),
-    [
-        (None, {"enabled": True, "context_parallel_size": 2}, {"enabled": True}),
-        (
-            MagicMock(
-                enabled=True,
-                speculator_type="eagle3",
-                supports_context_parallel=False,
-                supports_sequence_packing=False,
-                supports_target_sequence_parallel=False,
-            ),
-            {"enabled": True, "context_parallel_size": 2, "sequence_parallel": True},
-            {"enabled": True},
-        ),
-        (
-            MagicMock(
-                enabled=True,
-                speculator_type="dflash",
-                supports_context_parallel=True,
-                supports_sequence_packing=True,
-                supports_target_sequence_parallel=True,
-            ),
-            {"enabled": False, "context_parallel_size": 2, "sequence_parallel": True},
-            {"enabled": True},
-        ),
-        (
-            MagicMock(
-                enabled=True,
-                speculator_type="dflash",
-                supports_context_parallel=True,
-                supports_sequence_packing=True,
-                supports_target_sequence_parallel=True,
-            ),
-            {"enabled": True, "context_parallel_size": 1, "sequence_parallel": True},
-            {"enabled": True},
-        ),
-        (
-            MagicMock(
-                enabled=True,
-                speculator_type="dflash",
-                supports_context_parallel=True,
-                supports_sequence_packing=True,
-                supports_target_sequence_parallel=True,
-            ),
-            {"enabled": True, "context_parallel_size": 2, "sequence_parallel": True},
-            {"enabled": False},
-        ),
-        (
-            MagicMock(
-                enabled=True,
-                speculator_type="custom",
-                supports_context_parallel=True,
-                supports_sequence_packing=True,
-                supports_target_sequence_parallel=False,
-            ),
-            {"enabled": True, "context_parallel_size": 2, "sequence_parallel": True},
-            {"enabled": True},
-        ),
-    ],
-)
-def test_split_draft_training_rejects_unproven_layouts(
-    draft, megatron_cfg, sequence_packing
-) -> None:
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": draft,
-        "megatron_cfg": megatron_cfg,
-        "sequence_packing": sequence_packing,
-    }
-
-    assert not _should_use_split_draft_training(master_config)
-
-
-def test_train_policy_from_meta_uses_split_lifecycle_and_fields() -> None:
-    policy = MagicMock()
-    policy.finish_train_step.return_value = {"loss": 1.0}
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(enabled=True, speculator_type="dflash"),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 2,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-    meta = MagicMock()
-    loss_fn = MagicMock()
-    timer = MagicMock()
-    train_fields = ("input_ids", "advantages")
-
-    result = _train_policy_from_meta(
-        policy,
-        meta,
-        loss_fn=loss_fn,
-        timer=timer,
-        train_fields=train_fields,
-        master_config=master_config,
-    )
-
-    assert result == {"loss": 1.0}
-    policy.begin_train_step.assert_called_once_with(loss_fn)
-    policy.train_microbatches_from_meta.assert_called_once_with(
-        meta,
-        timer=timer,
-        train_fields=train_fields,
-    )
-    policy.finish_train_step.assert_called_once_with()
-    policy.abort_train_step.assert_not_called()
-    policy.train_from_meta.assert_not_called()
-
-
-def test_train_policy_from_meta_aborts_split_step_on_failure() -> None:
-    policy = MagicMock()
-    policy.train_microbatches_from_meta.side_effect = RuntimeError("backward failed")
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(enabled=True, speculator_type="dspark"),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 4,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-
-    with pytest.raises(RuntimeError, match="backward failed"):
-        _train_policy_from_meta(
-            policy,
-            MagicMock(),
-            loss_fn=MagicMock(),
-            timer=None,
-            train_fields=("input_ids",),
-            master_config=master_config,
-        )
-
-    policy.abort_train_step.assert_called_once_with()
-    policy.finish_train_step.assert_not_called()
-
-
-def test_train_policy_from_meta_aborts_when_split_begin_fails() -> None:
-    policy = MagicMock()
-    policy.begin_train_step.side_effect = RuntimeError("begin failed")
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(enabled=True, speculator_type="dflash"),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 2,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-
-    with pytest.raises(RuntimeError, match="begin failed"):
-        _train_policy_from_meta(
-            policy,
-            MagicMock(),
-            loss_fn=MagicMock(),
-            timer=None,
-            train_fields=("input_ids",),
-            master_config=master_config,
-        )
-
-    policy.abort_train_step.assert_called_once_with()
-    policy.train_microbatches_from_meta.assert_not_called()
-
-
-def test_train_policy_from_meta_aborts_when_split_finish_fails() -> None:
-    policy = MagicMock()
-    policy.finish_train_step.side_effect = RuntimeError("finish failed")
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(
-            enabled=True,
-            speculator_type="dflash",
-            supports_context_parallel=True,
-            supports_sequence_packing=True,
-            supports_target_sequence_parallel=True,
-        ),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 2,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-
-    with pytest.raises(RuntimeError, match="finish failed"):
-        _train_policy_from_meta(
-            policy,
-            MagicMock(),
-            loss_fn=MagicMock(),
-            timer=None,
-            train_fields=("input_ids",),
-            master_config=master_config,
-        )
-
-    policy.abort_train_step.assert_called_once_with()
-
-
-def test_train_policy_from_meta_preserves_training_error_when_abort_fails() -> None:
-    policy = MagicMock()
-    policy.train_microbatches_from_meta.side_effect = RuntimeError("backward failed")
-    policy.abort_train_step.side_effect = RuntimeError("abort failed")
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(
-            enabled=True,
-            speculator_type="dspark",
-            supports_context_parallel=True,
-            supports_sequence_packing=True,
-            supports_target_sequence_parallel=True,
-        ),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 2,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-
-    with pytest.raises(RuntimeError, match="backward failed") as error:
-        _train_policy_from_meta(
-            policy,
-            MagicMock(),
-            loss_fn=MagicMock(),
-            timer=None,
-            train_fields=("input_ids",),
-            master_config=master_config,
-        )
-
-    assert error.value.__notes__ == [
-        "split training abort also failed: RuntimeError('abort failed')"
+def test_grpo_rejects_mask_sample_rules(grpo_validation_config):
+    config = grpo_validation_config
+    config.env["mask_sample_rules"] = [
+        {"field": "evaluation_completed", "equals": False}
     ]
+    config.env["should_use_nemo_gym"] = False
+    with pytest.raises(ValueError, match="mask_sample_rules.*NeMo-Gym"):
+        check_other_compatibility(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+        check_other(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_train_policy_from_meta_keeps_cp1_on_monolithic_path() -> None:
-    policy = MagicMock()
-    policy.train_from_meta.return_value = {"loss": 2.0}
-    master_config = MagicMock()
-    master_config.policy = {
-        "draft": MagicMock(enabled=True, speculator_type="dflash"),
-        "megatron_cfg": {
-            "enabled": True,
-            "context_parallel_size": 1,
-            "sequence_parallel": True,
-        },
-        "sequence_packing": {"enabled": True},
-    }
-    meta = MagicMock()
-    loss_fn = MagicMock()
-    train_fields = ("input_ids",)
-
-    result = _train_policy_from_meta(
-        policy,
-        meta,
-        loss_fn=loss_fn,
-        timer=None,
-        train_fields=train_fields,
-        master_config=master_config,
+@pytest.mark.parametrize(
+    "entrypoint,config_type",
+    [
+        (EntryPoint.GRPO, MasterConfig),
+        (EntryPoint.PPO, PPOMasterConfig),
+        (EntryPoint.DISTILLATION, DistillationMasterConfig),
+    ],
+)
+@pytest.mark.parametrize("val_at_start", [False, True])
+def test_legacy_nemo_gym_rollout_turns(entrypoint, config_type, val_at_start):
+    algo = SimpleNamespace(
+        max_rollout_turns=2, val_period=0, val_at_start=val_at_start, val_at_end=False
     )
+    config = config_type.model_construct(env={}, **{entrypoint.value: algo})
+    check_other_compatibility(config, entrypoint=entrypoint)
 
-    assert result == {"loss": 2.0}
-    policy.train_from_meta.assert_called_once_with(
-        meta,
-        loss_fn=loss_fn,
-        timer=None,
-        train_fields=train_fields,
-    )
-    policy.begin_train_step.assert_not_called()
+    config.env["should_use_nemo_gym"] = True
+    with pytest.raises(ValueError, match=rf"{entrypoint.value}\.max_rollout_turns=1"):
+        check_other_compatibility(config, entrypoint=entrypoint)
+
+    algo.max_rollout_turns = 1
+    check_other_compatibility(config, entrypoint=entrypoint)
+
+
+def test_length_penalty_requires_nemo_gym(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.length_penalty = LengthPenaltyConfig(default={"total_bonus": 0.1})
+    with pytest.raises(ValueError, match="grpo.length_penalty requires the NeMo-Gym"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ],
+)
+@pytest.mark.parametrize("generation", [None, {}, {"backend": ""}])
+def test_generation_backend_required(grpo_validation_config, entrypoint, generation):
+    config = grpo_validation_config
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        config = SingleControllerMasterConfig.model_construct(
+            grpo=config.grpo, policy=config.policy, async_rl=AsyncRLConfig()
+        )
+    config.policy["generation"] = generation
+
+    with pytest.raises(ValueError, match="policy.generation.backend"):
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+
+def test_generation_optional_for_common_checks(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    del config.policy["generation"]
+    check_incompatible_config(config, entrypoint=EntryPoint.NONE)
+
+
+@pytest.mark.parametrize(
+    ("backend", "key"),
+    [
+        ("vllm", "vllm_cfg"),
+        ("megatron", "mcore_generation_config"),
+        ("sglang", "sglang_cfg"),
+        ("trtllm", "trtllm_cfg"),
+    ],
+)
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL])
+def test_generation_requires_selected_backend_config(
+    grpo_validation_config, backend, key, entrypoint
+):
+    config = grpo_validation_config
+    generation = config.policy["generation"]
+    generation["backend"] = backend
+    generation.pop(key, None)
+    if entrypoint == EntryPoint.EVAL:
+        config = EvalMasterConfig.model_construct(generation=generation)
+
+    with pytest.raises(ValueError, match=rf"requires generation\.{key}"):
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+
+def test_disaggregated_generation_requires_gym_and_trtllm(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["generation"]["disaggregation"] = DisaggConfig(enabled=True)
+    with pytest.raises(ValueError, match="disaggregation.enabled requires NeMo-Gym"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="disaggregation.enabled.*TRT-LLM"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_sparse_refit_requires_bucket_and_non_colocated_generation(
+    grpo_validation_config,
+):
+    config = grpo_validation_config
+    generation = config.policy["generation"]
+    generation["refit_transport"] = "vllm_s3_sparse"
+    with pytest.raises(ValueError, match="s3_bucket"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    generation["refit_cfg"] = {"sparse": {"storage": {"s3_bucket": "bucket"}}}
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="vllm_s3_sparse.*colocated generation"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_offload_before_refit_checks_colocation_and_transport(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["offload_policy_before_refit"] = True
+    generation = config.policy["generation"]
+    with pytest.raises(ValueError, match="offload_policy_before_refit.*non-colocated"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    generation["colocated"] = {"enabled": False, "resources": {"gpus_per_node": 1}}
+    generation["refit_transport"] = "nixl"
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="offload_policy_before_refit.*nixl"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    generation = config.policy["generation"]
+    generation["colocated"]["enabled"] = False
+    generation["vllm_cfg"]["discard_weights_on_sleep"] = True
+
+    check_generation(config, entrypoint=EntryPoint.GRPO)
+    config.grpo.async_grpo.enabled = True
+    with pytest.raises(ValueError, match="discard_weights_on_sleep.*async GRPO"):
+        check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(
@@ -1987,162 +1669,19 @@ def test_multimodal_dedup_rejects_unqualified_transfer_paths(
 ):
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.deduplicate_multimodal_data = True
-    master_config.policy["generation"]["backend"] = "sglang"
+    master_config.policy["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
 
-    with pytest.raises(NotImplementedError, match="backend=vllm"):
-        _validate_multimodal_dedup_capability(master_config)
+    with pytest.raises(ValueError, match="backend=vllm"):
+        check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
     master_config.policy["generation"]["backend"] = "vllm"
+    check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
-    # Data plane + NeMo-Gym stays rejected: ``grpo_train_sync`` never calls
-    # ``attach_initial_nemo_gym_image_payloads``, so the run would silently
-    # train on the media a Gym dataset omits from ``extra_env_info``.
-    master_config.data_plane = {"enabled": True}
-    with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True):
-        with pytest.raises(NotImplementedError, match="NeMo-Gym"):
-            _validate_multimodal_dedup_capability(master_config)
-
-    # Data plane without Gym is supported: the wire format carries dedup
-    # (``PackedTensor.to_wire`` emits one row per *logical* row), and the Gym
-    # attach helper is itself gated on ``should_use_nemo_gym``. Rejecting this
-    # blocked every Nemotron-Omni recipe, since all of them set
-    # ``deduplicate_multimodal_data: true``.
-    with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=False):
-        _validate_multimodal_dedup_capability(master_config)
-
-    master_config.data_plane = {"enabled": False}
-    _validate_multimodal_dedup_capability(master_config)
-
-    # And with dedup off, nothing is gated — the guard returns before it looks
-    # at the backend or at NeMo-Gym, so a text-only sync GRPO + Gym run is not
-    # blocked by a multimodal validator.
     master_config.grpo.deduplicate_multimodal_data = False
     master_config.policy["generation"]["backend"] = "sglang"
-    master_config.data_plane = {"enabled": True}
-    with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True):
-        _validate_multimodal_dedup_capability(master_config)
-
-
-def _block_draft_config(speculator_type: str) -> Any:
-    from nemo_rl.models.policy.draft_config import (
-        MegatronDFlashDraftConfig,
-        MegatronDSparkDraftConfig,
-    )
-
-    common = dict(
-        enabled=True,
-        anchors_per_sample=1,
-        mask_token_id=0,
-        target_hidden_state_layer_ids=[0],
-    )
-    if speculator_type == "dflash":
-        return MegatronDFlashDraftConfig(gamma=2, **common)
-    return MegatronDSparkDraftConfig(block_size=3, **common)
-
-
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
-def test_draft_needs_sample_ids_for_block_drafts(speculator_type: str) -> None:
-    assert _draft_needs_sample_ids({"draft": _block_draft_config(speculator_type)})
-
-
-@pytest.mark.parametrize(
-    "draft", [None, {"enabled": False}, Eagle3DraftConfig(enabled=True)]
-)
-def test_draft_needs_sample_ids_skips_other_drafts(draft: Any) -> None:
-    assert not _draft_needs_sample_ids({"draft": draft})
-
-
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
-@pytest.mark.parametrize(
-    ("cp_size", "data_plane", "async_enabled", "error"),
-    [
-        (1, False, False, None),
-        (1, True, False, None),
-        (1, True, True, None),
-        (2, True, False, None),
-        (2, False, False, "synchronous TransferQueue trainer"),
-        (2, True, True, "synchronous TransferQueue trainer"),
-        (1, False, True, None),
-    ],
-)
-def test_draft_trainer_entrypoint_fails_at_setup(
-    mock_grpo_components: dict[str, Any],
-    speculator_type: str,
-    cp_size: int,
-    data_plane: bool,
-    async_enabled: bool,
-    error: str | None,
-) -> None:
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["draft"] = _block_draft_config(speculator_type)
-    master_config.policy["megatron_cfg"] = {"context_parallel_size": cp_size}
-    master_config.data_plane = {"enabled": data_plane}
-    master_config.grpo.async_grpo.enabled = async_enabled
-
-    if error is None:
-        _validate_draft_trainer_entrypoint(master_config)
-    else:
-        with pytest.raises(ValueError, match=error):
-            _validate_draft_trainer_entrypoint(master_config)
-
-
-def test_draft_trainer_entrypoint_ignores_disabled_draft(
-    mock_grpo_components: dict[str, Any],
-) -> None:
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["draft"] = {"enabled": False}
-    master_config.policy["megatron_cfg"] = {"context_parallel_size": 2}
-    master_config.data_plane = None
-    master_config.grpo.async_grpo.enabled = True
-
-    _validate_draft_trainer_entrypoint(master_config)
-
-
-def test_grpo_sync_seq_logprob_error_helper_accepts_dict_result(monkeypatch):
-    from nemo_rl.algorithms import grpo_sync as grpo_sync_mod
-
-    seq_error_result = {
-        "max_seq_mult_prob_error": 2.5,
-        "mean_seq_mult_prob_error": 1.5,
-        "min_seq_mult_prob_error": 1.0,
-        "max_seq_mult_prob_error_after_mask": 1.2,
-        "mean_seq_mult_prob_error_after_mask": 1.1,
-        "min_seq_mult_prob_error_after_mask": 1.0,
-        "num_masked_seqs": 2,
-        "masked_correct_pct": 0.5,
-    }
-
-    def fake_masking(train_data, rewards, seq_logprob_error_threshold, *, filtering_on):
-        assert filtering_on is False
-        assert seq_logprob_error_threshold == 1.2
-        assert rewards.tolist() == [1.0, 0.0]
-        train_data["sample_mask"] = torch.tensor([1.0, 0.0])
-        return seq_error_result
-
-    monkeypatch.setattr(
-        grpo_sync_mod,
-        "compute_and_apply_seq_logprob_error_masking",
-        fake_masking,
-    )
-
-    sample_mask, metrics = grpo_sync_mod._compute_seq_logprob_error_metrics(
-        token_mask=torch.ones(2, 3),
-        sample_mask=torch.ones(2),
-        prev_logprobs=torch.zeros(2, 3),
-        generation_logprobs=torch.zeros(2, 3),
-        rewards=torch.tensor([1.0, 0.0]),
-        seq_logprob_error_threshold=1.2,
-    )
-
-    assert torch.equal(sample_mask, torch.tensor([1.0, 0.0]))
-    assert metrics["max_seq_mult_prob_error"] == 2.5
-    assert metrics["mean_seq_mult_prob_error"] == 1.5
-    assert metrics["min_seq_mult_prob_error"] == 1.0
-    assert metrics["max_seq_mult_prob_error_after_mask"] == 1.2
-    assert metrics["mean_seq_mult_prob_error_after_mask"] == 1.1
-    assert metrics["min_seq_mult_prob_error_after_mask"] == 1.0
-    assert metrics["num_masked_seqs_by_logprob_error"] == 2
-    assert metrics["masked_correct_pct"] == 0.5
+    check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
 # ============================================================================
@@ -2585,97 +2124,6 @@ def mock_async_grpo_infrastructure(
     return stack
 
 
-def mock_sync_grpo_infrastructure(policy):
-    """Context manager that mocks the TQ/data-plane infrastructure of grpo_train_sync.
-
-    Mirrors ``mock_async_grpo_infrastructure``: the Ray rollout actor and the
-    TQ round-trips are stubbed so the driver loop runs for real, with small
-    real tensors standing in for the per-sample slices the driver computes
-    against. ``validate_sync`` is intentionally left unpatched so tests can
-    install their own capturing mock.
-    """
-    stack = ExitStack()
-
-    # Slice returned by the stubbed rollout actor; baseline/std are computed
-    # for real on the driver from these fields.
-    driver_carry = BatchedDataDict(
-        {
-            "total_reward": torch.tensor([1.0]),
-            "input_lengths": torch.tensor([4]),
-            "loss_multiplier": torch.tensor([1.0]),
-            "truncated": torch.tensor([False]),
-            "length": torch.tensor([3]),
-        }
-    )
-    meta = KVBatchMeta(
-        sample_ids=["rollout_g0"],
-        partition_id="train",
-        task_name="train",
-        fields=["input_ids"],
-        tags=[{GROUP_ID_TAG: "rollout"}],
-    )
-    rollout_metrics = {
-        "mean_gen_tokens_per_sample": 10.0,
-        "max_gen_tokens": 20,
-        "min_gen_tokens": 5,
-    }
-    rollout_actor = MagicMock()
-    rollout_actor.rollout_to_tq.remote.return_value = (
-        meta,
-        driver_carry,
-        rollout_metrics,
-        {},
-    )
-    rollout_actor_cls = MagicMock()
-    rollout_actor_cls.options.return_value.remote.return_value = rollout_actor
-    stack.enter_context(
-        patch("nemo_rl.algorithms.grpo_sync.SyncRolloutActor", rollout_actor_cls)
-    )
-    stack.enter_context(
-        patch("nemo_rl.algorithms.grpo_sync.make_actor_runtime_env", return_value={})
-    )
-    # The only ray.get on the driver path receives the stub actor's plain tuple.
-    stack.enter_context(patch("ray.get", side_effect=lambda ref: ref))
-
-    stack.enter_context(
-        patch("nemo_rl.algorithms.grpo_sync.refit_policy_generation", return_value=None)
-    )
-    stack.enter_context(
-        patch(
-            "nemo_rl.algorithms.grpo_sync._compute_seq_logprob_error_metrics",
-            return_value=(torch.ones(1), _mock_seq_logprob_error_result()),
-        )
-    )
-    adv_estimator = MagicMock()
-    adv_estimator.compute_advantage.return_value = torch.zeros(1, 4)
-    stack.enter_context(
-        patch(
-            "nemo_rl.algorithms.grpo_sync._create_advantage_estimator",
-            return_value=adv_estimator,
-        )
-    )
-    stack.enter_context(
-        patch("nemo_rl.algorithms.grpo_sync.print_performance_metrics", return_value={})
-    )
-
-    # TQ-mediated policy methods: per-token slices read back from the data
-    # plane, and train results in the same shape as ``policy.train``.
-    dp_bank = {
-        "generation_logprobs": torch.zeros(1, 4),
-        "token_mask": torch.ones(1, 4),
-        "prev_logprobs": torch.zeros(1, 4),
-        "reference_policy_logprobs": torch.zeros(1, 4),
-        "input_ids": torch.ones(1, 4, dtype=torch.long),
-    }
-    policy.read_from_dataplane.side_effect = lambda meta, select_fields, **kw: (
-        BatchedDataDict({k: dp_bank[k].clone() for k in select_fields})
-    )
-    policy.train_from_meta.return_value = policy.train.return_value
-    policy.tq_partition_id = 0
-
-    return stack
-
-
 @pytest.mark.parametrize("failure_phase", ["refit", "prepare"])
 @pytest.mark.parametrize("telemetry_fails", [False, True])
 def test_async_grpo_propagates_generation_setup_failure(
@@ -2728,171 +2176,6 @@ def test_async_grpo_propagates_generation_setup_failure(
 
     assert "start_collection" not in collector_events
     mock_grpo_components["policy"].train.assert_not_called()
-
-
-def _run_sync_draft_refit_marker_case(
-    mock_grpo_components,
-    capsys,
-    *,
-    total_steps: int = 0,
-    current_step: int = 0,
-    max_steps: int = 2,
-    val_period: int = 0,
-    refit_side_effect=None,
-):
-    components = mock_grpo_components
-    master_config = components["master_config"]
-    master_config.data_plane = {"enabled": True}
-    master_config.grpo.max_num_steps = max_steps
-    master_config.grpo.max_num_epochs = 2
-    master_config.grpo.val_period = val_period
-    master_config.grpo.val_at_start = False
-    master_config.grpo.val_at_end = False
-    master_config.grpo.use_dynamic_sampling = False
-    master_config.checkpointing.enabled = False
-    master_config.policy["draft"] = MagicMock(enabled=True)
-
-    save_state = _initial_grpo_save_state()
-    save_state.total_steps = total_steps
-    save_state.current_step = current_step
-    events: list[str] = []
-    train_result = components["policy"].train.return_value
-    components["policy"].train_from_meta.side_effect = lambda *args, **kwargs: (
-        events.append("update"),
-        train_result,
-    )[1]
-
-    def refit(*args, **kwargs):
-        events.append("refit")
-        if refit_side_effect is not None:
-            return refit_side_effect()
-
-    def validate(**kwargs):
-        events.append(f"validate:{kwargs['step']}")
-        return {}, {}
-
-    error = None
-    with (
-        mock_sync_grpo_infrastructure(components["policy"]),
-        patch(
-            "nemo_rl.algorithms.grpo_sync.MemoryTracker",
-            return_value=MagicMock(),
-        ),
-        patch(
-            "nemo_rl.algorithms.grpo_sync.refit_policy_generation",
-            side_effect=refit,
-        ),
-        patch("nemo_rl.algorithms.grpo_sync.validate_sync", side_effect=validate),
-    ):
-        try:
-            grpo_train_sync(
-                components["policy"],
-                _mock_policy_generation(),
-                components["train_dataloader"],
-                components["val_dataloader"],
-                components["tokenizer"],
-                components["loss_fn"],
-                components["task_to_env"],
-                components["val_task_to_env"],
-                components["logger"],
-                components["checkpointer"],
-                save_state,
-                master_config,
-            )
-        except RuntimeError as caught:
-            error = caught
-
-    markers = [
-        line
-        for line in capsys.readouterr().out.splitlines()
-        if line.startswith("draft_post_update_refit=")
-    ]
-    return events, markers, error
-
-
-def test_sync_draft_refit_marker_follows_fresh_update(
-    mock_grpo_components, capsys
-) -> None:
-    events, markers, error = _run_sync_draft_refit_marker_case(
-        mock_grpo_components,
-        capsys,
-    )
-
-    assert error is None
-    assert events == ["refit", "update", "refit", "update"]
-    assert markers == ["draft_post_update_refit=complete step=1"]
-
-
-def test_sync_draft_refit_marker_ignores_resumed_startup_refit(
-    mock_grpo_components, capsys
-) -> None:
-    events, markers, error = _run_sync_draft_refit_marker_case(
-        mock_grpo_components,
-        capsys,
-        total_steps=1,
-        current_step=1,
-    )
-
-    assert error is None
-    assert events == ["refit", "update"]
-    assert markers == []
-
-
-def test_sync_draft_refit_marker_consumes_validation_refits(
-    mock_grpo_components, capsys
-) -> None:
-    events, markers, error = _run_sync_draft_refit_marker_case(
-        mock_grpo_components,
-        capsys,
-        val_period=1,
-    )
-
-    assert error is None
-    assert events == [
-        "refit",
-        "update",
-        "refit",
-        "validate:1",
-        "update",
-        "refit",
-        "validate:2",
-    ]
-    assert markers == [
-        "draft_post_update_refit=complete step=1",
-        "draft_post_update_refit=complete step=2",
-    ]
-
-
-def test_sync_draft_refit_marker_is_silent_on_failure_and_resume(
-    mock_grpo_components, capsys
-) -> None:
-    refit_count = 0
-
-    def fail_second_refit() -> None:
-        nonlocal refit_count
-        refit_count += 1
-        if refit_count == 2:
-            raise RuntimeError("refit failed")
-
-    first_events, first_markers, first_error = _run_sync_draft_refit_marker_case(
-        mock_grpo_components,
-        capsys,
-        refit_side_effect=fail_second_refit,
-    )
-    retry_events, retry_markers, retry_error = _run_sync_draft_refit_marker_case(
-        mock_grpo_components,
-        capsys,
-        total_steps=1,
-        current_step=1,
-    )
-
-    assert isinstance(first_error, RuntimeError)
-    assert str(first_error) == "refit failed"
-    assert first_events == ["refit", "update", "refit"]
-    assert first_markers == []
-    assert retry_error is None
-    assert retry_events == ["refit", "update"]
-    assert retry_markers == []
 
 
 def test_async_grpo_propagates_main_loop_collector_failure(mock_grpo_components):
@@ -3337,14 +2620,13 @@ def test_should_use_async_rollouts_selects_backend_specific_config(
     assert should_use_async_rollouts(generation_config) is expected
 
 
-def test_should_use_async_rollouts_rejects_removed_megatron_async_engine():
-    with pytest.raises(AssertionError, match="async_engine was removed"):
-        should_use_async_rollouts(
-            {
-                "backend": "megatron",
-                "mcore_generation_config": {"async_engine": False},
-            }
-        )
+def test_outdated_config_rejects_removed_megatron_async_engine():
+    generation = {
+        "backend": "megatron",
+        "mcore_generation_config": {"async_engine": False},
+    }
+    with pytest.raises(ValueError, match="async_engine was removed"):
+        check_outdated_config({"policy": {"generation": generation}})
 
 
 def test_should_use_nemo_gym_accepts_megatron_always_async():
@@ -4070,6 +3352,113 @@ def test_grpo_train_dynamic_sampling_with_loo_keeps_prompt_group_intact(
 
     assert len(captured_rewards) == 1
     torch.testing.assert_close(captured_rewards[0], expected_training_rewards)
+
+
+def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_grpo_components: dict[str, Any],
+) -> None:
+    """`reward` and the jsonl dump use the trained rows; `unfiltered_reward` is pre-filter."""
+    uniform_prompt = torch.tensor([1, 2, 3])
+    diverse_prompt = torch.tensor([7, 8, 9])
+    two_prompt_batch = BatchedDataDict[DatumSpec](
+        {
+            "message_log": [
+                [{"role": "user", "content": "uniform", "token_ids": uniform_prompt}],
+                [{"role": "user", "content": "diverse", "token_ids": diverse_prompt}],
+            ],
+            "task_name": ["math", "math"],
+            "extra_env_info": [{}, {}],
+            "loss_multiplier": torch.tensor([1.0, 1.0]),
+            "idx": torch.tensor([0, 1]),
+            "length": torch.tensor([3, 3]),
+        }
+    )
+    train_dataloader = MagicMock(spec=StatefulDataLoader)
+    train_dataloader.__iter__ = lambda _self: iter([two_prompt_batch] * 2)
+    train_dataloader.__len__ = MagicMock(return_value=2)
+    # The uniform prompt's group is dropped and the diverse prompt's group is kept.
+    generated_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
+    trained_rewards = generated_rewards[2:]
+    # The loop reports the pre-filter rewards cut to the training batch size.
+    unfiltered_rewards = generated_rewards[: len(trained_rewards)]
+
+    def fake_rollout(*_args: Any, **kwargs: Any) -> tuple[BatchedDataDict, dict]:
+        rollout_batch = kwargs["input_batch"]
+        for message_log in rollout_batch["message_log"]:
+            message_log.append(
+                {
+                    "role": "assistant",
+                    "content": "answer",
+                    "token_ids": torch.tensor([4]),
+                }
+            )
+        rollout_batch["total_reward"] = generated_rewards.clone()
+        return rollout_batch, {"mean_gen_tokens_per_sample": 1.0}
+
+    monkeypatch.setattr(
+        grpo_mod, "should_use_async_rollouts", lambda *_args, **_kwargs: False
+    )
+    monkeypatch.setattr(grpo_mod, "run_multi_turn_rollout", fake_rollout)
+    monkeypatch.setattr(
+        grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "print_performance_metrics", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "maybe_gpu_profile_step", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        grpo_mod,
+        "compute_and_apply_seq_logprob_error_masking",
+        lambda *_args, **_kwargs: _mock_seq_logprob_error_result(),
+    )
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.max_num_epochs = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.num_prompts_per_step = 1
+    master_config.grpo.batch_multiplier = 2
+    master_config.grpo.num_generations_per_prompt = 2
+    master_config.grpo.dynamic_sampling_max_gen_batches = 1
+    master_config.grpo.use_dynamic_sampling = True
+
+    grpo_mod.grpo_train(
+        mock_grpo_components["policy"],
+        _mock_policy_generation(),
+        train_dataloader,
+        mock_grpo_components["val_dataloader"],
+        mock_grpo_components["tokenizer"],
+        mock_grpo_components["loss_fn"],
+        mock_grpo_components["task_to_env"],
+        mock_grpo_components["val_task_to_env"],
+        mock_grpo_components["logger"],
+        mock_grpo_components["checkpointer"],
+        _initial_grpo_save_state(),
+        master_config,
+    )
+
+    train_metrics = _logged_train_metrics_with_key(
+        mock_grpo_components["logger"], "unfiltered_reward"
+    )
+    assert train_metrics["reward"] == pytest.approx(trained_rewards.mean().item())
+    assert train_metrics["unfiltered_reward"] == pytest.approx(
+        unfiltered_rewards.mean().item()
+    )
+    assert "filtered_reward" not in train_metrics
+
+    (train_dump,) = [
+        call.args[0]
+        for call in mock_grpo_components[
+            "logger"
+        ].log_batched_dict_as_jsonl.call_args_list
+        if call.args[1].startswith("train_data_step")
+    ]
+    assert train_dump["rewards"] == trained_rewards.tolist()
+    assert "filtered_rewards" not in train_dump
 
 
 @pytest.mark.parametrize("policy", ["exclude", "include"])
@@ -4924,64 +4313,77 @@ def test_dapo_dynamic_sampling_filters_on_raw_metric_after_overlong_shaping(
     assert surviving_prompts == ["prompt_1", "prompt_1", "prompt_1"]
 
 
+@pytest.mark.parametrize(
+    ("async_enabled", "grpo_in_flight", "trtllm_in_flight", "error"),
+    [
+        (False, False, True, None),
+        (True, False, False, None),
+        (True, True, False, "in_flight_weight_updates"),
+        (True, False, True, "in_flight_weight_updates"),
+        (True, True, True, "recompute_kv_cache_after_weight_updates"),
+    ],
+)
+def test_trtllm_grpo_refit_settings(
+    grpo_validation_config, async_enabled, grpo_in_flight, trtllm_in_flight, error
+) -> None:
+    config = grpo_validation_config
+    config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=async_enabled,
+        in_flight_weight_updates=grpo_in_flight,
+        recompute_kv_cache_after_weight_updates=True,
+    )
+    trtllm = {
+        "async_engine": True,
+        "in_flight_weight_updates": trtllm_in_flight,
+        "recompute_kv_cache_after_weight_updates": False,
+    }
+    config.policy["generation"] = {"backend": "trtllm", "trtllm_cfg": trtllm}
+    if error:
+        with pytest.raises(ValueError, match=rf"grpo\.async_grpo\.{error}"):
+            generation_checks.check_generation(config, entrypoint=EntryPoint.GRPO)
+
+        trtllm["in_flight_weight_updates"] = grpo_in_flight
+        trtllm["recompute_kv_cache_after_weight_updates"] = True
+    generation_checks.check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
 @pytest.mark.parametrize("kv_cache_mode", ["persist", "offload", "recompute"])
 @pytest.mark.parametrize(
     ("async_enabled", "recompute"),
-    [(None, None), (False, False), (False, True), (True, False), (True, True)],
+    [(False, False), (False, True), (True, False), (True, True)],
 )
-def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
+def test_megatron_kv_consistency_only_applies_to_async_grpo(
     mock_grpo_components: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
     kv_cache_mode: str,
-    async_enabled: bool | None,
-    recompute: bool | None,
+    async_enabled: bool,
+    recompute: bool,
 ) -> None:
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.val_period = 0
     master_config.grpo.batch_multiplier = 1
-    master_config.grpo.async_grpo = (
-        None
-        if async_enabled is None
-        else AsyncGRPOConfig(
-            enabled=async_enabled,
-            recompute_kv_cache_after_weight_updates=recompute,
-        )
+    master_config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=async_enabled,
+        recompute_kv_cache_after_weight_updates=recompute,
     )
     master_config.data.update(shuffle=False, num_workers=0)
     master_config.policy.update(
         model_name="test-model",
         automodel_cfg={"enabled": False},
-        megatron_cfg={"enabled": False},
+        megatron_cfg={"enabled": True},
     )
     master_config.policy["generation"].update(
         backend="megatron",
-        mcore_generation_config={"kv_cache_management_mode": kv_cache_mode},
+        refit_transport="mcore",
+        mcore_generation_config={
+            "kv_cache_management_mode": kv_cache_mode,
+            "refit_backend": "nccl",
+        },
     )
-    checkpointer = MagicMock()
-    checkpointer.get_latest_checkpoint_path.return_value = None
-    checkpointer.load_training_info.return_value = None
-    checkpointer.get_resume_paths.return_value = (None, None)
-    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
-    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
-    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
-    monkeypatch.setattr(
-        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
-    )
-
-    class PolicyInitReached(Exception):
-        pass
-
-    policy_init = MagicMock(side_effect=PolicyInitReached)
-    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
-    mismatch = async_enabled and recompute != (kv_cache_mode == "recompute")
-    with (
-        pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates")
-        if mismatch
-        else pytest.raises(PolicyInitReached)
-    ):
-        grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
-    assert policy_init.call_count == int(not mismatch)
+    if async_enabled and recompute != (kv_cache_mode == "recompute"):
+        with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
+            check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+    else:
+        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -4994,11 +4396,9 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
         ("auto", "bfloat16", None),
     ],
 )
-def test_setup_automodel_fp8_kv_cache_guard(
-    mock_grpo_components, monkeypatch, kv_cache_dtype, precision, error
+def test_automodel_fp8_kv_cache_guard(
+    mock_grpo_components, kv_cache_dtype, precision, error
 ):
-    import nemo_rl.algorithms.grpo as grpo_mod
-
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.val_period = 0
     master_config.grpo.batch_multiplier = 1
@@ -5011,63 +4411,31 @@ def test_setup_automodel_fp8_kv_cache_guard(
     master_config.policy["generation"]["vllm_cfg"].update(
         async_engine=False, precision=precision, kv_cache_dtype=kv_cache_dtype
     )
-    checkpointer = MagicMock()
-    checkpointer.get_latest_checkpoint_path.return_value = None
-    checkpointer.load_training_info.return_value = None
-    checkpointer.get_resume_paths.return_value = (None, None)
-    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
-    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
-    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
-    monkeypatch.setattr(
-        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
-    )
-
-    class GenerationInitReached(Exception):
-        pass
-
-    generation_init = MagicMock(side_effect=GenerationInitReached)
-    monkeypatch.setattr(grpo_mod, "VllmGeneration", generation_init)
-    policy_init = MagicMock(
-        side_effect=AssertionError("Policy initialization is unexpected")
-    )
-    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
-
-    with (
-        pytest.raises(AssertionError, match=error)
-        if error
-        else pytest.raises(GenerationInitReached)
-    ):
-        grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
-
-    assert generation_init.call_count == int(error is None)
-    policy_init.assert_not_called()
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+        check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
-def test_setup_rejects_megatron_router_replay_before_side_effects(
-    mock_grpo_components,
-):
-    from nemo_rl.algorithms.grpo import setup
-
+def test_legacy_grpo_rejects_agent_overrides(mock_grpo_components):
+    """Only the SingleController advantage stage applies grpo.agent_overrides."""
     master_config = mock_grpo_components["master_config"]
-    master_config.policy["router_replay"] = {"enabled": True}
-    master_config.policy["generation"]["backend"] = "megatron"
+    master_config.grpo.agent_overrides = {
+        "rubric_judge_agent": AgentOverrideConfig(overlong_filtering=True)
+    }
 
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        pytest.raises(
-            NotImplementedError,
-            match="only supported on the SingleController token-capture path",
-        ),
-    ):
-        setup(
-            master_config,
-            tokenizer=MagicMock(),
-            dataset=MagicMock(),
-            val_dataset=None,
-        )
+    with pytest.raises(ValueError, match="grpo.agent_overrides"):
+        check_grpo(master_config)
 
-    mock_logger.assert_not_called()
+
+@pytest.mark.parametrize(
+    "dp_cfg", [{"enabled": True}, {"enabled": True, "backend": "nixl"}]
+)
+def test_legacy_grpo_rejects_data_plane(mock_grpo_components, dp_cfg):
+    master_config = mock_grpo_components["master_config"]
+    master_config.data_plane = dp_cfg
+
+    with pytest.raises(ValueError, match="data_plane.enabled.*SingleController"):
+        check_other(master_config, entrypoint=EntryPoint.GRPO)
 
 
 def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(
@@ -5126,46 +4494,29 @@ def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(
     assert loss_fn.cur_adaptive_ppo_clip_k == 0.5
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node(
-    mock_grpo_components,
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_noncolocated_inference_requires_explicit_gpus_per_node(
+    grpo_validation_config, nodes
 ):
-    """Test that non-colocated inference requires explicit gpus_per_node when policy_nodes=1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["generation"]["colocated"] = {
-        "enabled": False,  # Non-colocated
-        "resources": {
-            "gpus_per_node": None,  # This should trigger error
-            "num_nodes": None,
-        },
+    config = grpo_validation_config
+    config.cluster.num_nodes = nodes
+    config.policy["generation"]["colocated"] = {
+        "enabled": False,
+        "resources": {"gpus_per_node": None, "num_nodes": 1},
     }
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    master_config.cluster.num_nodes = 1  # Single node, so policy_nodes=1
-    master_config.cluster.gpus_per_node = 8
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
+    with pytest.raises(
+        ValueError, match="resources.gpus_per_node must be explicitly set"
     ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_grpo_rejects_megatron_engines_behind_dynamo(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["generation"].update(
+        backend="megatron", dynamo=True, mcore_generation_config={}
+    )
+    with pytest.raises(ValueError, match="dynamo=true.*legacy grpo"):
+        check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> None:
@@ -5295,6 +4646,10 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     monkeypatch.setattr(
         grpo_mod, "validate_dataset_agent_coverage", lambda *_args, **_kwargs: None
     )
+    # The kind check also asks an actor over Ray; it has its own Gym-lane test.
+    monkeypatch.setattr(
+        grpo_mod, "validate_policy_failure_kinds", lambda *_args, **_kwargs: None
+    )
 
     dataset = MagicMock()
     dataset.__len__.return_value = 2
@@ -5307,47 +4662,21 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     assert gym_kwargs["policy_api_key"] == "per-job-key"
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node(
-    mock_grpo_components,
-):
-    """Test that non-colocated inference requires explicit gpus_per_node when policy_nodes>1."""
-    from unittest.mock import MagicMock, patch
+def test_noncolocated_opd_teachers_reject_automodel(grpo_validation_config):
+    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["generation"]["colocated"] = {
-        "enabled": False,  # Non-colocated
-        "resources": {
-            "gpus_per_node": None,  # This should trigger error
-            "num_nodes": 1,  # Use 1 node for inference
-        },
-    }
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    # Multi-node, so policy_nodes=1 after subtracting inference
-    master_config.cluster.num_nodes = 2
-    master_config.cluster.gpus_per_node = 8
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
+    config = grpo_validation_config
+    config.on_policy_distillation = OnPolicyDistillationConfig.model_validate(
+        {
+            "enabled": True,
+            "teacher_model_by_agent_name": {"a": "teacher"},
+            "non_colocated_teachers": {"enabled": True},
+        }
+    )
+    config.policy["megatron_cfg"] = {"enabled": False}
+    config.policy["automodel_cfg"] = {"enabled": True}
+    with pytest.raises(ValueError, match="non-colocated OPD teachers.*Automodel"):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
@@ -5410,7 +4739,7 @@ def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
     "initial_skip_flag",
     [None, False],
 )
-def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
+def test_setup_auto_enables_skip_reference_logprobs(
     monkeypatch, mock_grpo_components, initial_skip_flag
 ):
     from nemo_rl.algorithms import grpo as grpo_mod
@@ -5467,28 +4796,6 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
         def prepare_refit_info(self):
             return {}
 
-    def policy_factory(
-        *,
-        cluster,
-        config,
-        tokenizer,
-        processor,
-        weights_path,
-        optimizer_path,
-        init_optimizer,
-        init_reference_model,
-    ):
-        del (
-            cluster,
-            tokenizer,
-            processor,
-            weights_path,
-            optimizer_path,
-            init_optimizer,
-            init_reference_model,
-        )
-        return DummyPolicy(config)
-
     class DummySGLangGeneration:
         num_gpus_per_engine = 1
         pause_generation_mode = "retract"
@@ -5513,6 +4820,7 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
     )
     monkeypatch.setattr(grpo_mod, "StatefulDataLoader", DummyLoader)
     monkeypatch.setattr(grpo_mod, "RayVirtualCluster", DummyCluster)
+    monkeypatch.setattr(grpo_mod, "Policy", lambda **kw: DummyPolicy(kw["config"]))
     monkeypatch.setattr(
         grpo_mod,
         "SGLangGeneration",
@@ -5555,15 +4863,150 @@ def test_setup_auto_enables_skip_reference_logprobs_with_policy_factory(
     dataset = MagicMock()
     dataset.__len__ = MagicMock(return_value=1)
 
-    grpo_mod.setup(
-        master_config,
-        tokenizer,
-        dataset,
-        None,
-        policy_factory=policy_factory,
-    )
+    grpo_mod.setup(master_config, tokenizer, dataset, None)
 
     assert master_config.grpo.skip_reference_policy_logprobs_calculation is True
+
+
+def test_real_quant_setup_builds_vllm_from_policy_config(
+    monkeypatch, mock_grpo_components
+):
+    from nemo_rl.algorithms import grpo as grpo_mod
+
+    events = []
+    descriptor = {"quant_method": "modelopt", "quant_algo": "FP8"}
+
+    class DummyLoader:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def __len__(self):
+            return 1
+
+        def load_state_dict(self, _state):
+            pass
+
+    class DummyCluster:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def world_size(self):
+            return 1
+
+        def get_master_address_and_port(self):
+            return "127.0.0.1", 1234
+
+    class DummyPolicy:
+        def __init__(self, **_kwargs):
+            self.cfg = _kwargs["config"]
+            events.append("policy")
+
+        def get_real_quantization_config(self):
+            events.append("config")
+            return descriptor
+
+        def offload_after_refit(self):
+            events.append("offload")
+
+        def prepare_for_training(self):
+            events.append("restore")
+
+        def print_node_ip_and_gpu_id(self):
+            pass
+
+        def prepare_refit_info(self):
+            return {}
+
+    class DummyVllmGeneration:
+        weight_synchronizer = None
+
+        def __init__(self, *, config, **_kwargs):
+            events.append("vllm")
+            assert (
+                config["vllm_kwargs"]["hf_overrides"]["quantization_config"]
+                == descriptor
+            )
+
+        def finish_generation(self, *, discard_weights: bool = False) -> None:
+            assert not discard_weights
+            events.append("finish")
+
+        def prepare_refit_info(self, _state):
+            pass
+
+    master_config = mock_grpo_components["master_config"]
+
+    master_config.policy.update(
+        {
+            "model_name": "fake-model",
+            "quant_cfg": "/tmp/modelopt.yaml",
+            "automodel_cfg": {"enabled": False},
+            "megatron_cfg": {
+                "enabled": True,
+                "pipeline_model_parallel_size": 1,
+            },
+        }
+    )
+    master_config.policy["generation"] = {
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": None,
+        "val_temperature": 1.0,
+        "val_top_p": 1.0,
+        "val_top_k": None,
+        "backend": "vllm",
+        "real_quant": True,
+        "real_quant_export_cpu_offload": False,
+        "quant_cfg": None,
+        "refit_transport": None,
+        "colocated": {
+            "enabled": True,
+            "resources": {"gpus_per_node": None, "num_nodes": None},
+        },
+        "vllm_cfg": {
+            "async_engine": False,
+            "precision": "bfloat16",
+            "enforce_eager": True,
+            "kv_cache_dtype": "auto",
+        },
+        "vllm_kwargs": {},
+    }
+    master_config.loss_fn = ClippedPGLossConfig(reference_policy_kl_penalty=0.0)
+    master_config.grpo.val_period = 0
+    master_config.grpo.batch_multiplier = 1
+    master_config.grpo.async_grpo.enabled = False
+    master_config.data.update(shuffle=False, num_workers=0)
+
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = None
+    checkpointer.get_resume_paths.return_value = (None, None)
+    monkeypatch.setattr(grpo_mod, "Logger", lambda *_args, **_kwargs: MagicMock())
+    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda *_a, **_k: checkpointer)
+    monkeypatch.setattr(grpo_mod, "ClippedPGLossFn", lambda *_a, **_k: MagicMock())
+    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", DummyLoader)
+    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", DummyCluster)
+    monkeypatch.setattr(grpo_mod, "Policy", DummyPolicy)
+    monkeypatch.setattr(grpo_mod, "VllmGeneration", DummyVllmGeneration)
+    monkeypatch.setattr(
+        generation_checks,
+        "validate_real_quant_policy_config",
+        lambda _config: events.append("validate"),
+    )
+
+    dataset = MagicMock()
+    dataset.__len__.return_value = 1
+    check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+    grpo_mod.setup(master_config, MagicMock(), dataset, None)
+
+    assert events[:7] == [
+        "validate",
+        "policy",
+        "config",
+        "offload",
+        "vllm",
+        "finish",
+        "restore",
+    ]
 
 
 def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
@@ -5643,6 +5086,8 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
     # The mock records the call so the wiring of the splits is asserted below.
     validate_coverage = MagicMock()
     monkeypatch.setattr(grpo_mod, "validate_dataset_agent_coverage", validate_coverage)
+    validate_kinds = MagicMock()
+    monkeypatch.setattr(grpo_mod, "validate_policy_failure_kinds", validate_kinds)
 
     master_config = mock_grpo_components["master_config"]
     master_config.policy["model_name"] = "test-model"
@@ -5701,6 +5146,10 @@ def test_setup_starts_nemo_gym_for_trtllm(monkeypatch, mock_grpo_components):
     )
     validate_coverage.assert_called_once_with(
         nemo_gym_shard_set, {"train": dataset, "validation": None}
+    )
+    validate_kinds.assert_called_once_with(
+        nemo_gym_shard_set,
+        grpo_mod.exclude_infra_policy_kinds(master_config.grpo),
     )
 
 
@@ -5783,6 +5232,10 @@ def test_setup_refits_noncolocated_megatron_while_nemo_gym_waits(
     # over Ray, which a mock actor cannot answer; the check has its own tests.
     monkeypatch.setattr(
         grpo_mod, "validate_dataset_agent_coverage", lambda *_args, **_kwargs: None
+    )
+    # The kind check also asks an actor over Ray; it has its own Gym-lane test.
+    monkeypatch.setattr(
+        grpo_mod, "validate_policy_failure_kinds", lambda *_args, **_kwargs: None
     )
     monkeypatch.setattr(grpo_mod.ray, "kill", ray_kill)
 
@@ -5975,104 +5428,72 @@ def test_grpo_train_collects_generation_logger_and_seq_metrics(
     )
 
 
-@pytest.mark.mcore
-@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
-def test_sync_nemo_gym_draft_ids_reach_training_provider(
+@pytest.mark.parametrize(
+    ("discard_enabled", "expected_finish_calls", "expected_calls_before_advantages"),
+    [
+        (
+            False,
+            [mock_call(discard_weights=False), mock_call(discard_weights=False)],
+            [0, 1],
+        ),
+        (
+            True,
+            [mock_call(discard_weights=False), mock_call(discard_weights=True)],
+            [0, 1],
+        ),
+    ],
+)
+def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     monkeypatch: pytest.MonkeyPatch,
     mock_grpo_components: dict[str, Any],
-    speculator_type: str,
+    discard_enabled: bool,
+    expected_finish_calls: list[Any],
+    expected_calls_before_advantages: list[int],
 ) -> None:
-    """Exercise the Gym rebuild through real draft batch-plan construction."""
-    from nemo_rl.algorithms import grpo as grpo_mod
-    from nemo_rl.experience.rollouts import NemoGymRolloutResult
-    from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
-    from nemo_rl.models.policy.draft_config import (
-        MegatronDFlashDraftConfig,
-        MegatronDSparkDraftConfig,
-    )
+    policy_generation = MagicMock()
+    policy_generation.requires_kv_scale_sync = False
+    policy_generation.get_logger_metrics.return_value = {}
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    rollout_metrics = {"gen_kl_error": 0.0, "mean_gen_tokens_per_sample": 2.0}
+    mock_rollout = MagicMock(return_value=(mock_batch, rollout_metrics))
+    mock_refit = MagicMock()
+    sampling_round = 0
+    calls_before_advantages = []
 
-    if speculator_type == "dflash":
-        draft_config = MegatronDFlashDraftConfig(
-            enabled=True,
-            gamma=2,
-            anchors_per_sample=1,
-            mask_token_id=0,
-            target_hidden_state_layer_ids=[0],
-            max_cp_boundary_exclusion_fraction=1.0,
-        )
-    else:
-        draft_config = MegatronDSparkDraftConfig(
-            enabled=True,
-            block_size=3,
-            anchors_per_sample=1,
-            mask_token_id=0,
-            target_hidden_state_layer_ids=[0],
-            max_cp_boundary_exclusion_fraction=1.0,
-        )
-    provider = resolve_draft_speculator(draft_config)
-    assert provider is not None
-
-    fake_flat = BatchedDataDict(
-        {
-            "token_ids": torch.arange(8).reshape(1, 8),
-            "advantages": torch.zeros(1, 8),
-            "generation_logprobs": torch.zeros(1, 8),
-            "token_loss_mask": torch.ones(1, 8),
-            "content": ["ok"],
-        }
-    )
-    fake_lengths = torch.tensor([8])
-    expected_ids: torch.Tensor | None = None
-
-    def run_gym_rollout(**kwargs: Any) -> NemoGymRolloutResult:
-        nonlocal expected_ids
-        rollout_input = kwargs["input_batch"]
-        expected_ids = rollout_input["draft_sample_ids"].clone()
-        rebuilt_batch = _gym_style_rebuilt_batch(rollout_input.size)
-        assert "draft_sample_ids" not in rebuilt_batch
-        return NemoGymRolloutResult(
-            input_ids=fake_flat["token_ids"],
-            final_batch=rebuilt_batch,
-            rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
-            task_index=None,
+    def fake_calculate_baseline(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        calls_before_advantages.append(policy_generation.finish_generation.call_count)
+        return (
+            torch.tensor([0.1]),
+            torch.tensor([1.0]),
+            torch.tensor([False]),
         )
 
-    policy = mock_grpo_components["policy"]
-    train_result = policy.train.return_value
-    prepared_plan: object | None = None
+    def fake_dynamic_sampling(
+        repeated_batch: BatchedDataDict,
+        _std: torch.Tensor,
+        _baseline: torch.Tensor,
+        _dynamic_sampling_num_gen_batches: int,
+        _master_config: MasterConfig,
+        _timer: Timer,
+        batch_cache: BatchedDataDict | None,
+        **_kwargs: Any,
+    ) -> tuple[BatchedDataDict, bool, BatchedDataDict | None, dict[str, Any]]:
+        nonlocal sampling_round
+        sampling_round += 1
+        repeated_batch["filtered_reward"] = repeated_batch["total_reward"]
+        repeated_batch["baseline"] = torch.tensor([0.1])
+        repeated_batch["std"] = torch.tensor([1.0])
+        return repeated_batch, sampling_round == 2, repeated_batch, {}
 
-    def train_with_draft_provider(
-        train_data: BatchedDataDict[Any], *_args: Any, **_kwargs: Any
-    ) -> Any:
-        nonlocal prepared_plan
-        assert expected_ids is not None
-        prepared_plan = provider.prepare_batch(train_data, optimizer_step=9)
-        torch.testing.assert_close(train_data["draft_sample_ids"], expected_ids)
-        return train_result
-
-    policy.train.side_effect = train_with_draft_provider
-    policy.get_logprobs.return_value = {"logprobs": torch.zeros(1, 8)}
-    policy.get_reference_policy_logprobs.return_value = {
-        "reference_logprobs": torch.zeros(1, 8)
-    }
-    monkeypatch.setattr(
-        grpo_mod,
-        "batched_message_log_to_flat_message",
-        lambda *_args, **_kwargs: (fake_flat, fake_lengths),
-    )
-    monkeypatch.setattr(grpo_mod, "run_nemo_gym_rollout_sync", run_gym_rollout)
+    monkeypatch.setattr(grpo_mod, "should_use_async_rollouts", lambda *_: False)
+    monkeypatch.setattr(grpo_mod, "run_multi_turn_rollout", mock_rollout)
     monkeypatch.setattr(
         grpo_mod,
         "calculate_baseline_and_std_per_prompt",
-        lambda *_args, **_kwargs: (
-            torch.tensor([0.0]),
-            torch.tensor([1.0]),
-            torch.tensor([False]),
-        ),
+        fake_calculate_baseline,
     )
-    monkeypatch.setattr(
-        grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
-    )
+    monkeypatch.setattr(grpo_mod, "dynamic_sampling", fake_dynamic_sampling)
+    monkeypatch.setattr(grpo_mod, "refit_policy_generation", mock_refit)
     monkeypatch.setattr(
         grpo_mod, "print_performance_metrics", lambda *_args, **_kwargs: {}
     )
@@ -6090,30 +5511,101 @@ def test_sync_nemo_gym_draft_ids_reach_training_provider(
     master_config.grpo.max_num_epochs = 1
     master_config.grpo.val_period = 0
     master_config.grpo.val_at_start = False
-    master_config.grpo.val_at_end = False
-    master_config.grpo.use_dynamic_sampling = False
-    master_config.policy["draft"] = draft_config
-    master_config.policy["generation"]["vllm_cfg"]["expose_http_server"] = True
-    master_config.logger.wandb_enabled = False
-    master_config.env = {"should_use_nemo_gym": True}
-
-    grpo_mod.grpo_train(
-        policy,
-        _mock_policy_generation(),
-        mock_grpo_components["train_dataloader"],
-        mock_grpo_components["val_dataloader"],
-        mock_grpo_components["tokenizer"],
-        mock_grpo_components["loss_fn"],
-        mock_grpo_components["task_to_env"],
-        mock_grpo_components["val_task_to_env"],
-        mock_grpo_components["logger"],
-        mock_grpo_components["checkpointer"],
-        _initial_grpo_save_state(),
-        master_config,
+    master_config.grpo.use_dynamic_sampling = True
+    master_config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = (
+        discard_enabled
     )
 
-    assert prepared_plan is not None
-    policy.train.assert_called_once()
+    with _patched_logprob_phase(mock_grpo_components["policy"]):
+        grpo_mod.grpo_train(
+            mock_grpo_components["policy"],
+            policy_generation,
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    assert policy_generation.finish_generation.call_args_list == expected_finish_calls
+    assert calls_before_advantages == expected_calls_before_advantages
+    assert mock_refit.call_count == 1
+    assert mock_rollout.call_count == 2
+
+
+@pytest.mark.parametrize("val_at_start", [True, False], ids=["initial", "periodic"])
+def test_grpo_refits_before_rollout_after_validation_discard(
+    mock_grpo_components: dict[str, Any], tmp_path: Path, val_at_start: bool
+) -> None:
+    policy = mock_grpo_components["policy"]
+    generation = _mock_policy_generation()
+    generation.weight_synchronizer.is_stale = False
+    checkpointer = mock_grpo_components["checkpointer"]
+    config = mock_grpo_components["master_config"]
+    config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config.grpo.val_at_start = val_at_start
+    config.grpo.val_period = 0 if val_at_start else 1
+    config.grpo.max_num_steps = 1 if val_at_start else 2
+    config.checkpointing.enabled = not val_at_start
+    config.checkpointing.save_period = 1
+    config.checkpointing.metric_name = None
+    checkpointer.checkpoint_dir = tmp_path
+    checkpointer.init_tmp_checkpoint.return_value = str(tmp_path)
+
+    events = MagicMock()
+    events.attach_mock(generation.finish_generation, "sleep")
+    events.attach_mock(checkpointer.init_tmp_checkpoint, "checkpoint")
+    events.validate.return_value = ({"accuracy": 0.5}, {})
+    events.refit.return_value = {}
+    batch = next(iter(mock_grpo_components["train_dataloader"]))
+    events.rollout.return_value = (batch, {"mean_gen_tokens_per_sample": 2.0})
+
+    with (
+        _patched_logprob_phase(policy),
+        patch.object(grpo_mod, "MemoryTracker"),
+        patch.object(grpo_mod, "should_use_async_rollouts", return_value=False),
+        patch.object(grpo_mod, "run_multi_turn_rollout", events.rollout),
+        patch.object(grpo_mod, "validate", events.validate),
+        patch.object(grpo_mod, "refit_policy_generation", events.refit),
+        patch.object(
+            grpo_mod,
+            "compute_and_apply_seq_logprob_error_masking",
+            side_effect=lambda *_args, **_kwargs: _mock_seq_logprob_error_result(),
+        ),
+        patch.object(grpo_mod.torch, "save"),
+    ):
+        grpo_train(
+            policy,
+            generation,
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            checkpointer,
+            _initial_grpo_save_state(),
+            config,
+        )
+
+    validation = next(
+        i for i, call in enumerate(events.mock_calls) if call[0] == "validate"
+    )
+    relevant_calls = events.mock_calls[validation:]
+    assert relevant_calls[0].kwargs["step"] == (0 if val_at_start else 1)
+    assert relevant_calls[1] == mock_call.sleep(discard_weights=True)
+    expected = (
+        ["validate", "sleep", "refit", "rollout"]
+        if val_at_start
+        else ["validate", "sleep", "checkpoint", "refit", "rollout"]
+    )
+    assert [call[0] for call in relevant_calls[: len(expected)]] == expected
 
 
 def test_grpo_train_shutdown_on_epoch_completion(mock_grpo_components, tmp_path):
@@ -7120,7 +6612,7 @@ def test_grpo_train_skips_prev_logprobs_when_force_on_policy_ratio(
     assert not policy.get_reference_policy_logprobs.called
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 @pytest.mark.parametrize(
     ("val_at_end", "expected_validation_steps"),
     [(False, [4]), (True, [4, 5])],
@@ -7128,7 +6620,7 @@ def test_grpo_train_skips_prev_logprobs_when_force_on_policy_ratio(
 def test_periodic_validation_starts_at_configured_step(
     mock_grpo_components, train_func, val_at_end, expected_validation_steps
 ):
-    """All three trainers preserve cadence while honoring the validation lower bound."""
+    """Both trainers preserve cadence while honoring the validation lower bound."""
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.max_num_steps = 5
     master_config.grpo.val_period = 2
@@ -7142,14 +6634,7 @@ def test_periodic_validation_starts_at_configured_step(
     }
 
     with ExitStack() as stack:
-        validate_target = "nemo_rl.algorithms.grpo.validate"
-        if train_func is grpo_train_sync:
-            master_config.data_plane = {"enabled": True}
-            stack.enter_context(
-                mock_sync_grpo_infrastructure(mock_grpo_components["policy"])
-            )
-            validate_target = "nemo_rl.algorithms.grpo_sync.validate_sync"
-        elif train_func is async_grpo_train:
+        if train_func is async_grpo_train:
             master_config.policy["generation"]["colocated"]["enabled"] = False
             stack.enter_context(
                 mock_async_grpo_infrastructure(mock_batch, mock_rollout_metrics)
@@ -7175,7 +6660,7 @@ def test_periodic_validation_starts_at_configured_step(
             )
 
         mock_validate = stack.enter_context(
-            patch(validate_target, return_value=({}, {}))
+            patch("nemo_rl.algorithms.grpo.validate", return_value=({}, {}))
         )
         train_func(
             mock_grpo_components["policy"],
@@ -7206,12 +6691,6 @@ def _enter_stop_test_mocks(
     mock_rollout_metrics,
 ):
     """Enter per-trainer infrastructure mocks; returns the validate patch target."""
-    if train_func is grpo_train_sync:
-        master_config.data_plane = {"enabled": True}
-        stack.enter_context(
-            mock_sync_grpo_infrastructure(mock_grpo_components["policy"])
-        )
-        return "nemo_rl.algorithms.grpo_sync.validate_sync"
     if train_func is async_grpo_train:
         master_config.policy["generation"]["colocated"]["enabled"] = False
         stack.enter_context(
@@ -7239,9 +6718,9 @@ def _enter_stop_test_mocks(
     return "nemo_rl.algorithms.grpo.validate"
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_training_stops_at_validation_threshold(mock_grpo_components, train_func):
-    """All three trainers stop early once the stop metric reaches the threshold."""
+    """Both trainers stop early once the stop metric reaches the threshold."""
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.max_num_steps = 5
     master_config.grpo.val_period = 2
@@ -7287,7 +6766,7 @@ def test_training_stops_at_validation_threshold(mock_grpo_components, train_func
     assert [call.kwargs["step"] for call in mock_validate.call_args_list] == [2]
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
     """A val_at_start result meeting the threshold stops before any training."""
     master_config = mock_grpo_components["master_config"]
@@ -7336,7 +6815,7 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
     assert [call.kwargs["step"] for call in mock_validate.call_args_list] == [0]
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_early_stop_saves_final_checkpoint(mock_grpo_components, train_func, tmp_path):
     """The early-stop step is checkpointed before training exits."""
     master_config = mock_grpo_components["master_config"]
@@ -7370,7 +6849,6 @@ def test_early_stop_saves_final_checkpoint(mock_grpo_components, train_func, tmp
             mock_rollout_metrics,
         )
         stack.enter_context(patch("nemo_rl.algorithms.grpo.torch.save"))
-        stack.enter_context(patch("nemo_rl.algorithms.grpo_sync.torch.save"))
         mock_validate = stack.enter_context(
             patch(validate_target, return_value=({"accuracy": 0.75}, {}))
         )
@@ -7405,7 +6883,7 @@ def test_early_stop_saves_final_checkpoint(mock_grpo_components, train_func, tmp
     assert checkpointer.shutdown.called
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_adaptive_ppo_clip_state_advances_and_is_checkpointed(
     mock_grpo_components, train_func, tmp_path
 ):
@@ -7446,7 +6924,6 @@ def test_adaptive_ppo_clip_state_advances_and_is_checkpointed(
             mock_rollout_metrics,
         )
         stack.enter_context(patch("nemo_rl.algorithms.grpo.torch.save"))
-        stack.enter_context(patch("nemo_rl.algorithms.grpo_sync.torch.save"))
         train_func(
             mock_grpo_components["policy"],
             _mock_policy_generation(),
@@ -8153,7 +7630,7 @@ def test_gdpo_advantage_estimator_single_reward():
 
 
 def test_gdpo_advantage_estimator_reward_weights():
-    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; wrong length raises."""
+    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; missing key raises."""
     loss_config = ClippedPGLossConfig()
     prompt_ids = torch.tensor([[0], [0], [0]])
     mask = torch.ones(3, 2)
@@ -8174,14 +7651,42 @@ def test_gdpo_advantage_estimator_reward_weights():
     default = run(None)
 
     # Any positive uniform scaling is invariant after the final per-batch normalization.
-    assert torch.allclose(default, run([2.0, 2.0]), atol=1e-5)
+    assert torch.allclose(default, run({"correctness": 2.0, "format": 2.0}), atol=1e-5)
 
     # Non-uniform weights change the advantages.
-    assert not torch.allclose(default, run([1.0, 0.25]), atol=1e-3)
+    assert not torch.allclose(
+        default, run({"correctness": 1.0, "format": 0.25}), atol=1e-3
+    )
 
-    # Wrong number of weights -> ValueError.
-    with pytest.raises(ValueError):
-        run([1.0])
+    # Missing component weight -> ValueError.
+    with pytest.raises(ValueError, match="missing weights.*format"):
+        run({"correctness": 1.0})
+
+
+def test_gdpo_reward_weights_across_environments():
+    prompt_ids = torch.zeros(3, 1, dtype=torch.long)
+    mask = torch.ones(3, 2)
+    a = torch.tensor([1.0, 0.0, 1.0])
+    b = torch.tensor([1.0, 1.0, 0.0])
+    first = {"reward/format": b, "reward/correctness": a}
+    second = {"reward/safety": a, "reward/latency": b}
+
+    def estimator(weights):
+        return GDPOAdvantageEstimator(
+            AdvEstimatorConfig(name="gdpo", reward_weights=weights),
+            ClippedPGLossConfig(),
+        )
+
+    named = estimator(
+        {"correctness": 1.0, "format": 0.0, "latency": 0.0, "safety": 1.0}
+    )
+    first_adv = named.compute_advantage(prompt_ids, None, mask, first)
+    second_adv = named.compute_advantage(prompt_ids, None, mask, second)
+    torch.testing.assert_close(first_adv, second_adv)
+    with pytest.raises(ValueError, match="missing weights.*speed"):
+        named.compute_advantage(
+            prompt_ids, None, mask, {"reward/speed": a, "reward/safety": b}
+        )
 
 
 def test_gdpo_advantage_estimator_skips_trivial_leave_one_out_normalization():
@@ -8573,77 +8078,6 @@ class TestValidateFunction:
         ) / sum(len(wave) for wave in expected_waves)
         assert val_metrics["avg_length"] == pytest.approx(expected_avg_length)
 
-    @pytest.mark.parametrize(
-        ("max_val_samples", "expected_sizes"),
-        [
-            # A partial final wave is scored.
-            (5, [2, 2, 1]),
-            # A cap past the dataset size scores the whole dataset.
-            (10, [2, 2, 2]),
-        ],
-    )
-    def test_validate_sync_scores_exactly_max_val_samples(
-        self, mock_grpo_components, max_val_samples, expected_sizes
-    ):
-        from nemo_rl.algorithms.grpo_sync import validate_sync
-
-        def make_batch(indices):
-            return BatchedDataDict[DatumSpec]({"idx": torch.tensor(indices)})
-
-        mock_dataloader = MagicMock(spec=StatefulDataLoader)
-        mock_dataloader.__iter__ = MagicMock(
-            return_value=iter(
-                [make_batch([0, 1]), make_batch([2, 3]), make_batch([4, 5])]
-            )
-        )
-        mock_config = mock_grpo_components["master_config"]
-        mock_config.grpo.max_val_samples = max_val_samples
-        mock_config.grpo.val_batch_size = 2
-        mock_config.grpo.val_period = 1
-
-        policy = MagicMock()
-        rollout_actor = MagicMock()
-
-        def rollout(batch, **_kwargs):
-            n = int(batch.size)
-            carry = {
-                "total_reward": torch.zeros(n),
-                "turn_roles": [["user"]] * n,
-                "turn_contents": [["q"]] * n,
-            }
-            # Each wave reports a different mean length.
-            metrics = {
-                "mean_gen_tokens_per_sample": 10.0
-                * policy.prepare_val_partition.call_count
-            }
-            return MagicMock(), carry, metrics, None
-
-        rollout_actor.rollout_to_tq.remote.side_effect = rollout
-
-        with (
-            patch("nemo_rl.algorithms.grpo_sync.ray.get", side_effect=lambda x: x),
-            patch(
-                "nemo_rl.algorithms.grpo_sync.should_use_nemo_gym", return_value=False
-            ),
-            patch("nemo_rl.algorithms.grpo_sync.print_message_log_samples"),
-        ):
-            val_metrics, _ = validate_sync(
-                rollout_actor=rollout_actor,
-                policy=policy,
-                val_dataloader=mock_dataloader,
-                val_task_to_env={"math": MagicMock(spec=EnvironmentInterface)},
-                step=0,
-                master_config=mock_config,
-            )
-
-        scored_sizes = [c.args[0] for c in policy.prepare_val_partition.call_args_list]
-        assert scored_sizes == expected_sizes
-        # avg_length weighs each wave's mean by its rollout count.
-        expected_avg_length = sum(
-            10.0 * (i + 1) * n for i, n in enumerate(expected_sizes)
-        ) / sum(expected_sizes)
-        assert val_metrics["avg_length"] == pytest.approx(expected_avg_length)
-
     def test_validation_uses_val_sampling_params_on_gym_path(
         self, mock_grpo_components
     ):
@@ -8706,44 +8140,132 @@ class TestValidateFunction:
         assert sampling_params.temperature == pytest.approx(0.1)
         assert sampling_params.top_p == pytest.approx(0.9)
         assert sampling_params.top_k is None
+        # RL does not train on validation rollouts, so Gym must not capture them.
+        assert mock_rollout.call_args.kwargs["skip_token_capture"] is True
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
-    def test_setup_rejects_val_sampling_outside_gym_vllm_path(
-        self, mock_grpo_components
+    @pytest.fixture
+    def sampling_config(self, mock_grpo_components) -> MasterConfig:
+        config = mock_grpo_components["master_config"]
+        config.policy["megatron_cfg"] = {
+            "enabled": True,
+            "pipeline_model_parallel_size": 1,
+        }
+        config.policy["generation"]["colocated"]["resources"] = {
+            "num_nodes": 1,
+            "gpus_per_node": 1,
+        }
+        config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
+        return config
+
+    @pytest.mark.parametrize(
+        ("entrypoint", "config_class"),
+        [
+            (EntryPoint.PPO, PPOMasterConfig),
+            (EntryPoint.DISTILLATION, DistillationMasterConfig),
+            (EntryPoint.EVAL, EvalMasterConfig),
+        ],
+    )
+    def test_unused_validation_sampling_overrides(
+        self, sampling_config, entrypoint, config_class
     ):
-        master_config = mock_grpo_components["master_config"]
-        # Non-gym rollouts (env has no nemo_gym) with validation sampling
-        # different from training must be rejected at setup time.
-        master_config.policy["generation"].update(
-            {"backend": "megatron", "val_temperature": 0.1}
+        generation = sampling_config.policy["generation"]
+        generation["val_temperature"] = 0.6
+        if entrypoint == EntryPoint.EVAL:
+            config = config_class.model_construct(generation=generation)
+        elif entrypoint == EntryPoint.PPO:
+            config = config_class.model_construct(
+                policy=sampling_config.policy, loss_fn=sampling_config.loss_fn
+            )
+        else:
+            config = config_class.model_construct(policy=sampling_config.policy)
+
+        with pytest.raises(ValueError, match="set them equal to"):
+            check_incompatible_config(config, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize(
+        "entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER]
+    )
+    def test_sampling_overrides_without_validation(self, sampling_config, entrypoint):
+        config = sampling_config
+        config.grpo.val_period = 0
+        config.grpo.val_at_start = False
+        config.grpo.val_at_end = False
+        generation = config.policy["generation"]
+        generation["val_temperature"] = 0.6
+        generation["colocated"]["enabled"] = False
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            config = SingleControllerMasterConfig.model_construct(
+                policy=config.policy,
+                grpo=config.grpo,
+                loss_fn=config.loss_fn,
+                env=config.env,
+                async_rl=AsyncRLConfig(),
+            )
+
+        with pytest.raises(ValueError, match="set them equal to"):
+            check_incompatible_config(config, entrypoint=entrypoint)
+
+    def test_grpo_rejects_vllm_router_replay_without_prefix_caching(
+        self, sampling_config: MasterConfig
+    ) -> None:
+        policy = sampling_config.policy
+        policy["router_replay"] = {"enabled": True}
+        policy["generation"]["vllm_cfg"]["enable_prefix_caching"] = False
+        with pytest.raises(ValueError, match="enable_prefix_caching=false"):
+            check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
+
+    def test_grpo_rejects_megatron_generation_router_replay(self, sampling_config):
+        sampling_config.policy["generation"].update(
+            backend="megatron", mcore_generation_config={}
         )
-        master_config.env = {}
+        sampling_config.policy["router_replay"] = {"enabled": True}
 
         with pytest.raises(
-            AssertionError, match="only supported for vLLM and TRT-LLM NeMo-Gym"
+            ValueError,
+            match="Megatron-generation router replay outside SingleController",
         ):
-            setup(master_config, MagicMock(), MagicMock(), None)
+            check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
 
-    @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
-    def test_setup_accepts_val_sampling_on_gym_path(
-        self, mock_grpo_components, backend
-    ):
-        master_config = mock_grpo_components["master_config"]
-        # A val_top_k change alone trips the check right after the backend/Gym
-        # one, so reaching it proves this backend was accepted.
-        generation_config = master_config.policy["generation"]
-        generation_config.update(
-            {"backend": backend, "val_top_k": (generation_config["top_k"] or 0) + 5}
+    def test_native_validation_sampling_overrides(self, sampling_config):
+        config = sampling_config
+        generation = config.policy["generation"]
+        generation["colocated"]["enabled"] = False
+        generation["val_top_k"] = 5
+        sc = SingleControllerMasterConfig.model_construct(
+            checkpointing=config.checkpointing,
+            data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
+            policy=config.policy,
+            grpo=config.grpo.model_copy(update={"async_grpo": None}),
+            loss_fn=config.loss_fn,
+            env=config.env,
+            async_rl=AsyncRLConfig(
+                min_groups_for_streaming_train=config.grpo.num_prompts_per_step
+            ),
         )
 
-        with (
-            patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True),
-            pytest.raises(AssertionError, match="val_top_k differs from top_k"),
-        ):
-            setup(master_config, MagicMock(), MagicMock(), None)
+        check_incompatible_config(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_setup_rejects_sampler_support_replay(self, mock_grpo_components):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+        with pytest.raises(ValueError, match="validation sampling overrides.*NeMo-Gym"):
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+        sc.env["should_use_nemo_gym"] = True
+        with pytest.raises(ValueError, match="val_top_k overrides"):
+            check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_grpo_rejects_val_sampling_outside_gym(self, sampling_config):
+        config = sampling_config
+        config.policy["generation"].update(
+            backend="megatron", mcore_generation_config={}, val_temperature=0.1
+        )
+
+        with pytest.raises(ValueError, match="validation sampling overrides"):
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+    def test_legacy_grpo_rejects_sampler_support_replay(self, mock_grpo_components):
         """Replay reads the captured sampler head, which only SingleController stages."""
         master_config = mock_grpo_components["master_config"]
         master_config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(
@@ -8751,8 +8273,9 @@ class TestValidateFunction:
         )
 
         with pytest.raises(ValueError, match="sampler_replay.*legacy GRPO"):
-            setup(master_config, MagicMock(), MagicMock(), None)
+            check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
+    @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
     @pytest.mark.parametrize(
         "val_temperature,val_top_k,rejected",
         [
@@ -8762,12 +8285,12 @@ class TestValidateFunction:
         ],
     )
     def test_val_top_k_on_the_gym_path(
-        self, mock_grpo_components, val_temperature, val_top_k, rejected
+        self, sampling_config, backend, val_temperature, val_top_k, rejected
     ):
-        """The vLLM server pins top_k per sampling profile, told apart by temperature/top_p."""
-        config = mock_grpo_components["master_config"]
+        """The server pins top_k per sampling profile, told apart by temperature/top_p."""
+        config = sampling_config
         config.policy["generation"].update(
-            backend="vllm",
+            backend=backend,
             temperature=1.0,
             top_p=1.0,
             top_k=50,
@@ -8775,12 +8298,12 @@ class TestValidateFunction:
             val_top_p=1.0,
             val_top_k=val_top_k,
         )
-        with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True):
-            if rejected:
-                with pytest.raises(AssertionError, match="val_top_k"):
-                    _validate_val_sampling(config)
-            else:
-                _validate_val_sampling(config)
+        config.env["should_use_nemo_gym"] = True
+        if rejected:
+            with pytest.raises(ValueError, match="val_top_k overrides"):
+                check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+        else:
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
     def test_validate_returns_empty_when_no_dataloader(self, mock_grpo_components):
         """Test that validate returns empty dicts when no dataloader is provided."""
@@ -9322,6 +8845,16 @@ class TestAggregateRolloutMetrics:
         assert result["min_completion_rate"] == pytest.approx(0.5)
         assert result["max_completion_rate"] == pytest.approx(0.6)
 
+    def test_harness_group_counts_summed(self):
+        metrics = {
+            "swe/pi_agent/num_groups": [1, 0, 1],
+            "swe/pi_agent/reward/mean": [1, 0, 1],
+        }
+        result = aggregate_rollout_metrics(metrics)
+        # Counts add up over a step's groups; other per-group values average.
+        assert result["swe/pi_agent/num_groups"] == 2
+        assert result["swe/pi_agent/reward/mean"] == pytest.approx(2 / 3)
+
     def test_total_turns_summed(self):
         metrics = {"total_turns": [10, 20, 30]}
         result = aggregate_rollout_metrics(metrics)
@@ -9454,76 +8987,6 @@ def test_resolve_logprob_skip_flags(kw, expected):
         assert _resolve_logprob_skip_flags(_cfg(**kw)) == expected
 
 
-def test_single_forward_sync_dataplane_skips_logprob_dispatch(mock_grpo_components):
-    config = mock_grpo_components["master_config"]
-    config.data_plane = {"enabled": True}
-    config.loss_fn.seq_logprob_error_in_loss = True
-    config.grpo.seq_logprob_error_threshold = 2.0
-    config.grpo.skip_reference_policy_logprobs_calculation = True
-    config.loss_fn.force_on_policy_ratio = True
-    config.loss_fn.reference_policy_kl_penalty = 0
-    config.grpo.max_num_steps = 1
-    config.grpo.val_period = 0
-    config.grpo.val_at_start = False
-    config.grpo.val_at_end = False
-    policy = mock_grpo_components["policy"]
-    with mock_sync_grpo_infrastructure(policy):
-        grpo_train_sync(
-            policy,
-            _mock_policy_generation(),
-            mock_grpo_components["train_dataloader"],
-            mock_grpo_components["val_dataloader"],
-            mock_grpo_components["tokenizer"],
-            mock_grpo_components["loss_fn"],
-            mock_grpo_components["task_to_env"],
-            mock_grpo_components["val_task_to_env"],
-            mock_grpo_components["logger"],
-            mock_grpo_components["checkpointer"],
-            _initial_grpo_save_state(),
-            config,
-        )
-    policy.get_logprobs_from_meta.assert_not_called()
-    policy.get_reference_policy_logprobs_from_meta.assert_not_called()
-    policy.prepare_for_lp_inference.assert_not_called()
-    policy.train_from_meta.assert_called_once()
-
-
-def test_grpo_train_sync_applies_length_penalty_to_training_rollouts(
-    mock_grpo_components,
-):
-    """Training rollouts opt in to grpo.length_penalty via rollout_to_tq."""
-    import nemo_rl.algorithms.grpo_sync as grpo_sync_module
-
-    config = mock_grpo_components["master_config"]
-    config.data_plane = {"enabled": True}
-    config.grpo.max_num_steps = 1
-    config.grpo.val_period = 0
-    config.grpo.val_at_start = False
-    config.grpo.val_at_end = False
-    policy = mock_grpo_components["policy"]
-    with mock_sync_grpo_infrastructure(policy):
-        grpo_train_sync(
-            policy,
-            _mock_policy_generation(),
-            mock_grpo_components["train_dataloader"],
-            mock_grpo_components["val_dataloader"],
-            mock_grpo_components["tokenizer"],
-            mock_grpo_components["loss_fn"],
-            mock_grpo_components["task_to_env"],
-            mock_grpo_components["val_task_to_env"],
-            mock_grpo_components["logger"],
-            mock_grpo_components["checkpointer"],
-            _initial_grpo_save_state(),
-            config,
-        )
-        rollout_actor = (
-            grpo_sync_module.SyncRolloutActor.options.return_value.remote.return_value
-        )
-    calls = rollout_actor.rollout_to_tq.remote.call_args_list
-    assert calls
-    assert all(call.kwargs["apply_length_penalty"] is True for call in calls)
-
-
 def test_in_loss_threshold_skips_policy_forward_without_disabling_threshold():
     config = _cfg(force=True, threshold=2.0, skip_ref=True, kl_penalty=0)
     config.loss_fn.seq_logprob_error_in_loss = True
@@ -9537,17 +9000,19 @@ def test_validate_single_forward_config(mock_grpo_components, draft) -> None:
     config.loss_fn.seq_logprob_error_in_loss = True
     config.grpo.seq_logprob_error_threshold = 2.0
     config.loss_fn.force_on_policy_ratio = True
-    config.loss_fn.token_level_loss = True
+    config.loss_fn.normalization = "global_token_mean"
     config.policy["megatron_cfg"] = {"enabled": True, "mtp_num_layers": 0}
     if draft is not None:
         config.policy["draft"] = draft
     else:
         config.policy.pop("draft", None)
-    _validate_seq_logprob_error_in_loss(config)
+    check_common(config, entrypoint=EntryPoint.GRPO)
+    check_common_support(config, entrypoint=EntryPoint.GRPO)
 
     del config.policy["megatron_cfg"]
-    with pytest.raises(ValueError, match="requires the Megatron backend"):
-        _validate_seq_logprob_error_in_loss(config)
+    with pytest.raises(ValueError, match="Megatron backend"):
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -9555,7 +9020,7 @@ def test_validate_single_forward_config(mock_grpo_components, draft) -> None:
     [
         ({"grpo": {"seq_logprob_error_threshold": None}}, "requires seq_logprob"),
         ({"loss_fn": {"force_on_policy_ratio": False}}, "force_on_policy_ratio"),
-        ({"loss_fn": {"token_level_loss": False}}, "token_level_loss"),
+        ({"loss_fn": {"normalization": "sequence_mean"}}, "normalization"),
         ({"loss_fn": {"use_kl_in_reward": True}}, "advantage estimator"),
         ({"loss_fn": {"positive_example_nll_weight": 0.1}}, "NLL"),
         ({"policy": {"megatron_cfg": {"enabled": False}}}, "Megatron backend"),
@@ -9571,7 +9036,7 @@ def test_single_forward_rejects_unsupported_configs(
     config.loss_fn.seq_logprob_error_in_loss = True
     config.grpo.seq_logprob_error_threshold = 2.0
     config.loss_fn.force_on_policy_ratio = True
-    config.loss_fn.token_level_loss = True
+    config.loss_fn.normalization = "global_token_mean"
     config.policy["megatron_cfg"] = {"enabled": True, "mtp_num_layers": 0}
     config.policy["draft"] = {"enabled": False}
     for section, values in override.items():
@@ -9582,58 +9047,216 @@ def test_single_forward_rejects_unsupported_configs(
             else:
                 setattr(obj, key, value)
     with pytest.raises(ValueError, match=message):
-        _validate_seq_logprob_error_in_loss(config)
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_validate_use_kl_in_reward_rejects_force_on_policy_ratio():
-    with pytest.raises(AssertionError, match="use_kl_in_reward"):
-        _validate_use_kl_in_reward_compat(_cfg(force=True, kl_reward=True))
-
-
-def test_validate_use_kl_in_reward_allows_zero_kl_penalty():
-    # kl_coef=0 zeros the KL term regardless, so a zero-placeholder
-    # prev_logprobs can't corrupt the advantage.
-    _validate_use_kl_in_reward_compat(_cfg(force=True, kl_reward=True, kl_penalty=0.0))
+def _fused_linear_logprobs_policy(**generation: Any) -> dict[str, Any]:
+    return {
+        "megatron_cfg": {
+            "enabled": True,
+            "pipeline_model_parallel_size": 1,
+            "use_fused_linear_logprobs": True,
+        },
+        "sequence_packing": {"enabled": False},
+        "generation": {"top_k": None, "top_p": 1.0, "temperature": 1.0, **generation},
+    }
 
 
 @pytest.mark.parametrize(
-    "skip_prev_logprobs, skip_reference_logprobs, expect_prev, expect_reference",
+    ("megatron_cfg", "expected"),
     [
-        (False, False, True, True),
-        (True, False, False, True),
-        (False, True, True, False),
-        (True, True, False, False),
+        ({"enabled": True, "use_fused_linear_logprobs": True}, True),
+        ({"enabled": True, "use_fused_linear_logprobs": False}, False),
+        ({"enabled": True}, False),
+        ({"enabled": False, "use_fused_linear_logprobs": True}, False),
+        (None, False),
     ],
-    ids=["keep_both", "skip_prev", "skip_reference", "skip_both"],
 )
-def test_train_fields_for_step(
-    skip_prev_logprobs, skip_reference_logprobs, expect_prev, expect_reference
+def test_uses_fused_linear_logprobs(megatron_cfg, expected):
+    policy = _fused_linear_logprobs_policy()
+    if megatron_cfg is None:
+        del policy["megatron_cfg"]
+    else:
+        policy["megatron_cfg"] = megatron_cfg
+    assert uses_fused_linear_logprobs(policy) is expected
+
+
+def test_fused_linear_logprobs_config_accepts_supported_settings():
+    config = MasterConfig.model_construct(policy=_fused_linear_logprobs_policy())
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("generation", "packing", "message"),
+    [
+        ({}, True, "policy.sequence_packing.enabled"),
+        ({"top_k": 20}, False, "top-k/top-p filtering"),
+        ({"top_p": 0.9}, False, "top-k/top-p filtering"),
+        ({"temperature": 0.7}, False, "policy.generation.temperature != 1.0"),
+    ],
+)
+def test_fused_linear_logprobs_config_rejects_unsupported_settings(
+    generation, packing, message
 ):
-    fields = _train_fields_for_step(
-        skip_prev_logprobs,
-        skip_reference_logprobs,
+    policy = _fused_linear_logprobs_policy(**generation)
+    policy["sequence_packing"]["enabled"] = packing
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=message):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_fused_linear_logprobs_config_skips_unfused_policy():
+    policy = _fused_linear_logprobs_policy(top_k=20, temperature=0.7)
+    policy["megatron_cfg"]["use_fused_linear_logprobs"] = False
+    policy["sequence_packing"]["enabled"] = True
+    config = MasterConfig.model_construct(policy=policy)
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.fixture
+def grpo_validation_config(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    config.policy["megatron_cfg"] = {"enabled": True, "pipeline_model_parallel_size": 1}
+    return config
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        (
+            {
+                "stop_at_validation_metric": "pass_k",
+                "stop_at_validation_threshold": 0.5,
+            },
+            "pass_k",
+        ),
+        ({"stop_at_validation_metric": "accuracy"}, "stop_at_validation_threshold"),
+        ({"batch_multiplier": 2}, "batch_multiplier"),
+        ({"async_grpo": None}, "Legacy GRPO requires grpo.async_grpo"),
+        (
+            {"adv_estimator": AdvEstimatorConfig(name="opd")},
+            "requires on_policy_distillation.enabled=true",
+        ),
+        (
+            {"use_dynamic_sampling": True, "num_generations_per_prompt": 1},
+            "num_generations_per_prompt >= 2",
+        ),
+        (
+            {"use_dynamic_sampling": True, "dynamic_sampling_max_gen_batches": 0},
+            "dynamic_sampling_max_gen_batches",
+        ),
+        (
+            {"skip_reference_policy_logprobs_calculation": True},
+            "reference_policy_kl_penalty",
+        ),
+    ],
+)
+def test_grpo_rejects_incompatible_training_settings(
+    grpo_validation_config, settings, message
+):
+    config = grpo_validation_config
+    config.grpo = config.grpo.model_copy(update=settings)
+    with pytest.raises(ValueError, match=message):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        "reward-side KL",
+        "scalar reward shaping",
+        "grpo.length_penalty",
+        "scalar reward penalties",
+        "effort shaping",
+    ],
+)
+def test_grpo_rejects_scalar_gdpo_rewards(grpo_validation_config, option):
+    config = grpo_validation_config
+    config.env["should_use_nemo_gym"] = True
+    config.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    if option == "reward-side KL":
+        config.loss_fn.use_kl_in_reward = True
+        config.loss_fn.reference_policy_kl_penalty = 0.01
+    elif option == "scalar reward shaping":
+        config.grpo.reward_shaping.enabled = True
+    elif option == "grpo.length_penalty":
+        config.grpo.length_penalty = LengthPenaltyConfig()
+    elif option == "scalar reward penalties":
+        config.reward_penalties.penalize_empty_final_answer = True
+    else:
+        config.env["nemo_gym"] = {
+            "effort_levels": {"low_weight": 1.0, "low_string": "<budget>"}
+        }
+
+    with pytest.raises(ValueError, match=option):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.use_dynamic_sampling = True
+    config.grpo.num_prompts_per_step = 6
+    config.grpo.num_generations_per_prompt = 2
+    config.data.update(use_multiple_dataloader=True, num_prompts_per_dataloader=3)
+    config.grpo.batch_multiplier = 1.5
+    with pytest.raises(ValueError, match="num_prompts_per_dataloader"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.grpo.batch_multiplier = 2
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backend):
+    config = grpo_validation_config
+    config.grpo.async_grpo.enabled = True
+    generation = config.policy["generation"]
+    generation.update(
+        backend=backend,
+        colocated={"enabled": False, "resources": {"gpus_per_node": 1, "num_nodes": 1}},
     )
-    assert ("prev_logprobs" in fields) is expect_prev
-    assert ("reference_policy_logprobs" in fields) is expect_reference
+    generation[f"{backend}_cfg"] = {"async_engine": False}
+    with pytest.raises(ValueError, match="async_engine=true"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    assert not generation[f"{backend}_cfg"]["async_engine"]
 
 
-@pytest.mark.parametrize("device", ["cpu", "cuda"])
-def test_sum_step_metric_values_handles_torch_tensors(device: str) -> None:
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is required for the device-boundary regression")
+def test_async_grpo_rejects_sglang(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.async_grpo.enabled = True
+    config.policy["generation"].update(
+        backend="sglang",
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
+        colocated={"enabled": False, "resources": {"gpus_per_node": 1}},
+    )
 
-    values = [
-        torch.tensor(1.25, device=device),
-        torch.tensor([2.0, 3.75], device=device),
-    ]
-
-    assert sum_metric_values(values) == pytest.approx(7.0)
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="sglang generation.*async GRPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_sum_step_metric_values_preserves_numpy_behavior() -> None:
-    values = np.array([1.25, 2.0, 3.75])
+def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):
+    config = grpo_validation_config
+    config.loss_fn.force_on_policy_ratio = True
+    config.grpo.num_generations_per_prompt = 2
+    with pytest.raises(ValueError, match="train_global_batch_size"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
-    assert sum_metric_values(values) == pytest.approx(7.0)
+
+def test_validate_use_kl_in_reward_requires_real_logprobs(grpo_validation_config):
+    config = grpo_validation_config
+    config.loss_fn.force_on_policy_ratio = True
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    with pytest.raises(ValueError, match="use_kl_in_reward"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -9713,708 +9336,6 @@ def test_grpo_train_shuts_down_environments_after_success():
     shutdown.assert_called_once_with(task_to_env, task_to_env)
 
 
-@pytest.mark.parametrize(
-    ("n_snapshots", "scope"),
-    [
-        (1, "driver"),  # fan-out reached one process -> the driver's own counters
-        (2, "cluster"),  # it reached the workers -> the summed cluster view
-    ],
-)
-def test_grpo_train_sync_logs_data_plane_metrics_before_committing_the_step(
-    mock_grpo_components, n_snapshots, scope
-):
-    """The data-plane series reach the logger, in the right scope, before the
-    commit that would drop them.
-
-    ``data_plane.observability.enabled`` defaults to true in
-    ``grpo_math_1B.yaml``, which every recipe inherits, so this path runs on
-    every sync step of every run. Three things can silently disable it, and none
-    is reachable from the observability unit tests because those never build a
-    trainer:
-
-    * ``policy.dp_client`` not being a ``MetricsDataPlaneClient`` --
-      ``get_data_plane_step_metrics`` then returns ``None`` and the whole
-      feature is a no-op that logs nothing and raises nothing;
-    * the wrong scope being chosen, so the driver's one-op-per-step counters get
-      reported as if they were the cluster's bulk traffic, or vice versa;
-    * the call landing after ``log_metrics(..., step_finished=True)`` -- wandb
-      drops anything logged against an already-committed step, so every series
-      is computed, printed to stdout, and discarded.
-    """
-    from tensordict import TensorDict
-
-    from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
-    from nemo_rl.data_plane.observability import MetricsDataPlaneClient
-    from nemo_rl.models.policy.tq_policy import TQPolicy
-
-    policy = mock_grpo_components["policy"]
-    client = MetricsDataPlaneClient(NoOpDataPlaneClient())
-    client.register_partition(
-        partition_id="p", fields=["x"], num_samples=2, consumer_tasks=["t"]
-    )
-    client.put_samples(
-        sample_ids=["a", "b"],
-        partition_id="p",
-        fields=TensorDict({"x": torch.zeros(2, 64)}, batch_size=[2]),
-    )
-    policy.dp_client = client
-    policy.collect_data_plane_snapshots = MagicMock(
-        return_value=[client.snapshot() for _ in range(n_snapshots)]
-    )
-    policy._prev_cluster_snapshot = {}
-    # The real method, bound to the mock: choosing the scope is what this test
-    # is about, and a MagicMock's auto-created stand-in would return a mock
-    # rather than make that choice. Everything it reads is set explicitly here.
-    policy.get_data_plane_step_metrics = TQPolicy.get_data_plane_step_metrics.__get__(
-        policy
-    )
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.data_plane = {"enabled": True}
-    master_config.grpo.max_num_steps = 1
-    master_config.grpo.val_period = 0
-    master_config.grpo.val_at_start = False
-    master_config.grpo.val_at_end = False
-    master_config.grpo.use_dynamic_sampling = False
-
-    with ExitStack() as stack:
-        stack.enter_context(mock_sync_grpo_infrastructure(policy))
-        stack.enter_context(
-            patch("nemo_rl.algorithms.grpo_sync.validate_sync", return_value=({}, {}))
-        )
-        grpo_train_sync(
-            policy,
-            _mock_policy_generation(),
-            mock_grpo_components["train_dataloader"],
-            mock_grpo_components["val_dataloader"],
-            mock_grpo_components["tokenizer"],
-            mock_grpo_components["loss_fn"],
-            mock_grpo_components["task_to_env"],
-            mock_grpo_components["val_task_to_env"],
-            mock_grpo_components["logger"],
-            mock_grpo_components["checkpointer"],
-            _initial_grpo_save_state(),
-            master_config,
-        )
-
-    calls = mock_grpo_components["logger"].log_metrics.call_args_list
-    want = f"data_plane/{scope}"
-    dp = [i for i, c in enumerate(calls) if c.kwargs.get("prefix") == want]
-    commit = [i for i, c in enumerate(calls) if c.kwargs.get("step_finished")]
-
-    assert dp, (
-        f"no data_plane/{scope} series logged; prefixes seen: "
-        f"{[c.kwargs.get('prefix') for c in calls]}"
-    )
-    assert commit, "the step was never committed"
-    assert dp[0] < commit[0], (
-        "data-plane metrics logged after the committing log_metrics call; "
-        "wandb drops anything logged against an already-committed step"
-    )
-
-    payload = calls[dp[0]].args[0]
-    assert payload["step/comm_volume_mb"] > 0, "the put moved bytes; the series says 0"
-    for key in ("step/wall_s", "step/frac_of_step", "step/self/overhead_ms"):
-        assert key in payload, f"{key} missing from {sorted(payload)}"
-
-    assert [
-        c
-        for c in mock_grpo_components["logger"].log_table.call_args_list
-        if f"data_plane/{scope}/breakdown" in c.args
-    ], "the per-op breakdown table was not logged"
-    client.close()
-
-
-@pytest.mark.parametrize("reward_policy", ["exclude", "include"])
-@pytest.mark.parametrize("estimator_name", ["grpo", "gdpo", "reinforce_plus_plus"])
-@pytest.mark.parametrize(
-    "filter_source",
-    ["environment", "overlong", "preexisting", "seq_error", "fractional"],
-)
-def test_tq_rollout_and_trainer_masked_rewards(
-    mock_grpo_components,
-    monkeypatch: pytest.MonkeyPatch,
-    reward_policy: str,
-    estimator_name: str,
-    filter_source: str,
-) -> None:
-    """Exercise real actor payloads, driver statistics, and estimator inputs."""
-    components = mock_grpo_components
-    cfg = components["master_config"]
-    cfg.data_plane = {"enabled": True}
-    cfg.grpo.max_num_steps = 1
-    cfg.grpo.val_period = 0
-    cfg.grpo.num_generations_per_prompt = 4
-    cfg.grpo.masked_reward_policy = reward_policy
-    cfg.grpo.overlong_filtering = True
-    cfg.grpo.seq_logprob_error_threshold = 2.0
-    cfg.grpo.adv_estimator.name = estimator_name
-    cfg.grpo.adv_estimator.minus_baseline = True
-    cfg.grpo.adv_estimator.use_leave_one_out_baseline = False
-    cfg.loss_fn.use_kl_in_reward = False
-    batch = next(iter(components["train_dataloader"])).repeat_interleave(4)
-    batch["total_reward"] = torch.tensor([1.0, 1.0, 1.0, 0.0])
-    batch["reward/a"] = batch["total_reward"].clone()
-    batch["reward/b"] = 2 * batch["total_reward"]
-    batch["mask_sample"] = [False, False, False, filter_source == "environment"]
-    batch["truncated"] = torch.tensor(
-        [False, False, False, filter_source == "overlong"]
-    )
-    if filter_source == "preexisting":
-        batch["loss_multiplier"][-1] = 0
-    elif filter_source == "fractional":
-        batch["loss_multiplier"][-1] = 0.5
-    for row in batch["message_log"]:
-        row.append(
-            {
-                "role": "assistant",
-                "content": "answer",
-                "token_ids": torch.tensor([4, 5]),
-                "generation_logprobs": torch.zeros(2),
-            }
-        )
-    monkeypatch.setattr(
-        sync_rollout_mod,
-        "run_async_multi_turn_rollout",
-        lambda **kwargs: (batch, {"mean_gen_tokens_per_sample": 2.0}),
-    )
-    monkeypatch.setattr(
-        sync_rollout_mod,
-        "run_multi_turn_rollout",
-        lambda **kwargs: (batch, {"mean_gen_tokens_per_sample": 2.0}),
-    )
-    actor = object.__new__(
-        sync_rollout_mod.SyncRolloutActor.__ray_metadata__.modified_class
-    )
-    actor.master_config = cfg
-    actor.policy_generation = None
-    actor.tokenizer = components["tokenizer"]
-    actor.task_to_env = components["task_to_env"]
-    actor.per_token_multimodal_fields = ()
-    actor._dp_client = MagicMock()
-    meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
-        batch, partition_id="train", group_size=4
-    )
-    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
-        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
-    )
-    actor_data = read_columns(
-        actor._dp_client,
-        meta,
-        ["sample_mask", "token_mask", "generation_logprobs", "input_ids", "content"],
-    )
-    # The actor publishes the statistics participation mask for the worker
-    # logprob passes (see grpo._logprob_sample_mask), never the loss weights.
-    expected_actor_mask = torch.ones(4)
-    if filter_source == "preexisting" or (
-        reward_policy == "exclude" and filter_source in {"environment", "overlong"}
-    ):
-        expected_actor_mask[-1] = 0
-    torch.testing.assert_close(actor_data["sample_mask"], expected_actor_mask)
-    assert carry["mask_sample"].tolist() == batch["mask_sample"]
-    # Filtering the published loss mask must not lose the raw flag/weight.
-    torch.testing.assert_close(carry["loss_multiplier"], batch["loss_multiplier"])
-    actor_data["prev_logprobs"] = torch.zeros_like(actor_data["generation_logprobs"])
-    actor_data["reference_policy_logprobs"] = torch.zeros_like(
-        actor_data["generation_logprobs"]
-    )
-    if filter_source == "seq_error":
-        actor_data["generation_logprobs"][-1, -2:] = 1.0
-    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
-    real_seq_masking = grpo_sync_mod._compute_seq_logprob_error_metrics
-    policy = components["policy"]
-    with mock_sync_grpo_infrastructure(policy):
-        grpo_sync_mod.SyncRolloutActor.options.return_value.remote.return_value.rollout_to_tq.remote.return_value = (
-            meta,
-            carry,
-            rollout_metrics,
-            {},
-        )
-        policy.read_from_dataplane.side_effect = lambda meta, select_fields, **kwargs: (
-            BatchedDataDict({k: actor_data[k] for k in select_fields})
-        )
-        with (
-            patch.object(
-                grpo_sync_mod, "_create_advantage_estimator", return_value=estimator
-            ),
-            patch.object(
-                grpo_sync_mod, "_compute_seq_logprob_error_metrics", real_seq_masking
-            ),
-        ):
-            grpo_train_sync(
-                policy,
-                _mock_policy_generation(),
-                components["train_dataloader"],
-                components["val_dataloader"],
-                components["tokenizer"],
-                components["loss_fn"],
-                components["task_to_env"],
-                components["val_task_to_env"],
-                components["logger"],
-                components["checkpointer"],
-                _initial_grpo_save_state(),
-                cfg,
-            )
-
-    policy.train_from_meta.assert_called_once()
-    fields = policy.write_to_dataplane.call_args.kwargs["fields"]
-    # The training sample mask keeps the loss weights, fractional ones included.
-    loss_mask = torch.tensor(
-        [1.0, 1.0, 1.0, 0.5 if filter_source == "fractional" else 0.0]
-    )
-    torch.testing.assert_close(fields["sample_mask"], loss_mask)
-    args = estimator.compute_advantage.call_args.kwargs
-    # A pre-existing zero weight is the dataset's over-length mark and never
-    # votes; the other filters are masked rewards, which vote under include.
-    excluded = filter_source == "preexisting" or (
-        reward_policy == "exclude" and filter_source != "fractional"
-    )
-    valid_mask = torch.tensor([1.0, 1.0, 1.0, 0.0]) if excluded else torch.ones(4)
-    torch.testing.assert_close(args["valid_mask"], valid_mask)
-    torch.testing.assert_close(
-        args["normalization_mask"], actor_data["token_mask"] * valid_mask[:, None]
-    )
-    torch.testing.assert_close(
-        args["mask"], actor_data["token_mask"] * loss_mask[:, None]
-    )
-    assert torch.isfinite(fields["advantages"]).all()
-    if excluded:
-        torch.testing.assert_close(
-            fields["advantages"][:3], torch.zeros_like(fields["advantages"][:3])
-        )
-    else:
-        assert fields["advantages"][:3, -2:].abs().sum() > 0
-    # Baseline/std honor masks available before sequence-logprob-error filtering.
-    std = torch.tensor([tag["std"] for tag in meta.tags])
-    if excluded and filter_source != "seq_error":
-        assert std.count_nonzero() == 0
-    else:
-        assert (std > 0).all()
-
-
-def _tq_actor_rollout(
-    components: dict[str, Any],
-    cfg: MasterConfig,
-    batch: BatchedDataDict[Any],
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    group_size: int = 4,
-    append_response: bool = True,
-) -> tuple[KVBatchMeta, BatchedDataDict[Any], dict[str, Any], BatchedDataDict[Any]]:
-    """Run the real rollout actor on ``batch`` and read back what it published.
-
-    Returns the TQ batch meta, the driver carry, the rollout metrics and the
-    columns the driver and the worker logprob passes fetch from TQ. Each row
-    gets a two-token answer unless the caller already appended its responses.
-    """
-    if append_response:
-        for row in batch["message_log"]:
-            row.append(
-                {
-                    "role": "assistant",
-                    "content": "answer",
-                    "token_ids": torch.tensor([4, 5]),
-                    "generation_logprobs": torch.zeros(2),
-                }
-            )
-    for rollout_fn in ("run_async_multi_turn_rollout", "run_multi_turn_rollout"):
-        monkeypatch.setattr(
-            sync_rollout_mod,
-            rollout_fn,
-            lambda **kwargs: (batch, {"mean_gen_tokens_per_sample": 2.0}),
-        )
-    actor = object.__new__(
-        sync_rollout_mod.SyncRolloutActor.__ray_metadata__.modified_class
-    )
-    actor.master_config = cfg
-    actor.policy_generation = None
-    actor.tokenizer = components["tokenizer"]
-    actor.task_to_env = components["task_to_env"]
-    actor.per_token_multimodal_fields = ()
-    actor._dp_client = MagicMock()
-    meta, carry, rollout_metrics, _ = actor.rollout_to_tq(
-        batch, partition_id="train", group_size=group_size
-    )
-    actor._dp_client.get_samples.side_effect = lambda select_fields, **kwargs: (
-        actor._dp_client.put_samples.call_args.kwargs["fields"].select(*select_fields)
-    )
-    actor_data = read_columns(
-        actor._dp_client,
-        meta,
-        ["sample_mask", "token_mask", "generation_logprobs", "input_ids", "content"],
-    )
-    return meta, carry, rollout_metrics, actor_data
-
-
-def _run_tq_train_step(
-    components: dict[str, Any],
-    cfg: MasterConfig,
-    meta: KVBatchMeta,
-    carry: BatchedDataDict[Any],
-    rollout_metrics: dict[str, Any],
-    actor_data: BatchedDataDict[Any],
-    estimator: MagicMock,
-) -> Any:
-    """Drive one ``grpo_train_sync`` step on the actor's payload.
-
-    The real ``_compute_seq_logprob_error_metrics`` is restored (the shared
-    infrastructure mock stubs it) and ``estimator`` replaces the driver's
-    advantage estimator. Returns the fields the driver wrote back to TQ.
-    """
-    policy = components["policy"]
-    real_seq_masking = grpo_sync_mod._compute_seq_logprob_error_metrics
-    with mock_sync_grpo_infrastructure(policy):
-        grpo_sync_mod.SyncRolloutActor.options.return_value.remote.return_value.rollout_to_tq.remote.return_value = (
-            meta,
-            carry,
-            rollout_metrics,
-            {},
-        )
-        policy.read_from_dataplane.side_effect = (
-            lambda _meta, select_fields, **kwargs: (
-                BatchedDataDict({k: actor_data[k] for k in select_fields})
-            )
-        )
-        with (
-            patch.object(
-                grpo_sync_mod, "_create_advantage_estimator", return_value=estimator
-            ),
-            patch.object(
-                grpo_sync_mod, "_compute_seq_logprob_error_metrics", real_seq_masking
-            ),
-        ):
-            grpo_train_sync(
-                policy,
-                _mock_policy_generation(),
-                components["train_dataloader"],
-                components["val_dataloader"],
-                components["tokenizer"],
-                components["loss_fn"],
-                components["task_to_env"],
-                components["val_task_to_env"],
-                components["logger"],
-                components["checkpointer"],
-                _initial_grpo_save_state(),
-                cfg,
-            )
-    return policy.write_to_dataplane.call_args.kwargs["fields"]
-
-
-@pytest.mark.parametrize("worker_mask", ["tq_column", "loss_weights"])
-def test_tq_include_kl_in_reward_sees_real_logprobs_of_masked_rows(
-    mock_grpo_components, monkeypatch: pytest.MonkeyPatch, worker_mask: str
-) -> None:
-    """root-4160-kl for TransferQueue: include + Reinforce++ KL-in-reward + top-k.
-
-    The worker logprob passes fetch the actor's ``sample_mask`` column and zero
-    every policy logprob outside ``token_mask * sample_mask``; the reference
-    pass is never filtered. With the statistics mask in that column the
-    environment-masked row's policy logprobs reach the estimator real and the
-    trainable rows match an independent reference. Filtering with the loss
-    weights instead (the counterfactual) zeroes them against the real
-    reference and moves the trainable rows.
-    """
-    components = mock_grpo_components
-    cfg = components["master_config"]
-    cfg.data_plane = {"enabled": True}
-    cfg.grpo.max_num_steps = 1
-    cfg.grpo.val_period = 0
-    cfg.grpo.num_generations_per_prompt = 4
-    cfg.grpo.masked_reward_policy = "include"
-    cfg.grpo.overlong_filtering = False
-    cfg.grpo.seq_logprob_error_threshold = None
-    cfg.grpo.adv_estimator = AdvEstimatorConfig(
-        name="reinforce_plus_plus", minus_baseline=True
-    )
-    cfg.loss_fn = ClippedPGLossConfig(
-        use_importance_sampling_correction=True,
-        use_kl_in_reward=True,
-        reference_policy_kl_penalty=0.2,
-        reference_policy_kl_type="k1",
-    )
-    cfg.policy["generation"]["top_k"] = 50
-    batch = next(iter(components["train_dataloader"])).repeat_interleave(4)
-    batch["total_reward"] = torch.tensor([1.0, 1.0, 0.0, 0.0])
-    batch["mask_sample"] = [False, False, False, True]
-    batch["truncated"] = torch.zeros(4, dtype=torch.bool)
-    meta, carry, rollout_metrics, actor_data = _tq_actor_rollout(
-        components, cfg, batch, monkeypatch
-    )
-    token_mask = actor_data["token_mask"].float()
-    # include: the statistics mask the actor publishes keeps every row.
-    assert torch.equal(actor_data["sample_mask"], torch.ones(4))
-    loss_weights = torch.tensor([1.0, 1.0, 1.0, 0.0])
-
-    # Real, finite logprobs. The worker zeroes every policy logprob outside
-    # token_mask * <the sample_mask column it fetched> under top-k/top-p
-    # (nemo_rl/models/{automodel,megatron}/train.py); the reference pass runs
-    # under use_reference_model, which disables the filter.
-    gen = torch.Generator().manual_seed(0)
-    real_policy = -torch.rand(token_mask.shape, generator=gen) * token_mask
-    reference = -torch.rand(token_mask.shape, generator=gen) * token_mask
-    column = actor_data["sample_mask"] if worker_mask == "tq_column" else loss_weights
-    actor_data["prev_logprobs"] = mask_filtered_logprobs_outside_tokens(
-        real_policy, token_mask * column[:, None]
-    )
-    actor_data["reference_policy_logprobs"] = reference.clone()
-
-    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
-    fields = _run_tq_train_step(
-        components, cfg, meta, carry, rollout_metrics, actor_data, estimator
-    )
-
-    # The training sample mask written back to TQ is the loss mask.
-    torch.testing.assert_close(fields["sample_mask"], loss_weights)
-    kwargs = estimator.compute_advantage.call_args.kwargs
-    torch.testing.assert_close(kwargs["valid_mask"], torch.ones(4))
-    torch.testing.assert_close(kwargs["logprobs_reference"], reference)
-
-    # Independent reference on the real logprobs: group mean over all four
-    # rows, k1 KL, token-level normalization over every response token.
-    rewards = batch["total_reward"]
-    token_adv = (rewards - rewards.mean())[:, None] - 0.2 * (real_policy - reference)
-    stats = token_adv[token_mask.bool()]
-    expected = (token_adv - stats.mean()) / stats.var(correction=0).sqrt()
-    trainable = (token_mask * loss_weights[:, None]).bool()
-    if worker_mask == "tq_column":
-        torch.testing.assert_close(kwargs["logprobs_policy"], real_policy)
-        torch.testing.assert_close(fields["advantages"][trainable], expected[trainable])
-    else:
-        # The loss weights as the worker mask zero the masked row's policy
-        # logprobs against its real reference; the trainable rows move.
-        assert kwargs["logprobs_policy"][3].count_nonzero() == 0
-        assert not torch.allclose(fields["advantages"][trainable], expected[trainable])
-
-
-@pytest.mark.parametrize("reward_policy", ["exclude", "include"])
-def test_tq_env_baseline_site_uses_the_statistics_mask(
-    mock_grpo_components, monkeypatch: pytest.MonkeyPatch, reward_policy: str
-) -> None:
-    """The TransferQueue driver's env_baseline shares the training baseline's mask.
-
-    TransferQueue analog of
-    ``test_grpo_train_every_baseline_site_excludes_masked_rows``: the
-    ``env_reward`` that ``grpo.length_penalty`` keeps survives
-    ``rollout_to_tq`` and the driver centres it on the policy's population,
-    not on every row.
-    """
-    components = mock_grpo_components
-    cfg = components["master_config"]
-    cfg.data_plane = {"enabled": True}
-    cfg.grpo.max_num_steps = 1
-    cfg.grpo.val_period = 0
-    cfg.grpo.num_generations_per_prompt = 4
-    cfg.grpo.masked_reward_policy = reward_policy
-    cfg.grpo.overlong_filtering = False
-    cfg.grpo.seq_logprob_error_threshold = None
-    cfg.loss_fn.use_kl_in_reward = False
-    batch = next(iter(components["train_dataloader"])).repeat_interleave(4)
-    batch["total_reward"] = torch.tensor([1.0, 1.0, 1.0, 0.0])
-    # Only the environment-masked row carries a nonzero pre-penalty env reward.
-    batch["env_reward"] = torch.tensor([0.0, 0.0, 0.0, 1.0])
-    batch["mask_sample"] = [False, False, False, True]
-    batch["truncated"] = torch.zeros(4, dtype=torch.bool)
-    meta, carry, rollout_metrics, actor_data = _tq_actor_rollout(
-        components, cfg, batch, monkeypatch
-    )
-    assert torch.equal(carry["env_reward"], batch["env_reward"])
-    actor_data["prev_logprobs"] = torch.zeros_like(actor_data["generation_logprobs"])
-    actor_data["reference_policy_logprobs"] = torch.zeros_like(
-        actor_data["generation_logprobs"]
-    )
-
-    real_baseline = grpo_sync_mod.calculate_baseline_and_std_per_prompt
-    seen: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-
-    def recording_baseline(prompts, group_rewards, valid_mask, **kwargs):
-        out = real_baseline(prompts, group_rewards, valid_mask, **kwargs)
-        seen.append((group_rewards.clone(), valid_mask.clone(), out[0].clone()))
-        return out
-
-    monkeypatch.setattr(
-        grpo_sync_mod, "calculate_baseline_and_std_per_prompt", recording_baseline
-    )
-    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
-    _run_tq_train_step(
-        components, cfg, meta, carry, rollout_metrics, actor_data, estimator
-    )
-
-    # Two driver-side calls, the training baseline/std and then the env
-    # baseline, with one mask (the estimator binds its own copy).
-    assert len(seen) == 2
-    expected_mask = (
-        torch.tensor([1.0, 1.0, 1.0, 0.0])
-        if reward_policy == "exclude"
-        else torch.ones(4)
-    )
-    (train_rewards, train_mask, _), (env_rewards, env_mask, env_baseline) = seen
-    torch.testing.assert_close(train_rewards, batch["total_reward"])
-    torch.testing.assert_close(env_rewards, batch["env_reward"])
-    assert torch.equal(train_mask, expected_mask)
-    assert torch.equal(env_mask, expected_mask)
-    if reward_policy == "exclude":
-        # The masked row's env reward does not move the real rows' env baseline ...
-        assert torch.equal(env_baseline[:3], torch.zeros(3))
-    else:
-        # ... whereas under include it votes (non-leave-one-out mean 1/4).
-        torch.testing.assert_close(env_baseline[:3], torch.full((3,), 0.25))
-
-
-@pytest.mark.parametrize("reward_policy", ["exclude", "include"])
-def test_tq_pct_diagnostics_use_the_statistics_mask(
-    mock_grpo_components, monkeypatch: pytest.MonkeyPatch, reward_policy: str
-) -> None:
-    """The TransferQueue driver's pct_* diagnostics count the rows that vote.
-
-    TransferQueue analog of
-    ``test_grpo_train_pct_diagnostics_use_the_statistics_population``: the
-    driver hands ``_log_mixed_rewards_and_advantages_information`` the mask it
-    hands ``compute_advantage``. Under ``exclude`` the masked row's
-    leave-one-out entry (neither 0 nor 1) is not counted as a mixed group;
-    under ``include`` the row votes and the group is mixed.
-    """
-    components = mock_grpo_components
-    cfg = components["master_config"]
-    cfg.data_plane = {"enabled": True}
-    cfg.grpo.max_num_steps = 1
-    cfg.grpo.val_period = 0
-    cfg.grpo.num_generations_per_prompt = 4
-    cfg.grpo.masked_reward_policy = reward_policy
-    cfg.grpo.overlong_filtering = False
-    cfg.grpo.seq_logprob_error_threshold = None
-    cfg.grpo.use_leave_one_out_baseline = True
-    cfg.loss_fn.use_kl_in_reward = False
-    batch = next(iter(components["train_dataloader"])).repeat_interleave(4)
-    batch["total_reward"] = torch.tensor([1.0, 1.0, 1.0, 0.0])
-    batch["mask_sample"] = [False, False, False, True]
-    batch["truncated"] = torch.zeros(4, dtype=torch.bool)
-    meta, carry, rollout_metrics, actor_data = _tq_actor_rollout(
-        components, cfg, batch, monkeypatch
-    )
-    actor_data["prev_logprobs"] = torch.zeros_like(actor_data["generation_logprobs"])
-    actor_data["reference_policy_logprobs"] = torch.zeros_like(
-        actor_data["generation_logprobs"]
-    )
-
-    real_log = grpo_sync_mod._log_mixed_rewards_and_advantages_information
-    captured: dict[str, Any] = {}
-
-    def recording_log(**kwargs: Any) -> None:
-        real_log(**kwargs)
-        captured["valid_mask"] = kwargs["valid_mask"].clone()
-        captured["metrics"] = {
-            key: value
-            for key, value in kwargs["metrics"].items()
-            if key.startswith("baseline_reward/")
-        }
-        captured["histogram"] = next(
-            call.args[0]
-            for call in kwargs["logger"].log_histogram.call_args_list
-            if len(call.args) > 2 and call.args[2] == "train/baseline_reward/histogram"
-        )
-
-    monkeypatch.setattr(
-        grpo_sync_mod, "_log_mixed_rewards_and_advantages_information", recording_log
-    )
-    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
-    _run_tq_train_step(
-        components, cfg, meta, carry, rollout_metrics, actor_data, estimator
-    )
-
-    if reward_policy == "exclude":
-        # Three real rows rewarded 1 are an all-correct group; the masked row's
-        # leave-one-out entry (3 / 2) is not a reward level.
-        expected_valid_mask = torch.tensor([1.0, 1.0, 1.0, 0.0])
-        expected_pct = {"pct_0": 0.0, "pct_1": 100.0, "pct_mixed": 0.0}
-        expected_histogram = [1.0, 1.0, 1.0]
-    else:
-        # Every row votes: the real rows' entry is 2 / 3 and the masked row's 1.
-        expected_valid_mask = torch.ones(4)
-        expected_pct = {"pct_0": 0.0, "pct_1": 25.0, "pct_mixed": 75.0}
-        expected_histogram = [2 / 3, 2 / 3, 2 / 3, 1.0]
-    assert torch.equal(captured["valid_mask"], expected_valid_mask)
-    for name, value in expected_pct.items():
-        assert captured["metrics"][f"baseline_reward/{name}"] == value
-    torch.testing.assert_close(
-        torch.tensor(captured["histogram"].tolist()),
-        torch.tensor(expected_histogram),
-    )
-
-
-@pytest.mark.parametrize("reward_policy", ["exclude", "include"])
-@pytest.mark.parametrize("mask_flagged", [True, False])
-def test_tq_forwards_should_mask_flagged_samples(
-    mock_grpo_components,
-    monkeypatch: pytest.MonkeyPatch,
-    mask_flagged: bool,
-    reward_policy: str,
-) -> None:
-    """The TQ actor forwards ``env.should_mask_flagged_samples`` to the Gym rollout.
-
-    Like the legacy loop, it passes the flag to ``run_nemo_gym_rollout_sync``,
-    which leaves ``mask_sample`` out of the batch when the flag is false;
-    otherwise the driver's ``_apply_mask_sample_filter`` drops flagged rows from
-    the loss. Both values are exercised so that an actor that always passed
-    ``False`` (silently disabling masking for every TQ Gym run) fails too.
-    """
-    components = mock_grpo_components
-    cfg = components["master_config"]
-    cfg.data_plane = {"enabled": True}
-    cfg.env = {"should_mask_flagged_samples": mask_flagged}
-    cfg.grpo.max_num_steps = 1
-    cfg.grpo.val_period = 0
-    cfg.grpo.num_generations_per_prompt = 4
-    cfg.grpo.masked_reward_policy = reward_policy
-    cfg.grpo.overlong_filtering = False
-    cfg.grpo.seq_logprob_error_threshold = None
-    cfg.loss_fn.use_kl_in_reward = False
-    batch = next(iter(components["train_dataloader"])).repeat_interleave(4)
-    batch["total_reward"] = torch.tensor([1.0, 1.0, 1.0, 0.0])
-    batch["truncated"] = torch.zeros(4, dtype=torch.bool)
-    gym_calls: list[dict[str, Any]] = []
-
-    def fake_gym_rollout(**kwargs: Any) -> SimpleNamespace:
-        gym_calls.append(kwargs)
-        final_batch = BatchedDataDict(dict(batch))
-        # run_nemo_gym_rollout_sync carries the env flags only when asked to.
-        if kwargs.get("mask_env_flagged_samples", True):
-            final_batch["mask_sample"] = [False, False, False, True]
-        return SimpleNamespace(
-            final_batch=final_batch,
-            rollout_metrics={"mean_gen_tokens_per_sample": 2.0},
-        )
-
-    monkeypatch.setattr(
-        "nemo_rl.environments.nemo_gym.should_use_nemo_gym", lambda _cfg: True
-    )
-    monkeypatch.setattr(sync_rollout_mod, "run_nemo_gym_rollout_sync", fake_gym_rollout)
-    meta, carry, rollout_metrics, actor_data = _tq_actor_rollout(
-        components, cfg, batch, monkeypatch
-    )
-    assert len(gym_calls) == 1
-    assert gym_calls[0].get("mask_env_flagged_samples", True) is mask_flagged
-    loss_mask = torch.tensor([1.0, 1.0, 1.0, float(not mask_flagged)])
-    # Under exclude the worker logprob passes drop a flagged row as well.
-    torch.testing.assert_close(
-        actor_data["sample_mask"],
-        loss_mask if reward_policy == "exclude" else torch.ones(4),
-    )
-    actor_data["prev_logprobs"] = torch.zeros_like(actor_data["generation_logprobs"])
-    actor_data["reference_policy_logprobs"] = torch.zeros_like(
-        actor_data["generation_logprobs"]
-    )
-    estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
-    fields = _run_tq_train_step(
-        components, cfg, meta, carry, rollout_metrics, actor_data, estimator
-    )
-
-    logged = _logged_train_metrics_with_key(
-        components["logger"], "num_mask_sample_filtered"
-    )
-    assert logged["num_mask_sample_filtered"] == int(mask_flagged)
-    torch.testing.assert_close(fields["sample_mask"], loss_mask)
-
-
 def _two_group_rollout_batch(mock_grpo_components):
     """A trainable prompt group followed by an over-length one.
 
@@ -10439,7 +9360,7 @@ def _two_group_rollout_batch(mock_grpo_components):
     return batch
 
 
-@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train, grpo_train_sync])
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 @pytest.mark.parametrize("policy", ["exclude", "include"])
 def test_trainers_never_let_over_length_prompts_vote(
     mock_grpo_components, monkeypatch: pytest.MonkeyPatch, train_func, policy: str
@@ -10449,7 +9370,7 @@ def test_trainers_never_let_over_length_prompts_vote(
     One trainable group (rewards ``[1, 0]``, two response tokens each) and one
     over-length group (rewards ``[0, 0]``, eight response tokens each,
     ``loss_multiplier`` 0 from the dataset). The legacy sync and async loops
-    and the TransferQueue driver must normalize over the trainable rows only
+    must normalize over the trainable rows only
     and give them advantages ``[1, -1]`` under either policy, as ``main`` did
     (``token_mask * sample_mask``) and as the SingleController stage does
     (``test_single_controller_actor.py`` pins the same example). Counting the
@@ -10467,42 +9388,18 @@ def test_trainers_never_let_over_length_prompts_vote(
     batch = _two_group_rollout_batch(components)
     estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
     policy_mock = components["policy"]
-    if train_func is grpo_train_sync:
-        cfg.data_plane = {"enabled": True}
-        cfg.grpo.max_num_steps = 1
-        cfg.grpo.val_period = 0
-        cfg.grpo.num_generations_per_prompt = 2
-        meta, carry, rollout_metrics, actor_data = _tq_actor_rollout(
-            components, cfg, batch, monkeypatch, group_size=2, append_response=False
-        )
-        actor_data["prev_logprobs"] = torch.zeros_like(
-            actor_data["generation_logprobs"]
-        )
-        actor_data["reference_policy_logprobs"] = torch.zeros_like(
-            actor_data["generation_logprobs"]
-        )
-        fields = _run_tq_train_step(
-            components, cfg, meta, carry, rollout_metrics, actor_data, estimator
-        )
-        token_mask = actor_data["token_mask"].float()
-        advantages, sample_mask = fields["advantages"], fields["sample_mask"]
-    else:
-        monkeypatch.setattr(
-            grpo_mod, "_create_advantage_estimator", lambda _cfg: estimator
-        )
-        policy_mock.get_logprobs.side_effect = lambda data, **_kw: {
-            "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
-        }
-        policy_mock.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
-            "reference_logprobs": torch.zeros_like(
-                data["token_mask"], dtype=torch.float32
-            )
-        }
-        train_data = _run_grpo_train_step_on_batch(
-            components, train_func, batch, num_generations_per_prompt=2
-        )
-        token_mask = train_data["token_mask"].float()
-        advantages, sample_mask = train_data["advantages"], train_data["sample_mask"]
+    monkeypatch.setattr(grpo_mod, "_create_advantage_estimator", lambda _cfg: estimator)
+    policy_mock.get_logprobs.side_effect = lambda data, **_kw: {
+        "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+    }
+    policy_mock.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
+        "reference_logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+    }
+    train_data = _run_grpo_train_step_on_batch(
+        components, train_func, batch, num_generations_per_prompt=2
+    )
+    token_mask = train_data["token_mask"].float()
+    advantages, sample_mask = train_data["advantages"], train_data["sample_mask"]
 
     participation = torch.tensor([1.0, 1.0, 0.0, 0.0])
     torch.testing.assert_close(sample_mask, participation)
@@ -10525,3 +9422,415 @@ def test_trainers_never_let_over_length_prompts_vote(
     counterfactual = all_rows[response] / all_rows[response].var(correction=0).sqrt()
     assert counterfactual.abs().max().item() == pytest.approx(2.236, abs=1e-3)
     assert not torch.allclose(counterfactual[:2], advantages[0][response[0]])
+
+
+def _masked_row_without_kind_batch(
+    mock_grpo_components, policy: str, evaluator_reward: float
+) -> BatchedDataDict[Any]:
+    """One group of three: rewards ``[1, 0]`` measured the policy; the third is an
+    environment-masked row with no ``failure_kind``, built by the real rollout builder."""
+    full_results = [
+        {"reward": 1.0},
+        {"reward": 0.0},
+        {"reward": evaluator_reward, "mask_sample": True},
+    ]
+    results = []
+    for full_result in full_results:
+        prompt = {"role": "user", "content": "p", "token_ids": torch.tensor([1, 2])}
+        results.append(
+            {
+                "input_message_log": [prompt],
+                "message_log": [prompt],
+                "full_result": {
+                    **full_result,
+                    "response": {"status": "completed", "output": []},
+                },
+            }
+        )
+    ingested = rollouts_mod._postprocess_single_nemo_gym_group(
+        nemo_gym_rows=[{"agent_ref": {"name": "osworld"}}] * 3,
+        results=results,
+        timer=rollouts_mod.Timer(),
+        timer_prefix="timing/rollout",
+        policy_generation=SimpleNamespace(cfg={"vllm_cfg": {"max_model_len": 128}}),
+        input_batch=BatchedDataDict({"loss_multiplier": torch.ones(3)}),
+        tokenizer=SimpleNamespace(pad_token_id=0),
+        log_full_result_tables=False,
+        policy_failure_kinds=grpo_mod.exclude_infra_policy_kinds(
+            GRPOConfig(masked_reward_policy=policy)
+        ),
+    ).final_batch
+    batch = next(iter(mock_grpo_components["train_dataloader"])).repeat_interleave(3)
+    for key in ("total_reward", "loss_multiplier", "mask_sample"):
+        batch[key] = ingested[key]
+    batch["truncated"] = torch.zeros(3, dtype=torch.bool)
+    for row in batch["message_log"]:
+        row.append(
+            {
+                "role": "assistant",
+                "content": "answer",
+                "token_ids": torch.tensor([4, 5]),
+                "generation_logprobs": torch.zeros(2),
+            }
+        )
+    return batch
+
+
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+@pytest.mark.parametrize("policy", ["exclude_infra", "exclude", "include"])
+def test_trainers_infra_masked_reward_never_moves_valid_siblings(
+    mock_grpo_components, monkeypatch: pytest.MonkeyPatch, train_func, policy: str
+) -> None:
+    """Under exclude_infra and exclude, a masked row with no policy kind leaves its siblings' advantages unchanged;
+    under include it moves them. SingleController is covered in ``test_single_controller_actor.py``."""
+    components = mock_grpo_components
+    cfg = components["master_config"]
+    cfg.grpo.masked_reward_policy = policy
+    cfg.grpo.overlong_filtering = False
+    cfg.grpo.seq_logprob_error_threshold = None
+    cfg.loss_fn.use_kl_in_reward = False
+    policy_mock = components["policy"]
+
+    def valid_row_advantages(evaluator_reward: float):
+        batch = _masked_row_without_kind_batch(components, policy, evaluator_reward)
+        estimator = MagicMock(wraps=grpo_mod._create_advantage_estimator(cfg))
+        monkeypatch.setattr(
+            grpo_mod, "_create_advantage_estimator", lambda _cfg: estimator
+        )
+        policy_mock.get_logprobs.side_effect = lambda data, **_kw: {
+            "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+        }
+        policy_mock.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
+            "reference_logprobs": torch.zeros_like(
+                data["token_mask"], dtype=torch.float32
+            )
+        }
+        train_data = _run_grpo_train_step_on_batch(components, train_func, batch)
+        token_mask, advantages = train_data["token_mask"], train_data["advantages"]
+        estimator.compute_advantage.assert_called_once()
+        valid_mask = estimator.compute_advantage.call_args.kwargs["valid_mask"]
+        response = token_mask.bool()
+        return valid_mask, [advantages[row][response[row]] for row in (0, 1)]
+
+    mask_at_0, advantages_at_0 = valid_row_advantages(0.0)
+    mask_at_1, advantages_at_1 = valid_row_advantages(1.0)
+
+    votes = [1.0, 1.0, 1.0] if policy == "include" else [1.0, 1.0, 0.0]
+    for valid_mask in (mask_at_0, mask_at_1):
+        torch.testing.assert_close(valid_mask, torch.tensor(votes))
+    moved = any(
+        not torch.allclose(before, after)
+        for before, after in zip(advantages_at_0, advantages_at_1)
+    )
+    assert moved is (policy == "include")
+    if policy != "include":
+        # Rewards [1, 0] among the voting rows: the 1 is above its baseline.
+        assert (advantages_at_0[0] > 0).all() and (advantages_at_0[1] < 0).all()
+
+
+@pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
+def test_grpo_train_forwards_policy_failure_kinds_to_gym_rollout(
+    mock_grpo_components, policy: str
+) -> None:
+    """The legacy loop asks Gym ingestion to zero infrastructure-failed rows
+    only under exclude_infra."""
+    cfg = mock_grpo_components["master_config"]
+    cfg.grpo.masked_reward_policy = policy
+    cfg.logger.wandb_enabled = False
+    cfg.logger.wandb = WandbConfig.model_construct()
+    cfg.env = {}
+    batch = _masked_row_without_kind_batch(mock_grpo_components, policy, 0.0)
+    policy_mock = mock_grpo_components["policy"]
+    policy_mock.get_logprobs.side_effect = lambda data, **_kw: {
+        "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+    }
+    policy_mock.get_reference_policy_logprobs.side_effect = lambda data, **_kw: {
+        "reference_logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
+    }
+    gym_rollout = MagicMock(
+        return_value=SimpleNamespace(
+            final_batch=batch, rollout_metrics={"mean_gen_tokens_per_sample": 2.0}
+        )
+    )
+    with (
+        patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True),
+        patch("nemo_rl.algorithms.grpo.run_nemo_gym_rollout_sync", gym_rollout),
+    ):
+        _run_grpo_train_step_on_batch(mock_grpo_components, grpo_train, batch)
+
+    gym_rollout.assert_called_once()
+    assert gym_rollout.call_args.kwargs["policy_failure_kinds"] == (
+        frozenset(cfg.grpo.policy_failure_kinds) if policy == "exclude_infra" else None
+    )
+
+
+def test_grpo_dflash_sample_ids_are_stable_across_prompt_group_order() -> None:
+    forward = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    reverse = BatchedDataDict(
+        {
+            "idx": [23, 23, 17, 17],
+            "task_name": ["math"] * 4,
+        }
+    )
+
+    _attach_grpo_draft_sample_ids(forward, num_generations_per_prompt=2)
+    _attach_grpo_draft_sample_ids(reverse, num_generations_per_prompt=2)
+
+    forward_ids = forward["draft_sample_ids"]
+    reverse_ids = reverse["draft_sample_ids"]
+    assert forward_ids.dtype == torch.int64
+    assert torch.equal(forward_ids, reverse_ids.roll(2))
+    assert torch.unique(forward_ids).numel() == 4
+
+
+def test_grpo_draft_sample_ids_match_for_list_and_tensor_idx() -> None:
+    as_list = BatchedDataDict({"idx": [17, 17, 23, 23], "task_name": ["math"] * 4})
+    as_tensor = BatchedDataDict(
+        {"idx": torch.tensor([17, 17, 23, 23]), "task_name": ["math"] * 4}
+    )
+
+    _attach_grpo_draft_sample_ids(as_list, num_generations_per_prompt=2)
+    _attach_grpo_draft_sample_ids(as_tensor, num_generations_per_prompt=2)
+
+    assert torch.equal(as_list["draft_sample_ids"], as_tensor["draft_sample_ids"])
+
+
+def _gym_style_rebuilt_batch(num_rows: int) -> BatchedDataDict:
+    """A Gym final_batch: rebuilt from result rows, draft columns dropped."""
+    return BatchedDataDict(
+        {
+            "message_log": [[] for _ in range(num_rows)],
+            "length": torch.arange(num_rows, dtype=torch.int64),
+            "loss_multiplier": torch.ones(num_rows),
+            "total_reward": torch.zeros(num_rows),
+            "truncated": torch.zeros(num_rows, dtype=torch.bool),
+        }
+    )
+
+
+def test_preserve_draft_sample_ids_survives_nemo_gym_batch_rebuild() -> None:
+    """Sync Gym replaces repeated_batch with a rebuild that has no draft IDs."""
+    repeated_batch = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+    gym_final_batch = _gym_style_rebuilt_batch(4)
+    assert "draft_sample_ids" not in gym_final_batch
+
+    _preserve_draft_sample_ids(gym_final_batch, repeated_batch)
+
+    # Gym restores input row order, so the IDs carry over positionally.
+    assert torch.equal(
+        gym_final_batch["draft_sample_ids"], repeated_batch["draft_sample_ids"]
+    )
+
+
+def test_preserve_draft_sample_ids_rejects_row_count_mismatch() -> None:
+    """Silently relabelled rows would poison the draft plan; fail instead."""
+    repeated_batch = BatchedDataDict(
+        {
+            "idx": [17, 17, 23, 23],
+            "task_name": ["math"] * 4,
+        }
+    )
+    _attach_grpo_draft_sample_ids(repeated_batch, num_generations_per_prompt=2)
+
+    with pytest.raises(ValueError, match="draft_sample_ids carries 4 rows"):
+        _preserve_draft_sample_ids(_gym_style_rebuilt_batch(3), repeated_batch)
+
+
+def _block_draft_config(speculator_type: str) -> Any:
+    from nemo_rl.models.policy.draft_config import (
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    common = dict(
+        enabled=True,
+        anchors_per_sample=1,
+        mask_token_id=0,
+        target_hidden_state_layer_ids=[0],
+    )
+    if speculator_type == "dflash":
+        return MegatronDFlashDraftConfig(gamma=2, **common)
+    return MegatronDSparkDraftConfig(block_size=3, **common)
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_draft_needs_sample_ids_for_block_drafts(speculator_type: str) -> None:
+    assert draft_needs_sample_ids(_block_draft_config(speculator_type))
+
+
+@pytest.mark.parametrize(
+    "draft", [None, {"enabled": False}, Eagle3DraftConfig(enabled=True)]
+)
+def test_draft_needs_sample_ids_skips_other_drafts(draft: Any) -> None:
+    assert not draft_needs_sample_ids(draft)
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_sync_nemo_gym_draft_ids_reach_training_provider(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_grpo_components: dict[str, Any],
+    speculator_type: str,
+) -> None:
+    """Exercise the Gym rebuild through real draft batch-plan construction."""
+    from nemo_rl.algorithms import grpo as grpo_mod
+    from nemo_rl.experience.rollouts import NemoGymRolloutResult
+    from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
+    from nemo_rl.models.policy.draft_config import (
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    if speculator_type == "dflash":
+        draft_config = MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=2,
+            anchors_per_sample=1,
+            mask_token_id=0,
+            target_hidden_state_layer_ids=[0],
+            max_cp_boundary_exclusion_fraction=1.0,
+        )
+    else:
+        draft_config = MegatronDSparkDraftConfig(
+            enabled=True,
+            block_size=3,
+            anchors_per_sample=1,
+            mask_token_id=0,
+            target_hidden_state_layer_ids=[0],
+            max_cp_boundary_exclusion_fraction=1.0,
+        )
+    provider = resolve_draft_speculator(draft_config)
+    assert provider is not None
+
+    fake_flat = BatchedDataDict(
+        {
+            "token_ids": torch.arange(8).reshape(1, 8),
+            "advantages": torch.zeros(1, 8),
+            "generation_logprobs": torch.zeros(1, 8),
+            "token_loss_mask": torch.ones(1, 8),
+            "content": ["ok"],
+        }
+    )
+    fake_lengths = torch.tensor([8])
+    expected_ids: torch.Tensor | None = None
+
+    def run_gym_rollout(**kwargs: Any) -> NemoGymRolloutResult:
+        nonlocal expected_ids
+        rollout_input = kwargs["input_batch"]
+        expected_ids = rollout_input["draft_sample_ids"].clone()
+        rebuilt_batch = _gym_style_rebuilt_batch(rollout_input.size)
+        assert "draft_sample_ids" not in rebuilt_batch
+        return NemoGymRolloutResult(
+            input_ids=fake_flat["token_ids"],
+            final_batch=rebuilt_batch,
+            rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+            task_index=None,
+        )
+
+    policy = mock_grpo_components["policy"]
+    train_result = policy.train.return_value
+    prepared_plan: object | None = None
+
+    def train_with_draft_provider(
+        train_data: BatchedDataDict[Any], *_args: Any, **_kwargs: Any
+    ) -> Any:
+        nonlocal prepared_plan
+        assert expected_ids is not None
+        prepared_plan = provider.prepare_batch(train_data, optimizer_step=9)
+        torch.testing.assert_close(train_data["draft_sample_ids"], expected_ids)
+        return train_result
+
+    policy.train.side_effect = train_with_draft_provider
+    policy.get_logprobs.return_value = {"logprobs": torch.zeros(1, 8)}
+    policy.get_reference_policy_logprobs.return_value = {
+        "reference_logprobs": torch.zeros(1, 8)
+    }
+    monkeypatch.setattr(
+        grpo_mod,
+        "batched_message_log_to_flat_message",
+        lambda *_args, **_kwargs: (fake_flat, fake_lengths),
+    )
+    monkeypatch.setattr(grpo_mod, "run_nemo_gym_rollout_sync", run_gym_rollout)
+    monkeypatch.setattr(
+        grpo_mod,
+        "calculate_baseline_and_std_per_prompt",
+        lambda *_args, **_kwargs: (
+            torch.tensor([0.0]),
+            torch.tensor([1.0]),
+            torch.tensor([False]),
+        ),
+    )
+    monkeypatch.setattr(
+        grpo_mod, "refit_policy_generation", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "print_performance_metrics", lambda *_args, **_kwargs: {}
+    )
+    monkeypatch.setattr(
+        grpo_mod, "maybe_gpu_profile_step", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        grpo_mod,
+        "compute_and_apply_seq_logprob_error_masking",
+        lambda *_args, **_kwargs: _mock_seq_logprob_error_result(),
+    )
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.max_num_epochs = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.policy["draft"] = draft_config
+    master_config.policy["generation"]["vllm_cfg"]["expose_http_server"] = True
+    master_config.logger.wandb_enabled = False
+    master_config.env = {"should_use_nemo_gym": True}
+
+    grpo_mod.grpo_train(
+        policy,
+        _mock_policy_generation(),
+        mock_grpo_components["train_dataloader"],
+        mock_grpo_components["val_dataloader"],
+        mock_grpo_components["tokenizer"],
+        mock_grpo_components["loss_fn"],
+        mock_grpo_components["task_to_env"],
+        mock_grpo_components["val_task_to_env"],
+        mock_grpo_components["logger"],
+        mock_grpo_components["checkpointer"],
+        _initial_grpo_save_state(),
+        master_config,
+    )
+
+    assert prepared_plan is not None
+    policy.train.assert_called_once()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_sum_step_metric_values_handles_torch_tensors(device: str) -> None:
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is required for the device-boundary regression")
+
+    values = [
+        torch.tensor(1.25, device=device),
+        torch.tensor([2.0, 3.75], device=device),
+    ]
+
+    assert sum_metric_values(values) == pytest.approx(7.0)
+
+
+def test_sum_step_metric_values_preserves_numpy_behavior() -> None:
+    values = np.array([1.25, 2.0, 3.75])
+
+    assert sum_metric_values(values) == pytest.approx(7.0)

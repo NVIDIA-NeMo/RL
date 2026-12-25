@@ -11,8 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import os
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -28,10 +30,10 @@ test_suites_dir = os.path.join(project_root, "tests", "test_suites")
 
 nightly_test_suite_path = os.path.join(test_suites_dir, "nightly.txt")
 release_test_suite_path = os.path.join(test_suites_dir, "release.txt")
+performance_test_suite_path = os.path.join(test_suites_dir, "performance.txt")
 nightly_gb200_test_suite_path = os.path.join(test_suites_dir, "nightly_gb200.txt")
 release_gb200_test_suite_path = os.path.join(test_suites_dir, "release_gb200.txt")
-h100_performance_test_suite_path = os.path.join(test_suites_dir, "performance.txt")
-gb200_performance_test_suite_path = os.path.join(
+performance_gb200_test_suite_path = os.path.join(
     test_suites_dir, "performance_gb200.txt"
 )
 disabled_test_suite_path = os.path.join(test_suites_dir, "disabled.txt")
@@ -60,92 +62,120 @@ ALGO_MAPPING_TO_BASE_YAML = {
 ALLOWED_ADDITIONAL_CONFIG_KEYS = ["policy.draft", "policy.generation.vllm_kwargs"]
 
 
-@pytest.fixture
-def nightly_test_suite():
-    nightly_suite = []
-    with open(nightly_test_suite_path, "r") as f:
+@dataclass(frozen=True)
+class SuiteBudget:
+    manifest_path: str
+    runs_per_week: int
+    max_gpu_hours_per_week: int
+    suggested_room: int
+
+
+# Weekly limits follow nemo-ci schedules. Dependency bumps trigger
+# nightly_{mcore,mlm,gym}* separately, so they have no weekly limit.
+# Round weekly usage plus suggested_room up to the next 100 GPU-hours.
+SUITE_BUDGETS = {
+    ("nightly", "h100"): SuiteBudget(
+        manifest_path=nightly_test_suite_path,
+        runs_per_week=7,
+        max_gpu_hours_per_week=34_900,
+        suggested_room=224,
+    ),
+    ("nightly", "gb200"): SuiteBudget(
+        manifest_path=nightly_gb200_test_suite_path,
+        runs_per_week=7,
+        max_gpu_hours_per_week=9_600,
+        suggested_room=112,
+    ),
+    ("release", "h100"): SuiteBudget(
+        manifest_path=release_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=10_400,
+        suggested_room=128,
+    ),
+    ("release", "gb200"): SuiteBudget(
+        manifest_path=release_gb200_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=3_700,
+        suggested_room=64,
+    ),
+    ("performance", "h100"): SuiteBudget(
+        manifest_path=performance_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=12_100,
+        suggested_room=128,
+    ),
+    ("performance", "gb200"): SuiteBudget(
+        manifest_path=performance_gb200_test_suite_path,
+        runs_per_week=1,
+        max_gpu_hours_per_week=6_700,
+        suggested_room=64,
+    ),
+}
+
+
+def _read_test_suite(path):
+    """Return the test script paths listed in a test suite manifest."""
+    entries = []
+    with open(path, "r") as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith("#"):
-                nightly_suite.append(line)
-    return nightly_suite
+                entries.append(line)
+    return entries
+
+
+@pytest.fixture
+def nightly_test_suite():
+    return _read_test_suite(nightly_test_suite_path)
 
 
 @pytest.fixture
 def release_test_suite():
-    release_suite = []
-    with open(release_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                release_suite.append(line)
-    return release_suite
-
-
-@pytest.fixture
-def nightly_gb200_test_suite():
-    nightly_gb200_suite = []
-    with open(nightly_gb200_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                nightly_gb200_suite.append(line)
-    return nightly_gb200_suite
-
-
-@pytest.fixture
-def release_gb200_test_suite():
-    release_gb200_suite = []
-    with open(release_gb200_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                release_gb200_suite.append(line)
-    return release_gb200_suite
+    return _read_test_suite(release_test_suite_path)
 
 
 @pytest.fixture
 def performance_test_suite():
-    performance_suite = []
-    with open(h100_performance_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                performance_suite.append(line)
-    with open(gb200_performance_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                performance_suite.append(line)
-    return performance_suite
+    return _read_test_suite(performance_test_suite_path)
+
+
+@pytest.fixture
+def nightly_gb200_test_suite():
+    return _read_test_suite(nightly_gb200_test_suite_path)
+
+
+@pytest.fixture
+def release_gb200_test_suite():
+    return _read_test_suite(release_gb200_test_suite_path)
+
+
+@pytest.fixture
+def performance_gb200_test_suite():
+    return _read_test_suite(performance_gb200_test_suite_path)
 
 
 @pytest.fixture
 def disabled_test_suite():
-    disabled_suite = []
-    with open(disabled_test_suite_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                disabled_suite.append(line)
-    return disabled_suite
+    return _read_test_suite(disabled_test_suite_path)
 
 
 @pytest.fixture
 def all_test_suites(
     nightly_test_suite,
     release_test_suite,
+    performance_test_suite,
     nightly_gb200_test_suite,
     release_gb200_test_suite,
-    performance_test_suite,
+    performance_gb200_test_suite,
     disabled_test_suite,
 ):
     return (
         nightly_test_suite
         + release_test_suite
+        + performance_test_suite
         + nightly_gb200_test_suite
         + release_gb200_test_suite
-        + performance_test_suite
+        + performance_gb200_test_suite
         + disabled_test_suite
     )
 
@@ -190,19 +220,19 @@ def all_recipe_yaml_rel_paths():
     [
         nightly_test_suite_path,
         release_test_suite_path,
+        performance_test_suite_path,
         nightly_gb200_test_suite_path,
         release_gb200_test_suite_path,
-        h100_performance_test_suite_path,
-        gb200_performance_test_suite_path,
+        performance_gb200_test_suite_path,
         disabled_test_suite_path,
     ],
     ids=[
         "nightly_test_suite",
         "release_test_suite",
+        "performance_test_suite",
         "nightly_gb200_test_suite",
         "release_gb200_test_suite",
-        "h100_performance_test_suite",
-        "gb200_performance_test_suite",
+        "performance_gb200_test_suite",
         "disabled_test_suite",
     ],
 )
@@ -260,42 +290,52 @@ def test_all_recipe_yamls_accounted_for_in_test_suites(
     )
 
 
-def test_nightly_compute_stays_below_5516_hours(nightly_test_suite, tracker):
-    command = f"DRYRUN=1 HF_HOME=... HF_DATASETS_CACHE=... CONTAINER= ACCOUNT= PARTITION= ./tools/launch {' '.join(nightly_test_suite)}"
+@pytest.mark.parametrize(
+    ("suite", "sku"),
+    list(SUITE_BUDGETS),
+    ids=[f"{suite}-{sku}" for suite, sku in SUITE_BUDGETS],
+)
+def test_suite_weekly_gpu_hours_within_budget(suite, sku, tracker):
+    budget = SUITE_BUDGETS[(suite, sku)]
+    scripts = _read_test_suite(budget.manifest_path)
+    assert scripts, f"Test suite {suite} ({sku}) is empty"
 
-    print(f"Running command: {command}")
-
-    # Run the command from the project root directory
+    command = f"DRYRUN=1 HF_HOME=... HF_DATASETS_CACHE=... CONTAINER= ACCOUNT= PARTITION= ./tools/launch {' '.join(scripts)}"
     result = subprocess.run(
         command,
         shell=True,
         cwd=project_root,
         capture_output=True,
         text=True,
-        check=False,  # Don't raise exception on non-zero exit code
+        check=False,
+    )
+    assert result.returncode == 0, (
+        f"Command failed with exit code {result.returncode}\n"
+        f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     )
 
-    # Print stdout and stderr for debugging if the test fails
-    print("STDOUT:")
-    print(result.stdout)
-    print("STDERR:")
-    print(result.stderr)
-
-    # Assert that the command exited successfully
-    assert result.returncode == 0, f"Command failed with exit code {result.returncode}"
-
-    # Assert that the last line of stdout contains the expected prefix
     stdout_lines = result.stdout.strip().splitlines()
-    assert len(stdout_lines) > 0, "Command produced no output"
+    assert stdout_lines, "Command produced no output"
     last_line = stdout_lines[-1]
     assert last_line.startswith("[INFO]: Total GPU hours:"), (
         f"Last line of output was not as expected: '{last_line}'"
     )
-    total_gpu_hours = float(last_line.split(":")[-1].strip())
-    assert total_gpu_hours <= 5516, (
-        f"Total GPU hours exceeded 5516: {last_line}. We should revisit the test suites to reduce the total GPU hours."
-    )
-    tracker.track("total_nightly_gpu_hours", total_gpu_hours)
+
+    per_run = float(last_line.split(":")[-1].strip())
+    per_week = per_run * budget.runs_per_week
+    tracker.track(f"gpu_hours_per_week_{suite}_{sku}", per_week)
+
+    if per_week > budget.max_gpu_hours_per_week:
+        room = budget.suggested_room
+        rebaselined = int(math.ceil((per_week + room) / 100) * 100)
+        raise AssertionError(
+            f"{suite} ({sku}) needs {per_week:.0f} GPU-hours/week "
+            f"({per_run:.0f} per run x {budget.runs_per_week} runs/week), "
+            f"over its {budget.max_gpu_hours_per_week} budget.\n"
+            f"Set max_gpu_hours_per_week to {rebaselined} "
+            f"(usage + {room} room, rounded up to the next 100), "
+            f"or shrink the test you are adding to fit under the current ceiling."
+        )
 
 
 def test_dry_run_does_not_fail_and_prints_total_gpu_hours(all_test_suites):

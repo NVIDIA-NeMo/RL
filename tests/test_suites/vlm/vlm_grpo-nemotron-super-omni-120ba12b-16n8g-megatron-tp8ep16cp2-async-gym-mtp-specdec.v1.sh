@@ -14,8 +14,7 @@ NUM_MINUTES=840
 exit_if_max_steps_reached
 
 # MTP + speculative decoding variant: mtp_loss_scaling_factor 0.1 trains the MTP
-# head, and the recipe drives vLLM with speculative_config.method=mtp plus
-# mamba_cache_mode=align so the recurrent SSM state rolls back on rejected drafts.
+# head, and the recipe drives vLLM with speculative_config.method=mtp.
 # Watch train/grad_norm. MTP gradients are clipped separately from the backbone
 # (mtp_detach_heads tags them grad_norm_group='mtp', and clip_grad_norm excludes
 # tagged parameters from the main norm), so a grad_norm excursion here is not

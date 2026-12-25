@@ -79,16 +79,6 @@ class Value(ValueInterface):
 
         # Value models use the same backend configuration as policy models
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
-        automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        if megatron_enabled and automodel_enabled:
-            raise ValueError(
-                "Configure either Megatron (value.megatron_cfg.enabled=true) or "
-                "Automodel (value.automodel_cfg.enabled=true), not both. A config "
-                "that used to set value.dtensor_cfg.enabled=false must now set "
-                "value.automodel_cfg.enabled=false: dtensor_cfg has been renamed "
-                "and no longer disables anything."
-            )
-
         if megatron_enabled:
             worker_builder_cls = (
                 "nemo_rl.models.value.workers.megatron_value_worker.MegatronValueWorker"
@@ -100,23 +90,9 @@ class Value(ValueInterface):
 
             env_vars = config["megatron_cfg"].get("env_vars", {})
         else:
-            if not automodel_enabled:
-                raise ValueError(
-                    "Please set value.automodel_cfg.enabled=true to use the Automodel "
-                    "training backend (or value.megatron_cfg.enabled=true for "
-                    "Megatron-Core)."
-                )
-            if config["automodel_cfg"].get("deterministic"):
-                raise ValueError(
-                    "value.automodel_cfg.deterministic is not supported; "
-                    "it applies to policy workers only."
-                )
-
             worker_builder_cls = "nemo_rl.models.value.workers.automodel_value_worker.AutomodelValueWorker"
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
-            # Automodel does not pipeline-parallel; pp_size stays at the
-            # default of 1 initialised above.
             cp_size = config["automodel_cfg"]["context_parallel_size"]
 
             env_vars = config["automodel_cfg"].get("env_vars", {})
@@ -203,9 +179,6 @@ class Value(ValueInterface):
 
         # Configure dynamic batching
         if config["dynamic_batching"]["enabled"]:
-            assert pp_size == 1, (
-                "Dynamic batching is only supported for single pipeline parallel stage"
-            )
             self.use_dynamic_batches = True
             self.dynamic_batching_args: DynamicBatchingArgs = {
                 "input_key": "input_ids",
@@ -215,9 +188,6 @@ class Value(ValueInterface):
                 ],
                 "max_tokens_per_microbatch": 0,  # Override in each call
             }
-            assert not config["sequence_packing"]["enabled"], (
-                "Dynamic Batching is exclusive of Sequence Packing. Please disable Sequence Packing to use Dynamic Batching"
-            )
         else:
             self.use_dynamic_batches = False
 
@@ -236,9 +206,6 @@ class Value(ValueInterface):
             microbatch_order = config["sequence_packing"].get("microbatch_order")
             if microbatch_order is not None:
                 self.sequence_packing_args["microbatch_order"] = microbatch_order
-            assert not config["dynamic_batching"]["enabled"], (
-                "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
-            )
         else:
             self.use_sequence_packing = False
 

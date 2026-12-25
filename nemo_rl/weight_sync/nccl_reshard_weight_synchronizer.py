@@ -45,6 +45,7 @@ from typing import Any, Optional
 
 import ray
 
+from nemo_rl.config.utils import vllm_context_parallel_sizes
 from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
@@ -56,7 +57,6 @@ from nemo_rl.weight_sync.membership import (
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     check_trtllm_nccl_reshard_bulk_params,
     make_nccl_reshard_refit_info_wire_safe,
-    vllm_context_parallel_violations,
 )
 
 
@@ -274,14 +274,27 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
     def is_stale(self) -> bool:
         return self._stale
 
+    @property
+    def built_membership(self) -> Optional[RefitMembership]:
+        """Membership the communicators were last built over; None before the first build."""
+        return self._built_membership
+
+    def rebind_generation(self, generation: Any) -> None:
+        """Use a new copy of the generation and apply the current membership to it."""
+        self._generation = generation
+        if self._built_membership is not None:
+            generation.set_refit_membership(self._built_membership)
+
     def init_communicator(self) -> None:
         """Build both communicator families and the refit plan, over the whole fleet."""
         generation_cfg = self._policy.cfg["generation"]
         if generation_cfg["backend"] == "vllm":
             # Reject before any collective, also for callers that skip the setup check.
-            violations = vllm_context_parallel_violations(generation_cfg)
-            if violations:
-                raise ValueError("\n".join(violations))
+            for key, size in vllm_context_parallel_sizes(generation_cfg):
+                if size != 1:
+                    raise ValueError(
+                        f"{key} must be 1 for nccl_reshard refit (got {size})."
+                    )
 
         self._build(
             desired_membership(

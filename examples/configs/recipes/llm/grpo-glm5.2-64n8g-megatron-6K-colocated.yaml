@@ -50,9 +50,9 @@ policy:
     activation_checkpointing: true
     tensor_model_parallel_size: 2
     expert_model_parallel_size: 64
+    # Megatron Bridge places GLM-5's DSA-aligned stage boundaries; Megatron Core
+    # rejects num_layers_in_first/last_pipeline_stage for this Hybrid model.
     pipeline_model_parallel_size: 8
-    num_layers_in_first_pipeline_stage: 14
-    num_layers_in_last_pipeline_stage: 16
     context_parallel_size: 8
     sequence_parallel: true
     moe_router_dtype: fp32

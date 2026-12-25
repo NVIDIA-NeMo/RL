@@ -12,24 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Literal, NotRequired, Optional, TypedDict, cast
+from collections.abc import Mapping
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Literal,
+    NotRequired,
+    Optional,
+    TypedDict,
+    cast,
+)
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, PositiveInt
 
+from nemo_rl.config.validation.incompatible_checks.policy import check_megatron_model
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy import Fp8Config, PolicyConfig
 from nemo_rl.utils.packed_tensor import get_target_packed_tensor_size
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.dynamo.config import DynamoCfg
 
 
 def resolve_refit_execution_batch_bytes(configured_bytes: int | None) -> int:
     """Resolve native MCore staging bytes using NeMo-RL's collective default."""
     if configured_bytes is None:
         return get_target_packed_tensor_size()
-    if configured_bytes <= 0:
-        raise ValueError(
-            "policy.generation.mcore_generation_config."
-            "refit_execution_batch_bytes must be positive or null."
-        )
     return configured_bytes
 
 
@@ -57,12 +65,39 @@ class MultimodalPromptConfigOverrides(BaseModel):
     content_part_order: Optional[Literal["preserve", "media_first"]] = None
 
 
+class EngineLayoutOverrides(BaseModel, extra="forbid"):
+    """``mcore_generation_config`` keys a prefill or decode engine sets for itself.
+
+    A field left ``None`` keeps the shared ``mcore_generation_config`` value.
+    The KV handoff reshards the cache between the two sides and each engine
+    takes its weights in its own layout, so prefill and decode engines may
+    differ in TP, PP, EP and ETP and span different numbers of GPUs.
+    """
+
+    tensor_model_parallel_size: PositiveInt | None = None
+    pipeline_model_parallel_size: PositiveInt | None = None
+    expert_model_parallel_size: PositiveInt | None = None
+    expert_tensor_parallel_size: PositiveInt | None = None
+    # Cap on the requests one engine holds at once. A prefill engine keeps each
+    # finished prompt in a request slot until a decode engine claims it, so
+    # with every decode slot busy a shared cap also throttles prefill; set it
+    # here to size prefill's slots on their own.
+    max_requests: PositiveInt | None = None
+
+
+# Per-role keys of mcore_generation_config: they size one prefill or
+# decode engine behind Dynamo and never reach a model's megatron_cfg.
+ENGINE_ROLE_KEYS = ("prefill_engine", "decode_engine")
+
+
 class MCoreGenerationSpecificArgs(TypedDict):
     """Megatron fields related only to inference.
 
     Any fields not declared here but declared in the training-side config can be overwritten.
     For example, Megatron inference might want `transformer_impl: "inference_optimized"`,
     while Megatron training might want `transformer_impl: "transformer_engine"`.
+    `prefill_engine` and `decode_engine` are the exception: they are popped before
+    the merge and never reach `megatron_cfg`.
     """
 
     expose_http_server: bool
@@ -126,6 +161,8 @@ class MCoreGenerationSpecificArgs(TypedDict):
     mamba_inference_ssm_states_dtype: NotRequired[str | None]
     mamba_inference_conv_states_dtype: NotRequired[str | None]
     # GPU budget for cached Mamba states; null disables it (MCore default).
+    # With dynamo: true it applies to prefill engines only; decode engines
+    # never hold one.
     prefix_caching_mamba_gb: NotRequired[float | None]
 
     # Prefix-cache block eviction policy. MCore default: 'lru'.
@@ -187,6 +224,11 @@ class MCoreGenerationSpecificArgs(TypedDict):
     fp8_cfg: NotRequired[Fp8Config]
     # Megatron Bridge provider fields without a first-class NeMo-RL setting.
     model_overrides: NotRequired[dict[str, Any]]
+    # Per-role layouts and request caps of the prefill and decode engines behind Dynamo
+    # (policy.generation.dynamo=true), on top of the layout above; as
+    # trtllm_cfg keeps its own prefill_engine / decode_engine.
+    prefill_engine: NotRequired[EngineLayoutOverrides]
+    decode_engine: NotRequired[EngineLayoutOverrides]
 
 
 class MCoreGenerationConfig(GenerationConfig):
@@ -196,60 +238,52 @@ class MCoreGenerationConfig(GenerationConfig):
     # refit, and nccl_reshard selects the non-colocated NCCL M-to-N transport.
     refit_transport: NotRequired[Literal["mcore", "nccl_reshard"] | None]
     mcore_generation_config: MCoreGenerationSpecificArgs
+    # Serve prefill/decode engines through a managed Dynamo frontend. The
+    # engines are dedicated inference policies, one per role per replica, laid
+    # out by `disaggregation` and sized by mcore_generation_config's
+    # prefill_engine / decode_engine; `dynamo_cfg` tunes the frontend and the
+    # timeouts.
+    dynamo: NotRequired[bool]
+    dynamo_cfg: NotRequired["DynamoCfg"]
+    # Not a user key: MegatronDynamoGeneration sets it on each engine's own copy
+    # of the config, as TrtllmGeneration injects trtllm_cfg._engine_roles. A
+    # worker whose config carries it builds the prefill/decode handoff engine.
+    _disaggregation_role: NotRequired[Literal["prefill", "decode"]]
 
 
-def merged_inference_megatron_cfg(policy_config: PolicyConfig) -> dict[str, Any]:
-    """The `megatron_cfg` a dedicated inference model runs with."""
+def merged_inference_megatron_cfg(
+    policy_config: PolicyConfig, overrides: Optional[Mapping[str, Any]] = None
+) -> dict[str, Any]:
+    """The `megatron_cfg` a dedicated inference model runs with.
+
+    Args:
+        policy_config: The policy config whose ``megatron_cfg`` is the base and
+            whose ``generation.mcore_generation_config`` overrides it.
+        overrides: Layout keys applied on top of ``mcore_generation_config``,
+            for an inference model whose layout differs from the shared one
+            (a prefill or decode worker with its own TP, PP, EP or ETP). Applied before
+            the keys this merge pins, so context parallelism stays off.
+    """
     generation_config = cast(MCoreGenerationConfig, policy_config["generation"])
-    overrides = dict(generation_config.get("mcore_generation_config") or {})
-    explicit_cp = overrides.pop("context_parallel_size", None)
-    if explicit_cp is not None and explicit_cp != 1:
-        raise ValueError(
-            "Megatron generation does not support context parallelism: remove "
-            "policy.generation.mcore_generation_config.context_parallel_size or set it to 1."
-        )
+    gen_overrides: dict[str, Any] = {
+        **(generation_config.get("mcore_generation_config") or {}),
+        **(overrides or {}),
+    }
+    for role_key in ENGINE_ROLE_KEYS:
+        gen_overrides.pop(role_key, None)
     merged: dict[str, Any] = {
         **cast(dict[str, Any], policy_config["megatron_cfg"]),
-        **overrides,
+        **gen_overrides,
         "activation_checkpointing": False,
         "context_parallel_size": 1,
+        "freeze_params_regex": None,
     }
-    # inference_optimized layers hard-require SP with TP>1. Raise with the
-    # config key: the colocated build bypasses validate_and_set_config, so this
-    # merge is the only spot the inference cfg gets a named error instead of a
-    # raw MCore assert at model build.
-    if (
-        merged.get("transformer_impl") == "inference_optimized"
-        and merged["tensor_model_parallel_size"] > 1
-        and not merged["sequence_parallel"]
-    ):
-        raise ValueError(
-            "transformer_impl=inference_optimized requires sequence parallelism "
-            "with TP>1 on the generation model: set "
-            "policy.generation.mcore_generation_config.sequence_parallel=true."
-        )
-
-    # inference_optimized MoE layers do not implement expert tensor parallelism:
-    # MCore raises whenever the *resolved* ETP exceeds 1, and an omitted ETP
-    # resolves to TP. Pin the generation-side ETP to 1 so that TP>1 generation
-    # keeps working without the caller having to know that rule (ETP is inert
-    # for dense models). An explicitly requested gen-side ETP>1 is unsatisfiable,
-    # so name the config key rather than letting MCore assert at model build.
+    # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
     if merged.get("transformer_impl") == "inference_optimized":
-        gen_overrides = cast(
-            dict[str, Any], generation_config.get("mcore_generation_config") or {}
-        )
-        explicit_etp = cast(
-            Optional[int], gen_overrides.get("expert_tensor_parallel_size")
-        )
-        if explicit_etp is not None and explicit_etp > 1:
-            raise ValueError(
-                "transformer_impl=inference_optimized does not support expert "
-                "tensor parallelism on the generation model: set "
-                "policy.generation.mcore_generation_config."
-                f"expert_tensor_parallel_size=1 (got {explicit_etp})."
-            )
         merged["expert_tensor_parallel_size"] = 1
+
+    # TODO: remove this call once startup validation sees resolved generation overrides
+    check_megatron_model(merged, path="policy.generation.mcore_generation_config")
     return merged
 
 

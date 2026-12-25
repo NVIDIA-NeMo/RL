@@ -13,7 +13,6 @@
 # limitations under the License.
 import gc
 import json
-import math
 import os
 import time
 import warnings
@@ -25,7 +24,7 @@ from typing import Any, Callable, Literal, Optional, TypeVar, cast
 import numpy as np
 import ray
 import torch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, PositiveInt
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -49,8 +48,12 @@ from nemo_rl.algorithms.metric_utils import (
     GRAD_NORM_KEY,
     LOSS_KEY,
     MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
+    PERFORMANCE_PREFIX,
     REWARD_KEY,
     SETUP_TIMING_PREFIX,
+    VALIDATION_ACCURACY_KEY,
+    VALIDATION_AVG_LENGTH_KEY,
+    VALIDATION_PASS_K_KEY,
     SetupTimingMetrics,
     print_setup_timing_summary,
 )
@@ -70,6 +73,17 @@ from nemo_rl.algorithms.utils import (
     print_efficiency_summary,
     print_performance_metrics,
     set_seed,
+    sum_metric_values,
+)
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+from nemo_rl.config.utils import (
+    get_grpo_batch_sizes,
+    get_inference_resources,
+    get_reward_model_config,
+    get_reward_model_reservation,
+    skip_policy_logprob,
+    uses_reward_model,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -82,7 +96,6 @@ from nemo_rl.data.llm_message_utils import (
 )
 from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     save_dataloader_state,
 )
@@ -102,9 +115,11 @@ from nemo_rl.environments.nemo_gym import (
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_policy_failure_kinds,
 )
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.interfaces import (
+    DEFAULT_POLICY_FAILURE_KINDS,
     FRONTIER_ORDINAL_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     NEXT_NEMO_GYM_TASK_INDEX_KEY,
@@ -115,7 +130,6 @@ from nemo_rl.experience.interfaces import (
 )
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.experience.rollouts import (
-    EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
     get_effort_config,
@@ -129,21 +143,16 @@ from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
     GenerationSamplingParams,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
-from nemo_rl.models.generation.trtllm.config import (
-    replica_width,
-    resolve_disagg_layout,
-)
+from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
-    VLLM_SPARSE_REFIT_TRANSPORTS,
+    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
@@ -151,12 +160,8 @@ from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
 )
-from nemo_rl.models.megatron.zero_train_gen_mismatch import validate_zero_train_gen_kl
 from nemo_rl.models.policy import PolicyConfig
-from nemo_rl.models.policy.draft_config import (
-    MEGATRON_BLOCK_DRAFT_ALGOS,
-    coerce_draft_config,
-)
+from nemo_rl.models.policy.draft_config import draft_needs_sample_ids
 from nemo_rl.models.policy.draft_sample_ids import stable_draft_sample_ids
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
@@ -207,10 +212,8 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 )
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
-from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # ===============================================================================
 # Configuration
@@ -297,32 +300,6 @@ class RewardScalingConfig(BaseModel, extra="allow"):
     target_min: float = 0.0
     target_max: float = 1.0
 
-    @model_validator(mode="after")
-    def validate_bounds(self) -> "RewardScalingConfig":
-        """Validate enabled scaling bounds before any backend consumes them."""
-        if not self.enabled:
-            return self
-        non_finite = [
-            f"{name}={value}"
-            for name, value in (
-                ("source_min", self.source_min),
-                ("source_max", self.source_max),
-                ("target_min", self.target_min),
-                ("target_max", self.target_max),
-            )
-            if not math.isfinite(value)
-        ]
-        if non_finite:
-            raise ValueError(
-                f"reward_scaling bounds must be finite, got {', '.join(non_finite)}."
-            )
-        if self.source_min >= self.source_max:
-            raise ValueError(
-                f"reward_scaling.source_min={self.source_min} must be less "
-                f"than reward_scaling.source_max={self.source_max}."
-            )
-        return self
-
 
 class AsyncGRPOConfig(BaseModel, extra="allow"):
     enabled: bool = False
@@ -361,24 +338,34 @@ class RewardPenaltyConfig(BaseModel, extra="allow"):
     # think-tag IDs are inferred from configured tag strings when possible.
     token_ids: Optional[RewardPenaltyTokenIdsConfig] = None
 
-    @model_validator(mode="after")
-    def _require_unwanted_token_ids_when_penalized(self) -> "RewardPenaltyConfig":
-        if self.penalize_unwanted_tokens and (
-            self.token_ids is None or not self.token_ids.unwanted
-        ):
-            raise ValueError(
-                "reward_penalties.token_ids.unwanted must be set when "
-                "reward_penalties.penalize_unwanted_tokens is true"
-            )
-        return self
+    @property
+    def any_enabled(self) -> bool:
+        """Return whether any reward penalty is enabled."""
+        return (
+            self.penalize_duplicated_reasoning
+            or self.penalize_empty_final_answer
+            or self.penalize_unwanted_tokens
+            or self.penalize_malformed_think_tag
+        )
 
 
-_REWARD_PENALTY_FLAGS = (
-    "penalize_duplicated_reasoning",
-    "penalize_empty_final_answer",
-    "penalize_unwanted_tokens",
-    "penalize_malformed_think_tag",
-)
+class AgentOverrideConfig(BaseModel, extra="forbid"):
+    """Per-environment GRPO settings for one attribution key (``grpo.agent_overrides``).
+
+    The key is the rows' attribution key, as in ``grpo.length_penalty.agent_overrides``:
+    the NeMo-Gym agent name for flat rows, the ``task_id.taskset`` for materialized
+    task rows. An unset field (None) inherits the run-wide value. Applied by the
+    SingleController advantage stage to the rows of that key's prompt groups, so a
+    multi-environment run can treat e.g. a judge-graded environment differently
+    from pass/fail ones.
+    """
+
+    # Overrides grpo.overlong_filtering: True leaves this environment's truncated
+    # rows out of the loss, False trains them at their reward.
+    overlong_filtering: Optional[bool] = None
+    # Overrides grpo.adv_estimator.normalize_rewards: whether this environment's
+    # group advantages are divided by the group's reward standard deviation.
+    normalize_rewards: Optional[bool] = None
 
 
 class GRPOConfig(BaseModel, extra="allow"):
@@ -386,15 +373,19 @@ class GRPOConfig(BaseModel, extra="allow"):
     num_generations_per_prompt: int = 16
     # None trains until max_num_steps, cycling the dataset as needed.
     max_num_epochs: int | None = 1
-    max_num_steps: int = 1000000
+    max_num_steps: PositiveInt = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
-    # Which rows vote in the advantage statistics (group baseline/std, GDPO and
-    # Reinforce++ batch normalization, dynamic-sampling admission). "include"
-    # (default, requested by the post-training team): every row, masked rewards
-    # too. "exclude": only rows with a nonzero loss weight. Neither changes the
-    # loss masks; token-capture placeholders never vote under either policy.
-    masked_reward_policy: Literal["include", "exclude"] = "include"
+    # Which rows vote in the advantage statistics; loss masks are unchanged.
+    # See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = (
+        "exclude_infra"
+    )
+    # Gym failure kinds the policy caused; read only by "exclude_infra". Exact
+    # match. See the same guide section.
+    policy_failure_kinds: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_POLICY_FAILURE_KINDS)
+    )
     # Clipping bounds for normalized advantages to prevent extreme values
     # When set, advantages are clipped to [advantage_clip_low, advantage_clip_high] after normalization
     # Default: null (no clipping)
@@ -415,7 +406,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Number of independent validation rollouts generated for each prompt;
     # k > 1 additionally reports pass@k over each prompt's k rollouts as the
     # pass_k metric.
-    val_num_generations_per_prompt: int = 1
+    val_num_generations_per_prompt: PositiveInt = 1
     # Early stop: end training once this validation metric (e.g. accuracy,
     # always reported, or pass_k with grouped validation) reaches
     # stop_at_validation_threshold; null disables early stopping.
@@ -428,6 +419,12 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
     async_grpo: AsyncGRPOConfig | None = Field(default_factory=AsyncGRPOConfig)
     overlong_filtering: bool = False
+    # Per-environment settings keyed by the rows' attribution key, as in
+    # grpo.length_penalty.agent_overrides: the Gym agent name for flat rows
+    # (e.g. rubric_judge_agent), the task_id.taskset for materialized task rows
+    # (e.g. "rubric_judge:train"). See AgentOverrideConfig.
+    # Supported only by SingleController with token capture enabled.
+    agent_overrides: dict[str, AgentOverrideConfig] | None = None
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
     use_dynamic_sampling: bool = False
@@ -461,6 +458,14 @@ class GRPOConfig(BaseModel, extra="allow"):
     # training rollout rewards (binary single-reward envs only); see
     # docs/guides/length-penalty.md. None/absent disables the feature.
     length_penalty: Optional[LengthPenaltyConfig] = None
+
+    def agent_override_value(
+        self, agent_name: Optional[str], field_name: str, default: bool
+    ) -> bool:
+        """Return ``field_name`` for ``agent_name``, falling back to ``default``."""
+        override = (self.agent_overrides or {}).get(agent_name or "")
+        value = getattr(override, field_name, None) if override is not None else None
+        return default if value is None else bool(value)
 
 
 @dataclass
@@ -587,161 +592,27 @@ class MasterConfig(BaseModel, extra="allow"):
 # ===============================================================================
 
 
-def _validate_val_sampling(master_config: MasterConfig) -> None:
-    """Reject validation sampling params that rollouts cannot honor.
+def uses_fused_linear_logprobs(policy_config: PolicyConfig) -> bool:
+    """Whether the Megatron policy returns fused per-token logprobs instead of logits.
 
-    Validation-only sampling is honored only on the NeMo-Gym vLLM and TRT-LLM
-    rollout paths; everywhere else validation must sample exactly like training.
+    Shared by the GRPO and SingleController trainers. The worker reads
+    ``policy.megatron_cfg.use_fused_linear_logprobs`` directly, so the loss
+    function must be told the same thing, or it treats the per-token logprobs as
+    vocabulary logits.
+
+    Args:
+        policy_config: The ``policy`` block of the run.
+
+    Returns:
+        True when the Megatron backend is on with fused linear logprobs.
     """
-    generation_config = master_config.policy["generation"]
-    val_sampling_overridden = (
-        generation_config["val_temperature"] != generation_config["temperature"]
-        or generation_config["val_top_p"] != generation_config["top_p"]
-        or generation_config["val_top_k"] != generation_config["top_k"]
+    # Both megatron_cfg and use_fused_linear_logprobs are NotRequired.
+    megatron_cfg = policy_config.get("megatron_cfg")
+    return bool(
+        megatron_cfg is not None
+        and megatron_cfg["enabled"]
+        and megatron_cfg.get("use_fused_linear_logprobs")
     )
-    if not val_sampling_overridden:
-        return
-    assert generation_config["backend"] in ("vllm", "trtllm") and should_use_nemo_gym(
-        master_config
-    ), (
-        "generation.val_temperature/val_top_p/val_top_k differing from the "
-        "train sampling params is only supported for vLLM and TRT-LLM "
-        "NeMo-Gym rollouts."
-    )
-    # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
-    # servers pin top_k to the train or validation profile, telling them apart
-    # by those two.
-    assert (
-        generation_config["val_top_k"] == generation_config["top_k"]
-        or generation_config["val_temperature"] != generation_config["temperature"]
-        or generation_config["val_top_p"] != generation_config["top_p"]
-    ), (
-        "generation.val_top_k differs from top_k while val_temperature/val_top_p "
-        "equal the train values: the Gym server cannot tell validation requests "
-        "apart and would sample them with top_k. Change val_temperature or "
-        "val_top_p too, or keep val_top_k equal to top_k."
-    )
-
-
-def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
-    """Validate the single-forward threshold path before allocating workers.
-
-    Shared by the GRPO and SingleController trainers, whose master configs are
-    separate classes with the fields read here. SingleController also runs it
-    for PPO, whose config has a ``ppo`` block instead of ``grpo``.
-    """
-    if not master_config.loss_fn.seq_logprob_error_in_loss:
-        return
-    ppo = getattr(master_config, "ppo", None)
-    algo = ppo if ppo is not None else master_config.grpo
-    if algo.seq_logprob_error_threshold is None:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss requires seq_logprob_error_threshold"
-        )
-    loss = master_config.loss_fn
-    if not loss.force_on_policy_ratio or not loss.token_level_loss:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss requires force_on_policy_ratio=true "
-            "and token_level_loss=true"
-        )
-    # Without the policy-logprob pass, KL-in-reward would have no policy logprobs.
-    if loss.use_kl_in_reward or (ppo is None and algo.adv_estimator.name != "grpo"):
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss requires the grpo advantage estimator "
-            "(or PPO) without use_kl_in_reward"
-        )
-    # A forced ratio is exact only for the first optimizer step on a batch.
-    if ppo is not None and ppo.ppo_epochs != 1:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss requires ppo.ppo_epochs=1, got "
-            f"ppo.ppo_epochs={ppo.ppo_epochs}"
-        )
-    # The loss cannot remove rejected rows from statistics already computed.
-    if ppo is None and algo.masked_reward_policy == "exclude":
-        raise ValueError(
-            "grpo.masked_reward_policy=exclude is incompatible with "
-            "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy=include "
-            "or seq_logprob_error_in_loss=false to filter before advantage calculation."
-        )
-    if ppo is not None and ppo.adv_estimator.normalize_advantages:
-        raise ValueError(
-            "ppo.adv_estimator.normalize_advantages=true is incompatible with "
-            "loss_fn.seq_logprob_error_in_loss=true. Set normalize_advantages=false "
-            "or seq_logprob_error_in_loss=false to normalize over the filtered batch."
-        )
-    policy = master_config.policy
-    if "megatron_cfg" not in policy or not policy["megatron_cfg"]["enabled"]:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss requires the Megatron backend"
-        )
-    draft = coerce_draft_config(policy.get("draft"))
-    if (
-        policy["megatron_cfg"].get("mtp_num_layers")
-        or (draft is not None and draft.enabled)
-        or loss.positive_example_nll_weight != 0
-        or opd_module.is_opd_enabled(master_config)
-    ):
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss does not support MTP, draft, "
-            "positive-example NLL, or distillation losses"
-        )
-
-
-def _validate_draft_trainer_entrypoint(master_config: MasterConfig) -> None:
-    """Reject draft layouts that the selected GRPO trainer cannot feed.
-
-    The worker repeats the CP check at train time; this copy fails before
-    vLLM starts and before the first rollout.
-    """
-    draft = coerce_draft_config(master_config.policy.get("draft"))
-    if draft is None or not draft.enabled:
-        return
-    data_plane_enabled = bool((master_config.data_plane or {}).get("enabled", False))
-    async_config = master_config.grpo.async_grpo
-    async_enabled = bool(async_config is not None and async_config.enabled)
-    megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-    cp_size = int(megatron_cfg.get("context_parallel_size", 1))
-    if cp_size > 1 and (async_enabled or not data_plane_enabled):
-        # Only grpo_train_sync drives the split begin/train_microbatch/finish
-        # API that context-parallel draft normalization needs.
-        raise ValueError(
-            "policy.draft with policy.megatron_cfg.context_parallel_size > 1 "
-            "requires the synchronous TransferQueue trainer. Set "
-            "data_plane.enabled=true and grpo.async_grpo.enabled=false, or set "
-            "context_parallel_size=1."
-        )
-
-
-def _validate_multimodal_dedup_capability(master_config: MasterConfig) -> None:
-    """Reject configurations whose media transfer path is not qualified."""
-    if not master_config.grpo.deduplicate_multimodal_data:
-        return
-
-    generation_config = master_config.policy["generation"]
-    if generation_config.get("backend") != "vllm":
-        raise NotImplementedError(
-            "grpo.deduplicate_multimodal_data=true is currently qualified "
-            "only with policy.generation.backend=vllm."
-        )
-    # The data plane accepts deduplicated payloads, so the wire format is not
-    # the constraint -- but note what dedup buys there. ``to_wire`` emits one
-    # row per *logical* row, so a shared segment is concatenated once per
-    # generation: the saving is in driver RAM (the deepcopy memo), not in wire
-    # or TQ-storage bytes, which stay O(G x images). The one gap is NeMo-Gym:
-    # ``grpo_train_sync`` does not call
-    # ``attach_initial_nemo_gym_image_payloads``, which supplies the initial
-    # image tensors a Gym dataset omits from ``extra_env_info``. That helper is
-    # itself gated on ``should_use_nemo_gym``, so non-Gym recipes never needed
-    # it and are unaffected.
-    if (master_config.data_plane or {}).get("enabled", False) and (
-        should_use_nemo_gym(master_config)
-    ):
-        raise NotImplementedError(
-            "grpo.deduplicate_multimodal_data=true with data_plane.enabled=true "
-            "is not supported for NeMo-Gym runs: the TransferQueue trainer does "
-            "not attach the initial Gym image payloads. Non-Gym recipes are "
-            "supported."
-        )
 
 
 def _needs_hf_refit_handshake(
@@ -773,7 +644,6 @@ def setup(
     dataset: AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
     processor: Optional[AutoProcessor] = None,
-    policy_factory: Optional[Callable[..., ColocatablePolicyInterface]] = None,
 ) -> tuple[
     ColocatablePolicyInterface,
     Optional[GenerationInterface],
@@ -805,10 +675,6 @@ def setup(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if loss_config.score_centering or sampler_replay_enabled(generation_config):
-        raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy GRPO trainer does not capture sampler tensors."
-        )
     env_configs = master_config.env
     data_config = master_config.data
     grpo_config = master_config.grpo
@@ -820,76 +686,14 @@ def setup(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
-    assert generation_config is not None, (
-        "A generation config in the PolicyConfig is required for GRPO"
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
     )
-    if (
-        router_replay_enabled(policy_config)
-        and generation_config["backend"] == "megatron"
-    ):
-        raise NotImplementedError(
-            "Megatron-generation router replay is only supported on the "
-            "SingleController token-capture path"
-        )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="grpo")
         normalize_vllm_refit_config(cast(VllmConfig, generation_config))
-
-    # generation.disaggregation is written in backend-agnostic terms, but only
-    # the TRT-LLM backend implements it today: every other backend would
-    # silently ignore the block and serve aggregated, so refuse to start.
-    if (
-        resolve_disagg_layout(generation_config).enabled
-        and generation_config["backend"] != "trtllm"
-    ):
-        raise ValueError(
-            "policy.generation.disaggregation.enabled is only supported for "
-            f"backend='trtllm', got '{generation_config['backend']}'. Set it to "
-            "false, or switch the backend."
-        )
-    # The disagg frontends are only reachable over HTTP, so without NeMo-Gym
-    # the whole fleet would come up and fail at the first rollout instead.
-    if resolve_disagg_layout(generation_config).enabled and not should_use_nemo_gym(
-        master_config
-    ):
-        raise ValueError(
-            "policy.generation.disaggregation.enabled requires NeMo-Gym "
-            "rollouts (env.should_use_nemo_gym=true). Set it to false, or run "
-            "through the NeMo-Gym entrypoint."
-        )
-
-    _validate_multimodal_dedup_capability(master_config)
-    _validate_seq_logprob_error_in_loss(master_config)
-    _validate_draft_trainer_entrypoint(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
-
-    _validate_val_sampling(master_config)
-    assert grpo_config.val_num_generations_per_prompt >= 1, (
-        "grpo.val_num_generations_per_prompt must be >= 1"
-    )
-    # pass_k is only reported when k > 1; catch the mismatch here instead of
-    # at the first validation step.
-    assert not (
-        grpo_config.stop_at_validation_metric == "pass_k"
-        and grpo_config.val_num_generations_per_prompt <= 1
-    ), (
-        "grpo.stop_at_validation_metric='pass_k' requires "
-        "grpo.val_num_generations_per_prompt > 1"
-    )
-
-    # opd_full is implemented only on the SingleController runtime, which has its
-    # own setup(). This entry point never reads on_policy_distillation.full, so
-    # accepting it would silently train the sampled-token top-k objective while
-    # the user believes they configured the full-vocabulary reverse KL.
-    if opd_module.get_opd_full_config(master_config) is not None:
-        raise ValueError(
-            "on_policy_distillation.full is only implemented on the "
-            "SingleController runtime (examples/run_grpo_single_controller.py). "
-            "This entry point never reads it, so leaving it enabled here would "
-            "silently train the sampled-token top-k objective instead of the "
-            "full-vocabulary reverse KL."
-        )
 
     # Set seed for all random number generators
     set_seed(grpo_config.seed)
@@ -915,38 +719,9 @@ def setup(
     # ==========================
     #           Data
     # ==========================
-    # num_prompts_per_step and dataloader_batch_size will be different when using multiple dataloaders
-    num_prompts_per_step = grpo_config.num_prompts_per_step
-    if data_config["use_multiple_dataloader"]:
-        dataloader_batch_size = data_config["num_prompts_per_dataloader"]
-    else:
-        dataloader_batch_size = num_prompts_per_step
-
-    # Validate batch_multiplier
-    batch_multiplier = grpo_config.batch_multiplier
-    if grpo_config.use_dynamic_sampling:
-        num_prompts_per_step = int(num_prompts_per_step * batch_multiplier)
-        dataloader_batch_size = int(dataloader_batch_size * batch_multiplier)
-    else:
-        assert batch_multiplier == 1, (
-            "batch_multiplier>1 can only be used if use_dynamic_sampling=True"
-        )
-
-    # Validate the early-stop pairing
-    if grpo_config.stop_at_validation_metric is not None:
-        assert grpo_config.stop_at_validation_threshold is not None, (
-            "grpo.stop_at_validation_threshold must be set when "
-            "grpo.stop_at_validation_metric is set"
-        )
-
-    # Validate number of prompts per step
-    if data_config["use_multiple_dataloader"]:
-        assert num_prompts_per_step % dataloader_batch_size == 0, (
-            "Expected num_prompts_per_step to be a multiple of num_prompts_per_dataloader, "
-            f"but got {num_prompts_per_step} and {dataloader_batch_size}. "
-            "Please check the configuration of num_prompts_per_step and num_prompts_per_dataloader. "
-            "If use_dynamic_sampling is enabled and batch_multiplier is used, please also check the configuration of batch_multiplier."
-        )
+    num_prompts_per_step, dataloader_batch_size = get_grpo_batch_sizes(
+        grpo_config, data_config
+    )
 
     # Load train dataset
     def init_train_dataloader(dataset, suffix: str = ""):
@@ -1018,39 +793,7 @@ def setup(
     # (chunked over the sequence) and never materialize the full
     # [batch, seq_len, vocab_size] logit tensor, which significantly reduces peak
     # memory. It is only available on the Megatron backend.
-    # Both megatron_cfg and use_fused_linear_logprobs are NotRequired, and many
-    # configs (e.g. nemo_gym, modelopt, non-megatron) omit them -- use .get() with
-    # a {} fallback to avoid a KeyError.
-    megatron_cfg = policy_config.get("megatron_cfg", {})
-    use_fused_linear_logprobs = bool(
-        megatron_cfg.get("enabled") and megatron_cfg.get("use_fused_linear_logprobs")
-    )
-    if use_fused_linear_logprobs:
-        # Sequence packing is not yet validated with the fused path: the fused
-        # forward rolls labels over the whole (packed) sequence and would mix
-        # tokens across packed-sequence boundaries.
-        assert not policy_config["sequence_packing"]["enabled"], (
-            "Linear CE fusion loss is not supported with sequence packing for GRPO. "
-            "The fused path has not been validated with cu_seqlens-based logprob "
-            "aggregation. Set policy.megatron_cfg.use_fused_linear_logprobs=false "
-            "or policy.sequence_packing.enabled=false."
-        )
-        # The fused forward gathers the logprob of the realized token from the raw
-        # (unfiltered) logits, so top-k/top-p training-time filtering cannot be
-        # applied. This also keeps prev/reference logprobs (computed via the fused
-        # get_logprobs path) consistent with the actor logprobs.
-        assert not need_top_k_or_top_p_filtering(
-            TrainingSamplingParams(
-                top_k=generation_config["top_k"],
-                top_p=generation_config["top_p"],
-            )
-        ), (
-            "Linear CE fusion loss is not supported with top-k/top-p training-time "
-            "filtering for GRPO. The fused path computes logprobs from unfiltered "
-            "logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false, or "
-            "disable filtering (policy.generation.top_k=null, "
-            "policy.generation.top_p=1.0)."
-        )
+    use_fused_linear_logprobs = uses_fused_linear_logprobs(policy_config)
 
     loss_fn = ClippedPGLossFn(
         loss_config,
@@ -1059,31 +802,14 @@ def setup(
     )
     _restore_adaptive_loss_state(loss_fn, grpo_save_state)
 
-    # Validate force_on_policy_ratio
     if loss_config.force_on_policy_ratio:
-        assert (
-            grpo_config.num_prompts_per_step * grpo_config.num_generations_per_prompt
-            == policy_config["train_global_batch_size"]
-        ), (
-            "force_on_policy_ratio requires train_global_batch_size == num_prompts_per_step * num_generations_per_prompt"
-        )
         os.environ["NRL_IGNORE_TP_ACCURACY_CHECK"] = "1"
         print("  ✓ force_on_policy_ratio enabled")
 
-    # Validate skip_reference_policy_logprobs_calculation
     if grpo_config.skip_reference_policy_logprobs_calculation:
-        assert loss_config.reference_policy_kl_penalty == 0, (
-            "grpo.skip_reference_policy_logprobs_calculation=True requires "
-            "loss_fn.reference_policy_kl_penalty == 0"
-        )
         print(
             "Reference policy logprob calculation will be skipped since `grpo.skip_reference_policy_logprobs_calculation` is set to True and `loss_fn.reference_policy_kl_penalty` is 0."
         )
-
-    _validate_use_kl_in_reward_compat(master_config)
-
-    # Fail on an invalid zero-KL config before Ray allocates GPUs.
-    validate_zero_train_gen_kl(policy_config, check_environment=False)
 
     # ==========================
     #          Cluster
@@ -1091,17 +817,8 @@ def setup(
     print("\n▶ Setting up compute cluster...", flush=True)
     colocated_inference = generation_config["colocated"]["enabled"]
 
-    env_name_list = extract_necessary_env_names(data_config)
-    rm_env_enabled = "reward_model" in env_name_list
-
     # NeMo Gym is initialized inside setup() (rather than by the caller) so its
     # spinup can overlap with vLLM model loading via deferred model load.
-    _raise_if_reward_penalties_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=enable_nemo_gym
-    )
-    _raise_if_length_penalty_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=enable_nemo_gym
-    )
     nemo_gym_actor = None
 
     def _spinup_nemo_gym(base_urls, model_name, policy_api_key=None):
@@ -1132,6 +849,8 @@ def setup(
             validate_dataset_agent_coverage(
                 shard_set, {**train_splits, "validation": val_dataset}
             )
+            if (kinds := exclude_infra_policy_kinds(grpo_config)) is not None:
+                validate_policy_failure_kinds(shard_set, kinds)
         except BaseException:
             shard_set.shutdown()
             raise
@@ -1142,30 +861,18 @@ def setup(
     # Topology of nodes left over after policy/inference placement; non-colocated
     # OPD teachers are placed within it so their collectives stay on NVLink.
     teacher_segment_topology: Optional[dict[str, tuple[str, int]]] = None
-    if rm_env_enabled:
-        rm_resource = env_configs["reward_model"]["resources"]
-        rm_nodes = rm_resource["num_nodes"]
-        rm_gpus_per_node = rm_resource["gpus_per_node"]
-    else:
-        rm_nodes = 0
-        rm_gpus_per_node = 0
-
-    if total_nodes == 1:
-        policy_nodes = total_nodes
-    else:
-        policy_nodes = total_nodes - rm_nodes
-        assert policy_nodes > 0, (
-            "policy_nodes must be > 0, but got "
-            f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} = total_nodes:{total_nodes}"
-        )
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.GRPO)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(reward_model, total_nodes)
+    policy_nodes = total_nodes - rm_nodes
 
     # Reserve nodes for non-colocated OPD teachers so training doesn't claim them.
     opd_teacher_nodes = 0
     enable_opd_teachers = opd_module.is_non_colocated_teachers_enabled(master_config)
     if enable_opd_teachers:
-        assert should_use_async_rollouts(generation_config), (
-            "Non-colocated OPD teachers require async GRPO (vLLM backend with async_engine enabled)."
-        )
         from nemo_rl.models.policy.teacher_worker_group import (
             create_teacher_configs_from_opd_config,
         )
@@ -1190,15 +897,7 @@ def setup(
         )
 
     if colocated_inference:
-        if total_nodes == 1:
-            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
-            assert policy_gpus_per_node > 0, (
-                "policy.generation.colocated.resources.gpus_per_node must be > 0 "
-                "when cluster.num_nodes = 1, "
-                f"but got {policy_gpus_per_node}."
-            )
-        else:
-            policy_gpus_per_node = cluster_config.gpus_per_node
+        policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
 
         node_resource_constraints, policy_remaining_ids, policy_topology = (
             prepare_segment_topology(segment_size, policy_nodes)
@@ -1238,62 +937,63 @@ def setup(
         train_gpus_per_node = cluster_config.gpus_per_node
         train_nodes = policy_nodes
 
-        inference_resources = generation_config["colocated"]["resources"]
-        inference_gpus_per_node = inference_resources["gpus_per_node"]
-        inference_nodes = inference_resources["num_nodes"]
+        inference_nodes, inference_gpus_per_node = get_inference_resources(
+            generation_config
+        )
 
-        # validate and configure resources
         if policy_nodes == 1:
             # When policy_nodes == 1, train and inference are on the same node
-            assert (
-                inference_gpus_per_node is not None and inference_gpus_per_node > 0
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
-                "when policy_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_gpus_per_node}."
-            )
-            assert inference_nodes is None or inference_nodes == 1, (
-                "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
-                "when policy_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-
-            inference_nodes = 1
-            # If total_nodes == 1, reward model is also on the same node; otherwise it's on a different node
-            reward_gpus_to_subtract = (
-                rm_gpus_per_node if total_nodes == 1 and rm_env_enabled else 0
-            )
-            train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
-            assert train_gpus_per_node > 0, (
-                "No enough GPUs for training, "
-                f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
-                + (
-                    f" - rm_gpus_per_node:{rm_gpus_per_node}"
-                    if total_nodes == 1 and rm_env_enabled
-                    else ""
+            if enable_opd_teachers:
+                assert (
+                    inference_gpus_per_node is not None and inference_gpus_per_node > 0
+                ), (
+                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
+                    "when policy_nodes = 1 and inference is non-colocated, "
+                    f"but got {inference_gpus_per_node}."
                 )
-            )
+                configured_nodes = generation_config["colocated"]["resources"][
+                    "num_nodes"
+                ]
+                assert configured_nodes is None or configured_nodes == 1, (
+                    "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
+                    "when policy_nodes = 1 and inference is non-colocated, "
+                    f"but got {configured_nodes}."
+                )
+
+            train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
+            if enable_opd_teachers:
+                assert train_gpus_per_node > 0, (
+                    "No enough GPUs for training, "
+                    f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
+                    + (
+                        f" - rm_gpus_per_node:{rm_gpus_per_node}"
+                        if rm_gpus_per_node
+                        else ""
+                    )
+                )
         else:
             # train, inference, and reward model are all on different nodes
-            assert inference_nodes > 0, (
-                "policy.generation.colocated.resources.num_nodes must be > 0 "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-            assert (
-                inference_gpus_per_node is not None
-                and inference_gpus_per_node == cluster_config.gpus_per_node
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
-            )
+            if enable_opd_teachers:
+                assert inference_nodes is not None and inference_nodes > 0, (
+                    "policy.generation.colocated.resources.num_nodes must be > 0 "
+                    "when cluster.num_nodes > 1 and inference is non-colocated, "
+                    f"but got {inference_nodes}."
+                )
+                assert (
+                    inference_gpus_per_node is not None
+                    and inference_gpus_per_node == cluster_config.gpus_per_node
+                ), (
+                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
+                    "when cluster.num_nodes > 1 and inference is non-colocated, "
+                    f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
+                )
             train_nodes -= inference_nodes
 
-        assert train_nodes > 0 and inference_nodes > 0, (
-            f"Non-colocated mode requires train_nodes > 0 and inference_nodes > 0, "
-            f"got train_nodes={train_nodes}, inference_nodes={inference_nodes}"
-        )
+        if enable_opd_teachers:
+            assert train_nodes > 0 and inference_nodes > 0, (
+                f"Non-colocated mode requires train_nodes > 0 and inference_nodes > 0, "
+                f"got train_nodes={train_nodes}, inference_nodes={inference_nodes}"
+            )
 
         # Build topology-aware domain constraints for placement groups.
         # Each selected node's bundles are pinned to a specific NVLink domain so
@@ -1475,16 +1175,14 @@ def setup(
 
     # vllm model loading prefers clean environment, initialize policy_generation before policy in colocated mode
     backend = generation_config["backend"]
-    offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    validate_offload_policy_before_refit(
-        enabled=offload_policy_before_refit,
-        megatron_enabled=bool(
-            (policy_config.get("megatron_cfg") or {}).get("enabled", False)
-        ),
-        generation_backend=backend,
-        colocated=colocated_inference,
-        refit_transport=generation_config.get("refit_transport"),
+    discard_vllm_weights_on_sleep = (
+        backend == "vllm"
+        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
     )
+    offload_policy_before_refit = policy_config["offload_policy_before_refit"]
     generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
     remote_transport = None
@@ -1508,29 +1206,6 @@ def setup(
             )
         policy_config["megatron_cfg"]["train_iters"] = total_train_iters
 
-    # Megatron generation expresses recompute-after-refit engine-side via
-    # `kv_cache_management_mode="recompute"`; the async loop's flag must agree.
-    # Synchronous GRPO does not consume this flag.
-    async_grpo_config = grpo_config.async_grpo
-    if (
-        generation_config["backend"] == "megatron"
-        and async_grpo_config is not None
-        and async_grpo_config.enabled
-    ):
-        recompute_kv_cache = async_grpo_config.recompute_kv_cache_after_weight_updates
-        kv_cache_mode = generation_config["mcore_generation_config"][
-            "kv_cache_management_mode"
-        ]
-        if recompute_kv_cache != (kv_cache_mode == "recompute"):
-            raise ValueError(
-                "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
-                f"{recompute_kv_cache} conflicts with policy.generation."
-                f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
-                "with policy.generation.backend='megatron' the two must agree. "
-                "Either set the flag to true with kv_cache_management_mode="
-                "'recompute', or leave the flag false with 'persist'/'offload'."
-            )
-
     # Define initialization functions that will be used in all paths
     init_reference_model = loss_config.reference_policy_kl_penalty > 0
 
@@ -1546,11 +1221,6 @@ def setup(
             "(reference model is not loaded)."
         )
 
-    # Caller-supplied factory lets the sync trainer swap in a TQ-mediated
-    # Policy subclass without this shared setup needing to know the data
-    # plane exists. Default is the plain Policy class — legacy behavior.
-    _make_policy = policy_factory if policy_factory is not None else Policy
-
     def init_policy(reserved_http_server_ports: Optional[dict[int, int]] = None):
         """Initialize policy training workers."""
         t0 = time.perf_counter()
@@ -1560,7 +1230,7 @@ def setup(
             extra_policy_kwargs["reserved_http_server_ports"] = (
                 reserved_http_server_ports
             )
-        p = _make_policy(
+        p = Policy(
             cluster=train_cluster,
             config=policy_config,
             tokenizer=tokenizer,
@@ -1571,7 +1241,6 @@ def setup(
             init_reference_model=init_reference_model,
             **extra_policy_kwargs,
         )
-        # Keep custom policy_factory call signatures backward compatible.
         p.debug_payload_metrics = grpo_config.debug_payload_metrics
         if remote_transport is not None:
             assert remote_synchronizer_cls is not None
@@ -1584,7 +1253,7 @@ def setup(
         """Initialize vLLM generation workers."""
         t0 = time.perf_counter()
         pg = VllmGeneration(cluster=inference_cluster, config=generation_config)
-        pg.finish_generation()
+        pg.finish_generation(discard_weights=discard_vllm_weights_on_sleep)
         return pg, time.perf_counter() - t0
 
     def init_sglang():
@@ -1809,16 +1478,11 @@ def setup(
         if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
             # Keep optional remote transport dependencies off the default path.
             from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
+                REMOTE_SPARSE_TRANSPORTS,
                 VllmRemoteSparseWeightSynchronizer,
-                validate_vllm_remote_sparse_refit,
             )
 
-            remote_transport = validate_vllm_remote_sparse_refit(
-                generation_config,
-                colocated=colocated_inference,
-                megatron_enabled=policy_config["megatron_cfg"]["enabled"],
-            )
-            assert remote_transport is not None
+            remote_transport = REMOTE_SPARSE_TRANSPORTS[refit_transport]
             remote_synchronizer_cls = VllmRemoteSparseWeightSynchronizer
         elif refit_transport is not None and refit_transport != "nccl_reshard":
             # nccl_reshard is handled below via nccl_reshard_refit_enabled,
@@ -1826,33 +1490,24 @@ def setup(
             checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
             assert checkpoint_engine_config is not None
 
-        if generation_config["vllm_cfg"]["precision"] == "fp8":
-            assert loss_config.use_importance_sampling_correction, (
-                "Importance sampling must be enabled for vLLM FP8 generation for good convergence!"
-            )
-        kv_cache_dtype = generation_config["vllm_cfg"]["kv_cache_dtype"]
-        if kv_cache_dtype.startswith("fp8"):
-            # FP8 KV cache requires FP8 model precision
-            assert generation_config["vllm_cfg"]["precision"] == "fp8", (
-                f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'. "
-                "FP8 KV cache can only be used together with FP8 model weights."
-            )
-        if kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES:
-            assert not (policy_config.get("automodel_cfg") or {}).get("enabled"), (
-                "Automodel backend is not supported with kv cache fp8 enabled."
-            )
-            assert not should_use_async_rollouts(generation_config), (
-                "Async rollouts is not supported with kv cache fp8 enabled."
-            )
-            assert policy_config["megatron_cfg"]["pipeline_model_parallel_size"] == 1, (
-                "Currently when using FP8 KV cache in generation, then in megatron we only support pipeline_model_parallel_size=1. We will add more support in future."
-            )
-
         configure_vllm_for_router_replay(policy_config)
         vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
+        merge_vllm_hf_overrides(vllm_kwargs, policy_config)
 
-        ## make vllm hf overrides match the training policy
-        vllm_kwargs["hf_overrides"] = policy_config.get("hf_config_overrides", {})
+        # Real-quant vLLM loads the policy-exported ModelOpt config, so the
+        # policy is built first rather than in parallel with generation.
+        real_quant_policy = None
+        if real_quant:
+            from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
+
+            real_quant_policy, policy_time = init_policy()
+            setup_timing_metrics.policy_init_time_s = policy_time
+            setup_timing_metrics.parallel_init_enabled = 0.0
+            prepare_real_quant_generation_config(
+                generation_config, real_quant_policy.get_real_quantization_config()
+            )
+            if colocated_inference:
+                real_quant_policy.offload_after_refit()
 
         if enable_nemo_gym:
             # ---- NeMo Gym: reserve vLLM ports up-front so we can hand the
@@ -1878,7 +1533,9 @@ def setup(
                 """Complete the deferred vLLM model load started above."""
                 t0 = time.perf_counter()
                 deferred_vllm.load_and_start()
-                deferred_vllm.finish_generation()
+                deferred_vllm.finish_generation(
+                    discard_weights=discard_vllm_weights_on_sleep
+                )
                 return deferred_vllm, time.perf_counter() - t0
 
             def init_nemo_gym():
@@ -1889,9 +1546,10 @@ def setup(
                     policy_api_key=deferred_vllm.http_server_api_key,
                 )
 
-            # Colocated: vLLM + policy share GPUs -> sequential; otherwise parallel.
-            init_tasks = {}
-            if colocated_inference:
+            init_tasks: dict[str, Callable[[], Any]] = {}
+            if real_quant:
+                init_tasks["vllm"] = init_vllm_deferred
+            elif colocated_inference:
 
                 def init_vllm_then_policy():
                     pg, vllm_t = init_vllm_deferred()
@@ -1921,27 +1579,42 @@ def setup(
                 _shutdown_completed_nemo_gym_startup(submitted.get("nemo_gym"))
                 raise
 
-            if colocated_inference:
+            if real_quant:
+                assert real_quant_policy is not None
+                policy = real_quant_policy
+                policy_generation, vllm_load_time = results["vllm"]
+            elif colocated_inference:
                 policy_generation, vllm_load_time, policy, policy_time = results[
                     "vllm_policy"
                 ]
+                setup_timing_metrics.policy_init_time_s = policy_time
             else:
                 policy_generation, vllm_load_time = results["vllm"]
                 policy, policy_time = results["policy"]
+                setup_timing_metrics.policy_init_time_s = policy_time
             nemo_gym_actor, nemo_gym_time = results["nemo_gym"]
             setup_timing_metrics.generation_init_time_s = (
                 vllm_reserve_time + vllm_load_time
             )
             setup_timing_metrics.generation_init_reserve_time_s = vllm_reserve_time
             setup_timing_metrics.generation_init_load_time_s = vllm_load_time
-            setup_timing_metrics.policy_init_time_s = policy_time
             setup_timing_metrics.nemo_gym_init_time_s = nemo_gym_time
         else:
-            policy_generation, policy = initialize_generation_with_policy(
-                init_generation_fn=init_vllm,
-                colocated_inference=colocated_inference,
-                setup_timing_metrics=setup_timing_metrics,
-            )
+            if real_quant:
+                assert real_quant_policy is not None
+                policy = real_quant_policy
+                policy_generation, vllm_time = init_vllm()
+                setup_timing_metrics.generation_init_time_s = vllm_time
+            else:
+                policy_generation, policy = initialize_generation_with_policy(
+                    init_generation_fn=init_vllm,
+                    colocated_inference=colocated_inference,
+                    setup_timing_metrics=setup_timing_metrics,
+                )
+
+        if real_quant and colocated_inference:
+            # Reload the policy offloaded for vLLM startup.
+            policy.prepare_for_training()
 
         print(
             f"  ✓ Using vLLM backend for generation with {policy_config['model_name']}",
@@ -2003,26 +1676,12 @@ def setup(
     nccl_reshard_refit_enabled = (
         generation_config.get("refit_transport") == "nccl_reshard"
     )
-    if nccl_reshard_refit_enabled:
-        check_nccl_reshard_refit_support(master_config)
-
-    refit_transport = generation_config.get("refit_transport")
-    if refit_transport is not None and not (
-        backend == "vllm"
-        or (backend == "megatron" and refit_transport in ("mcore", "nccl_reshard"))
-        or (backend == "trtllm" and refit_transport == "nccl_reshard")
-    ):
-        raise NotImplementedError(
-            f"refit_transport={refit_transport!r} is not supported for "
-            f"policy.generation.backend={backend!r}. "
-            "Set policy.generation.refit_transport=null. Megatron generation "
-            "supports refit_transport='mcore' or 'nccl_reshard'; TRT-LLM "
-            "generation supports 'nccl_reshard'."
-        )
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:
-            init_megatron_weight_synchronizer(policy, policy_generation)
+            init_megatron_weight_synchronizer(
+                policy, cast(MegatronGeneration, policy_generation)
+            )
         if enable_nemo_gym:
             MegatronGeneration.verify_served_addresses(
                 policy_generation.dp_openai_server_base_urls, reserved_urls
@@ -2306,9 +1965,6 @@ def dynamic_sampling(
                 dynamic_sampling_max_gen_batches = (
                     master_config.grpo.dynamic_sampling_max_gen_batches
                 )
-                assert dynamic_sampling_max_gen_batches > 0, (
-                    "When using grpo.use_dynamic_sampling, grpo.dynamic_sampling_max_gen_batches must be > 0"
-                )
                 if dynamic_sampling_num_gen_batches <= dynamic_sampling_max_gen_batches:
                     print(
                         f"Generation sample buffer size: {filtered_prompts_size} is smaller than train_prompts_size: {train_prompts_size}. Processed {dynamic_sampling_num_gen_batches} batches so far out of {dynamic_sampling_max_gen_batches}."
@@ -2491,68 +2147,6 @@ def add_grpo_token_loss_masks_and_generation_logprobs(
                     message[key] = torch.zeros_like(token_ids)
 
 
-def _resolve_message_level_advantage_penalties(
-    master_config: MasterConfig,
-) -> tuple[float | None, float | None]:
-    """Return configured message-level penalties and validate feature support."""
-    invalid_tool_call_advantage = master_config.grpo.invalid_tool_call_advantage
-    malformed_thinking_advantage = master_config.grpo.malformed_thinking_advantage
-    if invalid_tool_call_advantage is None and malformed_thinking_advantage is None:
-        return invalid_tool_call_advantage, malformed_thinking_advantage
-
-    # The is_invalid_tool_call / has_malformed_thinking flags these penalties rely on
-    # are only populated by the NeMo-Gym environment. Without that path the penalties
-    # would silently no-op, so fail loudly instead.
-    if not should_use_nemo_gym(master_config):
-        raise ValueError(
-            "grpo.invalid_tool_call_advantage / grpo.malformed_thinking_advantage require "
-            "the NeMo-Gym path (env.should_use_nemo_gym=true); they are not supported with "
-            "the native generation path."
-        )
-    return invalid_tool_call_advantage, malformed_thinking_advantage
-
-
-def _raise_if_reward_penalties_enabled_without_nemo_gym(
-    master_config: MasterConfig,
-    *,
-    enable_nemo_gym: bool,
-) -> None:
-    """Validate reward-zeroing penalties are only used with NeMo-Gym."""
-    if enable_nemo_gym:
-        return
-
-    if not any(
-        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
-    ):
-        return
-
-    raise ValueError(
-        "reward_penalties require the NeMo-Gym path "
-        "(env.should_use_nemo_gym=true); they are not supported with the native "
-        "generation path."
-    )
-
-
-def _raise_if_length_penalty_enabled_without_nemo_gym(
-    master_config: MasterConfig,
-    *,
-    enable_nemo_gym: bool,
-) -> None:
-    """Validate grpo.length_penalty is only used with NeMo-Gym.
-
-    The hook lives in the NeMo-Gym rollout postprocessor, so a native-path run
-    with the block set would train on unadjusted rewards without any error.
-    """
-    if enable_nemo_gym or master_config.grpo.length_penalty is None:
-        return
-
-    raise ValueError(
-        "grpo.length_penalty requires the NeMo-Gym path "
-        "(env.should_use_nemo_gym=true); it is not supported with the native "
-        "generation path."
-    )
-
-
 def _apply_message_level_advantage_penalties(
     train_data: BatchedDataDict[ClippedPGLossDataDict],
     message_logs: list[LLMMessageLogType | VLMMessageLogType],
@@ -2668,15 +2262,11 @@ def _apply_configured_message_level_advantage_penalties(
     log_config: bool = False,
 ) -> Optional[dict[str, float]]:
     """Resolve config and apply message-level advantage penalties."""
-    (
-        invalid_tool_call_advantage,
-        malformed_thinking_advantage,
-    ) = _resolve_message_level_advantage_penalties(master_config)
     return _apply_message_level_advantage_penalties(
         train_data=train_data,
         message_logs=message_logs,
-        invalid_tool_call_advantage=invalid_tool_call_advantage,
-        malformed_thinking_advantage=malformed_thinking_advantage,
+        invalid_tool_call_advantage=master_config.grpo.invalid_tool_call_advantage,
+        malformed_thinking_advantage=master_config.grpo.malformed_thinking_advantage,
         log_config=log_config,
     )
 
@@ -2689,16 +2279,6 @@ def _preserve_router_replay_routed_experts(
     """Carry rollout-recorded routes into policy worker inputs when R3 is enabled."""
     if router_replay_enabled(policy_config) and "routed_experts" in flat_messages:
         target["routed_experts"] = flat_messages["routed_experts"]
-
-
-def _draft_needs_sample_ids(policy_config: PolicyConfig) -> bool:
-    """Whether the draft trainer plans batches by stable rollout-row identity."""
-    draft = coerce_draft_config(policy_config.get("draft"))
-    return (
-        draft is not None
-        and draft.enabled
-        and draft.speculator_type in MEGATRON_BLOCK_DRAFT_ALGOS
-    )
 
 
 def _attach_grpo_draft_sample_ids(
@@ -2831,7 +2411,7 @@ def _baseline_valid_mask(
     synthetic placeholder, is not a measurement of the policy); every other row
     is 1. ``grpo.masked_reward_policy`` decides whether the trainers use it
     (``exclude``) or let every row with a nonzero dataset weight vote
-    (``include``, see ``_include_valid_mask``); see
+    (``include`` and ``exclude_infra``, see ``_include_valid_mask``); see
     ``_dynamic_sampling_valid_mask`` and ``_advantage_valid_mask``.
 
     Participation is binary because ``calculate_baseline_and_std_per_prompt``
@@ -2887,7 +2467,7 @@ def _apply_mask_sample_filter(repeated_batch: BatchedDataDict[DatumSpec]) -> int
 
 def _apply_async_sample_masks(
     repeated_batch: BatchedDataDict[DatumSpec],
-    overlong_filtering: bool,
+    overlong_filtering: bool | torch.Tensor,
     timer: Optional[Timer] = None,
 ) -> tuple[dict[str, int], int]:
     """Zero loss_multiplier for masked async rows and attribute each mask once.
@@ -2901,7 +2481,9 @@ def _apply_async_sample_masks(
     Args:
         repeated_batch: Training batch; ``loss_multiplier`` is updated in place.
         overlong_filtering: Whether truncated rows are masked. When enabled,
-            ``truncated`` is required, as in the sync path.
+            ``truncated`` is required, as in the sync path. A boolean tensor of
+            one entry per row instead masks only the truncated rows whose entry
+            is True (``grpo.agent_overrides``).
         timer: Optional timer. The overlong and mask_sample steps keep their
             historical ``overlong_filter`` / ``mask_sample_filter`` labels.
 
@@ -2919,6 +2501,17 @@ def _apply_async_sample_masks(
         )
     batch_size = loss_multiplier.numel()
     eligible = loss_multiplier != 0
+    overlong_rows: Optional[torch.Tensor] = None
+    if isinstance(overlong_filtering, torch.Tensor):
+        overlong_rows = overlong_filtering.reshape(-1).to(
+            device=eligible.device, dtype=torch.bool
+        )
+        if overlong_rows.numel() != batch_size:
+            raise ValueError(
+                f"overlong_filtering has {overlong_rows.numel()} rows; "
+                f"expected {batch_size}"
+            )
+        overlong_filtering = bool(overlong_rows.any().item())
     sample_mask_metrics = {
         "num_masked_seqs_by_loss_multiplier": int((~eligible).sum().item()),
         "num_masked_seqs_by_overlong_filtering": 0,
@@ -2935,7 +2528,7 @@ def _apply_async_sample_masks(
     # placeholder row plus a row-aligned marker column, and a reason here that
     # masks marked rows ahead of overlong filtering and reports
     # num_masked_seqs_by_empty_response_output. The producer runs in the shared
-    # Gym actor, so it must be opt-in until the sync, grpo_sync, distillation,
+    # Gym actor, so it must be opt-in until the sync, distillation,
     # and single-controller paths also mask the placeholder rows.
     # (field, metric, timer label, required, enabled)
     mask_reasons = [
@@ -2974,6 +2567,8 @@ def _apply_async_sample_masks(
                     f"expected {batch_size}"
                 )
             candidate_mask = candidate_mask.to(device=eligible.device, dtype=torch.bool)
+            if field_name == "truncated" and overlong_rows is not None:
+                candidate_mask = candidate_mask & overlong_rows
             if field_name == "mask_sample":
                 num_mask_sample_filtered = int(candidate_mask.sum().item())
             newly_masked = eligible & candidate_mask
@@ -2998,24 +2593,48 @@ def _binary_participation(loss_weights: torch.Tensor) -> torch.Tensor:
     return (loss_weights != 0).to(dtype)
 
 
+def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
+    """True for ``include`` and ``exclude_infra``, which vote by dataset weight.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    return grpo_config.masked_reward_policy in ("include", "exclude_infra")
+
+
+def exclude_infra_policy_kinds(
+    grpo_config: GRPOConfig | None,
+) -> frozenset[str] | None:
+    """``grpo.policy_failure_kinds`` under ``exclude_infra``, else ``None``.
+
+    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    """
+    if grpo_config is None or grpo_config.masked_reward_policy != "exclude_infra":
+        return None
+    return frozenset(grpo_config.policy_failure_kinds)
+
+
 def _include_valid_mask(
     dataset_loss_multiplier: torch.Tensor | list[float] | None,
     like: torch.Tensor,
 ) -> torch.Tensor:
-    """The ``include`` population: every row whose dataset weight is nonzero.
+    """The ``include``/``exclude_infra`` population: every row whose dataset weight is nonzero.
 
-    ``include`` keeps the rows the in-trainer filters drop from the loss voting
+    Both keep the rows the in-trainer filters drop from the loss voting
     (``mask_sample``, truncated rows under ``overlong_filtering``, rows masked
     by ``seq_logprob_error_threshold``): their rewards are measurements of the
     policy. A prompt the dataset could not fit into the sequence limit is
     different: ``nemo_rl/data/processors.py`` cuts it to a few tokens and gives
     it ``loss_multiplier == 0`` before any rollout, so its rows are unusable,
-    not masked rewards, and no trainer lets them vote under either policy (the
+    not masked rewards, and no trainer lets them vote under any policy (the
     SingleController stage reads the same weight from its data-plane
-    ``sample_mask``). ``dataset_loss_multiplier`` must therefore be the weight
-    before the in-trainer filters; every filter clones the column before
-    rewriting it, so a reference taken ahead of them stays the dataset weight.
-    ``None`` (a batch without the column) lets every row vote.
+    ``sample_mask``). Under ``exclude_infra`` the rollout builders also give a
+    weight of 0 to every row the environment masked for an infrastructure
+    failure (its ``failure_kind`` is not in ``grpo.policy_failure_kinds``): its
+    reward measured nothing about the policy either.
+    ``dataset_loss_multiplier`` must therefore be the weight before the
+    in-trainer filters; every filter clones the column before rewriting it, so
+    a reference taken ahead of them stays the dataset weight. ``None`` (a batch
+    without the column) lets every row vote.
     """
     if dataset_loss_multiplier is None:
         return torch.ones_like(like)
@@ -3033,14 +2652,14 @@ def _advantage_valid_mask(
 ) -> torch.Tensor:
     """Statistics participation at the estimator, per ``grpo.masked_reward_policy``.
 
-    ``include`` lets every row with a nonzero dataset weight vote
-    (``_include_valid_mask``); ``exclude`` lets the rows with a nonzero (final)
-    loss weight vote. Both return a binary mask and leave ``sample_mask``
-    unchanged. The legacy and TransferQueue trainers carry no synthetic
-    placeholder rows; the SingleController stage excludes its token-capture
-    placeholders itself (see ``advantage_stage.py``).
+    ``include`` and ``exclude_infra`` let every row with a nonzero dataset
+    weight vote (``_include_valid_mask``); ``exclude`` lets the rows with a
+    nonzero (final) loss weight vote. All return a binary mask and leave
+    ``sample_mask`` unchanged. The legacy trainers carry no
+    synthetic placeholder rows; the SingleController stage excludes its
+    token-capture placeholders itself (see ``advantage_stage.py``).
     """
-    if grpo_config.masked_reward_policy == "include":
+    if _votes_by_dataset_weight(grpo_config):
         return _include_valid_mask(dataset_loss_multiplier, sample_mask)
     return _binary_participation(sample_mask)
 
@@ -3056,10 +2675,11 @@ def _logprob_sample_mask(
     ``token_mask * sample_mask`` (``mask_filtered_logprobs_outside_tokens``).
     The reference pass is never filtered: ``use_reference_model`` disables
     top-k/top-p, so reference logprobs are always real. A row that carries no
-    loss but votes in the advantage statistics (``include``) would therefore
-    reach Reinforce++'s KL-in-reward and the batch normalization with a zeroed
-    policy logprob against a real reference, so the statistics rows, not the
-    loss rows, decide which policy logprobs stay real. The training
+    loss but votes in the advantage statistics (``include``, ``exclude_infra``)
+    would therefore reach Reinforce++'s KL-in-reward and the batch
+    normalization with a zeroed policy logprob against a real reference, so
+    the statistics rows, not the loss rows, decide which policy logprobs stay
+    real. The training
     ``sample_mask`` is left unchanged; under ``exclude`` both masks select the
     same rows.
     """
@@ -3074,15 +2694,16 @@ def _dynamic_sampling_valid_mask(
     Dynamic-sampling admission, the group baseline/std and the ``env_baseline``
     all take this mask, so one policy decides which groups are admitted and
     which rewards they are centred on. It runs before the in-trainer filters,
-    so ``loss_multiplier`` is still the dataset weight here: ``include`` lets
-    every row with a nonzero dataset weight vote (``_include_valid_mask``).
+    so ``loss_multiplier`` is still the dataset weight here: ``include`` and
+    ``exclude_infra`` let every row with a nonzero dataset weight vote
+    (``_include_valid_mask``).
     ``exclude`` starts from ``_baseline_valid_mask`` and, under
     ``overlong_filtering``, also drops truncated rows: the rows the loss drops
     later in the step. Sequence-logprob-error masking runs after this stage,
     so it only reaches ``_advantage_valid_mask``.
     """
     rewards = repeated_batch["total_reward"]
-    if grpo_config.masked_reward_policy == "include":
+    if _votes_by_dataset_weight(grpo_config):
         return _include_valid_mask(
             repeated_batch["loss_multiplier"]
             if "loss_multiplier" in repeated_batch
@@ -3142,11 +2763,6 @@ def _write_latest_checkpoint_status(
         json.dump(status, f)
 
 
-def _get_effort_config(master_config: MasterConfig) -> Optional[EffortLevelsConfig]:
-    """Return the effort-levels reward-shaping config from env.nemo_gym, if set."""
-    return get_effort_config(master_config.env)
-
-
 def _pad_teacher_logprobs(teacher_logprobs: torch.Tensor, train_S: int) -> torch.Tensor:
     """Right-zero-pad teacher logprobs ``[B, teacher_S]`` to ``train_S``.
 
@@ -3188,8 +2804,6 @@ def _create_advantage_estimator(master_config: MasterConfig):
 
     adv_estimator_name = adv_estimator_config.name
     if adv_estimator_name == "opd":
-        opd_module.assert_prev_logprobs_available(master_config)
-        opd_module.assert_trust_region_supported(master_config)
         # Warn if loss_fn is not configured per MOPD paper recommendations.
         if not loss_config.disable_ppo_ratio:
             warnings.warn(
@@ -3406,36 +3020,10 @@ def _placeholder_seq_logprob_error_metrics() -> dict[str, float]:
     }
 
 
-def _validate_use_kl_in_reward_compat(master_config: MasterConfig) -> None:
-    """Reject ``use_kl_in_reward`` when the KL term would read zero placeholder logprobs.
-
-    ``force_on_policy_ratio`` (without ``seq_logprob_error_threshold``) skips
-    the prev_logprobs forward and passes a zero placeholder to the advantage
-    estimator; ``use_kl_in_reward`` then applies
-    ``kl_coef * calculate_kl(zeros, ref)`` which corrupts the advantage.
-    ``kl_coef=0`` (``reference_policy_kl_penalty=0``) zeros the term regardless,
-    so that case is allowed.
-    """
-    loss_config = master_config.loss_fn
-    if loss_config.use_kl_in_reward and loss_config.reference_policy_kl_penalty != 0:
-        assert not opd_module._skip_prev_logprobs(master_config), (
-            "loss_fn.use_kl_in_reward with nonzero loss_fn.reference_policy_kl_penalty "
-            "requires real prev_logprobs, but force_on_policy_ratio (without "
-            "grpo.seq_logprob_error_threshold) zeros them — KL would be computed "
-            "against a zero placeholder."
-        )
-
-
 def _resolve_logprob_skip_flags(
     master_config: MasterConfig,
 ) -> tuple[bool, bool | None]:
-    """Return (skip_prev_logprobs, skip_reference_logprobs); warn on incompatible combos.
-
-    Skip prev_logprobs when force_on_policy_ratio=True unless the sequence
-    threshold is evaluated before training rather than inside the loss.
-    Skip reference_policy_logprobs when
-    ``grpo.skip_reference_policy_logprobs_calculation`` is set.
-    """
+    """Return the skip flags for previous and reference policy logprobs."""
     # todo @jiaqi: is there a better way to skip prev_logprobs computation while still computing the seq-level error metrics?
     if (
         master_config.loss_fn.force_on_policy_ratio
@@ -3447,7 +3035,7 @@ def _resolve_logprob_skip_flags(
             "Computing prev_logprobs anyway for seq-level error masking."
         )
     return (
-        opd_module._skip_prev_logprobs(master_config),
+        skip_policy_logprob(master_config.loss_fn, master_config.grpo),
         master_config.grpo.skip_reference_policy_logprobs_calculation,
     )
 
@@ -3630,13 +3218,8 @@ def _validation_early_stop_message(
     initial: bool = False,
 ) -> Optional[str]:
     """Stop message when the early-stop threshold is reached, else None."""
-    if stop_metric is None:
+    if stop_metric is None or stop_threshold is None:
         return None
-    # setup() guards this pairing at startup; keep the invariant visible here.
-    assert stop_threshold is not None, (
-        "grpo.stop_at_validation_threshold must be set when "
-        "grpo.stop_at_validation_metric is set"
-    )
     value = _validation_stop_value(val_metrics, stop_metric)
     if value < stop_threshold:
         return None
@@ -3703,6 +3286,13 @@ def _grpo_train_impl(
     val_period = master_config.grpo.val_period
     val_start_at = master_config.grpo.val_start_at
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
+    discard_weights_on_sleep = (
+        master_config.policy["generation"]["backend"] == "vllm"
+        and cast(VllmConfig, master_config.policy["generation"])["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
+    )
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
@@ -3736,7 +3326,9 @@ def _grpo_train_impl(
             logger=logger,
             processor=processor,
         )
-        policy_generation.finish_generation()
+        policy_generation.finish_generation(discard_weights=discard_weights_on_sleep)
+        if discard_weights_on_sleep:
+            POLICY_GENERATION_STALE = True
         logger.log_metrics(val_metrics, current_step, prefix="validation")
         logger.log_metrics(validation_timings, current_step, prefix="timing/validation")
         if master_config.grpo.debug_payload_metrics:
@@ -3840,7 +3432,7 @@ def _grpo_train_impl(
                             ),
                         )
                     )
-                    if _draft_needs_sample_ids(master_config.policy):
+                    if draft_needs_sample_ids(master_config.policy.get("draft")):
                         _attach_grpo_draft_sample_ids(
                             repeated_batch,
                             num_generations_per_prompt=master_config.grpo.num_generations_per_prompt,
@@ -3966,12 +3558,15 @@ def _grpo_train_impl(
                             ),
                             max_rollout_turns=None,
                             greedy=False,
-                            effort_config=_get_effort_config(master_config),
+                            effort_config=get_effort_config(master_config.env),
                             reward_penalty_config=master_config.reward_penalties,
                             length_penalty_config=master_config.grpo.length_penalty,
                             thinking_tags=get_nemo_gym_thinking_tags(master_config.env),
                             mask_env_flagged_samples=should_mask_flagged_samples(
                                 master_config.env
+                            ),
+                            policy_failure_kinds=exclude_infra_policy_kinds(
+                                master_config.grpo
                             ),
                             deduplicate_multimodal_data=(
                                 master_config.grpo.deduplicate_multimodal_data
@@ -4033,7 +3628,6 @@ def _grpo_train_impl(
                         )
                     repeated_batch[PROMPT_GROUP_IDS_KEY] = prompt_group_ids
                     del prompt_group_ids
-                    policy_generation.finish_generation()
                     # Collect generation logger metrics for performance reporting after each generation step
                     # inflight batch sizes and num pending samples are collected from each worker
                     if policy_generation is not None:
@@ -4170,6 +3764,13 @@ def _grpo_train_impl(
                     baseline = repeated_batch["baseline"]
                     std = repeated_batch["std"]
 
+                    with timer.time("generation_finalize"):
+                        policy_generation.finish_generation(
+                            discard_weights=(
+                                discard_weights_on_sleep and is_batch_complete
+                            )
+                        )
+
                     # If the current batch is not enough to fill the buffer during dynamic sampling, we update the cache and process the next batch.
                     if not is_batch_complete:
                         continue
@@ -4259,13 +3860,13 @@ def _grpo_train_impl(
                             enabled=master_config.grpo.debug_payload_metrics,
                         )
                     )
-                    # Router replay (R3) on the legacy data_plane.enabled=false
-                    # driver path: routed_experts already rides flat_messages
+                    # Router replay (R3) on the legacy driver path:
+                    # routed_experts already rides flat_messages
                     # (attached to message_log during rollout, then batched into
                     # a [B, S, L, K] tensor by batched_message_log_to_flat_message),
                     # but the train_data whitelist above drops it. Copy it back so
                     # the Megatron worker's train-stage router-replay guard finds
-                    # it. Mirrors the TQ producer (sync_rollout_actor.py).
+                    # it.
                     _preserve_router_replay_routed_experts(
                         train_data, flat_messages, master_config.policy
                     )
@@ -4519,7 +4120,11 @@ def _grpo_train_impl(
                         logger=logger,
                         processor=processor,
                     )
-                    policy_generation.finish_generation()
+                    policy_generation.finish_generation(
+                        discard_weights=discard_weights_on_sleep
+                    )
+                    if discard_weights_on_sleep and not is_last_step:
+                        POLICY_GENERATION_STALE = True
                     logger.log_metrics(
                         validation_timings, total_steps + 1, prefix="timing/validation"
                     )
@@ -4585,8 +4190,9 @@ def _grpo_train_impl(
                         "draft_grad_norm"
                     ].numpy()
                 if master_config.grpo.use_dynamic_sampling:
-                    metrics["filtered_reward"] = rewards.numpy()
-                    metrics["reward"] = repeated_batch["total_reward"].numpy()
+                    metrics["unfiltered_reward"] = repeated_batch[
+                        "total_reward"
+                    ].numpy()
 
                 metrics.update(train_results["all_mb_metrics"])
                 metrics.update(gen_step_metrics)
@@ -4607,14 +4213,14 @@ def _grpo_train_impl(
                         "draft_lr",
                         "wd",
                         "reward",
-                        "filtered_reward",
+                        "unfiltered_reward",
                         "global_valid_seqs",
                         "global_valid_toks",
                         "mean_prompt_length",
                     }:
                         metrics[k] = np.mean(v).item()
                     elif isinstance(v, (np.ndarray, list)):
-                        metrics[k] = np.sum(v).item()
+                        metrics[k] = sum_metric_values(v)
                     else:
                         print(f"Skipping aggregation for {k} ({type(v)})")
                 finalize_draft_ratio_metrics(metrics)
@@ -4763,9 +4369,6 @@ def _grpo_train_impl(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages["content"]
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -4834,13 +4437,11 @@ def _grpo_train_impl(
                     else "not reported"
                 )
             )
+            print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             if master_config.grpo.use_dynamic_sampling:
-                print(f"  • Avg Filtered Reward: {np.mean(rewards.numpy()):.4f}")
                 print(
-                    f"  • Avg Total Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
+                    f"  • Avg Unfiltered Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
                 )
-            else:
-                print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             print(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
@@ -4888,7 +4489,7 @@ def _grpo_train_impl(
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
-                performance_metrics, total_steps + 1, prefix="performance"
+                performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
             )
             # step_finished=True here since this is the final log of our current step.
             logger.log_metrics(
@@ -4983,6 +4584,32 @@ def grpo_train(
         shutdown_environments(task_to_env, val_task_to_env)
 
 
+def aggregate_validation_metrics(
+    rewards: list[float], total_length_tokens: float | None, generations_per_prompt: int
+) -> dict[str, float]:
+    """Compute rollout-weighted means and the fraction of prompts solved at K."""
+    num_samples = len(rewards)
+    if num_samples == 0:
+        return {VALIDATION_ACCURACY_KEY: 0.0, VALIDATION_AVG_LENGTH_KEY: 0.0}
+
+    rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
+    metrics = {VALIDATION_ACCURACY_KEY: rewards_tensor.mean().item()}
+    if total_length_tokens is not None:
+        metrics[VALIDATION_AVG_LENGTH_KEY] = total_length_tokens / num_samples
+    if generations_per_prompt > 1:
+        assert num_samples % generations_per_prompt == 0, (
+            "Validation rewards must be divisible by grpo.val_num_generations_per_prompt"
+        )
+        metrics[VALIDATION_PASS_K_KEY] = (
+            (rewards_tensor.view(-1, generations_per_prompt) > 0)
+            .any(dim=1)
+            .float()
+            .mean()
+            .item()
+        )
+    return metrics
+
+
 def validate(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -5007,7 +4634,6 @@ def validate(
         evaluate_span("grpo", **{RL_ITERATION_ATTR: step}),
     ):
         print(f"▶ Starting validation at step {step}...", flush=True)
-        # >= 1 is validated in setup().
         val_num_generations_per_prompt = (
             master_config.grpo.val_num_generations_per_prompt
         )
@@ -5016,6 +4642,7 @@ def validate(
         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
         total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
+        additional_metrics_to_report: dict[str, Any] = {}
 
         max_val_samples = master_config.grpo.max_val_samples
         val_batch_size = master_config.grpo.val_batch_size
@@ -5031,7 +4658,6 @@ def validate(
             if val_num_generations_per_prompt > 1:
                 val_batch = val_batch.repeat_interleave(val_num_generations_per_prompt)
 
-            additional_metrics_to_report = dict()
             # Generate responses (updates the LLMMessageLogType in batch_with_msg_logs)
             # Use async rollouts when enabled by config/backend defaults.
             # We cascade NeMo-Gym first since NeMo-Gym also uses async rollouts.
@@ -5066,7 +4692,7 @@ def validate(
                     ),
                     max_rollout_turns=None,
                     greedy=False,
-                    effort_config=_get_effort_config(master_config),
+                    effort_config=get_effort_config(master_config.env),
                     reward_penalty_config=master_config.reward_penalties,
                     # No length_penalty_config here: validation metrics
                     # (accuracy/pass_k) must reflect the raw env reward, and the
@@ -5081,6 +4707,9 @@ def validate(
                         master_config.grpo.deduplicate_multimodal_data
                     ),
                     debug_payload_metrics=master_config.grpo.debug_payload_metrics,
+                    # RL does not train on validation rollouts, so Gym captures none of their
+                    # model calls: a token-capture run stages nothing for them.
+                    skip_token_capture=True,
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
@@ -5128,38 +4757,15 @@ def validate(
 
             all_message_logs.extend(to_env)
 
-        # Calculate validation metrics. accuracy is the mean reward over all
-        # rollouts; grouped validation (val_num_generations_per_prompt > 1)
-        # additionally reports pass@k over each prompt's k rollouts as pass_k.
-        num_samples = len(total_rewards)
-        pass_k = None
-        if num_samples > 0:
-            rewards_t = torch.tensor(total_rewards, dtype=torch.float32)
-            accuracy = rewards_t.mean().item()
-            if val_num_generations_per_prompt > 1:
-                assert num_samples % val_num_generations_per_prompt == 0, (
-                    "Validation rewards must be divisible by "
-                    "grpo.val_num_generations_per_prompt"
-                )
-                pass_k = (
-                    (rewards_t.view(-1, val_num_generations_per_prompt) > 0)
-                    .any(dim=1)
-                    .float()
-                    .mean()
-                    .item()
-                )
-        else:
-            accuracy = 0.0
-
-        avg_length = total_length_tokens / num_samples if num_samples > 0 else 0.0
-
-        val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
-            **additional_metrics_to_report,
-        }
+        val_metrics = aggregate_validation_metrics(
+            total_rewards, total_length_tokens, val_num_generations_per_prompt
+        )
+        accuracy = val_metrics[VALIDATION_ACCURACY_KEY]
+        avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
+        pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
+        val_metrics.update(additional_metrics_to_report)
         if pass_k is not None:
-            val_metrics["pass_k"] = pass_k
+            val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
         # Print sample conversations only once at the end of validation
         try:
@@ -5219,7 +4825,7 @@ def aggregate_rollout_metrics(
     - Metrics ending with "/std_in_group": summarize the per-group values
     - Metrics ending with "/min" or starting with "min_" (excluding "_rate" suffix): take the minimum
     - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
-    - "total_turns": summed
+    - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
     - All other numeric metrics: averaged
 
@@ -5243,7 +4849,8 @@ def aggregate_rollout_metrics(
             aggregated[k] = min(v)
         elif k.endswith("/max") or (k.startswith("max_") and not k.endswith("_rate")):
             aggregated[k] = max(v)
-        elif k == "total_turns":
+        elif k == "total_turns" or k.endswith("/num_groups"):
+            # Counts add up across groups; averaging would always give 1.
             aggregated[k] = sum(v)
         elif k == "trajectory_duration_s":
             sorted_v = sorted(v)
@@ -5380,38 +4987,7 @@ def async_grpo_train(
         processor: Optional multimodal processor used to attach compact policy
             media to NeMo Gym prompt rows.
     """
-    # Ensure we are running with a compatible async generation backend.
-    # Async GRPO supports vLLM, Megatron, and TRT-LLM;
-    # SGLang async rollouts do not support the async GRPO replay path.
-    generation_config = master_config.policy["generation"]
-    backend = generation_config.get("backend", "") if generation_config else ""
-    assert backend in ("vllm", "megatron", "trtllm"), (
-        "Async GRPO supports the vLLM, Megatron, and TRT-LLM generation backends; "
-        f"got policy.generation.backend={backend!r}."
-    )
-    assert should_use_async_rollouts(generation_config), (
-        "Async GRPO requires Megatron, or an async vLLM or TRT-LLM "
-        "generation engine. Set "
-        "policy.generation.vllm_cfg.async_engine=true (vLLM), or "
-        "policy.generation.trtllm_cfg.async_engine=true (TRT-LLM). "
-        "Megatron Inference always uses its async engine."
-    )
-    assert master_config.loss_fn.use_importance_sampling_correction, (
-        "Importance sampling correction must be enabled for async GRPO for good convergence due to off-policy samples!"
-    )
     max_generation_failures = master_config.grpo.async_grpo.max_generation_failures
-
-    if router_replay_enabled(master_config.policy) and (
-        master_config.data_plane or {}
-    ).get("enabled", False):
-        raise NotImplementedError(
-            "policy.router_replay.enabled=true with async GRPO on this "
-            "entrypoint is supported only when data_plane.enabled=false. For "
-            "async + TransferQueue, use the SingleController entrypoint: "
-            "examples/run_grpo_single_controller.py with e.g. "
-            "examples/configs/recipes/llm/"
-            "grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async-single-controller.yaml"
-        )
 
     if master_config.grpo.async_grpo.max_trajectory_age_steps > 1:
         if not master_config.grpo.async_grpo.in_flight_weight_updates:
@@ -5465,10 +5041,6 @@ def async_grpo_train(
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
-
-    assert (not colocated_inference) or (
-        isinstance(policy_generation, MegatronGeneration)
-    ), "Colocated async GRPO is only supported for the Megatron generation backend."
 
     # Initialize advantage estimator
     adv_estimator = _create_advantage_estimator(master_config)
@@ -6574,7 +6146,7 @@ def async_grpo_train(
                     }:
                         metrics[k] = np.mean(v).item()
                     else:
-                        metrics[k] = np.sum(v).item()
+                        metrics[k] = sum_metric_values(v)
                 finalize_draft_ratio_metrics(metrics)
                 _update_adaptive_loss_state(loss_fn, metrics)
                 metrics.update(rollout_metrics)
@@ -6745,10 +6317,6 @@ def async_grpo_train(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages_content
                 log_data["rewards"] = rewards.tolist()
-                if master_config.grpo.use_dynamic_sampling:
-                    # In dynamic sampling, `rewards` corresponds to filtered rewards
-                    log_data["filtered_rewards"] = rewards.tolist()
-                    log_data["rewards"] = repeated_batch["total_reward"].tolist()
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -6872,7 +6440,7 @@ def async_grpo_train(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
-            logger.log_metrics(performance_metrics, step + 1, prefix="performance")
+            logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.

@@ -33,7 +33,7 @@ on:
           - L0
           - L1
           - L2
-        description: Test level to run. docs = doc tests only (reuses main container, or the release branch's container for PRs to a release branch), Lfast = fast subset (reuses main container, or the release branch's container for PRs to a release branch), L0 = unit/docs/lint, L1 = L0 + functional, L2 = same as L1 today (plan to add convergence tests)
+        description: Test level to run. docs = lint and Sphinx docs build only (no container or GPU), Lfast = fast subset (reuses main container, or the release branch's container for PRs to a release branch), L0 = unit/docs/lint, L1 = L0 + functional, L2 = same as L1 today (plan to add convergence tests)
       test_script_pattern:
         description: "Case-insensitive substring used to select unit and functional test script names (for example, Megatron_1 or Vllm)."
         required: false
@@ -58,6 +58,8 @@ on:
         required: false
         default: ""
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'main' }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -68,6 +70,9 @@ env:
 jobs:
   pre-flight:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       test_level: ${{ steps.evaluate.outputs.test_level }}
       image_tag: ${{ steps.evaluate.outputs.image_tag }}
@@ -98,12 +103,15 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Determine base and head references
         id: base-head-ref
         env:
           IS_PULL_REQUEST_REF: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
           PR_INFO_JSON: ${{ steps.get-pr-info.outputs.pr-info }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
         run: |
           cache_scope=""
           if [[ "$IS_PULL_REQUEST_REF" == "true" && -n "$PR_INFO_JSON" ]]; then
@@ -122,15 +130,15 @@ jobs:
             fi
           else
             # Runs on the release branch itself (push after a merge) own that branch's caches and image tag.
-            if [[ "${{ github.ref_name }}" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              cache_scope="${{ github.ref_name }}"
+            if [[ "$REF_NAME" =~ ^r[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              cache_scope="$REF_NAME"
             fi
             base_ref="HEAD~1"
             base_sha=$(git rev-parse HEAD~1)
             head_ref="HEAD"
-            head_sha="${{ github.sha }}"
-            test_sha="${{ github.sha }}"
-            head_label="${{ github.ref_name }}"
+            head_sha="$EVENT_SHA"
+            test_sha="$EVENT_SHA"
+            head_label="$REF_NAME"
             ci_label=""
             has_skip_cicd="false"
           fi
@@ -155,9 +163,13 @@ jobs:
             doc:
               - '**.md'
               - docs/**
+              - fern/versions/*.yml
+              - fern/versions/*/pages/**
             src:
               - '!**.md'
               - '!docs/**'
+              - '!fern/versions/*.yml'
+              - '!fern/versions/*/pages/**'
 
       - name: Evaluate conditions
         id: evaluate
@@ -185,7 +197,7 @@ jobs:
           # Run CI only (on main or if label is attached) and if it's not only docs
           # Determine test level based on conditions
           if [[ "$DOCS_ONLY" == "true" || "$LABEL" == "CI:docs" ]]; then
-            # For doc-only changes, run only doc tests
+            # For doc-only changes, run only lint and the docs build
             TEST_LEVEL="docs"
           elif [[ "$LABEL" == "CI:Lfast" ]]; then
             TEST_LEVEL="Lfast"
@@ -288,8 +300,9 @@ jobs:
             echo "megatron_lm_commit=${MEGATRON_LM_COMMIT,,}"
           } | tee -a "$GITHUB_OUTPUT"
 
-          # Determine image tag: Lfast and docs reuse a prebuilt container, workflow_dispatch can override.
-          # Lfast and docs on a release-branch PR reuse that branch's container (published only by builds of
+          # Determine image tag: Lfast reuses a prebuilt container, workflow_dispatch can override.
+          # docs runs no container, but a nonempty tag still skips the container build.
+          # Lfast on a release-branch PR reuses that branch's container (published only by builds of
           # the release branch itself after merges) because the main container carries main's TRT-LLM wheel,
           # not the release branch's. PR builds never overwrite it.
           IMAGE_TAG=""
@@ -304,6 +317,7 @@ jobs:
           echo "image_tag=$IMAGE_TAG" | tee -a "$GITHUB_OUTPUT"
 
   ephemeral-runner-routing:
+    permissions: {}
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
@@ -313,7 +327,11 @@ jobs:
 
   org-member-pre-flight:
     needs: [ephemeral-runner-routing]
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@d0878a142525ff79366ca96fbc0b306cd8d64670 # v1.9.0
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_cicd_preflight.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
     with:
       default_runner_prefix: ${{ vars.DEFAULT_H100_RUNNER }}
       non_nvidia_runner_prefix: ${{ needs.ephemeral-runner-routing.outputs.runner_label_base }}
@@ -323,10 +341,11 @@ jobs:
       non_nvidia_registry: ${{ vars.NON_NVIDIA_H100_CONTAINER_REGISTRY }}
       sso_users_filename: ${{ vars.SSO_USERS_FILENAME }}
     secrets:
-      NVIDIA_MANAGEMENT_ORG_PAT: ${{ secrets.NVIDIA_MANAGEMENT_ORG_PAT }}
+      OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}
 
   gb200-config:
     runs-on: ubuntu-latest
+    permissions: {}
     outputs:
       registry: ${{ steps.config.outputs.registry }}
     steps:
@@ -338,6 +357,8 @@ jobs:
 
   pr-branch-up-to-date-check:
     name: Check if PR branch is up to date
+    permissions:
+      contents: read
     needs: [pre-flight]
     if: ${{ startsWith(github.ref, 'refs/heads/pull-request/') }}
     runs-on: ubuntu-latest
@@ -376,8 +397,38 @@ jobs:
             echo "✅ PR is acceptably fresh ($COMMITS_BEHIND commits behind, limit is $MAX_COMMITS_BEHIND)"
           fi
 
+  docs-folder-freeze-check:
+    name: Check that docs/ is unchanged
+    permissions:
+      pull-requests: read
+    needs: [pre-flight]
+    # Release branches have no fern/ folder, so their docs still live in docs/.
+    if: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && needs.pre-flight.outputs.base_ref == 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if the PR changes a file under docs/
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pr_number="${REF_NAME#pull-request/}"
+          # A file moved out of docs/ is listed under its new path, so check the old path too.
+          changed_docs=$(gh api "repos/$REPO/pulls/$pr_number/files" --paginate \
+            --jq '.[] | select(((.filename | startswith("docs/")) or ((.previous_filename // "") | startswith("docs/")))) | "\(.status): \(.previous_filename // .filename)"')
+
+          if [[ -n "$changed_docs" ]]; then
+            echo "::error::This PR changes files under docs/. The docs are moving to Fern, so docs/ is frozen. Put the change under fern/ instead."
+            echo "Files changed under docs/:"
+            echo "$changed_docs"
+            exit 1
+          fi
+          echo "✅ No files changed under docs/"
+
   lint-check:
     name: Lint check
+    permissions:
+      contents: read
     needs: [pre-flight]
     runs-on: ubuntu-latest
     steps:
@@ -397,10 +448,20 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           submodules: "recursive"
+          persist-credentials: false
+      - name: Read uv version from Dockerfile
+        id: uv-version
+        run: |
+          uv_version="$(sed -nE 's/^ARG[[:space:]]+UV_VERSION=([^[:space:]#]+).*$/\1/p' docker/Dockerfile)"
+          if [[ ! "$uv_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid UV_VERSION from docker/Dockerfile: $uv_version" >&2
+            exit 1
+          fi
+          echo "version=$uv_version" >> "$GITHUB_OUTPUT"
       - name: Install uv
         uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
-          version: "0.11.28"
+          version: ${{ steps.uv-version.outputs.version }}
           enable-cache: true
           prune-cache: false
       # Faster than uv python install since it caches python alongside runner
@@ -413,23 +474,12 @@ jobs:
           uv venv
           uv run --group dev pre-commit install
           uv run --group dev pre-commit run --all-files --show-diff-on-failure --color=always
-      # TODO: this is a temporary check and should be removed once we have 100% correctness
-      - name: Check if any files with zero errors not in whitelist
-        run: |
-          missing_count=0
-          for file in $(uv run --group dev pyrefly check $(git ls-files 'nemo_rl/**/*.py' 'examples/**/*.py' 'docs/*.py' 'tools/**/*.py') --output-format json | jq -r --slurpfile all_files <(git ls-files 'nemo_rl/**/*.py' 'examples/**/*.py' 'docs/*.py' 'tools/**/*.py' | jq -R -s 'split("\n")[:-1]') --arg pwd "$(pwd)/" '(.errors | group_by(.path) | map({(.[0].path | sub($pwd; "")): length}) | add // {}) as $error_counts | $all_files[0][] | . as $file | if ($error_counts[$file] // 0) == 0 then $file else empty end'); do
-            if ! fgrep -q "$file" pyrefly.toml; then
-              echo "File $file has zero errors but is not in pyrefly.toml in the 'project-includes' list. Please add it to this whitelist."
-              ((missing_count++))
-            fi
-          done
-
-          exit $missing_count
       - name: Minimize uv cache
         run: uv cache prune --ci
 
   cicd-wait-in-queue:
     name: Wait in test approval queue
+    permissions: {}
     needs: [pre-flight, lint-check]
     runs-on: ubuntu-latest
     environment:
@@ -439,7 +489,7 @@ jobs:
       ${{
         always() &&
         startsWith(github.ref, 'refs/heads/pull-request/') &&
-        contains('Lfast L0 L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["Lfast", "L0", "L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         needs.lint-check.result == 'success' &&
         !cancelled()
@@ -450,6 +500,8 @@ jobs:
 
   prepare-megatron-lock:
     name: Prepare Megatron lockfile
+    permissions:
+      contents: read
     needs: [pre-flight, cicd-wait-in-queue]
     if: >-
       ${{
@@ -471,10 +523,12 @@ jobs:
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
           submodules: recursive
+          persist-credentials: false
 
       - name: Override Megatron-LM commit
         env:
           MEGATRON_LM_COMMIT: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
           bash .github/scripts/checkout-megatron-lm-commit.sh "$megatron_lm_dir" "$MEGATRON_LM_COMMIT"
@@ -531,6 +585,8 @@ jobs:
           if-no-files-found: error
 
   sphinx-build:
+    permissions:
+      contents: read
     needs: [pre-flight, cicd-wait-in-queue]
     if: >-
       ${{
@@ -567,7 +623,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       build-ref: ${{ needs.pre-flight.outputs.test_sha }}
       image-name: ${{ vars.CI_CONTAINER_NAME }}
@@ -589,8 +645,6 @@ jobs:
         BUILD_DYNAMO=1
         TRTLLM_BUILD_JOBS=24
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
   build-container-gb200:
     name: Build GB200/GCP container
@@ -618,7 +672,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       build-ref: ${{ needs.pre-flight.outputs.test_sha }}
       image-name: ${{ vars.CI_CONTAINER_NAME }}
@@ -639,49 +693,98 @@ jobs:
         MAX_JOBS=4
         TRTLLM_BUILD_JOBS=8
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
-    secrets:
-      APPTAINER_GITHUB_TOKEN: ${{ secrets.APPTAINER_GITHUB_TOKEN }}
 
-  cicd-doc-tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - script: Docs_Tests
-            runner: ${{ startsWith(needs.org-member-pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.org-member-pre-flight.outputs.runner_prefix, github.run_attempt) || needs.org-member-pre-flight.outputs.runner_prefix }}
-    needs: [pre-flight, build-container, org-member-pre-flight, cicd-wait-in-queue]
+  # The Rubin (VR200) image: the same Dockerfile with the Rubin package set. Build only; CI has no Rubin GPU.
+  build-container-rubin:
+    name: Build Rubin container (x86_64)
     if: >-
       ${{
+        always() &&
+        needs.pre-flight.result == 'success' &&
+        needs.org-member-pre-flight.result == 'success' &&
+        needs.pre-flight.outputs.test_level != 'none' &&
+        needs.pre-flight.outputs.image_tag == '' &&
+        (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
         (
-          always() &&
-          contains('docs Lfast L0 L1 L2', needs.pre-flight.outputs.test_level) &&
-          needs.pre-flight.outputs.test_script_pattern == '' &&
-          needs.pre-flight.result == 'success' &&
-          needs.org-member-pre-flight.result == 'success' &&
-          (
-            needs.cicd-wait-in-queue.result == 'success' ||
-            needs.pre-flight.outputs.test_level == 'docs' ||
-            !startsWith(github.ref, 'refs/heads/pull-request/')
-          ) &&
-          (needs.build-container.result == 'success' || needs.build-container.result == 'skipped')
-        ) && !cancelled()
+          needs.cicd-wait-in-queue.result == 'success' ||
+          !startsWith(github.ref, 'refs/heads/pull-request/')
+        ) &&
+        !cancelled()
       }}
-    runs-on: ${{ matrix.runner }}
-    name: ${{ matrix.is_optional && 'PLEASEFIXME_' || '' }}${{ matrix.script }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - name: main
-        uses: ./.github/actions/test-template
-        with:
-          runner: ${{ matrix.runner }}
-          registry: ${{ needs.org-member-pre-flight.outputs.registry }}
-          image: ${{ vars.CI_CONTAINER_NAME }}
-          image-tag: ${{ needs.pre-flight.outputs.image_tag }}
-          test_data_path: ${{ needs.org-member-pre-flight.outputs.test_data_path }}
-          script: ${{ matrix.script }}
-          is_doc_test: "true"
-          test-commit-sha: ${{ needs.pre-flight.outputs.test_sha }}
+    needs: [pre-flight, prepare-megatron-lock, org-member-pre-flight, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: $/.github/workflows/_build_container.yml
+    with:
+      build-ref: ${{ needs.pre-flight.outputs.test_sha }}
+      image-name: ${{ vars.CI_CONTAINER_NAME }}
+      dockerfile: docker/Dockerfile
+      platform: linux/amd64
+      registry: ${{ needs.org-member-pre-flight.outputs.registry }}
+      runner: ${{ startsWith(needs.org-member-pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.org-member-pre-flight.outputs.runner_prefix, github.run_attempt) || needs.org-member-pre-flight.outputs.runner_prefix }}
+      target: release
+      tag-suffix: -rubin
+      build-contexts: |
+        nemo-rl=.
+      uv-cache-tag: ${{ vars.UV_BUILD_CACHE == 'enabled' && 'uv-cache' || '' }}
+      megatron-lm-commit: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+      megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
+      build-args: |
+        MAX_JOBS=4
+        NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
+        BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.10-cuda13.4-devel-ubuntu24.04
+        SKIP_TRTLLM_BUILD=1
+        VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
+
+  # The Rubin (VR200) image: the same Dockerfile with the Rubin package set. Build only; CI has no Rubin GPU.
+  build-container-rubin-arm64:
+    name: Build Rubin container (arm64)
+    if: >-
+      ${{
+        always() &&
+        needs.pre-flight.result == 'success' &&
+        needs.org-member-pre-flight.result == 'success' &&
+        needs.gb200-config.result == 'success' &&
+        needs.pre-flight.outputs.test_level != 'none' &&
+        needs.pre-flight.outputs.image_tag == '' &&
+        needs.org-member-pre-flight.outputs.is_member == 'true' &&
+        vars.DISABLE_GB200_TESTS != 'true' &&
+        needs.pre-flight.outputs.test_platform != 'h100' &&
+        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        needs.pre-flight.outputs.gb200_functional_test_count != '0' &&
+        (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
+        (
+          needs.cicd-wait-in-queue.result == 'success' ||
+          !startsWith(github.ref, 'refs/heads/pull-request/')
+        ) &&
+        !cancelled()
+      }}
+    needs: [pre-flight, prepare-megatron-lock, org-member-pre-flight, gb200-config, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: $/.github/workflows/_build_container.yml
+    with:
+      build-ref: ${{ needs.pre-flight.outputs.test_sha }}
+      image-name: ${{ vars.CI_CONTAINER_NAME }}
+      dockerfile: docker/Dockerfile
+      platform: linux/arm64
+      registry: ${{ needs.gb200-config.outputs.registry }}
+      runner: ${{ vars.GB200_RUNNER }}
+      target: release
+      tag-suffix: -rubin
+      build-contexts: |
+        nemo-rl=.
+      uv-cache-tag: ${{ vars.UV_BUILD_CACHE == 'enabled' && 'uv-cache' || '' }}
+      megatron-lm-commit: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+      megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
+      build-args: |
+        MAX_JOBS=4
+        NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
+        BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.10-cuda13.4-devel-ubuntu24.04
+        SKIP_TRTLLM_BUILD=1
+        VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
 
   # CPU-only config and test-suite checks (recipe configs resolve, nightly GPU-hour
   # budget, schema validation). They are the most frequent cause of red unit runs and
@@ -697,7 +800,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('Lfast L0 L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["Lfast", "L0", "L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -759,6 +862,8 @@ jobs:
         run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
 
   cicd-unit-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -769,7 +874,7 @@ jobs:
       ${{
         (
           always() &&
-          contains('L0 L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+          contains(fromJSON('["L0", "L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
           needs.pre-flight.outputs.test_platform != 'gb200' &&
           needs.pre-flight.outputs.unit_test_count != '0' &&
           needs.pre-flight.result == 'success' &&
@@ -789,8 +894,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -812,7 +919,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L0 L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L0", "L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -828,6 +935,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
+          persist-credentials: false
 
       - name: Verify unit test planner coverage
         run: |
@@ -857,7 +965,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -873,6 +981,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.pre-flight.outputs.test_sha }}
+          persist-credentials: false
 
       - name: Verify functional test planner coverage
         run: |
@@ -897,6 +1006,8 @@ jobs:
           echo "All L1 functional scripts are included in the generated test plan."
 
   cicd-functional-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -907,7 +1018,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.outputs.test_platform != 'gb200' &&
         needs.pre-flight.outputs.h100_functional_test_count != '0' &&
         needs.pre-flight.result == 'success' &&
@@ -932,8 +1043,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -947,6 +1060,8 @@ jobs:
           megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
 
   cicd-functional-tests-gb200:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       max-parallel: 16
@@ -957,7 +1072,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.outputs.test_platform != 'h100' &&
         needs.pre-flight.outputs.gb200_functional_test_count != '0' &&
         needs.org-member-pre-flight.outputs.is_member == 'true' &&
@@ -984,8 +1099,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -1000,6 +1117,8 @@ jobs:
           megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
 
   cicd-fast-functional-tests:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -1008,7 +1127,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('Lfast', needs.pre-flight.outputs.test_level) &&
+        needs.pre-flight.outputs.test_level == 'Lfast' &&
         needs.pre-flight.outputs.test_platform != 'gb200' &&
         needs.pre-flight.outputs.h100_functional_test_count != '0' &&
         needs.pre-flight.result == 'success' &&
@@ -1026,8 +1145,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -1043,19 +1164,22 @@ jobs:
 
   CI_QA_Gate:
     name: "CI quality check${{ needs.pre-flight.outputs.test_level == 'none' && ' (No tests run: Label CI:L*)' || '' }}"
+    permissions: {}
     if: always()
     runs-on: ubuntu-latest
     needs:
       - pre-flight
       - org-member-pre-flight
       - pr-branch-up-to-date-check
+      - docs-folder-freeze-check
       - lint-check
       - cicd-wait-in-queue
       - prepare-megatron-lock
       - sphinx-build
       - build-container
       - build-container-gb200
-      - cicd-doc-tests
+      - build-container-rubin
+      - build-container-rubin-arm64
       - cpu-config-tests
       - cicd-unit-tests
       - unit-test-script-check
@@ -1067,13 +1191,14 @@ jobs:
       - name: main
         env:
           JOB_RESULTS: ${{ toJSON(needs) }}
-          # Job is considered successful if nothing was run, or if all jobs were successful (the tests run even if only docs were run b/c doctests are selected)
+          # Job is considered successful if nothing was run, or if all jobs were successful
           ALL_SUCCESS: >-
             ${{
               needs.lint-check.result == 'success' &&
               (needs.cicd-wait-in-queue.result == 'success' || needs.cicd-wait-in-queue.result == 'skipped') &&
               (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
               (needs.pr-branch-up-to-date-check.result == 'success' || needs.pr-branch-up-to-date-check.result == 'skipped') &&
+              (needs.docs-folder-freeze-check.result == 'success' || needs.docs-folder-freeze-check.result == 'skipped') &&
               (
                 needs.pre-flight.outputs.test_level != 'none' &&
                 (
@@ -1082,9 +1207,10 @@ jobs:
                 ) &&
                 (needs.build-container.result == 'success' || needs.build-container.result == 'skipped') &&
                 (needs.build-container-gb200.result == 'success' || needs.build-container-gb200.result == 'skipped') &&
+                (needs.build-container-rubin.result == 'success' || needs.build-container-rubin.result == 'skipped') &&
+                (needs.build-container-rubin-arm64.result == 'success' || needs.build-container-rubin-arm64.result == 'skipped') &&
                 (
                   (
-                    (needs.cicd-doc-tests.result == 'success' || needs.cicd-doc-tests.result == 'skipped') &&
                     (
                       !contains('L0 L1 L2 Lfast', needs.pre-flight.outputs.test_level) ||
                       needs.pre-flight.outputs.test_platform == 'gb200' ||
@@ -1138,7 +1264,7 @@ jobs:
           TEST_LEVEL: ${{ needs.pre-flight.outputs.test_level }}
         run: |
           SUMMARY=$(echo $JOB_RESULTS | jq 'to_entries[] | .key + ": " + .value.result' | tr -d '"')
-          echo '🤖: CICD Result for test level: ${{ needs.pre-flight.outputs.test_level }}' >> $GITHUB_STEP_SUMMARY
+          echo "🤖: CICD Result for test level: $TEST_LEVEL" >> $GITHUB_STEP_SUMMARY
           echo "$SUMMARY" >> $GITHUB_STEP_SUMMARY
 
           if [[ "$TEST_LEVEL" == "none" ]]; then
@@ -1149,7 +1275,7 @@ jobs:
             echo "To trigger tests, add one of the following labels to your PR:" >> $GITHUB_STEP_SUMMARY
             echo "| Label | What it runs |" >> $GITHUB_STEP_SUMMARY
             echo "|-------|-------------|" >> $GITHUB_STEP_SUMMARY
-            echo "| \`CI:docs\` | Doc tests only |" >> $GITHUB_STEP_SUMMARY
+            echo "| \`CI:docs\` | Lint + Sphinx docs build only |" >> $GITHUB_STEP_SUMMARY
             echo "| \`CI:Lfast\` | Fast subset, the default (reuses main container; release-branch PRs reuse that branch's container) |" >> $GITHUB_STEP_SUMMARY
             echo "| \`CI:L0\` | Unit tests + docs + lint |" >> $GITHUB_STEP_SUMMARY
             echo "| \`CI:L1\` | L0 + functional tests |" >> $GITHUB_STEP_SUMMARY
@@ -1169,13 +1295,15 @@ jobs:
       - org-member-pre-flight
       - gb200-config
       - pr-branch-up-to-date-check
+      - docs-folder-freeze-check
       - lint-check
       - cicd-wait-in-queue
       - prepare-megatron-lock
       - sphinx-build
       - build-container
       - build-container-gb200
-      - cicd-doc-tests
+      - build-container-rubin
+      - build-container-rubin-arm64
       - cpu-config-tests
       - cicd-unit-tests
       - unit-test-script-check
@@ -1198,22 +1326,25 @@ jobs:
           github.ref_name == github.event.repository.default_branch }}
     steps:
       - name: Send Slack notification
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@4c0274a4cbeadc6a8b58bc071c8cda6647756529
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_GITHUB_CI_WEBHOOK }}
+          mention-group-id: ${{ vars.SLACK_NIGHTLY_ALERT_GROUP_IDS }}
 
   Coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
     needs:
       - CI_QA_Gate
-      - cicd-doc-tests
       - cicd-unit-tests
       - cicd-functional-tests
     if: always()
     strategy:
       matrix:
-        flag: [doc-test, unit-test, e2e]
+        flag: [unit-test, e2e]
     steps:
       - name: Get PR info
         id: get-pr-info
@@ -1222,6 +1353,8 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Download coverage reports of current branch
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
@@ -1281,5 +1414,6 @@ jobs:
     name: DCO
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - run: echo "The real DCO check happens on PRs only. This is a placeholder for the merge queue to keep the DCO check as a required status check."

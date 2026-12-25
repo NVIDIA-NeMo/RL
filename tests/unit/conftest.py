@@ -16,7 +16,9 @@ import os
 import random
 import time
 import unittest.mock
+from collections.abc import Iterator
 from datetime import datetime
+from io import StringIO
 from typing import Callable, TypedDict
 
 import pytest
@@ -252,6 +254,26 @@ class UnitTestData(TypedDict):
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _mm_coding_recipe_env() -> Iterator[None]:
+    """Provide deterministic bases and paths when any unit test loads coding recipes."""
+    repo_root = os.path.dirname(os.path.dirname(dir_path))
+    values = {
+        "MM_CODING_BASE_CONFIG": os.path.join(
+            repo_root,
+            "examples/configs/recipes/vlm",
+            "vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml",
+        ),
+        "MM_CODING_TRAIN_DATA": "/path/to/mm-coding-train.jsonl",
+        "MM_CODING_VALIDATION_DATA": "/path/to/mm-coding-validation.jsonl",
+    }
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.delenv("MM_CODING_MAX_NEW_TOKENS", raising=False)
+        for name, value in values.items():
+            patcher.setenv(name, value)
+        yield
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _unit_test_data(request):
     """Initializes the unit test data storage at the beginning of the session."""
     session = request.session
@@ -321,6 +343,28 @@ def session_data(request, init_ray_cluster, _unit_test_data):
     )
     unit_test_data["gpu_types"] = list(set(logger._collect_gpu_sku().values()))
 
+    ############################################################
+    # 3. Gather the coverage data #
+    ############################################################
+    # We directly access the coverage controller from the plugin manager
+    # so we can access the coverage total before the pytest session finishes.
+    cov_controller = None
+    if request.config.pluginmanager.hasplugin("_cov"):
+        plugin = request.config.pluginmanager.getplugin("_cov")
+        if plugin.cov_controller:
+            cov_controller = plugin.cov_controller
+
+    if not cov_controller:
+        # Means the user didn't run with --cov=...
+        return
+
+    # We currently don't use the cov_report since we can always access the coverage.json later, but
+    # in the future if we want to report the coverage more granularly as part of the session finish,
+    # we can access it here.
+    cov_report = StringIO()
+    cov_total = cov_controller.summary(cov_report)
+    unit_test_data["coverage"] = cov_total
+
 
 @pytest.fixture
 def tracker(request, session_data, ray_gpu_monitor):
@@ -331,7 +375,7 @@ def tracker(request, session_data, ray_gpu_monitor):
     qualified_name = f"{module_name}::{test_name}"
 
     # Initialize an empty dict for this test if it doesn't exist
-    if qualified_name not in session_data:
+    if qualified_name not in session_data["metrics"]:
         session_data["metrics"][qualified_name] = {}
 
     class Tracker:
@@ -375,10 +419,6 @@ def pytest_sessionfinish(session, exitstatus):
         return
 
     data = session.config._unit_test_data
-    # pytest-cov finalizes and combines worker coverage after the runtest loop.
-    plugin = session.config.pluginmanager.getplugin("_cov")
-    if plugin is not None and plugin.cov_total is not None:
-        data["coverage"] = plugin.cov_total
     data["exit_status"] = exitstatus
     print(f"\nSaving unit test data to {UNIT_RESULTS_FILE}")
     print(f"and saving to {UNIT_RESULTS_FILE_DATED}")

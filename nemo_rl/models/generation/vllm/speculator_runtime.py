@@ -16,16 +16,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Iterable, Literal, Mapping, Sequence, TypeGuard, get_args
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 import torch
 
-SpeculatorType = Literal["eagle3", "dflash", "dspark"]
-SPECULATOR_TYPES: tuple[str, ...] = get_args(SpeculatorType)
-
-
-def is_speculator_type(value: object) -> TypeGuard[SpeculatorType]:
-    return value in SPECULATOR_TYPES
+from nemo_rl.config.utils import is_speculator_type
 
 
 class SpeculatorRuntimeError(RuntimeError):

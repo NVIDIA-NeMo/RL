@@ -15,7 +15,7 @@ import os
 import warnings
 from collections import defaultdict
 from contextlib import nullcontext
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -24,6 +24,7 @@ from ray.util.queue import Queue as RayQueue
 from transformers import AutoProcessor, PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.data.megatron_sft_packed import (
     MEGATRON_SFT_PACKED_BATCH_FIELDS,
     is_direct_packed_row,
@@ -43,16 +44,8 @@ from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     GenerationOutputSpec,
 )
-from nemo_rl.models.policy import (
-    BLOCK_DRAFT_ALGOS,
-    PolicyConfig,
-)
-from nemo_rl.models.policy.draft_config import (
-    MegatronDFlashDraftConfig,
-    MegatronDSparkDraftConfig,
-    coerce_draft_config,
-    draft_refit_enabled,
-)
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy.draft_config import coerce_draft_config, draft_refit_enabled
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
     LogprobOutputSpec,
@@ -64,8 +57,7 @@ from nemo_rl.models.policy.utils import (
     DETERMINISTIC_ENV_VARS,
     aggregate_per_sample_handles,
     resolve_policy_worker_cls,
-    validate_fp32_lm_head_config,
-    validate_lora_refit_policy_config,
+    validate_automodel_pipeline_config,
 )
 from nemo_rl.utils.flops_tracker import (
     FLOPTracker,
@@ -93,7 +85,7 @@ def _aggregate_megatron_flops_metrics(
     Called when the Megatron worker returns total_flops directly (no FLOPTracker).
     """
     aggregated: dict = {}
-    aggregated["total_flops"] = results[0]["total_flops"]
+    aggregated[TOTAL_FLOPS_KEY] = results[0][TOTAL_FLOPS_KEY]
     aggregated["num_ranks"] = results[0].get("num_ranks", world_size)
     if "train_elapsed_seconds" in results[0]:
         aggregated["train_elapsed_seconds"] = results[0]["train_elapsed_seconds"]
@@ -135,24 +127,14 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "worker_extension_cls_fqn was set to different values in the "
                 "policy config and Policy constructor"
             )
-        extension_fqn = (
-            configured_extension_fqn
-            if configured_extension_fqn is not None
-            else worker_extension_cls_fqn
-        )
-        # Only the config-supplied FQN is mutually exclusive with quant_cfg: a config
-        # author cannot know which worker quant_cfg resolves to, so silently replacing
-        # it would be a footgun. The constructor argument is exempt because callers
-        # passing it already see the resolved class name and are expected to subclass
-        # it, which has always been supported alongside quantization.
-        if configured_extension_fqn is not None and config.get("quant_cfg") is not None:
-            raise ValueError(
-                "worker_extension_cls_fqn and quant_cfg are mutually exclusive: "
-                "a custom policy worker cannot be combined with ModelOpt quantization"
+        if worker_extension_cls_fqn is not None:
+            warnings.warn(
+                "Policy(worker_extension_cls_fqn=...) is deprecated; set "
+                "policy.worker_extension_cls_fqn in the config instead.",
+                DeprecationWarning,
+                stacklevel=2,
             )
-        if extension_fqn is not None:
-            # Validate registration before allocating workers or placement groups.
-            get_actor_python_env(extension_fqn)
+            config["worker_extension_cls_fqn"] = worker_extension_cls_fqn
 
         if weights_path:
             weights_path = checkpoint_abspath(weights_path)
@@ -166,196 +148,17 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
         automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        validate_lora_refit_policy_config(config)
         # Normalize in place: every downstream reader (workers, setup, train)
         # accesses draft config by attribute, so a hand-built PolicyConfig has
         # to be validated here rather than only inside MasterConfig.
         draft_config = coerce_draft_config(config.get("draft"))
         if draft_config is not None:
             config["draft"] = draft_config
-        draft_enabled = bool(draft_config is not None and draft_config.enabled)
-        generation_config = config.get("generation") or {}
-        nvfp4_pertoken_rollout = generation_config.get("nvfp4_pertoken_rollout") or {}
-        if megatron_enabled and automodel_enabled:
-            raise ValueError(
-                "Configure either Megatron (policy.megatron_cfg.enabled=true) or "
-                "Automodel (policy.automodel_cfg.enabled=true), not both. A config "
-                "that used to set policy.dtensor_cfg.enabled=false must now set "
-                "policy.automodel_cfg.enabled=false: dtensor_cfg has been renamed "
-                "and no longer disables anything."
-            )
-        if not megatron_enabled and not automodel_enabled:
-            raise ValueError(
-                "Please either set policy.megatron_cfg.enabled=true to use Megatron training backend "
-                "or set policy.automodel_cfg.enabled=true to use the Automodel training backend."
-            )
-        if nvfp4_pertoken_rollout.get("enabled", False) and not megatron_enabled:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires the Megatron "
-                "training backend (policy.megatron_cfg.enabled=true); Automodel "
-                "does not implement TE NVFP4 training."
-            )
-        validate_fp32_lm_head_config(
-            config,
-            megatron_enabled=megatron_enabled,
-            automodel_enabled=automodel_enabled,
-        )
         if reserved_http_server_ports is not None and not megatron_enabled:
             raise ValueError(
                 "reserved_http_server_ports is only supported by the Megatron "
                 "worker (policy.megatron_cfg.enabled=true)."
             )
-        if draft_enabled:
-            # Both-enabled and neither-enabled are already rejected above, so
-            # exactly one of megatron_enabled/automodel_enabled is true below.
-            draft_algo = draft_config.speculator_type
-            megatron_draft = isinstance(
-                draft_config, (MegatronDFlashDraftConfig, MegatronDSparkDraftConfig)
-            )
-            if megatron_draft and not megatron_enabled:
-                raise ValueError(
-                    f"policy.draft.speculator_type={draft_algo} with "
-                    "target_hidden_state_layer_ids selects the Megatron draft "
-                    "provider, which requires policy.megatron_cfg.enabled=true. "
-                    "Drop target_hidden_state_layer_ids to use the Automodel one."
-                )
-            if (
-                draft_algo in BLOCK_DRAFT_ALGOS
-                and not megatron_draft
-                and not automodel_enabled
-            ):
-                raise ValueError(
-                    f"policy.draft.speculator_type={draft_algo} requires the "
-                    "Automodel backend (policy.automodel_cfg.enabled=true), or "
-                    "set target_hidden_state_layer_ids to select the Megatron "
-                    "draft provider."
-                )
-            if megatron_enabled:
-                # Megatron-specific guards (main #3463).
-                if (
-                    bool(config.get("sequence_packing", {}).get("enabled", False))
-                    and not draft_config.supports_sequence_packing
-                ):
-                    raise ValueError(
-                        "the configured draft provider does not support sequence "
-                        "packing. Disable policy.sequence_packing.enabled or "
-                        "select a capable Megatron draft provider."
-                    )
-                if (
-                    config["megatron_cfg"]["context_parallel_size"] > 1
-                    and not draft_config.supports_context_parallel
-                ):
-                    # For a provider without CP support the hidden-state capture
-                    # and the per-segment shifts assume each packed sequence
-                    # lives whole on one rank.
-                    raise ValueError(
-                        "the configured draft provider does not support context "
-                        "parallelism. Set policy.megatron_cfg.context_parallel_size=1 "
-                        "or select a capable Megatron draft provider."
-                    )
-                if (
-                    bool(config["megatron_cfg"].get("sequence_parallel", False))
-                    and not draft_config.supports_target_sequence_parallel
-                ):
-                    # The captured target states are sequence-parallel shards;
-                    # a provider without target-SP support shifts them as if
-                    # each rank held the whole sequence.
-                    raise ValueError(
-                        "the configured draft provider does not support target "
-                        "sequence parallelism. Set "
-                        "policy.megatron_cfg.sequence_parallel=false or select a "
-                        "capable Megatron draft provider."
-                    )
-                if (
-                    draft_algo == "eagle3"
-                    # sequence_packing is NotRequired in PolicyConfig, so
-                    # tolerate its absence.
-                    and bool(config.get("sequence_packing", {}).get("enabled", False))
-                    and config["megatron_cfg"]["pipeline_model_parallel_size"] > 1
-                ):
-                    # The packed EAGLE-3 path rolls the captured embeddings per
-                    # segment on the last pipeline stage; it has not been
-                    # validated with the cross-stage capture gather yet.
-                    raise ValueError(
-                        "policy.draft with speculator_type=eagle3 and sequence "
-                        "packing does not support pipeline parallelism yet. Set "
-                        "policy.megatron_cfg.pipeline_model_parallel_size=1, or "
-                        "disable policy.sequence_packing or policy.draft."
-                    )
-                if bool(
-                    # use_fused_linear_logprobs is NotRequired in MegatronConfig.
-                    config["megatron_cfg"].get("use_fused_linear_logprobs", False)
-                ):
-                    # The fused path returns per-token logprobs and never
-                    # materializes the full next-token logits the draft's
-                    # teacher distribution needs, in either the packed or the
-                    # unpacked layout.
-                    raise ValueError(
-                        "policy.draft.enabled=true is not supported with "
-                        "policy.megatron_cfg.use_fused_linear_logprobs=true: "
-                        "draft training needs the full next-token logits for "
-                        "the teacher, which the fused path never materializes. "
-                        "Disable one of the two."
-                    )
-            else:
-                # Automodel draft (eagle3 TTT, dspark, dflash).
-                automodel_cfg = config["automodel_cfg"]
-                if draft_config.model_name is None:
-                    raise ValueError(
-                        f"policy.draft.speculator_type={draft_algo} requires a "
-                        "pretrained draft checkpoint; set policy.draft.model_name "
-                        "(from-scratch draft init is not supported)."
-                    )
-                unsupported = {
-                    # Under sequence parallelism the layer outputs seen by the
-                    # hidden-capture hooks are bare sequence-sharded local tensors
-                    # (no DTensor wrapper), which cannot be detected or gathered.
-                    "sequence_parallel": bool(
-                        automodel_cfg.get("sequence_parallel", False)
-                    ),
-                    "lora_cfg.enabled": bool(
-                        automodel_cfg.get("lora_cfg", {}).get("enabled", False)
-                    ),
-                    "sequence_packing.enabled": bool(
-                        config.get("sequence_packing", {}).get("enabled", False)
-                    ),
-                    # The draft shares the policy's optimizer, but
-                    # prepare_for_training skips the CUDA restore of optimizer
-                    # state under cpu_offload (correct for the policy's
-                    # CPUOffloadPolicy, not for the draft, whose fully_shard
-                    # params/grads stay on CUDA) -- the draft's Adam state is
-                    # left on CPU after offload_before_refit, causing a device
-                    # mismatch in optimizer.step() on the next training step.
-                    "cpu_offload": bool(automodel_cfg.get("cpu_offload", False)),
-                }
-                enabled_unsupported = [name for name, on in unsupported.items() if on]
-                if enabled_unsupported:
-                    raise ValueError(
-                        f"policy.draft.speculator_type={draft_algo} does not "
-                        f"support: {', '.join(enabled_unsupported)}. Disable "
-                        "these options to co-train a draft."
-                    )
-
-            # Draft co-training streams draft.* keys only through the full-param
-            # refit paths (colocated CUDA-IPC, collective broadcast, and
-            # checkpoint-engine). The sparse transports bypass the extension's
-            # draft split entirely, and nccl_reshard draft refit is not enabled
-            # yet, so reject those combinations up front.
-            from nemo_rl.models.generation.vllm.config import (
-                VLLM_SPARSE_REFIT_TRANSPORTS,
-            )
-
-            refit_transport = (config.get("generation") or {}).get("refit_transport")
-            if refit_transport == "nccl_reshard" or (
-                refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
-            ):
-                raise ValueError(
-                    "policy.draft.enabled=true does not support "
-                    f"policy.generation.refit_transport={refit_transport!r}: draft "
-                    "weights are streamed only via the full-parameter refit paths. "
-                    "Use refit_transport=null (collective/CUDA-IPC) or a "
-                    "checkpoint-engine transport ('nixl' / 'module:ClassName')."
-                )
         if megatron_enabled:
             worker_builder_cls_fqn = resolve_policy_worker_cls(
                 "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker",
@@ -374,8 +177,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
 
         else:
-            # automodel_enabled is guaranteed here: both-enabled and
-            # neither-enabled are already rejected above.
             worker_builder_cls_fqn = resolve_policy_worker_cls(
                 "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker",
                 config,
@@ -388,17 +189,25 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
             cp_size = config["automodel_cfg"]["context_parallel_size"]
+            pp_size = cast(AutomodelConfig, config["automodel_cfg"])[
+                "pipeline_parallel_size"
+            ]
+            if pp_size != 1:
+                validate_automodel_pipeline_config(
+                    config,
+                    is_vlm=processor is not None,
+                    model_config=get_hf_config(
+                        config["model_name"],
+                        **(config.get("hf_config_overrides") or {}),
+                    ),
+                )
 
             env_vars = config["automodel_cfg"].get("env_vars", {})
             if config["automodel_cfg"].get("deterministic"):
                 env_vars = {**(env_vars or {}), **DETERMINISTIC_ENV_VARS}
 
-        # If a worker extension class is provided, use it instead of the default worker builder class
-        if extension_fqn is not None:
-            print(
-                f"Using worker extension class: {extension_fqn}, please make sure it is a subclass of {worker_builder_cls_fqn}."
-            )
-            worker_builder_cls_fqn = extension_fqn
+        # Validate the resolved worker before allocating workers or placement groups.
+        get_actor_python_env(worker_builder_cls_fqn)
 
         # Validate world_size compatibility with parallelism configuration
         model_parallel_size = pp_size * cp_size * tp_size
@@ -517,9 +326,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             )
 
         if config["dynamic_batching"]["enabled"]:
-            assert pp_size == 1, (
-                "Dynamic batching is only supported for single pipeline parallel stage"
-            )
             self.use_dynamic_batches = True
             self.dynamic_batching_args: DynamicBatchingArgs = {
                 "input_key": "input_ids",
@@ -529,9 +335,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 ],
                 "max_tokens_per_microbatch": 0,  # Override this in each different call (presumably different sizes)
             }
-            assert not config["sequence_packing"]["enabled"], (
-                "Dynamic Batching is exclusive of Sequence Packing. Please disable Sequence Packing to use Dynamic Batching"
-            )
         else:
             self.use_dynamic_batches = False
 
@@ -570,9 +373,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 self.sequence_packing_args["max_sequences_per_bin"] = (
                     max_sequences_per_bin
                 )
-            assert not config["dynamic_batching"]["enabled"], (
-                "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
-            )
         else:
             self.use_sequence_packing = False
 
@@ -1109,7 +909,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             aggregated_results["draft_grad_norm"] = results[0]["draft_grad_norm"]
 
         if self.flops_tracker is not None:
-            aggregated_results["total_flops"] = self.flops_tracker.total_flops
+            aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
             aggregated_results["num_ranks"] = self.worker_group.cluster.world_size()
             gpus_per_worker = self.worker_group.cluster.world_size() / len(results)
 
@@ -1120,7 +920,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
             except Exception as e:
                 warnings.warn(f"Error getting theoretical flops: {e}")
-        elif results and "total_flops" in results[0]:
+        elif results and TOTAL_FLOPS_KEY in results[0]:
             aggregated_results.update(
                 _aggregate_megatron_flops_metrics(
                     results, self.worker_group.cluster.world_size()
@@ -1264,6 +1064,15 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         # Only get the first worker's info since all workers will have the same result
         return results[0]
 
+    def get_real_quantization_config(self) -> dict[str, Any]:
+        """Return the canonical real-quant config agreed by every policy rank."""
+        configs = self.run_all_workers_single_data("get_real_quantization_config")
+        if not configs:
+            raise RuntimeError("No policy workers returned a real-quant config")
+        if any(config != configs[0] for config in configs[1:]):
+            raise RuntimeError("Policy ranks produced different real-quant configs")
+        return configs[0]
+
     def enable_refit_prequantize(
         self, param_names: list[str]
     ) -> Optional[dict[str, Any]]:
@@ -1395,7 +1204,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         target_precision: str = "bf16",
         sglang_quantization_cfg: Optional[dict[str, Any]] = None,
     ) -> list[ray.ObjectRef]:
-        """Send Megatron-restored HF tensors to colocated SGLang via Ray IPC."""
+        """Send HF tensors to colocated SGLang via Ray IPC."""
         futures = self.worker_group.run_all_workers_single_data(
             "update_weights_to_sglang_colocated",
             rollout_engines=rollout_engines,
@@ -1430,7 +1239,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         target_precision: str = "bf16",
         sglang_quantization_cfg: Optional[dict[str, Any]] = None,
     ) -> list[ray.ObjectRef]:
-        """Broadcast Megatron-restored HF tensors to SGLang via NCCL (rank 0 only)."""
+        """Broadcast HF tensors to SGLang via NCCL (rank 0 only)."""
         futures = self.worker_group.run_all_workers_single_data(
             "update_weights_to_sglang_distributed",
             rollout_engines=rollout_engines,

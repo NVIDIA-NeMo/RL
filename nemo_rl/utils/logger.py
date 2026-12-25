@@ -36,14 +36,14 @@ from hydra.utils import get_class
 from matplotlib import pyplot as plt
 from prometheus_client.parser import text_string_to_metric_families
 from prometheus_client.samples import Sample
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from rich.box import ROUNDED
 from rich.console import Console
 from rich.logging import RichHandler
 from rich.panel import Panel
 from torch.utils.tensorboard import SummaryWriter
 
-from nemo_rl.data.interfaces import LLMMessageLogType
+from nemo_rl.data.interfaces import LLMMessageLogType, VLMMessageLogType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.telemetry.host_memory import RAY_NODE_MEM_TOTAL, RAY_NODE_MEM_USED
@@ -110,20 +110,6 @@ class LoggerConfig(BaseModel, extra="allow"):
     num_val_samples_to_print: int = 0
     # LoggerInterface subclasses as "pkg.module.Class", constructed without arguments.
     extra_backends: list[str] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _require_block_for_enabled_backends(self) -> "LoggerConfig":
-        for name, enabled, block in (
-            ("wandb", self.wandb_enabled, self.wandb),
-            ("swanlab", self.swanlab_enabled, self.swanlab),
-            ("tensorboard", self.tensorboard_enabled, self.tensorboard),
-            ("mlflow", self.mlflow_enabled, self.mlflow),
-        ):
-            if enabled and block is None:
-                raise ValueError(
-                    f"logger.{name}_enabled=true requires a logger.{name} block."
-                )
-        return self
 
 
 def should_log_nemo_gym_full_result_tables(
@@ -1791,7 +1777,7 @@ def configure_rich_logging(
 
 
 def print_message_log_samples(
-    message_logs: list[LLMMessageLogType],
+    message_logs: list[LLMMessageLogType | VLMMessageLogType],
     rewards: list[float],
     num_samples: int = 5,
     step: int = 0,

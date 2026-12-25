@@ -12,6 +12,7 @@ policy:
       prefix_cache_ttl_seconds: 300.0
       prefix_caching_routing_alpha: 1.0
       http_server_num_replicas: 8
+      refit_backend: nccl
     colocated:
       enabled: true
       resources:

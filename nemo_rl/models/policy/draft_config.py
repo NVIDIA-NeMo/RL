@@ -27,6 +27,8 @@ from typing import Annotated, Any, ClassVar, Literal, Self, Union
 
 from pydantic import BaseModel, Discriminator, Field, Tag, TypeAdapter, model_validator
 
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
+
 
 class DraftOptimizerConfig(BaseModel, extra="forbid"):
     """Optional optimizer schedule for draft-model parameters."""
@@ -34,13 +36,6 @@ class DraftOptimizerConfig(BaseModel, extra="forbid"):
     lr: Annotated[float, Field(gt=0)]
     min_lr: Annotated[float, Field(ge=0)] | None = None
     weight_decay: Annotated[float, Field(ge=0)] | None = None
-
-    @model_validator(mode="after")
-    def validate_lr_range(self) -> Self:
-        """Require the draft minimum learning rate to fit its schedule."""
-        if self.min_lr is not None and self.min_lr > self.lr:
-            raise ValueError("draft optimizer min_lr must not exceed lr")
-        return self
 
 
 class _DraftConfigBase(BaseModel, extra="allow"):
@@ -72,8 +67,6 @@ class Eagle3DraftConfig(_DraftConfigBase):
     """
 
     supports_context_parallel: ClassVar[bool] = False
-    # Packed EAGLE-3 still requires pipeline_model_parallel_size=1 (see the
-    # guard in lm_policy.py).
     supports_sequence_packing: ClassVar[bool] = True
     supports_target_sequence_parallel: ClassVar[bool] = False
 
@@ -131,12 +124,12 @@ class _BlockDraftConfig(_DraftConfigBase):
     # ~1e-6).
     learning_rate: float = 1.0e-4
     # Cross-entropy weight against the rollout tokens.
-    ce_loss_alpha: float = 0.1
+    ce_loss_alpha: Annotated[float, Field(ge=0)] = 0.1
     # Total-variation distillation weight against the policy's raw logits.
-    l1_loss_alpha: float = 0.9
+    l1_loss_alpha: Annotated[float, Field(ge=0)] = 0.9
     # Confidence-head BCE weight; requires the checkpoint's confidence head
     # (dflash checkpoints have none, so dflash overrides this to 0.0).
-    confidence_loss_alpha: float = 1.0
+    confidence_loss_alpha: Annotated[float, Field(ge=0)] = 1.0
     # Exponential per-block-position decay exp(-k / gamma) on the loss mask.
     loss_decay_gamma: float = 4.0
     # Train the draft's embed_tokens/lm_head (streamed on every refit) instead
@@ -158,7 +151,7 @@ class DFlashDraftConfig(_BlockDraftConfig):
     """
 
     speculator_type: Literal["dflash"] = "dflash"
-    confidence_loss_alpha: float = 0.0
+    confidence_loss_alpha: Annotated[float, Field(ge=0)] = 0.0
 
 
 class _MegatronBlockDraftConfigBase(BaseModel, extra="forbid"):
@@ -302,7 +295,7 @@ class MegatronDSparkDraftConfig(_MegatronBlockDraftConfigBase):
         return target_vocab_size
 
 
-MEGATRON_BLOCK_DRAFT_ALGOS = ("dflash", "dspark")
+MegatronBlockDraftConfig = MegatronDFlashDraftConfig | MegatronDSparkDraftConfig
 
 
 def _speculator_type(v: Any) -> str:
@@ -324,7 +317,7 @@ def _speculator_type(v: Any) -> str:
         has_taps = False
     # The Megatron block drafters build their architecture from config and
     # always declare target taps; the Automodel ones read it from a checkpoint.
-    if tag in MEGATRON_BLOCK_DRAFT_ALGOS and has_taps:
+    if tag in BLOCK_DRAFT_ALGOS and has_taps:
         return f"megatron_{tag}"
     return tag
 
@@ -371,6 +364,14 @@ def coerce_draft_config(
     ):
         return config
     return _DRAFT_CONFIG_ADAPTER.validate_python(config)
+
+
+def draft_needs_sample_ids(
+    config: "AnyDraftConfig | Mapping[str, Any] | None",
+) -> bool:
+    """Return whether draft training needs stable rollout row identities."""
+    draft = coerce_draft_config(config)
+    return isinstance(draft, MegatronBlockDraftConfig) and draft.enabled
 
 
 def draft_refit_enabled(

@@ -17,7 +17,6 @@ This module provides a wrapper class around the nemo_automodel Checkpointer
 for saving and loading model checkpoints in Automodel policy workers.
 """
 
-import logging
 import os
 import tempfile
 from collections.abc import Mapping
@@ -37,8 +36,6 @@ from torch import nn
 from torch.distributed.checkpoint._nested_dict import flatten_state_dict
 from torch.distributed.device_mesh import DeviceMesh
 from transformers import AutoTokenizer
-
-logger = logging.getLogger(__name__)
 
 
 def _resolve_lora_adapter_dir(restore_from: str) -> str:
@@ -126,68 +123,6 @@ def build_checkpoint_config(
     return checkpoint_config
 
 
-def _patch_qwen_vl_vision_key_mapping() -> None:
-    """Re-add the Qwen2.5-VL ``^visual`` -> ``model.visual`` checkpoint key rename.
-
-    Workaround for a transformers v5.5.0 regression. transformers #44627 moved
-    VLM checkpoint conversions into the main mapping, but copied the Qwen-VL
-    visual key mapping incorrectly: ``visual.*`` checkpoint keys no longer map
-    to ``model.visual.*``. transformers #45358 fixed those VLM mappings in v5.6,
-    but the Automodel commit NeMo-RL can currently pin to still depends on
-    transformers v5.5.0. Automodel's ``get_combined_key_mapping`` mirrors the
-    transformers ``WeightRenaming`` entries, so the bad v5.5.0 mapping leaves
-    vision-tower checkpoint keys unmapped and FSDP2
-    ``set_model_state_dict(strict=False)`` drops them in ``load_base_model``.
-    The vision tower is then left randomly initialized, making the training
-    forward diverge from vLLM (token_mult_prob_error).
-
-    This wraps ``get_combined_key_mapping`` to inject the missing rule for
-    ``qwen2_5_vl``/``qwen2_vl``. It is idempotent: the rule is only added when no
-    existing rule already targets ``model.visual``. Remove this after Automodel
-    upgrades its transformers dependency to a version that includes #45358.
-    """
-    # Escape hatch (also used for A/B validation of this workaround).
-    if os.environ.get("NRL_DISABLE_QWENVL_VISION_PATCH") == "1":
-        return
-
-    import nemo_automodel.components.checkpoint.checkpointing as _am_ckpt
-
-    _vision_nested = {"qwen2_5_vl", "qwen2_vl"}
-    _orig = _am_ckpt.get_combined_key_mapping
-
-    if getattr(_orig, "_nrl_vision_patch", False):
-        return
-
-    def _patched_get_combined_key_mapping(model_type, model_key_mapping=None):
-        result = _orig(model_type, model_key_mapping)
-        if model_type in _vision_nested:
-            result = dict(result or {})
-            if not any(str(t).startswith("model.visual") for t in result.values()):
-                result[r"^visual\."] = "model.visual."
-            if not any(
-                str(t).startswith("model.language_model") for t in result.values()
-            ):
-                result[r"^model(?!\.(language_model|visual))"] = "model.language_model"
-        return result or None
-
-    _patched_get_combined_key_mapping._nrl_vision_patch = True
-    # Expose the wrapped original so the removal tripwire test
-    # (test_qwen_vl_vision_key_mapping_workaround_still_needed) can query the real
-    # (unpatched) mapping and detect when transformers #45358 (>=5.6) makes this obsolete.
-    _patched_get_combined_key_mapping._nrl_orig = _orig
-    _am_ckpt.get_combined_key_mapping = _patched_get_combined_key_mapping
-
-
-try:
-    _patch_qwen_vl_vision_key_mapping()
-except Exception as e:  # pragma: no cover - defensive: never break import
-    logger.warning(
-        "Failed to apply Qwen2.5-VL vision-tower key-mapping patch "
-        "(transformers #44627/#45358 workaround): %s",
-        e,
-    )
-
-
 class AutomodelCheckpointManager:
     """Manages checkpointing for Automodel models using nemo_automodel's Checkpointer.
 
@@ -203,6 +138,7 @@ class AutomodelCheckpointManager:
         dp_mesh: DeviceMesh,
         tp_mesh: DeviceMesh,
         moe_mesh: Optional[DeviceMesh] = None,
+        pp_mesh: Optional[DeviceMesh] = None,
     ):
         """Initialize the AutomodelCheckpointManager.
 
@@ -210,11 +146,14 @@ class AutomodelCheckpointManager:
             dp_mesh: The data parallel device mesh.
             tp_mesh: The tensor parallel device mesh.
             moe_mesh: Optional MoE device mesh.
+            pp_mesh: Optional pipeline parallel device mesh; only consulted
+                when it spans more than one rank.
         """
         self.checkpointer: Optional[Checkpointer] = None
         self.dp_mesh = dp_mesh
         self.tp_mesh = tp_mesh
         self.moe_mesh = moe_mesh
+        self.pp_mesh = pp_mesh
 
     def _get_dp_rank(self) -> int:
         """Get the data parallel rank."""
@@ -264,11 +203,13 @@ class AutomodelCheckpointManager:
             checkpoint_dir="",
             **config_updates,
         )
+        pp_enabled = self.pp_mesh is not None and self.pp_mesh.size() > 1
         self.checkpointer = base_cfg.build(
             dp_rank=self._get_dp_rank(),
             tp_rank=self._get_tp_rank(),
-            pp_rank=0,
+            pp_rank=self.pp_mesh.get_local_rank() if pp_enabled else 0,
             moe_mesh=self.moe_mesh,
+            pp_group=self.pp_mesh.get_group() if pp_enabled else None,
         )
 
     def finalize_async_save(self) -> None:
@@ -335,6 +276,7 @@ class AutomodelCheckpointManager:
         *,
         is_final_checkpoint: bool,
         peft_config: Optional[PeftConfig] = None,
+        optimizer_part_ids: Optional[list[int]] = None,
     ) -> None:
         """Save a checkpoint of the model.
 
@@ -357,6 +299,9 @@ class AutomodelCheckpointManager:
                 consolidates these checkpoints. Timeout recovery checkpoints are
                 resumable and are not considered final.
             peft_config: Optional PEFT configuration.
+            optimizer_part_ids: Global stage indices of this rank's pipeline
+                stages (one under 1F1B), passed to Automodel's optimizer
+                checkpointing as its pipeline recipe does; None without PP.
         """
         print(f"Saving checkpoint to {weights_path}")
         assert self.checkpointer is not None, (
@@ -382,6 +327,7 @@ class AutomodelCheckpointManager:
                 model=model,
                 weights_path=optimizer_path,
                 scheduler=scheduler,
+                optimizer_part_ids=optimizer_part_ids,
             )
 
         if tokenizer_path and tokenizer is not None:
@@ -429,6 +375,8 @@ class AutomodelCheckpointManager:
         optimizer: Optional[torch.optim.Optimizer] = None,
         optimizer_path: Optional[str] = None,
         scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None,
+        *,
+        optimizer_part_ids: Optional[list[int]] = None,
     ) -> None:
         """Load a checkpoint into the model using Automodel Checkpointer.
 
@@ -438,6 +386,9 @@ class AutomodelCheckpointManager:
             optimizer: Optional optimizer to load state into.
             optimizer_path: Optional path to optimizer checkpoint.
             scheduler: Optional learning rate scheduler.
+            optimizer_part_ids: Global stage indices of this rank's pipeline
+                stages (one under 1F1B), passed to Automodel's optimizer
+                checkpointing as its pipeline recipe does; None without PP.
         """
         print(f"Loading weights from {weights_path}")
         assert self.checkpointer is not None, (
@@ -460,6 +411,7 @@ class AutomodelCheckpointManager:
                 model=model,
                 weights_path=optimizer_path,
                 scheduler=scheduler,
+                optimizer_part_ids=optimizer_part_ids,
             )
 
     def check_master_weight_dtypes(
