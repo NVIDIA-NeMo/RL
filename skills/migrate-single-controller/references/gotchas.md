@@ -40,3 +40,8 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Applies to:** Non-colocated Megatron generation (`policy.generation.backend: megatron`, `colocated.enabled: false`) using native MCore refit (`refit_transport: mcore`).
 - **Trap:** Static CPU config validation passes, but weight-synchronizer construction fails at setup time because `async_rl.generation_fleet_health.refit_timeout_s` defaults to `300.0`.
 - **Fix:** Explicitly set `async_rl.generation_fleet_health.refit_timeout_s: null`.
+
+### 7. Missing `data_plane.simple.num_storage_units` on Non-`grpo_math_1B` Base Chains
+- **Applies to:** Configs whose inheritance chain does not inherit the `data_plane` block from `examples/configs/grpo_math_1B.yaml` (e.g., certain NeMo-Gym base configs).
+- **Trap:** Setting `data_plane.enabled: true` with `backend: simple` passes static `validate_single_controller_config()`, because `SimpleStorageConfig` is only validated when `nemo_rl.data_plane.interfaces.backend_config(cfg.data_plane)` runs at TransferQueue startup — where `num_storage_units` has no default and fails.
+- **Fix:** Check the expanded `data_plane` block; if `simple.num_storage_units` is absent, set `data_plane.simple.num_storage_units: ${mul:2, ${cluster.num_nodes}}` (or match the target backend's sizing block) and verify `nemo_rl.data_plane.interfaces.backend_config(master_config.data_plane)` during local CPU validation.
