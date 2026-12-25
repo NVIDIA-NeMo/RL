@@ -1,7 +1,7 @@
 defaults: grpo-qwen3-30ba3b-4n4g-dflash.yaml
 
 checkpointing:
-  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-dflash-dynamic
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-dflash-dynamic  # pragma: allowlist secret
 
 policy:
   generation:
