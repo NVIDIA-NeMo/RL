@@ -1240,7 +1240,7 @@ def _apply_vllm_patches(
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
-    # ModelFlag reads configs before vLLM registers them. Remove these patches
+    # ModelFlag reads configs before vLLM registers them. Remove the Flint and Muse Spark patches
     # when the vLLM environment uses Transformers >= 5.21.0.
     # Muse Spark: huggingface/transformers#49644 (5.20.0)
     # Flint: huggingface/transformers#49824 (5.21.0)
@@ -1249,3 +1249,6 @@ def _apply_vllm_patches(
         AutoConfig.register("flint", configs.FlintConfig)
     if "muse_spark" not in CONFIG_MAPPING and hasattr(configs, "MuseSparkConfig"):
         AutoConfig.register("muse_spark", configs.MuseSparkConfig)
+    # Remove once the vLLM environment includes huggingface/transformers#50919.
+    if "deepseek_v41" not in CONFIG_MAPPING and hasattr(configs, "DeepseekV41Config"):
+        AutoConfig.register("deepseek_v41", configs.DeepseekV41Config)

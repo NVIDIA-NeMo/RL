@@ -56,11 +56,11 @@ def _accepted_forward_kwargs(
     )
 
 
-def drop_explicit_only_kwargs_not_in_forward(
-    model: nn.Module, kwargs: dict[str, Any]
-) -> None:
-    """Remove ``_EXPLICIT_ONLY_FORWARD_KWARGS`` that ``model.forward`` does not name."""
+def drop_unsupported_forward_kwargs(model: nn.Module, kwargs: dict[str, Any]) -> None:
+    """Filter optional kwargs while preserving use_cache for **kwargs models."""
     accepted_kwargs = _accepted_forward_kwargs(type(model))
+    if accepted_kwargs is not None and "use_cache" not in accepted_kwargs:
+        kwargs.pop("use_cache", None)
     for key in _EXPLICIT_ONLY_FORWARD_KWARGS:
         if accepted_kwargs is None or key not in accepted_kwargs:
             kwargs.pop(key, None)

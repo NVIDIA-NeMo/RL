@@ -49,6 +49,7 @@ from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_row_outp
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel import deepseek_v41_refit
 from nemo_rl.models.automodel.checkpoint import (
     AutomodelCheckpointManager,
     build_checkpoint_config,
@@ -179,10 +180,10 @@ def _gather_model_owned_views(
     """Gather HF metadata in owner order while keeping the views rank-local."""
     adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
     if any(isinstance(view, DTensor) for _, view in adapted_views):
-        raise TypeError(
-            f"State-dict adapter must export model-owned parameter {name!r} as "
-            "rank-local tensors"
+        adapted_views = deepseek_v41_refit.engram_row_slices(
+            model, adapted_views, process_group
         )
+        target_dtype = torch.bfloat16
 
     source_rank = torch.distributed.get_rank(process_group)
     local_specs = [

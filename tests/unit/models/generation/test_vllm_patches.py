@@ -903,6 +903,21 @@ def test_apply_vllm_patches_registers_flint_and_muse_spark(
         register.assert_not_called()
 
 
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_registers_deepseek_v41(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    (tmp_path / "config.json").write_text(
+        '{"model_type":"deepseek_v41","text_config":{"hidden_size":64}}'
+    )
+    patches._apply_vllm_patches()
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "deepseek_v41"
+    assert config.hidden_size == 64
+
+
 @pytest.mark.usefixtures("isolated_auto_config")
 def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
     _install_fake_vllm_modules(monkeypatch)

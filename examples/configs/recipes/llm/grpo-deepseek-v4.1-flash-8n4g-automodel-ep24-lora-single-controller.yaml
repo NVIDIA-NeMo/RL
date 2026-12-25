@@ -1,0 +1,169 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
+grpo:
+  num_prompts_per_step: 24
+  num_generations_per_prompt: 8
+  max_num_steps: 1000
+  normalize_rewards: false
+  use_leave_one_out_baseline: false
+  reward_scaling:
+    enabled: true
+    target_min: -1.0
+  reward_shaping:
+    enabled: true
+    overlong_buffer_length: 256
+    max_response_length: ${policy.generation.max_new_tokens}
+loss_fn:
+  normalization: sequence_mean
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+  ratio_clip_c: 10
+policy:
+  model_name: deepseek-ai/DeepSeek-V4.1-Flash
+  tokenizer:
+    chat_template: deepseek_v4
+    chat_template_kwargs:
+      enable_thinking: false
+  dequantize_base_checkpoint: true
+  hf_config_overrides:
+    vision_config:
+      num_hidden_layers: 0
+  train_micro_batch_size: 1
+  max_total_sequence_length: 3072
+  make_sequence_length_divisible_by: 64
+  logprob_chunk_size: 128
+  offload_optimizer_for_refit: false
+  router_replay:
+    enabled: false
+  optimizer:
+    name: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+    kwargs:
+      lr: 1.0e-05
+      weight_decay: 0.1
+      adam_w_mode: true
+      bias_correction: true
+      master_weights: true
+      master_weight_dtype: torch.float32
+      store_param_remainders: true
+      exp_avg_dtype: torch.bfloat16
+      exp_avg_sq_dtype: torch.bfloat16
+  scheduler:
+    - name: torch.optim.lr_scheduler.LinearLR
+      kwargs:
+        start_factor: 0.01
+        end_factor: 1.0
+        total_iters: 5
+    - name: torch.optim.lr_scheduler.ConstantLR
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: [5]
+  automodel_cfg:
+    expert_parallel_size: 24
+    activation_checkpointing: true
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+      # Target 2 GiB per buffer on GB200 (197907251200 usable bytes) to avoid vLLM allocation retries.
+      NRL_REFIT_BUFFER_MEMORY_RATIO: "0.01085095991"
+    lora_cfg:
+      enabled: true
+      dim: 24
+      # Six routed experts per token give rank 4 per expert and rank 24 for shared projections.
+      moe_rank_scaling: true
+      match_all_linear: false
+      target_modules: ["*.ffn.experts", "*.ffn.shared_experts.*_proj"]
+      use_triton: false
+    moe_parallelizer:
+      reshard_after_forward: true
+      lm_head_precision: float32
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: tilelang
+        linear: torch
+        rms_norm: torch_fp32
+        experts: torch_mm
+        dispatcher: hybridep
+        rope_fusion: false
+        fake_balanced_gate: false
+        gate_precision: float32
+        enable_hf_state_dict_adapter: true
+        enable_fsdp_optimizations: true
+  generation:
+    lora_refit_mode: merged
+    max_new_tokens: 2048
+    vllm_cfg:
+      env_vars:
+        NRL_REFIT_BUFFER_MEMORY_RATIO: ${policy.automodel_cfg.env_vars.NRL_REFIT_BUFFER_MEMORY_RATIO}
+      skip_tokenizer_init: false
+      load_format: dummy
+      tensor_parallel_size: 8
+      expert_parallel_size: 8
+      gpu_memory_utilization: 0.85
+      enable_prefix_caching: true
+    vllm_kwargs:
+      language_model_only: true
+      # Serve BF16 weights while retaining vLLM's native MXFP8 Engram tables.
+      hf_overrides:
+        quantization_config: null
+        expert_dtype: bf16
+        # vLLM flattens the vision config before applying nested overrides.
+        vision_n_layers: ${policy.hf_config_overrides.vision_config.num_hidden_layers}
+      # Mega Attention on SM100 expects quantized projections.
+      attention_config:
+        backend: FLASHMLA_SPARSE_DSV41
+      kernel_config:
+        moe_backend: triton
+      max_num_batched_tokens: 2048
+      enable_chunked_prefill: true
+      max_num_seqs: 32
+      compilation_config:
+        backend: eager
+    colocated:
+      resources:
+        num_nodes: 2
+        gpus_per_node: 4
+async_rl:
+  generation_fleet_health:
+    refit_timeout_s: 900.0
+  sampler:
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: 12
+  max_groups_for_streaming_train: 12
+  max_buffered_rollouts: 48
+checkpointing:
+  checkpoint_dir: results/grpo-deepseek-v4.1-flash-lora
+  keep_top_k: 1
+data:
+  max_input_seq_length: 1024
+  train:
+    dataset_name: DAPOMath17K
+  default:
+    prompt_file: null
+env:
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-deepseek-v4.1-flash-lora
+cluster:
+  num_nodes: 8
+  gpus_per_node: 4
+  # Keep all 24 HybridEP ranks in one NVLink domain.
+  segment_size: 6

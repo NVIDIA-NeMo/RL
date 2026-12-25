@@ -494,6 +494,14 @@ def setup_distributed(
     Returns:
         DistributedContext containing device meshes and distributed configuration
     """
+    # V4.1 blocks carry FP32 mHC coefficients alongside BF16 residuals.
+    is_deepseek_v41 = runtime_config.model_config.model_type == "deepseek_v41"
+    if is_deepseek_v41 and "fsdp_output_dtype" in config["automodel_cfg"]:
+        raise ValueError(
+            "Leave automodel_cfg.fsdp_output_dtype unset for DeepSeek V4.1 "
+            "to preserve each block's mixed activation dtypes."
+        )
+
     # Initialize process group
     backend = "nccl" if not runtime_config.cpu_offload else "cuda:nccl,cpu:gloo"
     torch.distributed.init_process_group(backend=backend)
@@ -502,7 +510,7 @@ def setup_distributed(
     # Extract configuration values
     dtype = runtime_config.dtype
     cpu_offload = runtime_config.cpu_offload
-    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
+    output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
 
     # Extract parallelization config
     tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
@@ -532,7 +540,8 @@ def setup_distributed(
         mp_policy=MixedPrecisionPolicy(
             param_dtype=dtype,
             reduce_dtype=torch.float32,
-            output_dtype=STRING_TO_DTYPE[fsdp_output_dtype],
+            output_dtype=None if is_deepseek_v41 else STRING_TO_DTYPE[output_dtype],
+            cast_forward_inputs=not is_deepseek_v41,
         ),
         offload_policy=CPUOffloadPolicy(pin_memory=False) if cpu_offload else None,
         activation_checkpointing=config["automodel_cfg"]["activation_checkpointing"],
