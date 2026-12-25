@@ -33,6 +33,10 @@ from nemo_rl.models.policy import Eagle3DraftConfig
 
 DSPARK_REQUIRED_CONFIG_FIELDS = ("block_size", "target_layer_ids", "mask_token_id")
 
+# Block-draft tensors a checkpoint may leave to the target model; vLLM then
+# serves the target's modules in their place.
+DSPARK_TARGET_SHARED_KEYS = ("embed_tokens.weight", "lm_head.weight")
+
 # eagle3 checkpoints exported by SGLang SpecForge (e.g.
 # lmsys/SGLang-EAGLE3-*): a plain HF-style flat config (no speculators
 # wrapper), one decoder layer under the "midlayer." key prefix instead of
@@ -377,14 +381,94 @@ def validate_dspark_draft_config(
         )
 
 
+def load_dspark_draft_model(
+    model_name: str,
+    *,
+    draft_hf_config: Any,
+    torch_dtype: torch.dtype,
+    device: torch.device | str,
+    policy_model: nn.Module,
+) -> Qwen3DSparkModel:
+    """Load a dspark/dflash draft, copying any embed/head it lacks from the policy.
+
+    Value copies, not aliases: the draft and policy are FSDP2-sharded on
+    different meshes (as in ``_load_eagle3_weights``).
+    """
+    draft_model, loading_info = Qwen3DSparkModel.from_pretrained(
+        model_name,
+        config=draft_hf_config,
+        torch_dtype=torch_dtype,
+        output_loading_info=True,
+    )
+    draft_model = draft_model.to(device)
+    # Fixed key order keeps the policy's DTensor gathers in step across ranks.
+    missing = [
+        key for key in DSPARK_TARGET_SHARED_KEYS if key in loading_info["missing_keys"]
+    ]
+    if missing:
+        _copy_policy_values_into_draft(
+            draft_model, policy_model, keys=missing, model_name=model_name
+        )
+        print(
+            f"Draft checkpoint {model_name} ships no {missing}; copied the "
+            "policy's values into the draft."
+        )
+    return draft_model
+
+
+@torch.no_grad()
+def _copy_policy_values_into_draft(
+    draft_model: Qwen3DSparkModel,
+    policy_model: nn.Module,
+    *,
+    keys: list[str],
+    model_name: str,
+) -> None:
+    """Copy the policy's embed_tokens/lm_head values into the draft's ``keys``."""
+    policy_base, _ = _resolve_layers(policy_model)
+    policy_head = getattr(policy_model, "lm_head", None)
+    if policy_head is None:
+        policy_head = getattr(policy_base, "lm_head", None)
+    policy_modules = {
+        "embed_tokens.weight": getattr(policy_base, "embed_tokens", None),
+        "lm_head.weight": policy_head,
+    }
+    for key in keys:
+        policy_module = policy_modules[key]
+        if policy_module is None:
+            raise ValueError(
+                f"Draft checkpoint {model_name} ships no {key}, and the policy "
+                "model has no module to copy it from."
+            )
+        draft_weight = draft_model.get_parameter(key)
+        if policy_module.weight.shape != draft_weight.shape:
+            raise ValueError(
+                f"Draft checkpoint {model_name} ships no {key}, and the policy's "
+                f"{tuple(policy_module.weight.shape)} does not match the draft's "
+                f"{tuple(draft_weight.shape)}: the draft's vocabulary and hidden "
+                "size must equal the policy's."
+            )
+        value = policy_module.weight.detach()
+        if isinstance(value, DTensor):
+            value = value.full_tensor()
+        draft_weight.copy_(
+            value.to(device=draft_weight.device, dtype=draft_weight.dtype)
+        )
+
+
 def build_dspark_draft_model(
     model_name: str,
     dspark_options: dict[str, Any],
     torch_dtype: torch.dtype,
     mesh: Any,
     algo: str = "dspark",
+    *,
+    policy_model: nn.Module,
 ) -> Qwen3DSparkModel:
-    """Build, validate, and FSDP2-shard a dspark/dflash draft from a checkpoint."""
+    """Build, validate, and FSDP2-shard a dspark/dflash draft from a checkpoint.
+
+    ``policy_model`` supplies any embed_tokens/lm_head the checkpoint does not ship.
+    """
     draft_hf_config = load_draft_hf_config(model_name, algo=algo)
     validate_dspark_draft_config(draft_hf_config, dspark_options, algo=algo)
     # num_anchors is a training-time knob, not checkpoint architecture; the
@@ -392,12 +476,13 @@ def build_dspark_draft_model(
     draft_hf_config.num_anchors = int(dspark_options["num_anchors"])
     draft_hf_config._attn_implementation = "flex_attention"
 
-    draft_model = Qwen3DSparkModel.from_pretrained(
+    draft_model = load_dspark_draft_model(
         model_name,
-        config=draft_hf_config,
+        draft_hf_config=draft_hf_config,
         torch_dtype=torch_dtype,
+        device="cuda",
+        policy_model=policy_model,
     )
-    draft_model = draft_model.to("cuda")
 
     draft_model.requires_grad_(True)
     train_embed_and_head = bool(dspark_options["train_embed_and_head"])
