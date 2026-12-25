@@ -208,6 +208,25 @@ def _check_automodel(
                 suggestion=f"disable these options or set {path}.draft.enabled=false.",
             )
 
+    # logits storage reuse
+    if automodel.get("reuse_logits_storage"):
+        # Only the unpacked loss on full-vocabulary local logits runs the chunked kernel.
+        unsupported_reuse_options = [
+            name
+            for name, enabled in (
+                (f"{path}.automodel_cfg.tensor_parallel_size > 1", tp_enabled),
+                (f"{path}.automodel_cfg.context_parallel_size > 1", cp_enabled),
+                (f"{path}.sequence_packing.enabled", packing_enabled),
+            )
+            if enabled
+        ]
+        if unsupported_reuse_options:
+            raise_unsupported_feature(
+                feature=f"{path}.automodel_cfg.reuse_logits_storage",
+                condition=f"using {', '.join(unsupported_reuse_options)}",
+                suggestion=f"set {path}.automodel_cfg.reuse_logits_storage=false or disable these options.",
+            )
+
     # pipeline_parallel_size
     if pp_enabled:
         # DPO and MPO double the microbatch size for chosen/rejected pairs.

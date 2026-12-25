@@ -330,6 +330,7 @@ def prepare_loss_input(
     chunk_size: Optional[int] = None,
     cp_sharder: Optional["ContextParallelSharder"] = None,
     teacher_output_layer_weight_by_index: Optional[dict[int, torch.Tensor]] = None,
+    reuse_logits_storage: bool = False,
 ) -> tuple[dict[str, Any], BatchedDataDict[Any]]:
     """Prepare loss input for a loss function.
 
@@ -355,6 +356,10 @@ def prepare_loss_input(
             ``[V_local, H_teacher]`` teacher LM-head shards, keyed by the stable
             index rows are tagged with. The ``opd_full`` hidden-state path
             projects each row's teacher payload into teacher logits with them.
+        reuse_logits_storage: Let the chunked logprob write its grad into the
+            logits' storage (policy.automodel_cfg.reuse_logits_storage). Takes
+            effect only on the chunked LOGPROB path; the logits must have no
+            other consumer.
 
     Notes:
         Parallel groups are supplied by Megatron and Automodel workers.
@@ -404,6 +409,7 @@ def prepare_loss_input(
                 sampling_params=sampling_params,
                 chunk_size=chunk_size,
                 cp_sharder=cp_sharder,
+                reuse_logits_storage=reuse_logits_storage,
             )
 
         # handle top-k/top-p filtering for logprobs, only used for ClippedPGLossFn now
