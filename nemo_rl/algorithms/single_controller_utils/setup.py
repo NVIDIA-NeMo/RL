@@ -35,6 +35,7 @@ from typing import Any, Callable, Optional, TypeVar, cast
 
 import ray
 import yaml
+from hydra.utils import get_method
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
@@ -1639,6 +1640,8 @@ def setup_single_controller(
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
+    # Supported only on the native rollout path (checked in unsupported_checks).
+    training_data_builder = master_config.data.get("custom_training_data_builder")
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
@@ -2077,7 +2080,19 @@ def setup_single_controller(
         """
         train_env_handles: dict[str, EnvironmentInterface] = {}
         val_env_handles: dict[str, EnvironmentInterface] = {}
-        if use_nemo_gym:
+        if training_data_builder:
+            # Builds the datasets and starts the task's environment actors.
+            custom_data = get_method(training_data_builder)(master_config, tokenizer)
+            train_dataset = custom_data.train_dataset
+            val_dataset = custom_data.val_dataset
+            train_env_handles = dict(custom_data.task_to_env)
+            # Shared handles are fine: shutdown_environments stops each actor once.
+            val_env_handles = dict(
+                custom_data.val_task_to_env
+                if custom_data.val_task_to_env is not None
+                else custom_data.task_to_env
+            )
+        elif use_nemo_gym:
             # NeMo-Gym creates the env actor outside setup_response_data; we wire
             # it in after generation is up (it needs the OpenAI server URLs).
             response_data = setup_response_data(
