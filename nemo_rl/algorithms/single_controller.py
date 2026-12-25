@@ -346,6 +346,12 @@ def _worker_group_snapshots(worker_group: Any) -> Callable[[], list[dict[str, An
     return fan_out
 
 
+def _add_policy_dispatches(total: int | None, result: dict[str, Any]) -> int | None:
+    """Report a total only when every optimizer step returned a fanout count."""
+    count = result.get("policy_train_dispatches")
+    return None if total is None or count is None else total + count
+
+
 def _selected_group_staleness_metrics(
     metas: list[KVBatchMeta], *, train_weight_version: int, include_buckets: bool
 ) -> dict[str, float]:
@@ -3314,7 +3320,7 @@ class SingleControllerActor:
             step_open = False
             value_inference_prepared = False
             chunks_dispatched = 0
-            policy_train_dispatches = 0
+            policy_train_dispatches: int | None = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -3858,7 +3864,6 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
-                                    policy_train_dispatches += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3870,6 +3875,11 @@ class SingleControllerActor:
                                         )
                                         policy_result = await asyncio.to_thread(
                                             self._trainer.finish_train_step
+                                        )
+                                        policy_train_dispatches = (
+                                            _add_policy_dispatches(
+                                                policy_train_dispatches, policy_result
+                                            )
                                         )
                                         step_open = False
 
@@ -3906,9 +3916,8 @@ class SingleControllerActor:
 
                     groups_dispatched += num_groups
                     chunks_dispatched += 1
-                    # How many chunks a step is split into decides how many times
-                    # gradients accumulate before the single reduce, so record it
-                    # rather than leaving it to be inferred from phase timings.
+                    # Count sampler selections here. A row cap can turn each
+                    # selection into multiple worker dispatches before reduction.
                     #
                     # These reach a run's output only because nemo_rl/__init__.py
                     # sets the `nemo_rl` logger to NRL_LOG_LEVEL (INFO by
@@ -4059,6 +4068,9 @@ class SingleControllerActor:
                             policy_result = await asyncio.to_thread(
                                 self._trainer.finish_train_step
                             )
+                            policy_train_dispatches = _add_policy_dispatches(
+                                policy_train_dispatches, policy_result
+                            )
                         step_open = False
                     if is_policy_training_step and not self._gen.blocks_training():
                         # Publish exactly one policy version before full-batch
@@ -4153,6 +4165,9 @@ class SingleControllerActor:
                             policy_result = await asyncio.to_thread(
                                 self._trainer.finish_train_step
                             )
+                            policy_train_dispatches = _add_policy_dispatches(
+                                policy_train_dispatches, policy_result
+                            )
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False
                     )
@@ -4164,7 +4179,10 @@ class SingleControllerActor:
                     step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
-                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
+                    if policy_train_dispatches is not None:
+                        step_metrics["policy_train_dispatches"] = (
+                            policy_train_dispatches
+                        )
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
                 if value_result is not None:
                     step_metrics.update(_compute_critic_metrics(value_result))

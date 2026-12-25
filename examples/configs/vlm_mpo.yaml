@@ -42,6 +42,9 @@ policy:
     fix_mistral_regex: true
   train_global_batch_size: 128
   train_micro_batch_size: 1
+  # MPO does not use bounded TransferQueue dispatch. Leave both unset or null.
+  # train_max_physical_rows_per_dispatch: null
+  # logprob_max_physical_rows_per_dispatch: null
   max_total_sequence_length: 8192
   precision: bfloat16
   offload_optimizer_for_logprob: false

@@ -513,13 +513,28 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         lora_enabled = bool(lora and lora["enabled"])
         draft = get_draft_config(policy)
         dapo = grpo is not None and grpo.use_dynamic_sampling
+        train_cap = policy.get("train_max_physical_rows_per_dispatch")
+        batch_size = policy["train_global_batch_size"]
+
+        # full-batch training
+        if not streaming and train_cap is not None and train_cap < batch_size:
+            raise_unsupported_feature(
+                feature=f"policy.train_max_physical_rows_per_dispatch={train_cap}",
+                condition="using non-streaming AutoModel SingleController training",
+                suggestion=f"unset the cap or set it to at least policy.train_global_batch_size ({batch_size}).",
+            )
 
         # streaming training
         if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",
-                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+                suggestion=(
+                    "set policy.automodel_cfg.pipeline_parallel_size=1 or switch to full batches "
+                    "by setting async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step "
+                    "and leaving policy.train_max_physical_rows_per_dispatch unset or at least "
+                    "policy.train_global_batch_size."
+                ),
             )
 
         unsupported = {
