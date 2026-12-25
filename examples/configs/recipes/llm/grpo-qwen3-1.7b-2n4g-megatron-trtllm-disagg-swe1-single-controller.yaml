@@ -1,4 +1,4 @@
-defaults: ./grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml
+defaults: grpo-qwen3-1.7b-1n8g-megatron-super-swe1.yaml
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
   metric_name: null
@@ -11,10 +11,52 @@ grpo:
 loss_fn:
   force_on_policy_ratio: false
 policy:
+  megatron_cfg:
+    context_parallel_size: 4
   generation:
+    backend: trtllm
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        num_nodes: 1
     trtllm_cfg:
+      tensor_parallel_size: 2
+      precision: ${policy.precision}
+      max_model_len: ${policy.max_total_sequence_length}
+      max_batch_size: 32
+      max_num_tokens: 16384
+      gpu_memory_utilization: 0.7
+      async_engine: true
       in_flight_weight_updates: true
       recompute_kv_cache_after_weight_updates: ${async_rl.recompute_kv_cache_after_weight_updates}
+      expose_http_server: true
+      tool_parser: qwen3
+      reasoning_parser: deepseek-r1
+      default_chat_template_kwargs:
+        enable_thinking: true
+      disagg_server:
+        ctx_router: conversation
+        gen_router: load_balancing
+        gen_tokids_ctxbytes: true
+        gen_strip_message_history: true
+    disaggregation:
+      enabled: true
+      num_prefill_engines: 1
+      num_decode_engines: 1
+      num_frontend_workers: 2
+      frontend_base_port: 8300
+      frontend_tokenize: true
+    trtllm_kwargs:
+      cache_transceiver_config:
+        backend: NIXL
+        kv_transfer_timeout_ms: 600000
+      model_kwargs:
+        max_position_embeddings: 131072
+      enable_chunked_prefill: true
+      kv_cache_config:
+        enable_block_reuse: true
+        enable_partial_reuse: false
 token_capture:
   enabled: true
 data_plane:
@@ -38,3 +80,6 @@ logger:
   log_dir: logs/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
   wandb:
     name: grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
+cluster:
+  num_nodes: 2
+  gpus_per_node: 4

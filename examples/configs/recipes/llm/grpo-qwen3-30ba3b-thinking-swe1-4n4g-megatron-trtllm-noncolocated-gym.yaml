@@ -8,10 +8,29 @@
 defaults: ../../../nemo_gym/grpo_qwen3_30ba3b_thinking_swe1.yaml
 grpo:
   num_prompts_per_step: 4
+  val_period: 0
+  async_grpo: null
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-noncolocated-gym
   enabled: false
-data_plane: null
+  save_data_plane: true
+data_plane:
+  enabled: true
+  impl: transfer_queue
+  backend: simple
+  claim_meta_poll_interval_s: 0.5
+  simple:
+    num_storage_units: ${mul:2, ${cluster.num_nodes}}
+async_rl:
+  recompute_kv_cache_after_weight_updates: false
+  generation_fleet_health:
+    refit_timeout_s: null
+  sampler:
+    name: in_order
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${mul:${grpo.num_prompts_per_step}, 2}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
 policy:
   train_global_batch_size: 32
   megatron_cfg:

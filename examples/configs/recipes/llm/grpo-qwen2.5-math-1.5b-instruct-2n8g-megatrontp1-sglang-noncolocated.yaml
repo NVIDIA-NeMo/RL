@@ -1,8 +1,22 @@
 defaults: ../../grpo_math_1B_sglang.yaml
 grpo:
   max_num_steps: 450
+  async_grpo: null
 checkpointing:
   checkpoint_dir: results/grpo-qwen2.5-math-1.5b-instruct-2n8g-megatrontp1-sglang-noncolocated
+  save_data_plane: true
+data_plane:
+  enabled: true
+async_rl:
+  generation_fleet_health:
+    enabled: false
+    refit_timeout_s: null
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 policy:
   model_name: Qwen/Qwen2.5-Math-1.5B-Instruct
   tokenizer:

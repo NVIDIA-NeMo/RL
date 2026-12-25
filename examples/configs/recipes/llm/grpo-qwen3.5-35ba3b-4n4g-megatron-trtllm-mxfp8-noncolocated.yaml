@@ -2,12 +2,28 @@ defaults: ../../grpo_math_1B_trtllm.yaml
 grpo:
   num_prompts_per_step: 16
   num_generations_per_prompt: 8
+  val_period: 0
+  async_grpo: null
 loss_fn:
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: tis
   truncated_importance_sampling_ratio: 2
 checkpointing:
   checkpoint_dir: results/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated
+  metric_name: null
+  save_data_plane: true
+data_plane:
+  enabled: true
+async_rl:
+  recompute_kv_cache_after_weight_updates: true
+  generation_fleet_health:
+    refit_timeout_s: null
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 policy:
   model_name: Qwen/Qwen3.5-35B-A3B-Base
   train_global_batch_size: 128
@@ -44,6 +60,8 @@ policy:
       gpu_memory_utilization: 0.7
       precision: fp8
       is_mx: true
+      in_flight_weight_updates: false
+      recompute_kv_cache_after_weight_updates: ${async_rl.recompute_kv_cache_after_weight_updates}
     trtllm_kwargs:
       kv_cache_config:
         mamba_ssm_cache_dtype: bfloat16
