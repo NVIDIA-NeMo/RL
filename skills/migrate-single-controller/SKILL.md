@@ -56,7 +56,7 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
    uv run python skills/migrate-single-controller/scripts/sc_config.py validate <yaml> [overrides...]
    ```
 
-   If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to an upstream refactor — or if the recipe uses setup-specific features (e.g., LoRA, NVFP4, `rollout_recovery`, `token_capture`, `mask_sample_rules`) — cross-check `examples/run_single_controller.py` (`entrypoint_utils.py` / `setup.py`) for extra CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to notify the repository developers if the helper has drifted.
+   If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to upstream drift or omits checks needed by the recipe, trace `examples/run_single_controller.py` for the current CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to report any helper drift to the repository developers.
 
 3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement or weight-synchronizer construction (e.g., native MCore refit timeout), so a local pass is not runtime or convergence proof.
 
