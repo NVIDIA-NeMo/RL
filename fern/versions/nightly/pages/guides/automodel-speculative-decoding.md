@@ -176,6 +176,39 @@ What stays local to NeMo RL, and why:
 
 None of this is available in Automodel's own `Eagle3TrainerModule`, which is built for standalone offline SFT of a drafter, not RL co-training.
 
+## Rollout Speed and Drafter Choice
+
+Speculative decoding only shortens rollouts when the vLLM engine is configured for it, and an online drafter is one of several ways to keep acceptance high. The guidance below comes from GRPO runs on DAPO-Math with Qwen3.5-9B and Qwen3.5-35B-A3B, z-lab DFlash drafters (`num_speculative_tokens: 15`), bf16, H100 80 GB, vLLM 0.29.0. Intervals are 95%; acceptance length (AL) counts the bonus token; step ranges span seeds; tokens/s are per node of 8 GPUs. Re-measure at your own per-engine concurrency before relying on a number.
+
+### Engine Settings
+
+| Setting | Recommendation | Measured effect |
+| --- | --- | --- |
+| `policy.generation.vllm_kwargs.max_num_seqs` | Bound it by the rollouts one engine runs at once. With `draft_sample_method: "probabilistic"`, vLLM keeps a `[max_num_seqs, num_speculative_tokens, vocab]` draft-logits cache that is taken from the KV cache, and the default is `1024`. | 9B, `64` against `1024`: KV cache 7.44 to 21.09 GiB per GPU; step time -12.5% (9.2% to 15.7%), generation time -31.4% (28.8% to 33.9%), 4 of 4 seed pairs. |
+| `policy.generation.vllm_cfg.enforce_eager` | Keep `false` (the default) for speculative engines, and compare draft lengths or other serving options only in the mode you will serve. | 35B, TP 2: 3,529 tokens/s with CUDA graphs against 860 eager at equal AL (5.69 against 5.68); eager comparisons would have picked `num_speculative_tokens: 7`, graphs made 15 fastest. One probe per engine. |
+| `num_speculative_tokens` | Choose it after `max_num_seqs` is bounded, against the KV budget per sequence: a long draft can cap how many sequences vLLM admits. | 35B, 24.25 GiB KV: at 15 vLLM ran at most 21 of 32 sequences and 7 was 30.5% faster (25.0% to 35.7%) on math. 9B after bounding `max_num_seqs`: 7 and 4 against 15 showed no difference, so 15 was kept. |
+| `policy.generation.vllm_kwargs.kv_cache_memory_bytes` | Set the same value in every arm you compare, so the drafter's own weights do not change the KV cache between arms. | Fixed KV per arm; no speed-up of its own. |
+| `speculative_config.rejection_sample_method` | `"block"` is worth a try. | 35B, warmed drafter, 256 prompts, 4 seeds: AL +0.170 (0.120 to 0.220), time -1.8% (-3.3% to -0.3%). One job. |
+
+### Frozen, Warmed or Online Drafter
+
+| Drafter | How | Measured |
+| --- | --- | --- |
+| None | No `speculative_config`. | 9B step 56.5-58.0 s; generation 3,966-4,542 tokens/s. |
+| Frozen pretrained | `policy.generation.vllm_kwargs.speculative_config` only (generation only, as in the [Eagle3 guide](/guides/eagle3-speculative-decoding#generation-only)); keep `policy.generation.vllm_cfg.discard_weights_on_sleep: false`, since sleep level 2 discards a static drafter ([#2646](https://github.com/NVIDIA-NeMo/RL/issues/2646)). | 9B step 44.6-47.4 s; generation 6,789-6,999 tokens/s. |
+| Warmed, then frozen | Train the drafter on the policy's own rollouts with the policy learning rate at `0` for 48-96 updates, export it, and serve it frozen. | AL over the pretrained drafter: 9B +0.251 (0.190 to 0.311); 35B math +0.2514 (0.2086 to 0.2943), code +0.2886 (0.2254 to 0.3518). 9B step 39.9-41.3 s; generation 9,158-10,046 tokens/s. 35B math 124.7 against 93.0 node-seconds per update without and with the drafter (-25%), code -9%. |
+| Online (co-trained, this guide) | `policy.draft.enabled: true`. | AL over a warmed frozen drafter, 288 updates: 9B +0.142 (-0.494 to +0.778); 35B math +0.0580 (-0.0385 to +0.1545), code +0.1230 (-0.0017 to +0.2478). Added cost on 35B: +0.415 s per update (0.388 to 0.443). |
+
+Online co-training gains more when the policy moves further: on 35B math, a policy learning rate four times higher raised the online drafter's gain over the warmed frozen one by +0.1437 (0.0692 to 0.2182). Weigh the expected AL gain against the co-training cost and the share of step time spent in generation.
+
+### Draft Learning Rate
+
+Keep the draft `learning_rate` at or below `1e-4` for DFlash with Adam. After 24 updates on 9B (one seed each), the online drafter's AL over the frozen pretrained drafter was +0.217 (0.126 to 0.308) at `1e-4`, +0.0175 (-0.145 to +0.180) at `3e-4`, and -0.818 (-1.054 to -0.582) at `1e-3`. The policy's learning-rate warm-up also scales the draft parameter group, so a short run may never reach the draft learning rate; check the logged `draft_lr`.
+
+### Measuring Acceptance
+
+Acceptance length across the updates of one run mixes drafter quality with prompt difficulty, so do not read a trend from one run. Compare arms side by side on identical prompts from the same starting checkpoints, or serve each drafter on the same frozen policy checkpoint to separate the drafter from the target.
+
 ## Evidence
 
 ### Recipe Coverage
