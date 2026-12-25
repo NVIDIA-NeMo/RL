@@ -1,0 +1,20 @@
+defaults: grpo-qwen3-32b-4n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-32b-4n4g-dflash
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: AICP-Labs/qwen3-32b-dflash-en-zh
+        revision: 68ccc7fd27b104271321b179a2959c759dce5eef  # pragma: allowlist secret
+        num_speculative_tokens: 15
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-qwen3-32b-4n4g-dflash
+  wandb:
+    name: grpo-qwen3-32b-4n4g-dflash

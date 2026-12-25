@@ -1,0 +1,23 @@
+defaults: grpo-nemotron3-super-120BA12B-32n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron3-super-120BA12B-32n4g-dflash
+
+policy:
+  generation:
+    vllm_cfg:
+      # The policy refit cannot restore a fixed drafter after a discard.
+      discard_weights_on_sleep: false
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: RedHatAI/NVIDIA-Nemotron-3-Super-120B-A12B-speculator.dflash
+        revision: a8e83b58947ff6570b4e589cbfd6c07ea9231b95  # pragma: allowlist secret
+        num_speculative_tokens: 7
+        attention_backend: FLASH_ATTN
+        draft_sample_method: greedy
+
+logger:
+  log_dir: logs/grpo-nemotron3-super-120BA12B-32n4g-dflash
+  wandb:
+    name: grpo-nemotron3-super-120BA12B-32n4g-dflash

@@ -18,8 +18,8 @@ defaults: ../../grpo_math_1B.yaml
 #     tower is still constructed on both sides; skip_mm_profiling keeps vLLM from
 #     reserving encoder-cache memory for images that never arrive.
 #   - hf_config_overrides.num_nextn_predict_layers=0 drops the checkpoint's MTP
-#     head (num_nextn_predict_layers=1, mtp.* tensors) on the training side;
-#     generation speculative_config must stay unset for the same reason.
+#     head (num_nextn_predict_layers=1, mtp.* tensors) on the training side.
+#     Keep MTP disabled in vLLM. The DSpark recipe uses a separate drafter.
 #   - automodel_cfg.automodel_kwargs.force_hf must NOT be set (the custom
 #     NemotronOmni implementation + state-dict adapter are required for EP and
 #     per-tensor refit).

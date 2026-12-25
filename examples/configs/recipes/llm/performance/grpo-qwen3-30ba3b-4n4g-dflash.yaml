@@ -1,0 +1,20 @@
+defaults: grpo-qwen3-30ba3b-4n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-dflash
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: RedHatAI/Qwen3-30B-A3B-speculator.dflash
+        revision: ceed60f57a25e4116b9e33b2883b98749eb3a564  # pragma: allowlist secret
+        num_speculative_tokens: 7
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-4n4g-dflash
+  wandb:
+    name: grpo-qwen3-30ba3b-4n4g-dflash

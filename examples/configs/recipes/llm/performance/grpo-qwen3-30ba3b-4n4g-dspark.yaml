@@ -1,0 +1,20 @@
+defaults: grpo-qwen3-30ba3b-4n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-dspark
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dspark
+        model: CMBTech/CMB-Qwen3-30B-A3B-DSpark-preview
+        revision: 8886bbc2c880ada0ea6d21d8c3f45fdb3dab8c0f  # pragma: allowlist secret
+        num_speculative_tokens: 8
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-4n4g-dspark
+  wandb:
+    name: grpo-qwen3-30ba3b-4n4g-dspark
