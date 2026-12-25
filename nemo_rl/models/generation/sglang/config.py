@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
-from typing import Any, Literal, NotRequired, Required, TypedDict, cast, get_args
+from typing import Any, Literal, NotRequired, Required, TypedDict
 
 from pydantic import (
     BaseModel,
@@ -26,24 +25,6 @@ from pydantic import (
 from nemo_rl.models.generation.interfaces import GenerationConfig
 
 SglangQuantizationScheme = Literal["bf16", "mxfp8"]
-SUPPORTED_SGLANG_QUANTIZATION_SCHEMES = frozenset(get_args(SglangQuantizationScheme))
-
-
-def get_sglang_quantization_scheme(
-    quantization_config: Mapping[str, Any],
-) -> SglangQuantizationScheme:
-    """Return and validate the configured SGLang weight precision.
-
-    The block must declare ``scheme`` so omissions and misspellings fail.
-    """
-    scheme = quantization_config["scheme"]
-    if scheme not in SUPPORTED_SGLANG_QUANTIZATION_SCHEMES:
-        supported = ", ".join(sorted(SUPPORTED_SGLANG_QUANTIZATION_SCHEMES))
-        raise ValueError(
-            "SGLang quantization.scheme must be one of "
-            f"{{{supported}}}, got {scheme!r}."
-        )
-    return cast(SglangQuantizationScheme, scheme)
 
 
 class SglangQuantizationConfig(TypedDict, total=False):

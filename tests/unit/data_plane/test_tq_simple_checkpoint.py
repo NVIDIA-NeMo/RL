@@ -355,14 +355,8 @@ def test_persistence_does_not_hold_mutation_lock(monkeypatch, tmp_path):
     assert unit.storage_data.field_data["field"][0].item() == 2
 
 
-def test_async_config_defaults_off_and_rejects_ssd():
+def test_async_config_defaults_off():
     assert not SimpleStorageConfig(num_storage_units=2).async_checkpoint
-    with pytest.raises(ValueError, match="does not support SSD"):
-        SimpleStorageConfig(
-            num_storage_units=2,
-            async_checkpoint=True,
-            ssd_offload={"enabled": True, "path": "/tmp/tq"},
-        )
 
 
 def test_bootstrap_patch_is_idempotent(monkeypatch):

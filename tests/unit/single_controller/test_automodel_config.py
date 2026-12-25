@@ -28,6 +28,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
@@ -59,7 +61,7 @@ def test_lookahead_supported(
     config["loss_fn"]["force_on_policy_ratio"] = False
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    validate_single_controller_config(master)
+    check_single_controller(master)
 
 
 def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
@@ -137,7 +139,7 @@ def test_unsupported(config, path, value):
 def test_invalid_streaming_minimum(config):
     config["async_rl"]["min_groups_for_streaming_train"] = 0
     with pytest.raises(ValueError, match="async_rl.min_groups_for_streaming_train"):
-        validate_single_controller_config(MasterConfig(**config))
+        check_single_controller(MasterConfig(**config))
 
 
 def test_ppo_unsupported(config):
@@ -160,8 +162,10 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
     config: dict[str, Any],
 ) -> None:
     generation = config["policy"]["generation"]
-    generation["backend"] = "sglang"
+    generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
     del generation["vllm_cfg"]
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
@@ -179,7 +183,11 @@ def test_router_replay_requires_vllm(config: dict[str, Any]) -> None:
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
 
-    config["policy"]["generation"]["backend"] = "sglang"
+    config["policy"]["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
     with pytest.raises(
         ValueError, match=r"policy\.router_replay\.enabled with non-vLLM generation"
     ):
@@ -220,7 +228,7 @@ def test_dynamic_batching_supported(config, streaming, context_parallel_size):
         )
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    validate_single_controller_config(master)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -247,7 +255,7 @@ def test_dynamic_unsupported_combinations(config, path, value, error):
     master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
     with pytest.raises(ValueError, match=error):
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-        validate_single_controller_config(master)
+        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("logprob_budget", [None, 1])
@@ -262,10 +270,10 @@ def test_dynamic_skips_unused_logprob_budget(
         dynamic.pop("logprob_mb_tokens", None)
     else:
         dynamic["logprob_mb_tokens"] = logprob_budget
-    validate_single_controller_config(MasterConfig(**config))
+    check_policy(MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER)
     dynamic["train_mb_tokens"] = 1
     with pytest.raises(ValueError, match="train_mb_tokens"):
-        validate_single_controller_config(MasterConfig(**config))
+        check_policy(MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("reference_only", [False, True], ids=["policy", "reference"])
@@ -284,7 +292,7 @@ def test_dynamic_requires_logprob_budget_for_either_pass(
     dynamic.update(enabled=True, train_mb_tokens=1024, sequence_length_round=64)
     dynamic.pop("logprob_mb_tokens", None)
     with pytest.raises(ValueError, match="logprob_mb_tokens"):
-        validate_single_controller_config(MasterConfig(**config))
+        check_policy(MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -385,6 +393,7 @@ def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(
     config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
     config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
     master = MasterConfig(**config)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
 
@@ -443,6 +452,7 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
     mutate(config)
     master = MasterConfig(**config)
     with pytest.raises(ValueError, match=match):
+        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         validate_single_controller_config(master)
 

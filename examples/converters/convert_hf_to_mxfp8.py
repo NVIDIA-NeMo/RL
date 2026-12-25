@@ -22,10 +22,7 @@ from typing import cast
 from huggingface_hub import snapshot_download
 from omegaconf import OmegaConf
 
-from nemo_rl.models.generation.sglang.config import (
-    SglangQuantizationConfig,
-    get_sglang_quantization_scheme,
-)
+from nemo_rl.models.generation.sglang.config import SglangQuantizationConfig
 from nemo_rl.models.generation.sglang.quantization.mxfp8_setup import (
     convert_mxfp8,
     mxfp8_cache_path,
@@ -51,7 +48,7 @@ def main() -> None:
         SglangQuantizationConfig,
         OmegaConf.to_container(sglang_cfg.quantization, resolve=True),
     )
-    if get_sglang_quantization_scheme(policy) != "mxfp8":
+    if policy.get("scheme") != "mxfp8":
         parser.error("policy.generation.sglang_cfg.quantization.scheme must be mxfp8")
 
     model = sglang_cfg.get("model_path", config.policy.model_name)

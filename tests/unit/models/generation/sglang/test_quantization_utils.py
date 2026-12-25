@@ -18,26 +18,39 @@ from nemo_rl.models.generation.sglang.quantization import quantization_utils
 from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     expand_sglang_atomic_high_precision_substrings,
     get_dynamic_high_precision_substrings,
-    get_sglang_quantization_scheme,
     prepare_sglang_quantized_generation,
-    validate_sglang_quantized_refit_backend,
 )
+from tests.unit.models.generation.config_validation import check_generation
 
 
-@pytest.mark.parametrize("scheme", ["bf16", "mxfp8"])
-def test_get_sglang_quantization_scheme_accepts_supported_values(scheme: str) -> None:
-    assert get_sglang_quantization_scheme({"scheme": scheme}) == scheme
+@pytest.mark.parametrize(
+    ("scheme", "megatron_enabled"),
+    [("bf16", False), ("bf16", True), ("mxfp8", True)],
+)
+def test_supported_sglang_refit_precisions(scheme: str, megatron_enabled: bool) -> None:
+    check_generation(
+        {"backend": "sglang", "sglang_cfg": {"quantization": {"scheme": scheme}}},
+        megatron_cfg={"enabled": megatron_enabled},
+        automodel_cfg={"enabled": not megatron_enabled},
+    )
 
 
-@pytest.mark.parametrize("config", [{}, {"modules_to_not_convert": []}])
-def test_get_sglang_quantization_scheme_requires_scheme(config: dict) -> None:
-    with pytest.raises(KeyError, match="scheme"):
-        get_sglang_quantization_scheme(config)
+def test_mxfp8_refit_check_preserves_eval_backend_error() -> None:
+    with pytest.raises(ValueError, match="sglang generation.*running evaluation"):
+        check_generation(
+            {"backend": "sglang", "sglang_cfg": {"quantization": {"scheme": "mxfp8"}}},
+            is_eval=True,
+        )
 
 
-def test_get_sglang_quantization_scheme_rejects_unknown_value() -> None:
-    with pytest.raises(ValueError, match=r"got 'fp4'"):
-        get_sglang_quantization_scheme({"scheme": "fp4"})
+def test_quantized_refit_rejects_automodel() -> None:
+    """Automodel can only refit SGLang weights in BF16."""
+    with pytest.raises(ValueError, match="SGLang MXFP8 weight refit.*Megatron.*bf16"):
+        check_generation(
+            {"backend": "sglang", "sglang_cfg": {"quantization": {"scheme": "mxfp8"}}},
+            automodel_cfg={"enabled": True},
+            megatron_cfg={"enabled": False},
+        )
 
 
 def test_high_precision_substrings_combine_extra_head_tail_and_deduplicate() -> None:
@@ -145,19 +158,6 @@ def test_atomic_high_precision_expands_fused_linear_and_moe_modules() -> None:
     assert "model.layers.1.self_attn.v_proj" in result
     assert "model.layers.1.mlp.up_proj" in result
     assert "model.layers.2.mlp.experts" in result
-
-
-def test_quantized_refit_requires_megatron_backend() -> None:
-    validate_sglang_quantized_refit_backend(scheme="bf16", use_megatron=False)
-    validate_sglang_quantized_refit_backend(scheme="mxfp8", use_megatron=True)
-
-
-def test_quantized_refit_rejects_automodel() -> None:
-    """Automodel can only refit SGLang weights in BF16."""
-    with pytest.raises(
-        NotImplementedError, match="requires a Megatron policy.*Automodel"
-    ):
-        validate_sglang_quantized_refit_backend(scheme="mxfp8", use_megatron=False)
 
 
 @pytest.mark.parametrize(

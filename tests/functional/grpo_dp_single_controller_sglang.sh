@@ -36,6 +36,13 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     policy.train_micro_batch_size=1 \
     cluster.gpus_per_node=2 \
     grpo.max_num_steps=2 \
+    grpo.val_at_start=true \
+    grpo.val_period=0 \
+    grpo.val_at_end=true \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    grpo.val_num_generations_per_prompt=1 \
+    policy.generation.val_temperature=0.0 \
     logger.tensorboard_enabled=true \
     logger.log_dir=$LOG_DIR \
     logger.wandb_enabled=false \
@@ -56,6 +63,7 @@ if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
     uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
     uv run tests/check_metrics.py $JSON_METRICS \
+        'set(data["validation/accuracy"]) == {"0", "2"} and all_finite(data["validation/accuracy"])' \
         'max(data["train/token_mult_prob_error"]) < 1.05' \
         'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
         'max(data["train/max_seq_mult_prob_error"]) < 1000' \

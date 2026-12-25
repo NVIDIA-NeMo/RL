@@ -74,11 +74,15 @@ from nemo_rl.algorithms.utils import (
     print_performance_metrics,
     set_seed,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
-    get_required_env_names,
-    skips_policy_logprob_pass,
+    get_reward_model_config,
+    get_reward_model_reservation,
+    skip_policy_logprob,
+    uses_reward_model,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -125,7 +129,6 @@ from nemo_rl.experience.interfaces import (
 )
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.experience.rollouts import (
-    EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
     get_effort_config,
@@ -151,7 +154,6 @@ from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
@@ -212,7 +214,6 @@ from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
-from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # ===============================================================================
 # Configuration
@@ -372,7 +373,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     num_generations_per_prompt: int = 16
     # None trains until max_num_steps, cycling the dataset as needed.
     max_num_epochs: int | None = 1
-    max_num_steps: int = 1000000
+    max_num_steps: PositiveInt = 1000000
     max_rollout_turns: int = 1
     normalize_rewards: bool = True
     # Which rows vote in the advantage statistics; loss masks are unchanged.
@@ -816,9 +817,6 @@ def setup(
     print("\n▶ Setting up compute cluster...", flush=True)
     colocated_inference = generation_config["colocated"]["enabled"]
 
-    env_name_list = get_required_env_names(data_config)
-    rm_env_enabled = "reward_model" in env_name_list
-
     # NeMo Gym is initialized inside setup() (rather than by the caller) so its
     # spinup can overlap with vLLM model loading via deferred model load.
     nemo_gym_actor = None
@@ -863,18 +861,13 @@ def setup(
     # Topology of nodes left over after policy/inference placement; non-colocated
     # OPD teachers are placed within it so their collectives stay on NVLink.
     teacher_segment_topology: Optional[dict[str, tuple[str, int]]] = None
-    if rm_env_enabled:
-        rm_resource = env_configs["reward_model"]["resources"]
-        rm_nodes = rm_resource["num_nodes"]
-        rm_gpus_per_node = rm_resource["gpus_per_node"]
-    else:
-        rm_nodes = 0
-        rm_gpus_per_node = 0
-
-    if total_nodes == 1:
-        policy_nodes = total_nodes
-    else:
-        policy_nodes = total_nodes - rm_nodes
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.GRPO)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(reward_model, total_nodes)
+    policy_nodes = total_nodes - rm_nodes
 
     # Reserve nodes for non-colocated OPD teachers so training doesn't claim them.
     opd_teacher_nodes = 0
@@ -904,10 +897,7 @@ def setup(
         )
 
     if colocated_inference:
-        if total_nodes == 1:
-            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
-        else:
-            policy_gpus_per_node = cluster_config.gpus_per_node
+        policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
 
         node_resource_constraints, policy_remaining_ids, policy_topology = (
             prepare_segment_topology(segment_size, policy_nodes)
@@ -948,7 +938,7 @@ def setup(
         train_nodes = policy_nodes
 
         inference_nodes, inference_gpus_per_node = get_inference_resources(
-            generation_config, policy_nodes
+            generation_config
         )
 
         if policy_nodes == 1:
@@ -970,18 +960,14 @@ def setup(
                     f"but got {configured_nodes}."
                 )
 
-            # If total_nodes == 1, reward model is also on the same node; otherwise it's on a different node
-            reward_gpus_to_subtract = (
-                rm_gpus_per_node if total_nodes == 1 and rm_env_enabled else 0
-            )
-            train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
+            train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
             if enable_opd_teachers:
                 assert train_gpus_per_node > 0, (
                     "No enough GPUs for training, "
                     f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
                     + (
                         f" - rm_gpus_per_node:{rm_gpus_per_node}"
-                        if total_nodes == 1 and rm_env_enabled
+                        if rm_gpus_per_node
                         else ""
                     )
                 )
@@ -1691,8 +1677,6 @@ def setup(
     nccl_reshard_refit_enabled = (
         generation_config.get("refit_transport") == "nccl_reshard"
     )
-    if nccl_reshard_refit_enabled:
-        check_nccl_reshard_refit_support(master_config)
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:
@@ -2728,11 +2712,6 @@ def _write_latest_checkpoint_status(
         json.dump(status, f)
 
 
-def _get_effort_config(master_config: MasterConfig) -> Optional[EffortLevelsConfig]:
-    """Return the effort-levels reward-shaping config from env.nemo_gym, if set."""
-    return get_effort_config(master_config.env)
-
-
 def _pad_teacher_logprobs(teacher_logprobs: torch.Tensor, train_S: int) -> torch.Tensor:
     """Right-zero-pad teacher logprobs ``[B, teacher_S]`` to ``train_S``.
 
@@ -3005,9 +2984,7 @@ def _resolve_logprob_skip_flags(
             "Computing prev_logprobs anyway for seq-level error masking."
         )
     return (
-        skips_policy_logprob_pass(
-            master_config.loss_fn, master_config.grpo.seq_logprob_error_threshold
-        ),
+        skip_policy_logprob(master_config.loss_fn, master_config.grpo),
         master_config.grpo.skip_reference_policy_logprobs_calculation,
     )
 
@@ -3525,7 +3502,7 @@ def _grpo_train_impl(
                             ),
                             max_rollout_turns=None,
                             greedy=False,
-                            effort_config=_get_effort_config(master_config),
+                            effort_config=get_effort_config(master_config.env),
                             reward_penalty_config=master_config.reward_penalties,
                             length_penalty_config=master_config.grpo.length_penalty,
                             thinking_tags=get_nemo_gym_thinking_tags(master_config.env),
@@ -4650,7 +4627,7 @@ def validate(
                     ),
                     max_rollout_turns=None,
                     greedy=False,
-                    effort_config=_get_effort_config(master_config),
+                    effort_config=get_effort_config(master_config.env),
                     reward_penalty_config=master_config.reward_penalties,
                     # No length_penalty_config here: validation metrics
                     # (accuracy/pass_k) must reflect the raw env reward, and the

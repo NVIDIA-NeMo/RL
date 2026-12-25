@@ -22,8 +22,6 @@ from typing import TYPE_CHECKING, Any
 from nemo_rl.models.generation.sglang.config import (
     SGLangConfig,
     SglangQuantizationConfig,
-    SglangQuantizationScheme,
-    get_sglang_quantization_scheme,
 )
 
 if TYPE_CHECKING:
@@ -58,8 +56,7 @@ def ensure_sglang_quantized_checkpoint(
     quantization_config: SglangQuantizationConfig,
 ) -> str:
     """Resolve the startup checkpoint for the configured refit precision."""
-    scheme = get_sglang_quantization_scheme(quantization_config)
-    if scheme == "bf16":
+    if quantization_config["scheme"] == "bf16":
         return model_path
 
     # mxfp8_setup imports the precision selection helpers from this module.
@@ -73,39 +70,19 @@ def ensure_sglang_quantized_checkpoint(
     )
 
 
-def validate_sglang_quantized_refit_backend(
-    *,
-    scheme: SglangQuantizationScheme,
-    use_megatron: bool,
-) -> None:
-    """Reject quantized refits on backends that cannot emit quantized weights."""
-    if scheme != "bf16" and not use_megatron:
-        raise NotImplementedError(
-            f"SGLang {scheme} weight refit requires a Megatron policy because "
-            "the Automodel refit path only supports BF16."
-        )
-
-
 def prepare_sglang_quantized_generation(
     *,
     generation_config: SGLangConfig,
     policy_config: "PolicyConfig",
 ) -> None:
-    """Validate SGLang refit precision and resolve its startup checkpoint."""
+    """Resolve the startup checkpoint for the validated SGLang refit precision."""
     sglang_cfg = generation_config["sglang_cfg"]
     if "model_path" not in sglang_cfg:
         sglang_cfg["model_path"] = policy_config["model_name"]
 
-    quantization_config = sglang_cfg["quantization"]
-    scheme = get_sglang_quantization_scheme(quantization_config)
-    megatron_config = policy_config.get("megatron_cfg")
-    validate_sglang_quantized_refit_backend(
-        scheme=scheme,
-        use_megatron=bool(megatron_config is not None and megatron_config["enabled"]),
-    )
     sglang_cfg["model_path"] = ensure_sglang_quantized_checkpoint(
         model_path=sglang_cfg["model_path"],
-        quantization_config=quantization_config,
+        quantization_config=sglang_cfg["quantization"],
     )
 
 

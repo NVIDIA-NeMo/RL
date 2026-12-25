@@ -27,10 +27,7 @@ from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_LOW,
     _get_free_consecutive_ports_local,
 )
-from nemo_rl.models.generation.sglang.config import (
-    SGLangOutlinesCachePolicy,
-    get_sglang_quantization_scheme,
-)
+from nemo_rl.models.generation.sglang.config import SGLangOutlinesCachePolicy
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import _format_v6_uri
 from nemo_rl.models.generation.sglang.utils.patches import _apply_sglang_compat_patches
 from nemo_rl.models.generation.sglang.utils.ray_utils import get_current_node_ip
@@ -475,9 +472,7 @@ class SGLangGenerationWorker:
     ):
         sglang_cfg_inner = self.sglang_cfg["sglang_cfg"]
         sglang_server_cfg = sglang_cfg_inner["sglang_server_config"]
-        quantization_scheme = get_sglang_quantization_scheme(
-            sglang_cfg_inner["quantization"]
-        )
+        quantization_scheme = sglang_cfg_inner["quantization"]["scheme"]
         _gpus_per_engine = (
             self.num_gpus_per_engine or sglang_server_cfg["num_gpus_per_engine"]
         )
