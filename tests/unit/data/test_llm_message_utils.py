@@ -1265,3 +1265,52 @@ def test_get_formatted_message_log_debug_enabled(
     captured = capsys.readouterr()
     assert "DEBUG: Individual message turns from apply_chat_template" in captured.out
     assert "DEBUG: Complete formatted conversation:" in captured.out
+
+
+def test_batched_message_log_to_flat_message_optional_and_multidim_tensors() -> None:
+    """Pad and stack optional tensor keys when row 0 is None or rows omit multi-D tensors."""
+    # Row 0 lacks optional 1-D tensor key `mm_token_type_ids`, row 1 provides it
+    batch_row0_missing = [
+        [{"role": "user", "content": "a", "token_ids": torch.tensor([1, 2])}],
+        [
+            {
+                "role": "user",
+                "content": "b",
+                "token_ids": torch.tensor([3, 4, 5]),
+                "mm_token_type_ids": torch.tensor([0, 1, 0]),
+            }
+        ],
+    ]
+    flat_1d, _ = batched_message_log_to_flat_message(
+        batch_row0_missing, pad_value_dict={"token_ids": 0, "mm_token_type_ids": -1}
+    )
+    assert isinstance(flat_1d["mm_token_type_ids"], torch.Tensor)
+    assert flat_1d["mm_token_type_ids"].tolist() == [[-1, -1, -1], [0, 1, 0]]
+
+    # Multi-D tensor key missing in row 0 or in row 1 must backfill with matching trailing dims
+    feat = torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    for row0_has_feat in (True, False):
+        msg_with_feat = {
+            "role": "user",
+            "content": "mm",
+            "token_ids": torch.tensor([1, 2]),
+            "image_feat": feat,
+        }
+        msg_without_feat = {
+            "role": "user",
+            "content": "txt",
+            "token_ids": torch.tensor([3, 4]),
+        }
+        batch_nd = (
+            [[msg_with_feat], [msg_without_feat]]
+            if row0_has_feat
+            else [[msg_without_feat], [msg_with_feat]]
+        )
+        flat_nd, _ = batched_message_log_to_flat_message(batch_nd)
+        assert isinstance(flat_nd["image_feat"], torch.Tensor)
+        assert flat_nd["image_feat"].shape == (2, 2, 3)
+        filled_idx, missing_idx = (0, 1) if row0_has_feat else (1, 0)
+        torch.testing.assert_close(flat_nd["image_feat"][filled_idx], feat)
+        torch.testing.assert_close(
+            flat_nd["image_feat"][missing_idx], torch.zeros(2, 3)
+        )

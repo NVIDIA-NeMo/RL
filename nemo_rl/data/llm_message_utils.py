@@ -430,7 +430,11 @@ def batched_message_log_to_flat_message(
             ]
             result[key] = PackedTensor.flattened_concat(aligned_values)
             continue
-        if not values or not isinstance(values[0], Tensor):
+        if (
+            not values
+            or not any(isinstance(v, Tensor) for v in values)
+            or not all(v is None or isinstance(v, Tensor) for v in values)
+        ):
             result[key] = values
             continue
 
@@ -446,7 +450,11 @@ def batched_message_log_to_flat_message(
         # Create zero tensors for None values
         filled_values: list[Tensor] = [
             (
-                torch.zeros(0, dtype=tensors[0].dtype, device=tensors[0].device)  # type: ignore
+                torch.zeros(
+                    (0, *tensors[0].shape[1:]),
+                    dtype=tensors[0].dtype,
+                    device=tensors[0].device,
+                )  # type: ignore
                 if v is None
                 else v
             )
