@@ -2562,13 +2562,14 @@ class TestSetup:
         chunk, _ = asyncio.run(
             InOrderSampler(buffer, max_lookahead_versions=1).select(
                 current_train_weight=0,
-                min_prompt_groups=1,
+                min_prompt_groups=2,
                 max_prompt_groups=32,
-                group_multiple=actor_args.grpo_group_multiple,
+                group_multiple=actor_args.group_multiple,
+                min_remaining_groups=actor_args.min_remaining_groups,
             )
         )
 
-        assert actor_args.grpo_group_multiple == 2
+        assert actor_args.group_multiple == 2
         assert len(chunk.sample_ids) == 20 * 16, (
             "the 21st group waits for the next chunk"
         )
@@ -5398,7 +5399,7 @@ def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
     trainer.sharding_annotations.get_axis_size.return_value = 4
     with patch.object(sc_setup_mod, "RolloutManager") as rollout_manager:
         actor_args, _ = setup_single_controller(master, MagicMock(pad_token_id=0))
-        assert actor_args.grpo_group_multiple == group_multiple
+        assert actor_args.group_multiple == group_multiple
         trainer.run_all_workers_single_data.assert_any_call("validate_sc_moe_gates")
         assert rollout_manager.call_args.kwargs["filter_zero_variance_groups"]
 
@@ -5414,7 +5415,7 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     """
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.num_generations_per_prompt = 2
-    mc.async_rl.min_groups_for_streaming_train = 1
+    mc.async_rl.min_groups_for_streaming_train = 2
     # 3 groups x 2 generations is 6 samples, which DP 4 cannot shard.
     mc.async_rl.max_groups_for_streaming_train = 3
     trainer = patched_factories["fake_policy"]
@@ -6016,9 +6017,7 @@ class TestRealQuantSetup:
 
         with (
             patch.object(sc_setup_mod, "_build_value", return_value=(MagicMock(), 0.0)),
-            patch.object(
-                sc_setup_mod, "resolve_ppo_chunk_alignment", return_value=(1, 0)
-            ),
+            patch.object(sc_setup_mod, "resolve_chunk_alignment", return_value=(1, 0)),
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 

@@ -1170,129 +1170,88 @@ def sample_multiple(
     return dp_size * math.lcm(train_micro_batch_size, logprob_batch_size)
 
 
-def resolve_ppo_chunk_alignment(
-    master_config: MasterConfig, policy_dp: int, value_dp: int
+def resolve_chunk_alignment(
+    master_config: MasterConfig,
+    policy_dp: int,
+    value_dp: int | None = None,
 ) -> tuple[int, int]:
-    """Validate PPO batch alignment and return sampler group and tail multiples."""
-    ppo_config = master_config.ppo
-    if ppo_config is None:
-        return 1, 0
-    value_config = master_config.value
-    assert value_config is not None
+    """Validate chunk alignment and return ``(group_multiple, min_remaining_groups)``.
+
+    Args:
+        master_config: The run configuration.
+        policy_dp: Data-parallel size of the policy trainer.
+        value_dp: Data-parallel size of the value trainer; required for PPO runs.
+
+    Returns:
+        A ``(group_multiple, min_remaining_groups)`` tuple for the sampler.
+    """
+    algo_cfg = get_algo_config(master_config)
     min_groups = master_config.async_rl.min_groups_for_streaming_train
-    min_remaining_groups = (
-        (min_groups + 1) // 2 if min_groups < ppo_config.num_prompts_per_step else 0
-    )
+    is_streaming = min_groups < algo_cfg.num_prompts_per_step
+    min_remaining_groups = (min_groups + 1) // 2 if is_streaming else 0
     if master_config.token_capture.forest.enabled:
-        # Forest groups vary in row count, and execution padding already aligns
-        # every chunk to both models, so any group count works.
+        # Forest groups vary in row count, and execution padding aligns every chunk.
         return 1, min_remaining_groups
 
-    sample_alignment = math.lcm(
-        sample_multiple(master_config.policy, policy_dp),
-        sample_multiple(value_config, value_dp),
-    )
+    if is_ppo_run(master_config):
+        value_config = master_config.value
+        assert value_config is not None
+        if value_dp is None:
+            raise ValueError("PPO chunk alignment requires value_dp")
+        sample_alignment = math.lcm(
+            sample_multiple(master_config.policy, policy_dp),
+            sample_multiple(value_config, value_dp),
+        )
+        algo_label = "PPO"
+        consumer_label = "policy/value"
+    else:
+        sample_alignment = sample_multiple(
+            master_config.policy,
+            policy_dp,
+            logprob_required=not (
+                skip_policy_logprob(master_config.loss_fn, algo_cfg)
+                and skip_reference_logprob(master_config.loss_fn, algo_cfg)
+            ),
+        )
+        algo_label = "GRPO"
+        consumer_label = f"policy (DP={policy_dp})"
+
     group_multiple = sample_alignment // math.gcd(
-        sample_alignment, ppo_config.num_generations_per_prompt
+        sample_alignment, algo_cfg.num_generations_per_prompt
     )
-    if ppo_config.num_prompts_per_step % group_multiple:
+    if algo_cfg.num_prompts_per_step % group_multiple:
         raise ValueError(
-            "PPO num_prompts_per_step must be divisible by the policy/value "
-            f"group multiple ({group_multiple}) to avoid an incomplete final chunk"
+            f"{algo_label} num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
+            f"must be divisible by the {consumer_label} group multiple "
+            f"({group_multiple}) to avoid an incomplete final chunk"
         )
     if min_groups < group_multiple:
         raise ValueError(
-            "PPO min_groups_for_streaming_train must be at least the "
-            f"policy/value group multiple ({group_multiple}) so each chunk "
-            "contains complete microbatches on every DP rank"
+            f"{algo_label} min_groups_for_streaming_train ({min_groups}) must be at "
+            f"least the {consumer_label} group multiple ({group_multiple}) so each "
+            "chunk contains complete shards and microbatches"
         )
+    if is_streaming:
+        aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
+        if aligned_floor >= algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                f"{algo_label} min_groups_for_streaming_train ({min_groups} prompt "
+                f"groups) aligns to {aligned_floor} groups, which fills the entire "
+                f"step ({algo_cfg.num_prompts_per_step} groups). Reduce the minimum "
+                "or increase num_prompts_per_step."
+            )
     # Tail-aware selection refuses an unaligned max, and only a binding cap can
     # produce one: the uncapped max is the already-aligned step remainder.
     chunk_cap = master_config.async_rl.max_groups_for_streaming_train
     if (
         chunk_cap is not None
-        and chunk_cap < ppo_config.num_prompts_per_step
+        and chunk_cap < algo_cfg.num_prompts_per_step
         and chunk_cap % group_multiple != 0
     ):
         raise ValueError(
-            "PPO max_groups_for_streaming_train must be divisible by the "
-            f"policy/value group multiple ({group_multiple}) so each capped "
-            "chunk contains complete microbatches on every DP rank"
-        )
-    return group_multiple, min_remaining_groups
-
-
-def resolve_grpo_group_multiple(master_config: MasterConfig, policy_dp: int) -> int:
-    """Return the prompt groups a GRPO chunk must be a multiple of to shard evenly.
-
-    The training dispatch shards a chunk without ``allow_uneven_shards``, so its
-    samples must be a multiple of the policy's ``sample_multiple``, which counts
-    the logprob microbatch size only when a logprob pass runs. Forest is exempt:
-    the controller pads each training batch to the execution row multiple, so the
-    logical group count is not the physical row count.
-
-    Args:
-        master_config: The run configuration.
-        policy_dp: Data-parallel size of the policy trainer.
-
-    Returns:
-        The group multiple to pass to the sampler; 1 imposes no alignment.
-    """
-    if master_config.token_capture.forest.enabled:
-        # The controller pads every Forest training batch to a multiple of
-        # forest_execution_row_multiple (pad_forest_step_rows), so any number of
-        # whole groups already shards evenly.
-        return 1
-    algo_cfg = get_algo_config(master_config)
-    chunk_multiple = sample_multiple(
-        master_config.policy,
-        policy_dp,
-        logprob_required=not (
-            skip_policy_logprob(master_config.loss_fn, algo_cfg)
-            and skip_reference_logprob(master_config.loss_fn, algo_cfg)
-        ),
-    )
-    return chunk_multiple // math.gcd(
-        chunk_multiple, algo_cfg.num_generations_per_prompt
-    )
-
-
-def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) -> int:
-    """Validate GRPO step and chunk-cap alignment and return the group multiple.
-
-    The sampler claims whole multiples of :func:`resolve_grpo_group_multiple`
-    groups. A step size that is not a multiple would leave a last chunk that no
-    selection can fill, and a cap that is not a multiple would not align. A cap of
-    3 at 2 generations per prompt is 6 samples, which fails on a DP of 4.
-
-    The step size is always checked. The cap is checked only when it is below
-    ``num_prompts_per_step``, because a higher cap never binds. Forest is exempt:
-    the controller pads each training batch to the execution row multiple, so the
-    logical group count is not the physical row count.
-
-    Args:
-        master_config: The run configuration.
-        policy_dp: Data-parallel size of the policy trainer.
-
-    Returns:
-        The group multiple to pass to the sampler; 1 imposes no alignment.
-
-    Raises:
-        ValueError: ``num_prompts_per_step`` or the chunk cap is not a multiple
-            of the group multiple, or a streaming run with a multiple above 1
-            uses a sampler that selects from one weight version only.
-    """
-    if is_ppo_run(master_config) or master_config.token_capture.forest.enabled:
-        return 1
-    algo_cfg = get_algo_config(master_config)
-    group_multiple = resolve_grpo_group_multiple(master_config, policy_dp)
-    if algo_cfg.num_prompts_per_step % group_multiple:
-        raise ValueError(
-            f"GRPO num_prompts_per_step ({algo_cfg.num_prompts_per_step}) must be "
-            f"divisible by {group_multiple} -- the prompt groups whose samples "
-            f"split evenly across the policy data-parallel ranks ({policy_dp}), "
-            "and into complete microbatches when sequence packing and dynamic "
-            "batching are both off -- so the last chunk of a step shards evenly"
+            f"{algo_label} async_rl.max_groups_for_streaming_train ({chunk_cap}) "
+            f"must be divisible by the {consumer_label} group multiple "
+            f"({group_multiple}) so each capped chunk shards evenly"
         )
     failure_config = master_config.async_rl.rollout_failure
     drop_budget = (
@@ -1301,68 +1260,28 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
     )
     if group_multiple > 1 and drop_budget:
         warnings.warn(
-            f"GRPO chunks are selected in multiples of {group_multiple} prompt groups, "
-            "and async_rl.rollout_failure permits dropped prompts. A step shrunk by a "
-            f"drop closes on the largest multiple of {group_multiple} groups left, "
-            "which can fall below min_step_batch_fraction and stop the run.",
+            f"{algo_label} chunks are selected in multiples of {group_multiple} "
+            "prompt groups, and async_rl.rollout_failure permits dropped prompts. A "
+            f"step shrunk by a drop closes on the largest multiple of {group_multiple} "
+            "groups left, which can fall below min_step_batch_fraction and stop the run.",
             stacklevel=2,
-        )
-    chunk_cap = master_config.async_rl.max_groups_for_streaming_train
-    if (
-        chunk_cap is not None
-        and chunk_cap < algo_cfg.num_prompts_per_step
-        and chunk_cap % group_multiple
-    ):
-        raise ValueError(
-            "GRPO async_rl.max_groups_for_streaming_train "
-            f"({chunk_cap}) must be divisible by {group_multiple} -- the prompt "
-            "groups whose samples split evenly across the policy data-parallel "
-            f"ranks ({policy_dp}), and into complete microbatches when sequence "
-            "packing and dynamic batching are both off -- so each capped chunk "
-            "shards evenly"
         )
     async_cfg = master_config.async_rl
     if (
         group_multiple > 1
-        and async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
+        and is_streaming
         and sampler_requires_single_weight_batch(async_cfg.sampler)
     ):
         # The sampler reads only the oldest weight version, so a group left there
         # below the multiple can never be selected and the step never closes.
         raise ValueError(
-            f"GRPO streaming with async_rl.sampler.name={async_cfg.sampler.name!r} "
+            f"{algo_label} streaming with async_rl.sampler.name={async_cfg.sampler.name!r} "
             f"cannot align chunks to {group_multiple} prompt groups: it takes groups "
             "from the oldest weight version only, so a leftover group there never "
             "pairs and the step stalls. Use 'in_order', 'ready_first' or 'windowed', "
             "or set min_groups_for_streaming_train to num_prompts_per_step."
         )
-    return group_multiple
-
-
-def validate_automodel_grpo_chunk_alignment(
-    master_config: MasterConfig, policy_dp: int
-) -> None:
-    """Reject an AutoModel streaming floor that aligns to the whole step."""
-    policy = master_config.policy
-    automodel = policy.get("automodel_cfg")
-    grpo = master_config.grpo
-    min_groups = master_config.async_rl.min_groups_for_streaming_train
-    if (
-        not automodel
-        or not automodel["enabled"]
-        or min_groups >= grpo.num_prompts_per_step
-    ):
-        return
-
-    group_multiple = resolve_grpo_group_multiple(master_config, policy_dp)
-    aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
-    if aligned_floor >= grpo.num_prompts_per_step:
-        raise ValueError(
-            f"AutoModel streaming minimum ({min_groups} prompt groups) aligns to "
-            f"{aligned_floor} groups, which fills the entire step "
-            f"({grpo.num_prompts_per_step} groups). Reduce the minimum or "
-            "increase num_prompts_per_step."
-        )
+    return group_multiple, min_remaining_groups
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
