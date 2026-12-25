@@ -5318,6 +5318,16 @@ class TestSetup:
         mc.env["should_use_nemo_gym"] = True
         check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_validator_runs_the_share_prefixes_rules(self):
+        """``validate_single_controller_config`` runs the ``share_prefixes`` rules."""
+        mc = _make_master_config()
+        mc.policy["sequence_packing"] = {"enabled": False, "share_prefixes": True}
+
+        with pytest.raises(
+            ValueError, match="share_prefixes requires policy.sequence_packing.enabled"
+        ):
+            validate_single_controller_config(mc)
+
     def test_megatron_fleet_health_rejected_with_clean_backend_error(self):
         """megatron + generation_fleet_health fails naming the backend.
 

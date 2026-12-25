@@ -63,6 +63,7 @@ from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
     SAMPLE_MASK,
+    SHARED_PREFIX,
     Layout,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SequencePackingArgs
@@ -925,6 +926,8 @@ class TQWorkerMixin:
             data.micro_batch_lengths = extra[MICRO_BATCH_LENGTHS]
             if ELEM_COUNTS_PER_GB in extra:
                 data.elem_counts_per_gb = extra[ELEM_COUNTS_PER_GB]
+            if SHARED_PREFIX in extra:
+                data[SHARED_PREFIX] = torch.tensor(extra[SHARED_PREFIX])
             return data, None
         return self._apply_packing_prep_with_order(data)
 
@@ -1423,6 +1426,15 @@ class TQWorkerMixin:
                 )
             if rows and isinstance(rows[0], torch.Tensor):
                 width = data[INPUT_IDS].shape[1]
+                if SHARED_PREFIX in data:
+                    # A row returns values for the tokens it stores. The tokens that
+                    # another row holds for it get 0, as in the logprob pass.
+                    rows = [
+                        torch.nn.functional.pad(row, (held, 0))
+                        for row, held in zip(
+                            rows, data[SHARED_PREFIX].tolist(), strict=True
+                        )
+                    ]
                 # A microbatch may be padded wider than the batch; those tail
                 # positions are padding, not tokens of the row.
                 fields[name] = _scatter_token_rows(

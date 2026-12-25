@@ -645,7 +645,7 @@ class TestMakeProcessedMicrobatchIterator:
             sample_ids=[f"row{row}" for row in range(6)],
             sequence_lengths=lengths,
         )
-        metas, _ = shard_meta_for_dp(
+        metas = shard_meta_for_dp(
             meta,
             dp_world=2,
             dynamic_batching_args={

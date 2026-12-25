@@ -1068,7 +1068,7 @@ def test_dynamic_tq_matches_fixed_updates(
         _, train_args = policy._packing_args("train_mb_tokens")
         policy_dp = policy.sharding_annotations.get_axis_size("data_parallel")
         assert policy_dp == NUM_GPUS // context_parallel_size
-        metas, _ = shard_meta_for_dp(
+        metas = shard_meta_for_dp(
             meta, dp_world=policy_dp, dynamic_batching_args=train_args
         )
         if context_parallel_size == 2:
@@ -1083,7 +1083,7 @@ def test_dynamic_tq_matches_fixed_updates(
         if not streaming and context_parallel_size == 1:
             # Both logprob passes must concatenate microbatches of different widths.
             _, logprob_args = policy._packing_args("logprob_mb_tokens")
-            logprob_shards, _ = shard_meta_for_dp(
+            logprob_shards = shard_meta_for_dp(
                 meta, dp_world=policy_dp, dynamic_batching_args=logprob_args
             )
             for shard in logprob_shards:

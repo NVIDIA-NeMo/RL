@@ -39,7 +39,12 @@ from nemo_rl.data.multimodal_utils import (
     PackedTensor,
 )
 from nemo_rl.data.packing import get_packer
-from nemo_rl.data_plane.schema import OPD_FULL_FIELDS
+from nemo_rl.data_plane.schema import (
+    OPD_FULL_FIELDS,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
+    SHARED_PREFIX,
+)
 from nemo_rl.distributed.collectives import (
     gather_jagged_object_lists,
     rebalance_nd_tensor,
@@ -115,6 +120,9 @@ class SequencePackingArgs(TypedDict):
     )
     pair_grouping_key: NotRequired[str]
     max_sequences_per_bin: NotRequired[int]
+    # Store each prompt once per microbatch; rows that leave theirs to another
+    # row keep its last shared_prefix_halo tokens. Needs the two prompt columns.
+    shared_prefix_halo: NotRequired[int]
 
 
 class DynamicBatchingArgs(TypedDict):
@@ -691,6 +699,9 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                 if not isinstance(grouping_values, torch.Tensor):
                     grouping_values = torch.as_tensor(grouping_values)
 
+            shared_prefix_halo = sequence_packing_args.get("shared_prefix_halo")
+            shared_prefix: list[int] = []
+
             # Store bin assignments for each chunk to reuse later
             all_chunk_bin_assignments = []
             all_chunk_padded_seqlens = []
@@ -706,7 +717,25 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     _get_padded_seqlen(seq_len.item()) for seq_len in chunk_seqlens
                 ]
 
-                if grouping_values is None:
+                if shared_prefix_halo and PROMPT_DIGEST_TAG in self.data:
+                    chunk = slice(chunk_start, chunk_end)
+                    chunk_bin_assignments, held = bin_packer.pack_shared_prefixes(
+                        sequence_lengths=chunk_seqlens.tolist(),
+                        prompts=list(
+                            zip(
+                                self.data[PROMPT_LENGTH_TAG][chunk].tolist(),
+                                self.data[PROMPT_DIGEST_TAG][chunk].tolist(),
+                            )
+                        ),
+                        halo=shared_prefix_halo,
+                        pad_multiple=pad_multiple,
+                    )
+                    chunk_padded_seqlens_list = [
+                        _get_padded_seqlen(length - left)
+                        for length, left in zip(chunk_seqlens.tolist(), held)
+                    ]
+                    shared_prefix.extend(held)
+                elif grouping_values is None:
                     chunk_bin_assignments = bin_packer.pack(
                         sequence_lengths=chunk_padded_seqlens_list,
                     )
@@ -747,6 +776,8 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     ]
                 all_chunk_bin_assignments.append(chunk_bin_assignments)
                 all_chunk_padded_seqlens.append(chunk_padded_seqlens_list)
+            if shared_prefix:
+                self.data[SHARED_PREFIX] = torch.tensor(shared_prefix)
 
             # create shards with the packed bins
             sharded_data: list[list[dict]] = [[] for _ in range(shards)]

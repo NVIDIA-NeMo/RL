@@ -45,6 +45,7 @@ from nemo_rl.data_plane.schema import (
     OPD_FULL_HIDDEN_STATES_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     ROUTED_EXPERTS_FIELD,
+    SHARED_PREFIX,
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.models.policy.tq_policy import TQPolicy
@@ -171,6 +172,25 @@ class TestPreshardedWrappers:
             [0.0, -1.0, 0.0, 0.0],
             [0.0, -3.0, -3.5, 0.0],
             [0.0, -2.0, -2.5, -2.75],
+        ]
+
+    def test_curr_logprobs_keep_their_columns_when_a_row_leaves_its_prompt(self):
+        """A row that leaves two prompt tokens to another row returns the other values."""
+        w = _SplitStubWorker(
+            fetched={
+                "input_ids": torch.zeros(2, 5, dtype=torch.long),
+                SHARED_PREFIX: torch.tensor([0, 2]),
+            },
+            curr_logprob_rows=[
+                torch.tensor([-1.0, -1.5, -2.0, -2.5]),
+                torch.tensor([-3.0, -3.5]),
+            ],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        fields = w.calls[-1][2]
+        assert fields["curr_logprobs"].tolist() == [
+            [0.0, -1.0, -1.5, -2.0, -2.5],
+            [0.0, 0.0, 0.0, -3.0, -3.5],
         ]
 
     def test_missing_curr_logprobs_rows_fail_loudly(self):
@@ -368,7 +388,7 @@ class TestTQPolicySplitFanout:
             patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
             patch(
                 "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             out = p.train_microbatches_from_meta(meta)
@@ -397,7 +417,7 @@ class TestTQPolicySplitFanout:
             patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
             patch(
                 "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             p.train_microbatches_from_meta(meta, train_fields=train_fields)
@@ -414,7 +434,7 @@ class TestTQPolicySplitFanout:
             patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
             patch(
                 "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             p.train_microbatches_from_meta(meta)
@@ -513,7 +533,7 @@ class TestTQPolicyOPDFullColumn:
             patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
             patch(
                 "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                return_value=([meta, meta], None),
+                return_value=[meta, meta],
             ) as mock_shard,
         ):
             p.train_microbatches_from_meta(meta)
