@@ -78,6 +78,7 @@ from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     _new_media_tensors,
     slice_media_tensors,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 from tests.unit.data_plane.token_capture_test_fixtures import (  # noqa: E402
     build_fixture_artifacts,
     fixture_names,
@@ -1619,6 +1620,31 @@ def test_megatron_prompt_preparer_rejects_inconsistent_media_prefix(
         preparer.prepare_prompt(
             [80, 99, 81, 13, 2, 20, 99, 21], offload_params=offload_params
         )
+
+
+def test_megatron_prompt_preparer_preserves_template_close() -> None:
+    admission = nemo_gym.CaptureAdmission(
+        capture_key="minf-r0",
+        model_call_id="c2",
+        parent_call_id="c1",
+        prev_len=3,
+        mode="token_in",
+        required_prefix_token_ids=[10, 1, 30],
+        parent_chain_hash=_digest("chain:c1"),
+    )
+    preparer = TQMegatronPromptPreparer(
+        MagicMock(spec=TQTokenSource),
+        thinking_markers=ThinkTagIds(open=1, close=2, turn_end=11),
+    )
+    result = preparer.prepare_prompt(
+        [10, 1, 99, 2, 11, 10, 1],
+        offload_params={
+            "ng_capture": admission.model_dump(mode="json"),
+            PREFIX_TEMPLATE_TOKEN_IDS_FIELD: [10, 1, 99, 2, 11],
+            PREFIX_EOS_TOKEN_ID_FIELD: 11,
+        },
+    )
+    assert result.prompt == [10, 1, 30, 2, 11, 10, 1]
 
 
 @pytest.mark.parametrize("eos", ["2", [], [2, "11"], [True], 2.0])

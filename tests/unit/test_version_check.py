@@ -306,7 +306,11 @@ setup()
         # Initialize uv.lock with isolated environment
         dummy_venv = project_dir / ".venv"
         test_env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"UV_FROZEN", "UV_OFFLINE"}
+            },
             "NRL_IGNORE_VERSION_MISMATCH": "1",
             "UV_PROJECT_ENVIRONMENT": str(dummy_venv),
         }
@@ -344,7 +348,11 @@ setup()
         # Set up isolated environment for the dummy project
         dummy_venv = dummy_project / ".venv"
         test_env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"UV_FROZEN", "UV_OFFLINE"}
+            },
             "NRL_IGNORE_VERSION_MISMATCH": "1",
             "UV_PROJECT_ENVIRONMENT": str(dummy_venv),
         }
@@ -406,7 +414,11 @@ setup()
         # Set up isolated environment for the dummy project
         dummy_venv = dummy_project / ".venv"
         test_env = {
-            **os.environ,
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in {"UV_FROZEN", "UV_OFFLINE"}
+            },
             "NRL_IGNORE_VERSION_MISMATCH": "1",
             "UV_PROJECT_ENVIRONMENT": str(dummy_venv),
         }

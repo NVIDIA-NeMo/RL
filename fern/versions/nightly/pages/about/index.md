@@ -91,6 +91,11 @@ Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB20
 Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
 </Card>
 
+<Card title="Flint" href="/guides/models/flint/flint">
+
+Train Flint with the 4K AutoModel SingleController GRPO recipe and compare AIME-2024 results before and after training.
+</Card>
+
 <Card title="Environments" href="/guides/environments">
 
 Create custom reward environments and integrate them with NeMo RL training pipelines.
@@ -136,7 +141,7 @@ Parameter-efficient fine-tuning with LoRA: backend support, Automodel vs Megatro
 Extend a model's context window with YaRN RoPE scaling on the Megatron backend for SFT, GRPO, and other workflows.
 </Card>
 
-<Card title="Cross-Tokenizer Distillation" href="/guides/xtoken-off-policy-distillation">
+<Card title="Cross-Tokenizer Off-Policy Distillation" href="/guides/cross-tokenizer-distillation">
 
 Off-policy distillation across mismatched tokenizers — build a (student, teacher) projection matrix and run x-token KD via CUDA-IPC teacher logits.
 </Card>

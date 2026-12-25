@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -19,12 +20,26 @@ import pytest
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.generation.trtllm import ucx_env
 from nemo_rl.models.generation.trtllm.config import resolve_role_overrides
 from nemo_rl.models.generation.trtllm.trtllm_worker_async import (
     TrtllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.utils.nixl import NIXL_UCX_TLS
 
 pytestmark = pytest.mark.trtllm
+
+
+@pytest.fixture(autouse=True)
+def _no_host_ucx_env(monkeypatch):
+    # Every disagg engine runs configure_kv_transfer_ucx_env; keep the runner's
+    # UCX env and sysfs out of it, and undo what it writes.
+    monkeypatch.setattr(ucx_env, "rdma_rails", lambda: [])
+    for backend in ("NIXL", "UCX", "MOONCAKE", "MPI"):
+        monkeypatch.delenv(f"TRTLLM_USE_{backend}_KVCACHE", raising=False)
+    for var in ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES"):
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 def _config():
@@ -304,11 +319,13 @@ def recorded_async_llm(monkeypatch):
     """Stub tensorrt_llm so the worker's constructor can run without a GPU.
 
     Returns the ``AsyncLLM`` mock; its call kwargs are what the engine would
-    have been built with. The llm_args config classes just record their kwargs.
+    have been built with. Keep the real transceiver config for backend resolution.
     """
     import importlib
     import sys
     import types
+
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
     # ray.util re-exports the placement_group *function* under the module's
     # name, so attribute access would patch the wrong object.
@@ -321,8 +338,8 @@ def recorded_async_llm(monkeypatch):
     trt.AsyncLLM = async_llm
     trt.SamplingParams = object
     llm_args = types.ModuleType("tensorrt_llm.llmapi.llm_args")
+    llm_args.CacheTransceiverConfig = CacheTransceiverConfig
     for name in (
-        "CacheTransceiverConfig",
         "CudaGraphConfig",
         "KvCacheConfig",
         "SchedulerConfig",
@@ -372,7 +389,9 @@ def test_a_disaggregated_engine_gets_the_default_cache_transceiver(
     # every context leg comes back without disaggregated_params.
     kwargs = _engine_kwargs(recorded_async_llm, _disagg_worker_config())
 
-    assert kwargs["cache_transceiver_config"].kwargs == {"backend": "DEFAULT"}
+    assert kwargs["cache_transceiver_config"].model_dump(exclude_unset=True) == {
+        "backend": "DEFAULT"
+    }
 
 
 def test_an_explicit_cache_transceiver_config_is_not_overridden(recorded_async_llm):
@@ -416,7 +435,7 @@ def test_disagg_in_flight_default_cache_transceiver_uses_cpp_runtime(
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
     assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
-    assert kwargs["cache_transceiver_config"].kwargs == {
+    assert kwargs["cache_transceiver_config"].model_dump(exclude_unset=True) == {
         "backend": "DEFAULT",
         "transceiver_runtime": "CPP",
     }
@@ -436,24 +455,6 @@ def test_trtllm_kv_cache_config_defaults_to_v2():
     llm_args = pytest.importorskip("tensorrt_llm.llmapi.llm_args")
 
     assert llm_args.KvCacheConfig().use_kv_cache_manager_v2 is True
-
-
-@pytest.mark.parametrize("use_v2", [True, "auto"])
-@pytest.mark.parametrize("disagg", [False, True])
-def test_in_flight_rejects_explicit_kvcm2(recorded_async_llm, use_v2, disagg):
-    if disagg:
-        cfg = _disagg_worker_config()
-        cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
-        cfg["trtllm_cfg"]["prefill_engine"]["trtllm_kwargs"] = {
-            "kv_cache_config": {"use_kv_cache_manager_v2": use_v2}
-        }
-    else:
-        cfg = _config()
-        cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
-        cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
-
-    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        _engine_kwargs(recorded_async_llm, cfg)
 
 
 def test_non_in_flight_allows_explicit_kvcm2(recorded_async_llm):
@@ -491,20 +492,6 @@ def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver
         "backend": "NIXL",
         "transceiver_runtime": "PYTHON",
     }
-
-
-@pytest.mark.parametrize("runtime", ["PYTHON", "auto", "cpp"])
-def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(
-    recorded_async_llm, runtime
-):
-    cfg = _disagg_worker_config()
-    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
-    cfg["trtllm_cfg"]["prefill_engine"]["trtllm_kwargs"] = {
-        "cache_transceiver_config": {"backend": "NIXL", "transceiver_runtime": runtime}
-    }
-
-    with pytest.raises(ValueError, match="transceiver_runtime"):
-        _engine_kwargs(recorded_async_llm, cfg)
 
 
 def test_a_role_kv_cache_config_adds_to_the_shared_one(recorded_async_llm):
@@ -566,6 +553,43 @@ def test_a_disaggregated_engine_reads_its_role_block(recorded_async_llm):
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
     assert kwargs["max_batch_size"] == 2
+
+
+@pytest.mark.parametrize(
+    "trtllm_kwargs", [None, {"cache_transceiver_config": {"backend": "NIXL"}}]
+)
+def test_a_disaggregated_engine_fixes_ucx_tls_before_the_engine_starts(
+    recorded_async_llm, monkeypatch, trtllm_kwargs
+):
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    seen = {}
+    recorded_async_llm.side_effect = lambda **_: seen.setdefault(
+        "UCX_TLS", os.environ["UCX_TLS"]
+    )
+
+    _engine_kwargs(recorded_async_llm, _disagg_worker_config(trtllm_kwargs))
+
+    assert seen["UCX_TLS"] == NIXL_UCX_TLS
+
+
+def test_default_cpp_transceiver_respects_legacy_ucx(recorded_async_llm, monkeypatch):
+    monkeypatch.setenv("TRTLLM_USE_UCX_KVCACHE", "1")
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    cfg = _disagg_worker_config({"kv_cache_config": {"use_kv_cache_manager_v2": False}})
+
+    _engine_kwargs(recorded_async_llm, cfg)
+
+    assert os.environ["UCX_TLS"] == "tcp"
+
+
+def test_an_aggregated_engine_leaves_ucx_tls_alone(recorded_async_llm, monkeypatch):
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    cfg = _config()
+    cfg["colocated"] = {"enabled": False}
+
+    _engine_kwargs(recorded_async_llm, cfg)
+
+    assert os.environ["UCX_TLS"] == "tcp"
 
 
 @pytest.mark.parametrize("disaggregation", [None, {"enabled": False}])

@@ -25,12 +25,13 @@ import torch
 import zmq
 from torch.distributed._tensor import Shard
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import is_speculator_type
 from nemo_rl.models.generation.vllm.checkpoint_engine import (
     VllmCheckpointEngineMixin,
     preinit_nixl_from_vllm_config,
     resolve_rollout_rank,
 )
-from nemo_rl.models.generation.vllm.config import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
     _assert_drafter_owns_modules,
@@ -47,7 +48,6 @@ from nemo_rl.models.generation.vllm.lora_utils import (
 )
 from nemo_rl.models.generation.vllm.patches import (
     finalize_radio_layerscale_loading,
-    load_draft_weights_with_stable_kv_buffers,
     prefetch_radio_checkpoint_index,
     radio_layerscale_full_reload,
     uses_identity_radio,
@@ -59,7 +59,6 @@ from nemo_rl.models.generation.vllm.speculator_runtime import (
     ModelUpdateManifest,
     SpeculatorRuntimeError,
     find_draft_model,
-    is_speculator_type,
 )
 from nemo_rl.models.generation.vllm.utils import _format_refit_key_error
 from nemo_rl.models.policy.utils import (
@@ -1298,12 +1297,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if strict_cotraining:
             _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
-        if self._speculative_method() in ("dspark", "dflash"):
-            load_draft_weights_with_stable_kv_buffers(
-                draft_model, draft_weights, vllm_version=vllm.__version__
-            )
-        else:
-            draft_model.load_weights(weights=draft_weights)
+        draft_model.load_weights(weights=draft_weights)
         return True
 
     def _mtp_drafter_refit_enabled(self) -> bool:

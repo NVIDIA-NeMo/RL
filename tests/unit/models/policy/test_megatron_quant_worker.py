@@ -567,32 +567,6 @@ def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch)
 
 
 @requires_weight_folding
-def test_real_quant_refit_yields_draft_weights_last(monkeypatch):
-    worker = _make_real_quant_worker()
-    monkeypatch.setattr(
-        worker,
-        "_iter_real_quant_refit_params",
-        lambda kv_scales=None: iter(
-            [("real.weight", torch.ones(1)), ("k_scale", torch.ones(1))]
-        ),
-    )
-    monkeypatch.setattr(
-        worker,
-        "_draft_weights_for_refit",
-        lambda metadata_only=False: iter([("draft.fc.weight", torch.zeros(1))]),
-    )
-
-    with_draft = [name for name, _ in worker._iter_params_with_optional_kv_scales()]
-    without_draft = [
-        name
-        for name, _ in worker._iter_params_with_optional_kv_scales(include_draft=False)
-    ]
-
-    assert with_draft == ["real.weight", "k_scale", "draft.fc.weight"]
-    assert without_draft == ["real.weight", "k_scale"]
-
-
-@requires_weight_folding
 def test_iter_params_with_optional_kv_scales_exports_input_amax(monkeypatch):
     from nemo_rl.modelopt.models.policy.workers import megatron_quant_policy_worker
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
@@ -674,7 +648,12 @@ def test_iter_params_with_optional_kv_scales_exports_input_amax(monkeypatch):
         "_draft_weights_for_refit",
         lambda metadata_only=False: iter([("draft.fc.weight", torch.zeros(1))]),
     )
-    assert [name for name, _ in worker._iter_params_with_optional_kv_scales()] == [
+    assert [
+        name
+        for name, _ in worker._iter_params_with_optional_kv_scales(
+            conversion_tasks=selected_tasks
+        )
+    ] == [
         "model.layers.0.mlp.down_proj.weight",
         "model.layers.0.mlp.down_proj.input_quantizer._amax",
         "draft.fc.weight",

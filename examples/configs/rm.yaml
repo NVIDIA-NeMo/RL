@@ -27,6 +27,7 @@ checkpointing:
 policy:
   model_name: "meta-llama/Llama-3.2-1B-Instruct"
   tokenizer:
+    use_gigatoken: false # Accelerate text encoding in the driver and Megatron HTTP server (requires mcore).
     name: ${policy.model_name} ## specify if you'd like to use a tokenizer different from the model's default
     # We don't use the "default" chat template because the Llama tokenizer inserts the current
     # date in the system prompt, which could make the reward model's output date-dependent.
@@ -111,6 +112,7 @@ policy:
     gradient_accumulation_fusion: false
     use_fused_weighted_squared_relu: false
     reuse_logits_storage: false
+    freeze_params_regex: null
 
     optimizer:
       optimizer: "adam"

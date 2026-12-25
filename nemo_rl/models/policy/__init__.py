@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict, Union
 
 from pydantic import BaseModel, Field
 
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy.draft_config import (
     DFlashDraftConfig,
@@ -177,6 +178,7 @@ class AutomodelKwargs(TypedDict):
     # Use a CPU Gloo process group for DCP base-weight load planning so NCCL
     # does not retain rank-0 P2P buffers (Automodel default: false).
     load_metadata_with_gloo: NotRequired[bool]
+    attn_implementation: NotRequired[str | None]
 
 
 class AutomodelConfigDisabled(TypedDict):
@@ -215,7 +217,7 @@ class AutomodelConfig(TypedDict):
     # data_parallel_size is derived from world_size / (pp * tp * cp)
     tensor_parallel_size: int
     context_parallel_size: int
-    # See docs/design-docs/automodel-pipeline-parallel.md.
+    # See fern/versions/nightly/pages/design-docs/automodel-pipeline-parallel.md.
     pipeline_parallel_size: int
     pipeline: NotRequired[AutomodelPipelineConfig]
     expert_parallel_size: NotRequired[int]
@@ -267,7 +269,7 @@ class SequencePackingConfig(TypedDict):
 
 class RewardModelConfig(TypedDict):
     enabled: bool
-    reward_model_type: str
+    reward_model_type: Literal["bradley_terry", "regression"]
 
 
 class MegatronPeftConfigDisabled(TypedDict):
@@ -659,6 +661,10 @@ class MegatronConfig(TypedDict):
     # Supported keys are model-specific, such as freeze_vision_model,
     # freeze_vision_projection, and freeze_language_model.
     freeze_config: NotRequired[dict[str, Any]]
+    # Optional regex matched against named_parameters() in a pre-wrap hook to
+    # freeze arbitrary submodules (e.g. r"\.indexer\.") on models without a
+    # dedicated freeze() method. Default: None (disabled).
+    freeze_params_regex: NotRequired[str | None]
     # Megatron-Core batch-invariant kernels (bitwise train/generation parity).
     batch_invariant_mode: NotRequired[bool]
     batch_invariant_backend: NotRequired[Literal["deepgemm", "te_native", "triton"]]
@@ -672,9 +678,6 @@ class MegatronConfig(TypedDict):
     zero_train_gen_mismatch: NotRequired[bool]
 
 
-# Block drafters propose a whole anchored block per step and exist only on
-# the Automodel co-training path; eagle3 additionally runs on Megatron.
-BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 DRAFT_ALGOS = ("eagle3", *BLOCK_DRAFT_ALGOS)
 
 
@@ -693,6 +696,8 @@ class TokenizerConfig(TypedDict):
     # Opt-in fastokens Rust-backed BPE tokenizer for NeMo-RL tokenization.
     # Defaults to off when absent; NRL_USE_FASTOKENS overrides this and also sets VLLM_USE_FASTOKENS.
     use_fastokens: NotRequired[bool]
+    # Use Gigatoken for driver and Megatron HTTP server text encoding.
+    use_gigatoken: NotRequired[bool]
 
 
 class PytorchOptimizerConfig(TypedDict):
@@ -763,9 +768,9 @@ class PolicyConfig(TypedDict):
     model_name: str
     tokenizer: TokenizerConfig
     train_global_batch_size: int
-    train_micro_batch_size: int
+    train_micro_batch_size: Annotated[int, Field(strict=True, gt=0)]
     offload_optimizer_for_logprob: bool
-    logprob_batch_size: NotRequired[int]
+    logprob_batch_size: NotRequired[Annotated[int, Field(strict=True, gt=0)]]
     # If set, log probability computation is chunked along the sequence dimension to avoid GPU OOM (especially during backward pass).
     # Within each chunk loop, logits casting (from float16/bfloat16 to float32) is done to prevent holding the entire float32 logits tensor in memory.
     # Exception: Megatron training with top-k/top-p filtering that the trainer recomputes (no sampler replay) still takes one full-size float32 copy of the logits.

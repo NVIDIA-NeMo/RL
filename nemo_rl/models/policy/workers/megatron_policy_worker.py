@@ -17,13 +17,13 @@ import gc
 import itertools
 import logging
 import os
-import re
 import time
 import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Iterator, Optional, TypeVar, cast
+from functools import cached_property
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar, cast
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +50,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
@@ -64,17 +65,20 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
-    SEQ_LOGPROB_KEEP_MASK_KEY,
+    GroupTokenMeanReduction,
     LossFunction,
     get_objective_reduction,
 )
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.utils import (
     metric_normalizer_scales,
+    pop_row_outputs,
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -94,6 +98,11 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+)
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    convert_calibration_to_vllm_format,
+    get_hf_attention_prefixes,
+    get_vllm_qkv_scale_names,
 )
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
@@ -169,8 +178,6 @@ from nemo_rl.models.policy.trainer_warmup import (
 )
 from nemo_rl.models.policy.utils import (
     broadcast_hf_buckets_via_distributed_impl,
-    connect_rollout_engines_from_distributed,
-    disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
     is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
@@ -208,7 +215,6 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     _extract_layer_prefix,
     assert_refit_weight_manifest_rank_agreement,
     build_nccl_reshard_refit_info,
-    is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
 )
 
@@ -678,16 +684,6 @@ def _local_survivor_counts(
         dtype=torch.float64,
         device=device,
     )
-
-
-def _pop_keep_masks(metrics: list[dict[str, Any]]) -> Optional[list[float]]:
-    """Remove the per-row in-loss keep masks and join them in row order, if any."""
-    masks = [
-        m.pop(SEQ_LOGPROB_KEEP_MASK_KEY)
-        for m in metrics
-        if SEQ_LOGPROB_KEEP_MASK_KEY in m
-    ]
-    return [keep for mask in masks for keep in mask] if masks else None
 
 
 def _raise_if_no_survivors(kept_toks: torch.Tensor) -> None:
@@ -1350,8 +1346,8 @@ class MegatronPolicyWorkerImpl(
         CP/TP replicas must not be counted as additional samples.
         """
         metrics = losses_reduced
-        # This path has no critic to hand the per-row keep mask to.
-        _pop_keep_masks(metrics)
+        # This path has no critic to hand the per-row outputs to.
+        pop_row_outputs(metrics)
         counts = _local_survivor_counts(metrics, global_valid_toks.device)
         if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
             torch.distributed.all_reduce(
@@ -2105,7 +2101,7 @@ class MegatronPolicyWorkerImpl(
     def train_microbatch(
         self,
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         """One DP slice of data → one ``forward_backward_func`` invocation.
 
         Wrapped in ``self.model.no_sync()`` so the mcore DDP hooks
@@ -2114,8 +2110,9 @@ class MegatronPolicyWorkerImpl(
         explicitly in ``finish_train_step``. Gradients land in
         ``param.main_grad`` and per-microbatch metrics accumulate in the
         open-step state until ``finish_train_step`` surfaces them. Returns the
-        in-loss filter's per-row keep mask in ``data`` row order, or None when
-        the loss does not filter rows.
+        loss's per-row outputs in ``data`` row order, keyed by the names in its
+        ``row_output_kinds`` and the in-loss keep mask, each present only when
+        the loss returns it.
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
@@ -2150,7 +2147,7 @@ class MegatronPolicyWorkerImpl(
         self,
         state: dict[str, Any],
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         if should_reduce_loss_across_context_parallel(data):
             raise NotImplementedError(
                 "Direct packed SFT rows are not supported by the split training API"
@@ -2304,7 +2301,7 @@ class MegatronPolicyWorkerImpl(
         mb_metrics_collected = broadcast_loss_metrics_from_last_stage(
             mb_metrics_collected
         )
-        keep_mask = _pop_keep_masks(mb_metrics_collected)
+        row_outputs = pop_row_outputs(mb_metrics_collected)
 
         for m in mb_metrics_collected:
             draft_payload = m.get(DRAFT_STEP_PAYLOAD_KEY)
@@ -2320,7 +2317,7 @@ class MegatronPolicyWorkerImpl(
             # the global_loss aggregation at finish.
             if "loss" in m:
                 state["mb_losses"].append(m["loss"])
-        return keep_mask
+        return row_outputs
 
     @wrap_with_nvtx_name("megatron_policy_worker/finish_train_step")
     def finish_train_step(self) -> dict[str, Any]:
@@ -2391,7 +2388,8 @@ class MegatronPolicyWorkerImpl(
             _raise_if_no_survivors(global_valid_toks)
 
         # Under in-loss filtering the token and sequence counts are survivors.
-        n_true = state["objective_reduction"].loss_divisor(
+        objective_reduction = state["objective_reduction"]
+        n_true = objective_reduction.loss_divisor(
             global_valid_toks=global_valid_toks,
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=to_reduce[2],
@@ -2417,6 +2415,17 @@ class MegatronPolicyWorkerImpl(
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
+            )
+        # The shared rescale divides the summed indexer gradient by prompt-group count.
+        # Use weighted response-token mass for the indexer, as in streaming global_token_mean.
+        if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid", "ssa"):
+            indexer_denominator = torch.where(
+                global_valid_toks > 0, global_valid_toks, 1.0
+            )
+            self._scale_dsa_indexer_param_grads(
+                float((n_safe / indexer_denominator).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3679,6 +3688,20 @@ class MegatronPolicyWorkerImpl(
             if main_grad is not None:
                 main_grad.mul_(factor)
 
+    def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
+        """Scale sparse attention indexer gradients to the response-token denominator."""
+        if factor == 1.0:
+            return
+        for name, param in self.model.named_parameters():
+            if "indexer" not in name.split(".") or not param.requires_grad:
+                continue
+            # MTP and draft groups handle their own gradient scaling.
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) is not None:
+                continue
+            main_grad = getattr(param, "main_grad", None)
+            if main_grad is not None:
+                main_grad.mul_(factor)
+
     def _get_model_config(self):
         """Get the underlying model config (handle Float16Module wrapper)."""
         model = self.model
@@ -3875,6 +3898,19 @@ class MegatronPolicyWorkerImpl(
             self.zmq_socket.setsockopt(zmq.SNDTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
             self.zmq_socket.setsockopt(zmq.RCVTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
 
+    @cached_property
+    def _fp8_kv_attention_prefixes(self) -> dict[str, str]:
+        tasks = self.refit_conversion_tasks
+        if tasks is None:
+            tasks = self._build_refit_conversion_tasks()
+        prefixes = get_hf_attention_prefixes(tasks)
+        if not prefixes:
+            raise ValueError(
+                "FP8 KV calibration found no language-model linear_qkv weights. "
+                "For MLA, use kv_cache_dtype='auto'."
+            )
+        return prefixes
+
     def _iter_params_with_optional_kv_scales(
         self,
         kv_scales: Optional[dict[str, float]] = None,
@@ -3896,10 +3932,6 @@ class MegatronPolicyWorkerImpl(
         weights via ``enable_draft_weights_cpu_backup`` rather than receiving
         them.
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            get_vllm_qkv_scale_names,
-        )
-
         if conversion_tasks is None:
             # Default to the full conversion tasks
             conversion_tasks = self.refit_conversion_tasks
@@ -3936,17 +3968,16 @@ class MegatronPolicyWorkerImpl(
             use_fp8_kv_cache = (
                 "vllm_cfg" in generation_cfg
                 and "kv_cache_dtype" in generation_cfg["vllm_cfg"]
-                and generation_cfg["vllm_cfg"]["kv_cache_dtype"].startswith("fp8")
+                and generation_cfg["vllm_cfg"]["kv_cache_dtype"]
+                in REFITTABLE_FP8_KV_CACHE_DTYPES
             )
 
         if use_fp8_kv_cache:
-            # Append KV (and potentially Q) scale entries to match metadata.
-            num_layers = self.megatron_bridge.transformer_config.num_layers
-            keys: list[str] = []
-            for layer_idx in range(num_layers):
-                scale_names = get_vllm_qkv_scale_names(layer_idx)
-                keys.extend(scale_names.values())
-
+            keys = (
+                name
+                for prefix in self._fp8_kv_attention_prefixes.values()
+                for name in get_vllm_qkv_scale_names(prefix).values()
+            )
             for param_name in keys:
                 if kv_scales and param_name in kv_scales:
                     scale_value = kv_scales[param_name]
@@ -4063,47 +4094,6 @@ class MegatronPolicyWorkerImpl(
             worker_state=state,
             weight_version=state["weight_version"],
         )
-
-    @torch.no_grad()
-    @wrap_with_nvtx_name(
-        "megatron_policy_worker/connect_sglang_rollout_engines_distributed"
-    )
-    def connect_sglang_rollout_engines_distributed(
-        self,
-        *,
-        rollout_engines: list,
-        engine_gpu_counts: list[int],
-        group_name: Optional[str] = None,
-    ) -> None:
-        """Bring up the trainer-rank-0 NCCL group for SGLang disaggregate refit.
-
-        Only trainer rank 0 broadcasts to SGLang, so only rank 0 owns the
-        torch process group. Other ranks return immediately. Calling this
-        again after engines recover destroys the stale group first.
-        """
-        if self.rank != 0:
-            return
-
-        state = self._refit_transport_state("sglang_dist")
-        if group_name is not None:
-            state["group_name"] = group_name
-        state.setdefault("group_name", "nemo_rl_sglang")
-
-        if state.get("group") is not None:
-            disconnect_rollout_engines_from_distributed(
-                group_name=state["group_name"],
-                model_update_group=state["group"],
-                rollout_engines=state.get("engines", []),
-            )
-            state["group"] = None
-            state["engines"] = []
-
-        state["group"] = connect_rollout_engines_from_distributed(
-            group_name=state["group_name"],
-            rollout_engines=list(rollout_engines),
-            engine_gpu_counts=list(engine_gpu_counts),
-        )
-        state["engines"] = list(rollout_engines)
 
     @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/update_weights_to_sglang_distributed")
@@ -4251,7 +4241,7 @@ class MegatronPolicyWorkerImpl(
           - ``virtual_pipeline_model_parallel_size`` (interleaved PP)
           - ``account_for_embedding_in_pipeline_split``
           - ``account_for_loss_in_pipeline_split``
-        These cases are checked in check_nccl_reshard_refit_support function.
+        Configuration validation rejects these layouts before worker setup.
         """
         # Read from the runtime model's config rather than the bridge's
         # default — the user's per-stage layout overrides
@@ -5588,8 +5578,8 @@ class MegatronPolicyWorkerImpl(
     ) -> dict[str, Any]:
         """One-shot calibration of Q/K/V activation scales (for FP8 KV cache).
 
-        - Captures each layer's `query_key_value` output through forward hooks, splits Q/K/V, and computes percentile amax.
-        - In parallel (DP/TP/PP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
+        - Captures Q/K/V inputs to each mapped `core_attention` and computes percentile amax.
+        - In parallel (DP/TP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
         - By default only returns and saves K/V scales, optionally returns Q.
 
         Args:
@@ -5602,11 +5592,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
             { "format": "fp8", "percentile": float, "margin": float,
-              "layers": { layer_name: {"k_scale": float, "v_scale": float[, "q_scale": float] } } }
+              "layers": { vllm_scale_param_name: float } }
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            convert_calibration_to_vllm_format,
-        )
 
         # Allow overriding FP8 max for Q, K, V via environment variables for ease of testing.
         # Defaults align with FP8 e4m3 max magnitude.
@@ -5630,18 +5617,18 @@ class MegatronPolicyWorkerImpl(
         layer_to_samples_v: dict[str, list[float]] = defaultdict(list)
         hook_handles = []
 
-        def _extract_layer_key(module_name: str) -> str:
-            # Expected format: "module.decoder.layers.<idx>.self_attention.query_key_value"
-            m = re.search(r"module\.decoder\.layers\.(\d+)", module_name)
-            if m is not None:
-                return f"layer_{m.group(1)}"
-            return module_name
+        attention_prefixes = {
+            f"{name}.core_attention": prefix
+            for name, prefix in self._fp8_kv_attention_prefixes.items()
+        }
 
         # Hook to capture q/k/v after q/k norm and RoPE
-        def _pre_hook_builder_core_attention(module_name: str):
-            layer_key = _extract_layer_key(module_name)
-
-            def _pre_hook(module, inputs):
+        def _pre_hook_builder_core_attention(
+            layer_key: str,
+        ) -> Callable[[torch.nn.Module, tuple[torch.Tensor, ...]], None]:
+            def _pre_hook(
+                _module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]
+            ) -> None:
                 args = inputs if isinstance(inputs, (tuple, list)) else (inputs,)
                 if len(args) == 1 and isinstance(args[0], (tuple, list)):
                     args = args[0]
@@ -5664,11 +5651,11 @@ class MegatronPolicyWorkerImpl(
 
         matched_modules = []
         # Try to register forward_pre_hook on core_attention first
-        for name, module in self.model.named_modules():
-            if "self_attention.core_attention" in name:
+        for name, module in unwrap_model(self.model).named_modules():
+            if name in attention_prefixes:
                 try:
                     handle = module.register_forward_pre_hook(
-                        _pre_hook_builder_core_attention(name)
+                        _pre_hook_builder_core_attention(attention_prefixes[name])
                     )
                     hook_handles.append(handle)
                     matched_modules.append((name, module.__class__.__name__, "pre"))
@@ -5746,6 +5733,9 @@ class MegatronPolicyWorkerImpl(
             layer_to_pamax = dict(merged)
         else:
             layer_to_pamax = local_layer_to_pamax
+
+        if missing := set(attention_prefixes.values()) - layer_to_pamax.keys():
+            raise RuntimeError(f"No FP8 KV calibration samples for {sorted(missing)}")
 
         # Compute scale (symmetric quantization): scale = pamax / fp8_max
         result_layers = {}

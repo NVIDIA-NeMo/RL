@@ -234,9 +234,11 @@ class CheckpointingConfig(BaseModel, extra="allow"):
             and mooncake_cpu backends; no backend-specific checkpoint switch is needed.
         load_replay_buffer (bool): Whether async GRPO or SingleController restores
             replay-buffer state when resuming from a checkpoint. When False, a
-            frontier-aligned async resume or a SingleController native TQ resume
-            regenerates the buffered prompt groups on the current policy instead
-            of reusing completed groups.
+            frontier-aligned async resume or a single-dataloader SingleController
+            native TQ resume regenerates the buffered prompt groups on the current
+            policy instead of reusing completed groups. Checkpointed SingleController
+            runs with multiple dataloaders require both save_data_plane and
+            load_replay_buffer to be True.
         publish_hooks (list[str]): Dotted paths of callables notified once a
             checkpoint is published (see ``CheckpointManager`` for the contract).
     """
@@ -256,21 +258,6 @@ class CheckpointingConfig(BaseModel, extra="allow"):
     save_data_plane: bool = False
     load_replay_buffer: bool = True
     publish_hooks: list[str] = []
-
-
-_AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
-    {
-        "model_save_format",
-        "save_consolidated",
-        "single_rank_consolidation",
-        "consolidation_timeout_minutes",
-        "model_cache_dir",
-        "model_repo_id",
-        "is_peft",
-        "peft_config",
-        "is_async",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -332,26 +319,6 @@ class CheckpointManager:
         Args:
             config (CheckpointingConfig)
         """
-        # These fields no longer exist on the schema, so legacy keys arrive via
-        # extra="allow" — check model_extra rather than the field set.
-        automodel_only_fields = sorted(
-            _AUTOMODEL_ONLY_CHECKPOINT_FIELDS.intersection(config.model_extra or {})
-        )
-        if automodel_only_fields:
-            raise ValueError(
-                "Automodel-only fields are not supported under the top-level "
-                f"checkpointing config: {', '.join(automodel_only_fields)}. "
-                "Configure model_save_format, save_consolidated, "
-                "single_rank_consolidation, and consolidation_timeout_minutes "
-                "under policy.automodel_cfg (and value.automodel_cfg for value "
-                "models); remove the remaining fields because they are managed "
-                "internally."
-            )
-
-        if is_msc_path(config.checkpoint_dir) and config.save_data_plane:
-            raise ValueError(
-                "MSC checkpoints do not yet support data-plane snapshots; set save_data_plane=false."
-            )
         self.checkpoint_dir = as_path(config.checkpoint_dir)
         self._storage = make_storage(config.checkpoint_dir)
         self.metric_name: str | None = config.metric_name

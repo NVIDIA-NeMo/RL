@@ -645,7 +645,7 @@ def test_ledger_restore_rejects_an_attempt_missing_a_gym_field(field: str) -> No
         RolloutRecoveryLedger.from_state_dict(state)
 
 
-def _sealed_attempt_state() -> dict[str, Any]:
+def _sealed_attempt_state(**seal_kwargs: Any) -> dict[str, Any]:
     ledger = RolloutRecoveryLedger()
     group = _reserve(
         ledger,
@@ -672,9 +672,38 @@ def _sealed_attempt_state() -> dict[str, Any]:
             },
             reward=1.0,
             mask_sample=True,
+            **seal_kwargs,
         )
     )
     return ledger.state_dict()
+
+
+def _sealed_attempt(ledger: RolloutRecoveryLedger) -> RolloutAttemptRecord:
+    return ledger.get_group("g7").siblings[0].current_attempt
+
+
+def test_sealed_reward_components_survive_a_round_trip() -> None:
+    components = {"reward/correctness": 0.5, "reward/format": 0.5}
+    state = _sealed_attempt_state(reward_components=components)
+    attempt_state = state["groups"][0]["siblings"][0]["attempts"][0]
+    assert attempt_state["reward_components"] == components
+
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+    assert _sealed_attempt(restored).reward_components == components
+
+
+@pytest.mark.parametrize("version", [8, 9, 10, 11])
+def test_older_schema_loads_without_reward_components(version: int) -> None:
+    state = _relabelled(_sealed_attempt_state(), version)
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+    assert _sealed_attempt(restored).reward_components is None
+
+
+def test_restore_rejects_an_attempt_missing_reward_components() -> None:
+    state = _sealed_attempt_state()
+    del state["groups"][0]["siblings"][0]["attempts"][0]["reward_components"]
+    with pytest.raises(ValueError, match="missing reward_components"):
+        RolloutRecoveryLedger.from_state_dict(state)
 
 
 @pytest.mark.parametrize("schema", [2, 3])
@@ -1044,16 +1073,6 @@ def test_recovery_config_resolves_agent_then_task_source_then_default() -> None:
     assert legacy_policy.restore_level is RecoveryTargetLevel.PROMPT_GROUP
 
 
-def test_recovery_overrides_may_only_make_the_target_coarser() -> None:
-    with pytest.raises(ValueError, match="may only force a coarser recovery level"):
-        RolloutRecoveryConfig(
-            target_level=RecoveryTargetLevel.SIBLING,
-            agent_target_level_overrides={
-                "too-fine": RecoveryTargetLevel.TURN,
-            },
-        )
-
-
 @pytest.mark.parametrize(
     ("taskset", "expected"),
     [
@@ -1152,54 +1171,6 @@ def test_recovery_config_rejects_malformed_prompt_identity(
 ) -> None:
     with pytest.raises(TypeError, match=error_fragment):
         RolloutRecoveryConfig().resolve_for_prompt(prompt)
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
-)
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"task_source_target_level_overrides": {"genrm_compare": "prompt_group"}},
-        {"agent_target_level_overrides": {"genrm_agent": "prompt_group"}},
-        {"task_source_target_level_overrides": {"restart-call": "turn"}},
-    ],
-)
-def test_gym_state_recovery_rejects_target_overrides(
-    target_level: RecoveryTargetLevel, overrides: dict[str, Any]
-) -> None:
-    """A coarser route on a checkpointing Gym would fall outside the commit scope."""
-    with pytest.raises(
-        ValueError, match=f"not supported with target_level='{target_level.value}'"
-    ):
-        RolloutRecoveryConfig(target_level=target_level, **overrides)
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.SIBLING, RecoveryTargetLevel.PROMPT_GROUP]
-)
-def test_restart_only_gym_servers_opt_in_requires_gym_checkpoints(
-    target_level: RecoveryTargetLevel,
-) -> None:
-    """Below turn level every unfinished rollout starts over anyway."""
-    with pytest.raises(ValueError, match="applies only to target_level='turn'"):
-        RolloutRecoveryConfig(
-            target_level=target_level, allow_restart_only_gym_servers=True
-        )
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
-)
-def test_restart_only_gym_servers_opt_in_accepts_gym_checkpoint_levels(
-    target_level: RecoveryTargetLevel,
-) -> None:
-    """Prefix checks Gym servers at startup too, so it must accept the opt-in."""
-    config = RolloutRecoveryConfig(
-        target_level=target_level, allow_restart_only_gym_servers=True
-    )
-
-    assert config.allow_restart_only_gym_servers
 
 
 @pytest.mark.parametrize("timeout_s", [0.0, -1.0])
@@ -1630,7 +1601,11 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
     for group in v8_state["groups"]:
         for sibling in group["siblings"]:
             for attempt in sibling["attempts"]:
-                del attempt["failure_kind"], attempt["environment_task_index"]
+                del (
+                    attempt["failure_kind"],
+                    attempt["environment_task_index"],
+                    attempt["reward_components"],
+                )
     assert RolloutRecoveryLedger.from_state_dict(v8_state).finalization_inputs("g7")[
         7
     ] == [None, None]
@@ -1710,11 +1685,13 @@ def _relabelled(state: dict[str, Any], version: int) -> dict[str, Any]:
     """Return ``state`` labelled ``version`` (6 or later), without newer fields."""
     old = copy.deepcopy(state)
     old["schema_version"] = version
-    if version < 10:
+    if version < 12:
         for group in old["groups"]:
             for sibling in group["siblings"]:
                 for attempt in sibling["attempts"]:
-                    del attempt["environment_task_index"]
+                    del attempt["reward_components"]
+                    if version < 10:
+                        del attempt["environment_task_index"]
     return old
 
 
@@ -1731,7 +1708,11 @@ def _pre_turn_recovery_state(state: dict[str, Any], version: int) -> dict[str, A
         group["recovery_granularity"] = group.pop("restore_level")
         for sibling in group["siblings"]:
             for attempt in sibling["attempts"]:
-                del attempt["gym_instance_id"], attempt["gym_attempt"]
+                del (
+                    attempt["gym_instance_id"],
+                    attempt["gym_attempt"],
+                    attempt["reward_components"],
+                )
                 del attempt["environment_task_index"]
     return old
 
@@ -2807,11 +2788,7 @@ def test_schema_9_attempts_restore_without_a_task_index() -> None:
     """A checkpoint from before the field restores; its continuations start over."""
     ledger = RolloutRecoveryLedger()
     _dispatched_turn_group(ledger)
-    state = ledger.state_dict()
-    state["schema_version"] = 9
-    for sibling in state["groups"][0]["siblings"]:
-        for attempt in sibling["attempts"]:
-            del attempt["environment_task_index"]
+    state = _relabelled(ledger.state_dict(), 9)
 
     restored = RolloutRecoveryLedger.from_state_dict(state)
 

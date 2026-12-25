@@ -23,7 +23,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from unittest.mock import MagicMock, call
 
 import numpy as np
@@ -45,6 +45,9 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    get_hf_attention_prefixes,
+)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -52,6 +55,14 @@ from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.weight_sync.nccl_reshard_utils import HFToLocalParamMap
 from tests.check_checkpoint_freshness import hash_checkpoint_tensors
 from tests.unit.test_utils import SimpleLossFn
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
+
+    # Worker imports require the optional Megatron stack.
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
 
 pytestmark = pytest.mark.mcore
 
@@ -286,6 +297,221 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     ]
     # Megatron generation gets the materializing generator instead.
     assert not isinstance(megatron_forwarded, list)
+
+
+def _nemotron_h_bridge_with_mtp() -> "NemotronHBridge":
+    from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
+
+    bridge = NemotronHBridge()
+    # One MTP block of an attention layer and an MoE layer.
+    bridge.hf_config = SimpleNamespace(
+        num_nextn_predict_layers=1, mtp_hybrid_override_pattern="*E"
+    )
+    return bridge
+
+
+def _fp8_kv_worker() -> "MegatronPolicyWorkerImpl":
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    registry = _nemotron_h_bridge_with_mtp().mapping_registry()
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.model = MagicMock(spec=torch.nn.Module)
+    worker.draft_model = None
+    worker.refit_conversion_tasks = [
+        WeightConversionTask(
+            param_name=name,
+            global_param_name=name,
+            mapping=registry.megatron_to_hf_lookup(name),
+        )
+        for name in (
+            "decoder.layers.0.mixer.in_proj.weight",
+            "decoder.layers.4.self_attention.linear_qkv.weight",
+            "mtp.layers.0.mtp_model_layer.layers.0.self_attention.linear_qkv.weight",
+        )
+    ]
+    worker.megatron_bridge = SimpleNamespace(
+        export_hf_weights=MagicMock(return_value=iter(()))
+    )
+    worker.cfg = {
+        "generation": {"backend": "vllm", "vllm_cfg": {"kv_cache_dtype": "fp8_e4m3"}},
+    }
+    return worker
+
+
+@pytest.mark.parametrize("include_q", [True, False])
+def test_hybrid_fp8_kv_calibration_and_refit(include_q: bool) -> None:
+    worker = _fp8_kv_worker()
+    decoder, mtp = torch.nn.Identity(), torch.nn.Identity()
+    worker.model.named_modules.return_value = [
+        ("decoder.layers.4.self_attention.core_attention", decoder),
+        ("mtp.layers.0.mtp_model_layer.layers.0.self_attention.core_attention", mtp),
+    ]
+
+    def get_logprobs(**_: object) -> None:
+        decoder((torch.full((2,), 4.48), torch.full((2,), 8.96), torch.ones(2)))
+        mtp((torch.ones(2), torch.ones(2), torch.full((2,), 44.8)))
+
+    worker.get_logprobs = get_logprobs
+    result = worker.calibrate_qkv_fp8_scales(
+        data=BatchedDataDict(), margin=1.0, include_q=include_q
+    )
+
+    expected = {
+        "backbone.layers.4.mixer.attn.k_scale": 0.02,
+        "backbone.layers.4.mixer.attn.v_scale": 1 / 448,
+        "mtp.layers.0.mixer.attn.k_scale": 1 / 448,
+        "mtp.layers.0.mixer.attn.v_scale": 0.1,
+    }
+    if include_q:
+        expected["backbone.layers.4.mixer.attn.q_scale"] = 0.01
+        expected["mtp.layers.0.mixer.attn.q_scale"] = 1 / 448
+    assert result["layers"] == pytest.approx(expected)
+
+    emitted = {
+        name: tensor.item()
+        for name, tensor in worker._iter_params_with_optional_kv_scales(
+            result["layers"]
+        )
+    }
+    expected.setdefault("backbone.layers.4.mixer.attn.q_scale", 1.0)
+    expected.setdefault("mtp.layers.0.mixer.attn.q_scale", 1.0)
+    assert emitted == pytest.approx(expected)
+
+
+def test_fp8_kv_attention_prefixes_match_bridge_registries() -> None:
+    from megatron.bridge.models.conversion.model_bridge import (
+        MegatronModelBridge,
+        WeightConversionTask,
+    )
+    from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+    from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+    from megatron.bridge.models.qwen.qwen3_next_bridge import Qwen3NextBridge
+    from megatron.bridge.models.qwen_vl.qwen3_vl_bridge import Qwen3VLBridge
+
+    def check(
+        bridge: MegatronModelBridge,
+        qkv_modules: dict[str, str | None],
+        *other_weights: str,
+    ) -> None:
+        registry = bridge.mapping_registry()
+        suffix = ".linear_qkv.weight"
+        patterns = {
+            mapping.megatron_param
+            for mapping in registry.mappings
+            if mapping.megatron_param.endswith(suffix)
+        }
+        assert patterns == {module + suffix for module in qkv_modules}, type(bridge)
+
+        # Resolve every registered QKV pattern, including vision and both MTP aliases.
+        names = [pattern.replace("*", "0") for pattern in patterns]
+        tasks = []
+        for name in [*names, *other_weights]:
+            mapping = registry.megatron_to_hf_lookup(name)
+            assert mapping is not None, name
+            tasks.append(WeightConversionTask(name, name, mapping))
+        assert get_hf_attention_prefixes(tasks) == {
+            module.replace("*", "0"): prefix
+            for module, prefix in qkv_modules.items()
+            if prefix is not None
+        }, type(bridge)
+
+    decoder = "decoder.layers.*.self_attention"
+    check(LlamaBridge(), {decoder: "model.layers.0.self_attn"})
+    check(
+        _nemotron_h_bridge_with_mtp(),
+        {
+            decoder: "backbone.layers.0.mixer",
+            "mtp.layers.*.mtp_model_layer.layers.*.self_attention": "mtp.layers.0.mixer",
+        },
+        "decoder.layers.1.mixer.in_proj.weight",
+    )
+    check(
+        Qwen3NextBridge(),
+        {
+            decoder: "model.layers.0.self_attn",
+            "mtp.layers.*.mtp_model_layer.self_attention": "mtp.layers.0.self_attn",
+            "mtp.layers.*.transformer_layer.self_attention": "mtp.layers.0.self_attn",
+        },
+        "decoder.layers.1.self_attention.in_proj.weight",
+    )
+    check(
+        Qwen3VLBridge(),
+        {
+            f"language_model.{decoder}": "model.language_model.layers.0.self_attn",
+            f"vision_model.{decoder}": None,
+        },
+    )
+    check(
+        DeepSeekV3Bridge(),
+        {},
+        "decoder.layers.0.self_attention.linear_q_down_proj.weight",
+        "decoder.layers.0.self_attention.linear_kv_down_proj.weight",
+    )
+
+
+def test_fp8_kv_attention_prefixes_use_unwrapped_weights_and_skip_scales() -> None:
+    name = "language_model.decoder.layers.1.self_attention"
+    tasks = [
+        SimpleNamespace(
+            global_param_name=f"{name}.linear_qkv.to_wrap.weight",
+            mapping=SimpleNamespace(
+                megatron_param=f"{name}.linear_qkv.weight",
+                hf_param={"q": "model.language_model.layers.1.self_attn.q_proj.weight"},
+            ),
+        ),
+        SimpleNamespace(global_param_name=f"{name}.linear_qkv.weight_scale_inv"),
+        None,
+    ]
+    assert get_hf_attention_prefixes(tasks) == {
+        name: "model.language_model.layers.1.self_attn"
+    }
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_ds_mla", "fp8_per_token_head"])
+def test_fp8_kv_scales_are_not_emitted_without_refittable_scales(
+    kv_cache_dtype: str,
+) -> None:
+    worker = _fp8_kv_worker()
+    worker.cfg["generation"]["vllm_cfg"]["kv_cache_dtype"] = kv_cache_dtype
+    worker.refit_conversion_tasks = []
+
+    assert list(worker._iter_params_with_optional_kv_scales()) == []
+
+
+def test_fp8_kv_scales_reject_mla_attention() -> None:
+    worker = _fp8_kv_worker()
+    # MLA has no linear_qkv, so it has no per-tensor K/V scales to refit.
+    name = "decoder.layers.0.self_attention.linear_q_proj.weight"
+    worker.refit_conversion_tasks = [
+        SimpleNamespace(
+            global_param_name=name, mapping=SimpleNamespace(megatron_param=name)
+        )
+    ]
+
+    with pytest.raises(ValueError, match="kv_cache_dtype='auto'"):
+        list(worker._iter_params_with_optional_kv_scales())
+
+
+def test_calibration_rejects_skipped_attention() -> None:
+    worker = _fp8_kv_worker()
+    core = torch.nn.Identity()
+    worker.model.named_modules.return_value = [
+        ("decoder.layers.4.self_attention.core_attention", core)
+    ]
+
+    def get_logprobs(**_: object) -> None:
+        core((torch.ones(2), torch.ones(2), torch.ones(2)))
+
+    worker.get_logprobs = get_logprobs
+    with pytest.raises(RuntimeError, match="No FP8 KV calibration samples") as exc:
+        worker.calibrate_qkv_fp8_scales(data=BatchedDataDict())
+    assert "mtp.layers.0.mixer" in str(exc.value)
+    assert "backbone.layers.4.mixer" not in str(exc.value)
+    assert not core._forward_pre_hooks
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])

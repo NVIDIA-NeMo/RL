@@ -34,7 +34,7 @@ jq -c '. + {agent_ref: {name: "example_tool_call_multireward_simple_agent"}}' $E
 for _ in $(seq 1 60); do cat $VALIDATION_PATH; done > $TRAIN_PATH
 
 # Run the experiment via the SingleController entrypoint
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir=$LOG_DIR \

@@ -21,7 +21,7 @@ from typing import Literal, NotRequired, Optional, TypedDict, cast
 
 import ray
 import torch
-from pydantic import BaseModel, PositiveInt, model_validator
+from pydantic import BaseModel, PositiveInt
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -52,14 +52,6 @@ class EvalConfig(BaseModel, extra="allow"):
     k_value: PositiveInt = 1
     # Where to save the evaluation results and config. None disables saving.
     save_path: Optional[str] = None
-
-    @model_validator(mode="after")
-    def _validate_tests_cover_k(self) -> "EvalConfig":
-        if self.num_tests_per_prompt < self.k_value:
-            raise ValueError(
-                "num_tests_per_prompt must be greater than or equal to k_value"
-            )
-        return self
 
 
 # TODO: this should updated, but is left to avoid breaking changes
@@ -104,29 +96,11 @@ def setup(
     """
     # Extract individual configs for easier access
     eval_config = master_config.eval
-    assert master_config.generation["backend"] == "vllm", (
-        "Only vLLM backend is supported for evaluation"
-    )
     generation_config = cast(VllmConfig, master_config.generation)
-    if generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
-        raise ValueError(
-            "vllm_cfg.discard_weights_on_sleep is not supported by evaluation. "
-            "It requires legacy synchronous GRPO."
-        )
     cluster_config = master_config.cluster
 
     # Set seed for reproducibility
     set_seed(eval_config.seed)
-
-    # Check settings
-    num_tests_per_prompt = eval_config.num_tests_per_prompt
-    temperature = generation_config["temperature"]
-    top_k = generation_config["top_k"]
-
-    if num_tests_per_prompt > 1:
-        assert temperature > 0 and top_k != 1, (
-            "temperature > 0 and top_k != 1 are required for multiple samples"
-        )
 
     # ==========================
     #           Data

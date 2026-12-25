@@ -14,17 +14,24 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, Union
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    NotRequired,
+    Optional,
+    TypedDict,
+    Union,
+)
 
 import ray
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
 
@@ -190,7 +197,8 @@ class ResourcesConfig(TypedDict):
 
 
 class OptionalResourcesConfig(TypedDict):
-    # Same as ResourcesConfig, but fields can be null and are validated in grpo.py
+    """Allow null resource counts before validation."""
+
     gpus_per_node: int | None
     num_nodes: int | None
 
@@ -258,11 +266,10 @@ class GenerationConfig(TypedDict):
     top_k: int | None
     # Sampler replay (see SamplerReplayConfig); absent means disabled.
     sampler_replay: NotRequired[SamplerReplayConfig]
-    top_logprobs: NotRequired[
-        int
-    ]  # Sampler candidates per token; 0 disables collection.
+    # Number of sampler candidates per token. Zero disables collection.
+    top_logprobs: NotRequired[Annotated[int, Field(strict=True, ge=0)]]
     # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM passes overrides per request. Gym vLLM/TRT-LLM servers use
+    # vLLM and SGLang pass overrides per request. Gym vLLM/TRT-LLM servers use
     # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
     val_temperature: float
     val_top_p: float
@@ -318,22 +325,7 @@ def should_use_async_rollouts(
     if backend == "vllm":
         return bool(generation_config.get("vllm_cfg", {}).get("async_engine", False))
 
-    if backend == "trtllm":
-        assert generation_config.get("trtllm_cfg", {}).get("async_engine", False), (
-            "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
-            "synchronous engine path (async_engine=false) is no longer supported."
-        )
-        return True
-
-    if backend == "megatron":
-        mcore_cfg = generation_config.get("mcore_generation_config", {})
-        assert mcore_cfg.get("async_engine") is None, (
-            "Megatron Inference always uses the async engine. The parameter "
-            "policy.generation.mcore_generation_config.async_engine was removed."
-        )
-        return True
-
-    return False
+    return backend in ("trtllm", "megatron")
 
 
 @dataclass
@@ -371,7 +363,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
-    - sampling_params: Optional per-sample override for native vLLM async generation
+    - sampling_params: Optional per-sample override for native vLLM async or SGLang generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:
@@ -515,14 +507,6 @@ def reject_unenforceable_refit_deadline(
 
 class GenerationInterface(ABC):
     """Abstract base class defining the interface for RL policies."""
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Backend-specific pure-config validation, run before any build.
-
-        Args:
-            master_config: The single-controller MasterConfig.
-        """
 
     @abstractmethod
     def init_collective(

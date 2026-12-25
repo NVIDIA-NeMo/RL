@@ -439,7 +439,25 @@ def test_training_reader_and_processor_preserve_materialized_rows(tmp_path, sele
 @pytest.mark.parametrize(
     ("overrides", "error"),
     [
-        ({"policy": {"generation": {"backend": "sglang"}}}, "vLLM generation"),
+        (
+            {
+                "policy": {"generation": {"backend": "megatron"}},
+                "async_rl": {"recompute_kv_cache_after_weight_updates": False},
+            },
+            "vLLM generation",
+        ),
+        (
+            {
+                "policy": {
+                    "generation": {
+                        "backend": "sglang",
+                        "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                    }
+                },
+                "async_rl": {"generation_fleet_health": {"refit_timeout_s": None}},
+            },
+            "sglang generation is not supported when using SingleController with NeMo Gym",
+        ),
         (
             {
                 "policy": {
@@ -574,7 +592,13 @@ def test_export_rejects_long_task_id_without_publishing_partial_rows(tmp_path):
     ("overrides", "error"),
     [
         (["token_capture.enabled=false"], "token_capture.enabled=true"),
-        (["policy.generation.backend=megatron"], "vLLM generation"),
+        (
+            [
+                "policy.generation.backend=megatron",
+                "async_rl.recompute_kv_cache_after_weight_updates=false",
+            ],
+            "vLLM generation",
+        ),
         (["checkpointing.metric_name=accuracy"], "must start with"),
         (["policy.generation.max_new_tokens=0"], "must be positive"),
         (["policy.generation.max_new_tokens=-1"], "must be positive"),

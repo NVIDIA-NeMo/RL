@@ -18,6 +18,10 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.models.generation.constants import (
     MEGATRON_BACKEND,
     SGLANG_BACKEND,
@@ -29,7 +33,6 @@ from nemo_rl.weight_sync.collective_weight_synchronizer import (
 )
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import (
     WeightSynchronizer,
@@ -48,6 +51,9 @@ from nemo_rl.weight_sync.nccl_reshard_weight_synchronizer import (
 from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
+)
+from tests.unit.models.generation.config_validation import (
+    check_generation as check_generation_settings,
 )
 
 # ---------------------------------------------------------------------------
@@ -316,13 +322,6 @@ class TestIPCWeightSynchronizer:
         gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
         assert sync.is_stale
 
-    def test_negative_buffer_size_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        sync = IPCWeightSynchronizer(policy, gen, refit_buffer_size_gb=-1)
-        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            sync._compute_buffer_size()
-
     @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
     def test_invalid_env_ratio_raises(self, mock_ray, monkeypatch):
         monkeypatch.setenv("NRL_REFIT_BUFFER_MEMORY_RATIO", "not_a_number")
@@ -516,28 +515,11 @@ class TestSGLangColocatedWeightSynchronizer:
         call_kwargs = policy.update_weights_to_sglang_colocated.call_args.kwargs
         assert call_kwargs["buffer_size_bytes"] == 2 * (1024**3)
 
-    @pytest.mark.parametrize("quantization", [None, {}])
-    def test_quantization_config_is_required(self, mock_ray, quantization):
-        policy = _mock_policy()
-        gen = _mock_sglang_generation()
-        if quantization is None:
-            del gen.sglang_cfg["sglang_cfg"]["quantization"]
-        else:
-            gen.sglang_cfg["sglang_cfg"]["quantization"] = quantization
-
-        with pytest.raises(KeyError, match="quantization|scheme"):
-            SGLangColocatedWeightSynchronizer(policy, gen).sync_weights()
-
-        gen.pause_generation.assert_not_called()
-
-    def test_unknown_quantization_scheme_is_rejected(self, mock_ray):
-        policy = _mock_policy()
-        gen = _mock_sglang_generation(quantization={"scheme": "unknown"})
-
-        with pytest.raises(ValueError, match="must be one of"):
-            SGLangColocatedWeightSynchronizer(policy, gen).sync_weights()
-
-        gen.pause_generation.assert_not_called()
+    @pytest.mark.parametrize("quantization", [None, {}, {"scheme": "unknown"}])
+    def test_invalid_quantization_scheme(self, mock_ray, quantization):
+        sglang = {} if quantization is None else {"quantization": quantization}
+        with pytest.raises(ValueError, match="quantization.scheme"):
+            check_generation_settings({"backend": "sglang", "sglang_cfg": sglang})
 
     def test_new_engines_trigger_connect(self, mock_ray):
         policy = _mock_policy()
@@ -627,13 +609,6 @@ class TestSGLangColocatedWeightSynchronizer:
         policy.offload_after_refit.assert_called_once()
         gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
         assert sync.is_stale
-
-    def test_negative_buffer_size_raises(self, mock_ray):
-        sync = SGLangColocatedWeightSynchronizer(
-            _mock_policy(), _mock_sglang_generation(), refit_buffer_size_gb=-1
-        )
-        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            sync._compute_buffer_size()
 
     def test_invalid_env_ratio_raises(self, mock_ray, monkeypatch):
         monkeypatch.setenv("NRL_REFIT_BUFFER_MEMORY_RATIO", "not_a_number")
@@ -1391,10 +1366,15 @@ class TestMegatronWeightSynchronizer:
 
     def test_colocated_rejects_packed_collective_refit(self):
         """Packed collective refit is unavailable on the colocated wake path."""
-        gen = _mock_megatron_generation(refit_transport=None)
-
         with pytest.raises(ValueError, match="must be 'mcore' with colocated"):
-            MegatronWeightSynchronizer(_mock_megatron_policy(), gen, colocated=True)
+            check_generation_settings(
+                {
+                    "backend": "megatron",
+                    "mcore_generation_config": {},
+                    "colocated": {"enabled": True},
+                },
+                megatron_cfg={"enabled": True},
+            )
 
     def test_colocated_allows_mcore_refit_transport(self):
         gen = _mock_megatron_generation()
@@ -1429,27 +1409,6 @@ class TestFactory:
         )
 
         assert isinstance(sync, CollectiveWeightSynchronizer)
-
-    @pytest.mark.parametrize(
-        ("enabled", "megatron_enabled", "backend", "colocated", "transport"),
-        [
-            (True, True, VLLM_BACKEND, True, None),
-            (True, True, VLLM_BACKEND, False, "http"),
-            (True, True, SGLANG_BACKEND, False, None),
-            (True, False, VLLM_BACKEND, False, None),
-        ],
-    )
-    def test_refit_memory_release_config_rejects_unsupported_setup(
-        self, enabled, megatron_enabled, backend, colocated, transport
-    ):
-        with pytest.raises(ValueError, match="offload_policy_before_refit"):
-            validate_offload_policy_before_refit(
-                enabled=enabled,
-                megatron_enabled=megatron_enabled,
-                generation_backend=backend,
-                colocated=colocated,
-                refit_transport=transport,
-            )
 
     def test_colocated_vllm_returns_ipc(self):
         policy = _mock_policy()
@@ -1591,58 +1550,70 @@ class TestFactory:
 
         assert policy.offload_before_refit.call_count == expected_calls
 
-    def test_refit_memory_release_rejects_automodel_policy(self):
-        policy = _mock_policy()
-        policy.cfg["offload_policy_before_refit"] = True
-
-        with pytest.raises(ValueError, match="Megatron policy backend"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=_mock_generation(),
-                generation_backend=VLLM_BACKEND,
-                colocated=False,
-                train_cluster=_mock_cluster(),
-                inference_cluster=_mock_cluster(),
-            )
-
     @pytest.mark.parametrize(
-        ("generation_backend", "colocated", "refit_transport", "error_match"),
+        "megatron, backend, colocated, transport, validator, message",
         [
-            (VLLM_BACKEND, True, None, "applies only to non-colocated refit"),
             (
+                False,
                 VLLM_BACKEND,
                 False,
-                "http",
-                "requires non-colocated vLLM or Megatron",
+                None,
+                check_unsupported_feature,
+                "non-Megatron policy",
             ),
             (
+                True,
+                VLLM_BACKEND,
+                True,
+                None,
+                check_incompatible_config,
+                "applies only to non-colocated refit",
+            ),
+            (
+                True,
+                VLLM_BACKEND,
+                False,
+                "nixl",
+                check_unsupported_feature,
+                "vllm generation with refit_transport=nixl",
+            ),
+            (
+                True,
                 SGLANG_BACKEND,
                 False,
                 None,
-                "requires non-colocated vLLM or Megatron",
+                check_unsupported_feature,
+                "sglang generation with refit_transport=None",
             ),
-            # mcore refit is Megatron-generation only.
-            ("trtllm", False, "mcore", "TensorRT-LLM generation"),
+            (
+                True,
+                "trtllm",
+                False,
+                "mcore",
+                check_unsupported_feature,
+                "trtllm generation with refit_transport=mcore",
+            ),
         ],
     )
-    def test_refit_memory_release_rejects_unsupported_transport(
-        self, generation_backend, colocated, refit_transport, error_match
+    def test_refit_memory_release_rejects_unsupported_setup(
+        self, megatron, backend, colocated, transport, validator, message
     ):
-        policy = _mock_policy()
-        policy.cfg["megatron_cfg"]["enabled"] = True
-        policy.cfg["offload_policy_before_refit"] = True
-        generation = _mock_generation()
-        generation.cfg["refit_transport"] = refit_transport
-
-        with pytest.raises(ValueError, match=error_match):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=generation,
-                generation_backend=generation_backend,
-                colocated=colocated,
-                train_cluster=_mock_cluster(),
-                inference_cluster=_mock_cluster(),
-            )
+        config = MasterConfig.model_construct(
+            policy={
+                "offload_policy_before_refit": True,
+                "megatron_cfg": {"enabled": megatron},
+                "generation": {
+                    "backend": backend,
+                    "colocated": {"enabled": colocated},
+                    "refit_transport": transport,
+                    "vllm_cfg": {},
+                    "trtllm_cfg": {"async_engine": True},
+                    "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                },
+            }
+        )
+        with pytest.raises(ValueError, match=message):
+            validator(config, entrypoint=EntryPoint.GRPO)
 
     @patch("nemo_rl.weight_sync.nccl_reshard_weight_synchronizer.ray")
     @pytest.mark.parametrize("backend", [VLLM_BACKEND, "trtllm"])
@@ -1681,16 +1652,14 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
-    def test_non_colocated_sglang_rejects_automodel_at_setup(self):
-        with pytest.raises(
-            NotImplementedError, match="Megatron policy backend.*issues/3745"
-        ):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=_mock_generation(),
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    def test_non_colocated_sglang_returns_sglang_disaggregated_for_automodel(self):
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(),
+            generation=_mock_generation(),
+            generation_backend=SGLANG_BACKEND,
+            colocated=False,
+        )
+        assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
     def test_non_colocated_missing_clusters_raises(self):
         policy = _mock_policy()
@@ -1714,26 +1683,15 @@ class TestFactory:
                 colocated=True,
             )
 
-    def test_negative_refit_buffer_size_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
+    @pytest.mark.parametrize("size", [-1, 0])
+    @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+    def test_invalid_refit_buffer_size_raises(self, size, backend):
         with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=VLLM_BACKEND,
-                colocated=True,
-                refit_buffer_size_gb=-1,
-            )
-
-    def test_zero_refit_buffer_size_raises(self):
-        policy = _mock_policy()
-        gen = _mock_generation()
-        with pytest.raises(ValueError, match="refit_buffer_size_gb must be > 0"):
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=VLLM_BACKEND,
-                colocated=True,
-                refit_buffer_size_gb=0,
+            check_generation_settings(
+                {
+                    "backend": backend,
+                    "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                    "vllm_cfg": {},
+                },
+                refit_buffer_size_gb=size,
             )

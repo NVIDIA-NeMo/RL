@@ -56,6 +56,7 @@ from nemo_rl.experience.failures import (
     GymRowFailure,
     GymTerminalEpisodeFailure,
     RestoredHarnessChanged,
+    RolloutDataFailure,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
@@ -81,6 +82,7 @@ from nemo_rl.experience.rollout_manager import (
     _nemo_gym_task_indices,
 )
 from nemo_rl.experience.rollout_recovery import (
+    ROLLOUT_RECOVERY_SCHEMA_VERSION,
     PromptGroupPhase,
     RecoveryGranularity,
     RecoveryTargetLevel,
@@ -1158,30 +1160,6 @@ def test_rollout_manager_forwards_mask_sample_rules():
     assert manager.pop_mask_rule_metrics() == {}
 
 
-@pytest.mark.parametrize("backend,accepted", [("vllm", True), ("megatron", False)])
-def test_nemo_gym_rollout_accepts_top_k_only_with_vllm(backend, accepted):
-    """NeMo-Gym requests leave top_k unset; only NeMo-RL's vLLM server pins it."""
-    kwargs = {
-        "tokenizer": None,
-        "task_to_env": {},
-        "num_generations_per_prompt": 1,
-        "max_seq_len": 1,
-        "rollout_recovery_config": RolloutRecoveryConfig(),
-        "generation_config": {
-            "stop_strings": None,
-            "stop_token_ids": None,
-            "top_k": 20,
-            "backend": backend,
-        },
-        "use_nemo_gym": True,
-    }
-    if accepted:
-        RolloutManager(**kwargs)
-    else:
-        with pytest.raises(AssertionError, match="top_k"):
-            RolloutManager(**kwargs)
-
-
 def _nemo_gym_impl(
     mask_env_flagged_samples,
     reward_penalty_config=None,
@@ -1438,6 +1416,51 @@ def _mask_gate_receipt_result():
             "mask_sample": True,
             "instance_config": {"mask_sample": True, "other_key": "kept"},
         },
+    }
+
+
+def test_receipt_completion_carries_gym_reward_components():
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    completion = _nemo_gym_impl(True)._results_to_completions([result])[0][0]
+    assert completion.reward == 1.5
+    assert completion.reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 0.5,
+    }
+
+
+def test_forest_receipt_completion_skips_gym_reward_components():
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    result["logical_selection"] = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    impl = _nemo_gym_impl(True)
+    impl._forest_training = True
+    completion = impl._results_to_completions([result])[0][0]
+    assert completion.reward == 1.5
+    assert completion.reward_components is None
+
+
+@pytest.mark.parametrize(("reward", "expected"), [(0.25, 0.25), (None, 0.0)])
+def test_receipt_completion_keeps_independent_scalar_and_components(reward, expected):
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = reward
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    completion = _nemo_gym_impl(True)._results_to_completions([result])[0][0]
+    assert completion.reward == expected
+    assert completion.reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 0.5,
     }
 
 
@@ -3523,6 +3546,101 @@ class TestGenerateForFinalizationFlow:
         assert attempts == 1
         assert len(buf.abort_calls) == 1
 
+    @pytest.mark.parametrize(
+        ("error_type", "attempts"),
+        [(ValueError, 2), (GymTerminalEpisodeFailure, 1)],
+    )
+    @pytest.mark.parametrize("caller_reserved", [False, True])
+    def test_prompt_out_of_data_budget_is_skipped_and_counted(
+        self, error_type: type[Exception], attempts: int, caller_reserved: bool
+    ) -> None:
+        """The method discards a group it reserved and leaves a caller's group to the caller."""
+        calls = 0
+
+        async def fail(_sample: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise error_type("bad prompt")
+
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            on_run=fail,
+            retry_policy=RolloutRetryPolicy.single_attempt(
+                max_data_attempts=2, max_skipped_prompts=1
+            ),
+        )
+        prompt = {"prompt": "p", "idx": 0}
+        group_id = None
+        if caller_reserved:
+            group_id = _with_cut(
+                buf,
+                lambda cut: mgr.reserve_prompt_group(
+                    cut, prompt, target_step=None, admitted=True
+                ),
+            )
+
+        captured = _run(
+            mgr.generate_for_finalization(prompt, lineage_group_id=group_id)
+        )
+
+        assert captured is None
+        assert calls == attempts
+        assert buf.commit_calls == []
+        assert mgr._skipped_prompts == 1
+        assert mgr.stats.skipped == 1
+        assert mgr.stats.data_failures_by_reason == {error_type.__name__: 1}
+        assert len(mgr.recovery_ledger) == int(caller_reserved)
+        assert group_id is None or group_id in mgr.recovery_ledger
+
+    def test_skip_limit_raises_the_error_of_generate_and_push(self) -> None:
+        async def fail(_sample: object) -> None:
+            raise ValueError("bad prompt")
+
+        policy = RolloutRetryPolicy.single_attempt(max_skipped_prompts=1)
+        capture = _make_capture_manager(
+            _FakeCaptureBuffer(), on_run=fail, retry_policy=policy
+        )
+        plain = _make_manager(_FakeBuffer(), _FakeImpl(on_run=fail), policy)
+
+        assert (
+            _run(capture.generate_for_finalization({"prompt": "p", "idx": 0})) is None
+        )
+        assert _run(plain.generate_and_push({"prompt": "p", "idx": 0})) is (
+            RolloutOutcome.SKIPPED
+        )
+        with pytest.raises(RolloutDataFailure) as from_capture:
+            _run(capture.generate_for_finalization({"prompt": "p", "idx": 1}))
+        with pytest.raises(RolloutDataFailure) as from_plain:
+            _run(plain.generate_and_push({"prompt": "p", "idx": 1}))
+
+        assert str(from_capture.value) == str(from_plain.value)
+        assert "exceeding max_skipped_prompts=1" in str(from_capture.value)
+        assert isinstance(from_capture.value.__cause__, ValueError)
+        assert capture._skipped_prompts == plain._skipped_prompts == 1
+
+    def test_default_skip_budget_raises_the_original_failure(self) -> None:
+        error = ValueError("bad prompt")
+        calls = 0
+
+        async def fail(_sample: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise error
+
+        mgr = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            on_run=fail,
+            retry_policy=RolloutRetryPolicy.single_attempt(max_data_attempts=2),
+        )
+
+        with pytest.raises(ValueError) as raised:
+            _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+
+        assert raised.value is error
+        assert calls == 2
+        assert mgr.stats.skipped == 0
+
     def test_request_carries_env_mask_flags(self):
         buf = _FakeCaptureBuffer()
         mgr = _make_capture_manager(
@@ -3729,6 +3847,64 @@ class TestGenerateForFinalizationFlow:
             "(GenerationUnavailable: worker disappeared) [consecutive drop 1/1]"
             in capsys.readouterr().out
         )
+
+    @pytest.mark.parametrize("caller_reserved", [False, True])
+    def test_skipped_prompt_clears_staged_rows_only_of_its_own_group(
+        self, caller_reserved: bool
+    ) -> None:
+        """One sibling seals, then the prompt fails for its data and is skipped."""
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            retry_policy=RolloutRetryPolicy.single_attempt(max_skipped_prompts=1),
+        )
+
+        class _PartialCaptureImpl:
+            async def run_rollout(
+                self,
+                _sample,
+                *,
+                rollout_ids=None,
+                generation_indices=None,
+                on_completion=None,
+                recovery_granularity=RecoveryGranularity.SIBLING,
+                environment_instance_id=None,
+                dispatch_recorder=None,
+            ):
+                del _sample, recovery_granularity
+                generation_index = generation_indices[0]
+                rollout_id = rollout_ids[generation_index]
+                receipt = {
+                    "capture_key": rollout_id,
+                    "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                }
+                completion = _receipt_record([rollout_id], [receipt]).completions[0]
+                await on_completion(generation_index, completion)
+                raise ValueError("bad prompt")
+
+        mgr._impl = _PartialCaptureImpl()
+        prompt = {"prompt": "p", "idx": 0}
+        group_id = None
+        if caller_reserved:
+            group_id = _with_cut(
+                buf,
+                lambda cut: mgr.reserve_prompt_group(
+                    cut, prompt, target_step=None, admitted=True
+                ),
+            )
+
+        captured = _run(
+            mgr.generate_for_finalization(prompt, lineage_group_id=group_id)
+        )
+
+        assert captured is None
+        if caller_reserved:
+            assert buf.cleared_staging_key_batches == []
+            assert group_id in mgr.recovery_ledger
+        else:
+            first_rollout_ids = buf.reserve_rollout_ids[0]
+            assert buf.cleared_staging_key_batches == [[f"{first_rollout_ids[0]}/call"]]
+            assert len(mgr.recovery_ledger) == 0
 
     def test_cancel_after_controller_discard_preserves_cancelled_error(self):
         """A stale abort may delete lineage before rollout cleanup runs."""
@@ -3986,6 +4162,153 @@ def test_capture_completion_preserves_checks_and_raw_reward_until_finalization()
     assert impl._compute_reward_penalty_metrics(counts, 0) == {}
     metrics = impl._compute_rollout_metrics(completions, "agent")
     assert not any(k.startswith(("total_reward/", "agent/reward/")) for k in metrics)
+
+
+@pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+def test_capture_manager_forwards_reward_components_to_reassembly(
+    monkeypatch, granularity
+):
+    components = {"reward/correctness": 0.5, "reward/format": 0.0}
+    original = _receipt_record
+
+    def with_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            completion.reward_components = dict(components)
+        return record
+
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_components)
+    mgr = _make_capture_manager(
+        _FakeCaptureBuffer(),
+        recovery_config=RolloutRecoveryConfig(
+            target_level=RecoveryTargetLevel(granularity.value)
+        ),
+    )
+    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert request.reward_components == (components, components)
+
+
+@pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
+    monkeypatch, granularity
+):
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    selection = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    components = {"reward/correctness": 0.5, "reward/format": 0.0}
+    original = _receipt_record
+
+    def with_forest_and_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            for entry in completion.env_extras["ng_receipt"]["manifest"]:
+                entry["model_call_id"] = "call"
+            completion.env_extras["ng_logical_selection"] = selection
+            completion.reward_components = dict(components)
+        return record
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollout_recovery._owned_staging_key",
+        lambda owner, call_id, source: f"{source or owner}/{call_id}",
+    )
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_forest_and_components)
+    mgr = _make_capture_manager(
+        _FakeCaptureBuffer(),
+        recovery_config=RolloutRecoveryConfig(
+            target_level=RecoveryTargetLevel(granularity.value)
+        ),
+    )
+    mgr._forest_training = True
+    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert request.logical_selections == (selection, selection)
+    assert request.reward_components is None
+    group = mgr.recovery_ledger.get_group(request.group_id)
+    assert [s.current_attempt.reward_components for s in group.siblings] == [None, None]
+
+
+def _components_by_generation(monkeypatch, by_generation):
+    """Give sibling ``i`` of a capture manager's group ``by_generation[i]``.
+
+    Returns the ``verify_fields`` to build that manager with.
+    """
+    original = _receipt_record
+
+    def with_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            index = completion.env_extras.pop("generation_index")
+            completion.reward_components = by_generation[index]
+        return record
+
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_components)
+    return [{"generation_index": index} for index in range(len(by_generation))]
+
+
+@pytest.mark.parametrize("saved_schema", [11, ROLLOUT_RECOVERY_SCHEMA_VERSION])
+def test_restored_sibling_reward_components_join_the_regenerated_siblings(
+    monkeypatch, saved_schema
+):
+    sealed_components = {"reward/correctness": 0.0, "reward/format": 0.5}
+    new_components = {"reward/correctness": 1.0, "reward/format": 0.5}
+    verify_fields = _components_by_generation(monkeypatch, [None, new_components])
+    first = _make_capture_manager(_FakeCaptureBuffer())
+    prompt = {"prompt": "p", "idx": 9}
+    group_id = _with_cut(
+        first._tq_buffer,
+        lambda cut: first.reserve_prompt_group(cut, prompt, target_step=7),
+    )
+    ledger = first.recovery_ledger
+    _with_cut(first._tq_buffer, lambda cut: ledger.mark_group_dispatched(cut, group_id))
+    gate_id = ledger.get_group(group_id).gate_rollout_id(0)
+    _with_cut(
+        first._tq_buffer,
+        lambda cut: ledger.mark_sibling_sealed(
+            cut,
+            group_id,
+            generation_index=0,
+            gate_rollout_id=gate_id,
+            receipt={
+                "capture_key": gate_id,
+                "manifest": [{"staging_key": f"{gate_id}/call"}],
+            },
+            reward=0.5,
+            mask_sample=False,
+            resolved_agent_name="resolved-agent",
+            reward_components=sealed_components,
+        ),
+    )
+    state = ledger.state_dict()
+    if saved_schema == 11:
+        state["schema_version"] = saved_schema
+        for sibling in state["groups"][0]["siblings"]:
+            for attempt in sibling["attempts"]:
+                del attempt["reward_components"]
+
+    restored = _make_capture_manager(_FakeCaptureBuffer(), verify_fields=verify_fields)
+    _with_cut(
+        restored._tq_buffer,
+        lambda cut: restored.recovery_ledger.load_state_dict(cut, state),
+    )
+    _with_cut(
+        restored._tq_buffer,
+        lambda cut: restored.recovery_ledger.prepare_for_restart(cut),
+    )
+    request, _ = _run(
+        restored.generate_for_finalization(
+            prompt, target_step=7, lineage_group_id=group_id
+        )
+    )
+    assert restored._impl.seen_generation_indices == [1]
+    assert request.reward_components == (
+        None if saved_schema == 11 else sealed_components,
+        new_components,
+    )
 
 
 @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
