@@ -143,6 +143,10 @@ Architecture fields (block size, target layer ids, mask token id, aux capture la
 
 - Not compatible with `policy.automodel_cfg.sequence_parallel`, `policy.automodel_cfg.lora_cfg.enabled`, or `policy.sequence_packing.enabled`.
 
+### Exporting the Trained Drafter
+
+`examples/converters/convert_draft_dcp_to_hf.py` converts the drafter saved in a checkpoint (`policy/draft`) to a Hugging Face checkpoint, `model.safetensors` plus the starting checkpoint's `config.json`, that vLLM loads as `speculative_config.model`; for example, to serve a drafter warmed up by co-training as a frozen drafter. See [Converting Automodel Draft Checkpoints to Hugging Face Format](../design-docs/checkpointing.md#converting-automodel-draft-checkpoints-to-hugging-face-format) for the command and its options.
+
 ## How It Works
 
 Speculative decoding needs a small drafter that stays well-aligned with the serving policy to get useful acceptance rates. A drafter trained once and never updated drifts out of sync as RL moves the policy's distribution, degrading acceptance length over training. Co-training closes that loop: the drafter is trained every step on the same data the policy trains on, and refit alongside the policy so rollout always speculates with an up-to-date drafter.
