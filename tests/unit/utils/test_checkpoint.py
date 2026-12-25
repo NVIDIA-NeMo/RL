@@ -21,6 +21,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 import torch
+import torch.distributed.checkpoint as dcp
 import yaml
 
 import nemo_rl.utils.checkpoint as checkpoint_module
@@ -636,6 +637,75 @@ def test_get_resume_paths_ignores_save_optim_without_optimizer_shards(
 
     assert returned_weights_path == weights_path
     assert optimizer_path is None
+
+
+def _write_fsdp_dtensor_checkpoint(
+    iteration_dir: Path, *, with_optimizer: bool
+) -> None:
+    state = {"model": {"decoder.weight": torch.zeros(2, 2)}}
+    if with_optimizer:
+        state["optimizer"] = {
+            "state": {"decoder.weight": {"exp_avg": torch.zeros(2, 2)}},
+            "param_to_group_meta": {"decoder.weight": {"lr": 1e-5}},
+        }
+    dcp.save(state, checkpoint_id=iteration_dir, no_dist=True)
+
+
+@pytest.mark.parametrize("model_component", ["policy", "value"])
+def test_get_resume_paths_detects_megatron_fsdp_optimizer(
+    checkpoint_dir, model_component
+):
+    """Megatron-FSDP writes plain DCP checkpoints without torch_dist markers."""
+    checkpoint_path = checkpoint_dir / "step_1"
+    weights_path = checkpoint_path / model_component / "weights"
+    _write_fsdp_dtensor_checkpoint(weights_path / "iter_0000000", with_optimizer=True)
+
+    returned_weights_path, optimizer_path = CheckpointManager.get_resume_paths(
+        checkpoint_path,
+        model_component=model_component,
+    )
+
+    assert returned_weights_path == weights_path
+    assert optimizer_path == checkpoint_path / model_component / "optimizer"
+
+
+def test_get_resume_paths_warns_when_megatron_fsdp_optimizer_missing(checkpoint_dir):
+    checkpoint_path = checkpoint_dir / "step_1"
+    weights_path = checkpoint_path / "policy" / "weights"
+    _write_fsdp_dtensor_checkpoint(weights_path / "iter_0000000", with_optimizer=False)
+
+    with pytest.warns(UserWarning, match="Optimizer state not found"):
+        returned_weights_path, optimizer_path = CheckpointManager.get_resume_paths(
+            checkpoint_path
+        )
+
+    assert returned_weights_path == weights_path
+    assert optimizer_path is None
+
+
+def test_get_resume_paths_prefers_torch_dist_over_dcp_metadata(
+    checkpoint_dir, monkeypatch
+):
+    """torch_dist checkpoints also write .metadata, so their markers decide first."""
+    checkpoint_path = checkpoint_dir / "step_1"
+    iteration_path = checkpoint_path / "policy" / "weights" / "iter_0000000"
+    iteration_path.mkdir(parents=True)
+    (iteration_path / "metadata.json").touch()
+    (iteration_path / ".metadata").touch()
+    monkeypatch.setattr(
+        checkpoint_module,
+        "_load_megatron_common_state_dict",
+        MagicMock(return_value={"optimizer": {}}),
+    )
+    load_dcp_keys = MagicMock(side_effect=AssertionError("must not be called"))
+    monkeypatch.setattr(
+        checkpoint_module, "_load_megatron_fsdp_dtensor_keys", load_dcp_keys
+    )
+
+    _, optimizer_path = CheckpointManager.get_resume_paths(checkpoint_path)
+
+    assert optimizer_path == checkpoint_path / "policy" / "optimizer"
+    load_dcp_keys.assert_not_called()
 
 
 def test_get_best_checkpoint_path_no_checkpoints(checkpoint_manager, checkpoint_dir):
