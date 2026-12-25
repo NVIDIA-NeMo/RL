@@ -342,60 +342,80 @@ class DraftLossWrapper:
         self.student_logits = student_logits
         if cu_seqlens_q is not None and student_logits is None:
             raise ValueError("student_logits must be passed explicitly in packed mode.")
-        if cu_seqlens_q is not None and defer_normalization:
-            # The packed path normalizes inside _packed_draft_loss and emits no
-            # step payload, so a deferred caller would silently keep the policy
-            # denominator on the draft gradients. Fail loudly instead.
-            raise ValueError(
-                "deferred draft normalization is not supported in packed mode."
-            )
         if cu_seqlens_q is None and prepare_fn is None:
             raise ValueError("prepare_fn is required in unpacked mode.")
         self.draft_loss_fn = DraftCrossEntropyLossFn(
+            context_parallel_group=context_parallel_group,
             vocab_parallel_group=vocab_parallel_group,
             token_chunk_size=token_chunk_size,
         )
 
-    def _packed_draft_loss(
+    def _prepare_packed_inputs(
         self,
         next_token_logits: torch.Tensor,
         data: BatchedDataDict[Any],
-        global_valid_seqs: torch.Tensor | None,
-        global_valid_toks: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[dict[str, torch.Tensor], BatchedDataDict[Any]]:
+        assert self.cu_seqlens_q is not None and self.cu_seqlens_q_padded is not None
+        assert self.student_logits is not None
+
         from nemo_rl.algorithms.loss.utils import (
             map_teacher_logits_to_draft_vocab,
             pack_rolled_draft_token_mask,
             roll_packed_seq_dim,
         )
 
-        teacher_logits = roll_packed_seq_dim(
-            next_token_logits.detach(), self.cu_seqlens_q_padded, seq_dim=1
-        )
-        teacher_logits = map_teacher_logits_to_draft_vocab(
-            teacher_logits,
-            self.d2t,
-            vocab_parallel_rank=self.vocab_parallel_rank,
-            vocab_parallel_group=self.vocab_parallel_group,
-        )
         token_mask = pack_rolled_draft_token_mask(
             data["token_mask"],
             data["sample_mask"],
             self.cu_seqlens_q,
             self.cu_seqlens_q_padded,
         )
+        cp = self.context_parallel_group
+        if cp is not None and cp.size() > 1:
+            from megatron.bridge.training.utils.packed_seq_utils import (
+                get_thd_cp_partition_indices,
+            )
+            from megatron.core.packed_seq_params import PackedSeqParams
+            from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+            # The mask is replicated. Only the teacher's boundary rows need
+            # to cross ranks, including the seam between the two zigzag chunks.
+            indices = get_thd_cp_partition_indices(
+                self.cu_seqlens_q_padded,
+                total_tokens=token_mask.size(1),
+                cp_group=cp,
+                device=token_mask.device,
+            )
+            token_mask = token_mask.index_select(1, indices)
+            teacher_logits, _ = roll_tensor(
+                next_token_logits.detach(),
+                dims=1,
+                cp_group=cp,
+                packed_seq_params=PackedSeqParams(
+                    cu_seqlens_q=self.cu_seqlens_q,
+                    cu_seqlens_q_padded=self.cu_seqlens_q_padded,
+                ),
+                return_sum=False,
+            )
+        else:
+            teacher_logits = roll_packed_seq_dim(
+                next_token_logits.detach(), self.cu_seqlens_q_padded, seq_dim=1
+            )
+        teacher_logits = map_teacher_logits_to_draft_vocab(
+            teacher_logits,
+            self.d2t,
+            vocab_parallel_rank=self.vocab_parallel_rank,
+            vocab_parallel_group=self.vocab_parallel_group,
+        )
         # sample_mask is already folded into the packed token mask.
         ones_sample_mask = torch.ones(
             1, dtype=token_mask.dtype, device=token_mask.device
         )
-        return self.draft_loss_fn(
-            teacher_logits=teacher_logits,
-            student_logits=self.student_logits,
-            token_mask=token_mask,
-            data=BatchedDataDict({"sample_mask": ones_sample_mask}),
-            global_valid_seqs=global_valid_seqs,
-            global_valid_toks=global_valid_toks,
-        )
+        return {
+            "teacher_logits": teacher_logits,
+            "student_logits": self.student_logits,
+            "token_mask": token_mask,
+        }, BatchedDataDict({"sample_mask": ones_sample_mask})
 
     def __call__(
         self,
@@ -424,10 +444,9 @@ class DraftLossWrapper:
         )
 
         if self.cu_seqlens_q is not None:
-            draft_loss = self._packed_draft_loss(
-                next_token_logits, data, global_valid_seqs, global_valid_toks
-            )
+            loss_input, data = self._prepare_packed_inputs(next_token_logits, data)
         else:
+            assert self.prepare_fn is not None
             loss_input, data = self.prepare_fn(
                 logits=next_token_logits,
                 data=data,
@@ -436,20 +455,12 @@ class DraftLossWrapper:
                 vocab_parallel_group=self.vocab_parallel_group,
                 context_parallel_group=self.context_parallel_group,
             )
-            if self.defer_normalization:
-                stats = self.draft_loss_fn.loss_stats(data=data, **loss_input)
-                draft_loss = stats.normalized(
-                    normalization_counts=torch.ones_like(stats.counts),
-                )
-                # Deferred payloads are only consumed by the Megatron split API.
-                metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
-            else:
-                draft_loss = self.draft_loss_fn(
-                    data=data,
-                    global_valid_seqs=global_valid_seqs,
-                    global_valid_toks=global_valid_toks,
-                    **loss_input,
-                )
+        stats = self.draft_loss_fn.loss_stats(data=data, **loss_input)
+        counts = global_valid_toks.reshape(1)
+        if self.defer_normalization:
+            metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
+            counts = torch.ones_like(stats.counts)
+        draft_loss = stats.normalized(normalization_counts=counts)
         combined_loss = policy_loss + self.loss_weight * draft_loss
         draft_loss_value = float(draft_loss.detach().item())
         if not self.defer_normalization:

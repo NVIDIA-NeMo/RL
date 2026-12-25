@@ -56,7 +56,6 @@ from nemo_rl.algorithms.loss import (
 from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
-from nemo_rl.algorithms.loss.utils import _pack_input_ids
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.data.megatron_sft_packed import is_direct_packed_row
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -412,34 +411,20 @@ def forward_with_post_processing_fn(
         else:
             clear_router_replay(model)
 
-    if capture is not None:
-        from megatron.core.transformer.multi_token_prediction import roll_tensor
+    captured_states = capture.get_captured_states() if capture is not None else None
+    if draft_model is not None and captured_states is not None:
+        from megatron.core.transformer.multi_token_prediction import (
+            roll_tensor_precomputed_embeddings,
+        )
 
-        captured_states = capture.get_captured_states()
-        if packed_seq_params is not None:
-            # Packed layout: rolling the captured embeddings would leak the
-            # next segment's first token across every packing boundary, so
-            # shift the token ids per sequence before packing and re-embed
-            # them instead (one extra embedding lookup; also yields the
-            # correct sequence-parallel layout for free). no_grad matches the
-            # capture hooks, which hand the draft detached embeddings.
-            with torch.no_grad():
-                shifted_input_ids = _pack_input_ids(
-                    data_dict["input_ids"],
-                    to_cpu_int_tuple(packed_seq_params.cu_seqlens_q),
-                    to_cpu_int_tuple(packed_seq_params.cu_seqlens_q_padded),
-                    roll_shift=-1,
-                )
-                shifted_input_embeds = capture.model.embedding(
-                    input_ids=shifted_input_ids, position_ids=position_ids
-                )
-        else:
-            shifted_input_embeds = roll_tensor(
-                captured_states.inputs_embeds,
-                shifts=-1,
-                dims=0,
-                cp_group=get_context_parallel_group(),
-            )[0]
+        shifted_input_embeds = roll_tensor_precomputed_embeddings(
+            captured_states.inputs_embeds,
+            sp_group=get_tensor_model_parallel_group()
+            if draft_model.config.sequence_parallel
+            else None,
+            cp_group=get_context_parallel_group(),
+            packed_seq_params=packed_seq_params,
+        )
         data_dict["student_logits"] = draft_model(
             hidden_states=captured_states.hidden_states,
             input_embeds=shifted_input_embeds,

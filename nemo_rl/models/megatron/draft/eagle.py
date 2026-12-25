@@ -153,9 +153,17 @@ class EagleModel(MegatronModule):
             if packed_seq_params is not None
             else nullcontext()
         )
+        # ModelOpt defaults to slicing RoPE as a single dense sequence. THD
+        # attention selects the two CP chunks separately for each document.
+        rotary_pos_emb = None
+        if packed_seq_params is not None and self.config.context_parallel_size > 1:
+            rotary_pos_emb = self.eagle_module.rotary_pos_emb(
+                packed_seq_params.max_seqlen_q, packed_seq=True
+            )
         with mask_type_ctx:
             hidden_states, _ = self.eagle_module(
                 embeddings=input_embeds,
+                rotary_pos_emb=rotary_pos_emb,
                 hidden_states=hidden_states,
                 attention_mask=attention_mask,
                 packed_seq_params=packed_seq_params,
