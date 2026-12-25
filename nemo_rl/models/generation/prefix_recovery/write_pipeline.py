@@ -20,7 +20,7 @@ import logging
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -29,6 +29,23 @@ from nemo_rl.data_plane.generation_cut_rows import (
     GenerationCutRow,
     StagedGenerationCut,
 )
+from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
+from nemo_rl.telemetry.checkpoint import (
+    DELTA_POSITIONS_ATTR,
+    ESTIMATED_PAYLOAD_BYTES_ATTR,
+    QUEUE_SECONDS_ATTR,
+    ROUTE_BYTES_ATTR,
+    ROWS_ATTR,
+    checkpoint_details_enabled,
+    generator_step_span,
+)
+from nemo_rl.telemetry.instrumentation import (
+    current_trace_carrier,
+    remote_trace_context,
+    safe_set_span_attributes,
+    umbrella_span,
+)
+from nemo_rl.telemetry.span_groups import RLSpanGroup
 
 LOGGER = logging.getLogger(__name__)
 
@@ -77,6 +94,24 @@ class PrefixWrite:
         return sum(row.delta_len for row in self.rows)
 
 
+def _write_size_attributes(requests: list[PrefixWrite]) -> dict[str, int]:
+    """One coalesced write's size; route bytes come from tensor metadata only."""
+    rows = [row for request in requests for row in request.rows]
+    return {
+        ROWS_ATTR: len(rows),
+        DELTA_POSITIONS_ATTR: sum(request.tokens for request in requests),
+        ESTIMATED_PAYLOAD_BYTES_ATTR: sum(
+            request.payload_bytes for request in requests
+        ),
+        ROUTE_BYTES_ATTR: sum(
+            routes.numel() * routes.element_size()
+            for row in rows
+            if row.attachments is not None
+            and (routes := row.attachments.get(ROUTED_EXPERTS_FIELD)) is not None
+        ),
+    }
+
+
 @dataclass(frozen=True)
 class WriteSettled:
     """All transactions of the preceding write have sealed or rolled back."""
@@ -91,6 +126,8 @@ class _Job:
     deadline: float | None
     future: Future[Any]
     held_only: bool
+    queued_at: float | None
+    trace_carrier: Mapping[str, str] | None
     iterator: CutWrites | None = None
     request: PrefixWrite | None = None
     reservation: int = 0
@@ -162,7 +199,15 @@ class PrefixWritePipeline:
                 raise RuntimeError("Prefix pipeline inventory admission limit reached")
             future: Future[Any] = Future()
             future.set_running_or_notify_cancel()
-            job = _Job(inventory, deadline, future, held_only)
+            detailed = checkpoint_details_enabled()
+            job = _Job(
+                inventory,
+                deadline,
+                future,
+                held_only,
+                time.perf_counter() if detailed else None,
+                current_trace_carrier() if detailed else None,
+            )
             self._jobs[key] = job
             self._incoming.append(job)
             self._condition.notify_all()
@@ -251,7 +296,17 @@ class PrefixWritePipeline:
                 self._busy.update(
                     prefix.model_call_id for prefix in job.inventory.active_prefixes
                 )
-            request = next(job.iterator)
+            with (
+                remote_trace_context(job.trace_carrier),
+                generator_step_span("rl.checkpoint.detail.prefix.prepare") as span,
+            ):
+                if job.queued_at is not None:
+                    # Admission to first preparation, recorded once per cut.
+                    safe_set_span_attributes(
+                        span, {QUEUE_SECONDS_ATTR: time.perf_counter() - job.queued_at}
+                    )
+                    job.queued_at = None
+                request = next(job.iterator)
             if not isinstance(request, PrefixWrite):
                 raise TypeError("Prefix preparation must yield a write request")
             if request.checkpoint_id != job.inventory.checkpoint_id:
@@ -273,6 +328,22 @@ class PrefixWritePipeline:
             self._finish(job, error=error)
 
     def _write(
+        self, jobs: list[_Job]
+    ) -> list[list[StagedGenerationCut | None] | BaseException]:
+        # A coalesced write can have several inventory parents; use the first
+        # owner's trace and size the batch once.
+        with (
+            remote_trace_context(jobs[0].trace_carrier),
+            umbrella_span(
+                RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.prefix.write"
+            ) as span,
+        ):
+            if span is not None:
+                requests = [job.request for job in jobs if job.request is not None]
+                safe_set_span_attributes(span, _write_size_attributes(requests))
+            return self._write_batch(jobs)
+
+    def _write_batch(
         self, jobs: list[_Job]
     ) -> list[list[StagedGenerationCut | None] | BaseException]:
         requests = [job.request for job in jobs]
@@ -348,7 +419,11 @@ class PrefixWritePipeline:
                 continue
             try:
                 assert job.iterator is not None
-                marker = job.iterator.send(staged)
+                with (
+                    remote_trace_context(job.trace_carrier),
+                    generator_step_span("rl.checkpoint.detail.prefix.settle"),
+                ):
+                    marker = job.iterator.send(staged)
                 if not isinstance(marker, WriteSettled):
                     raise TypeError("Prefix owner must settle a completed write")
             except StopIteration as completed:

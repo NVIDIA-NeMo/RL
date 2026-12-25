@@ -695,6 +695,7 @@ def test_the_u_aliases_are_the_same_groups_under_another_name():
         RLSpanGroup.U_ROLLOUT,
         RLSpanGroup.U_SETUP,
         RLSpanGroup.U_PER_PROMPT,
+        RLSpanGroup.U_CHECKPOINT_DETAIL,
     } == UMBRELLA_GROUPS
 
 
@@ -780,6 +781,42 @@ def test_umbrella_trace_fn_returns_what_it_wraps():
     (span,) = exporter.get_finished_spans()
     assert span.name == "rl.test.job"
     assert RL_BUCKET_ATTR not in span.attributes
+
+
+@requires_lens
+def test_trace_decorators_span_the_whole_await_of_an_async_function():
+    """A span over only the coroutine's creation would end before its body ran."""
+    import asyncio
+
+    from nemo_rl.telemetry.instrumentation import umbrella_trace_fn
+
+    handle, exporter = _setup("all")
+
+    @umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.test.job", tracer=handle.tracer)
+    async def job(value: int) -> int:
+        await asyncio.sleep(0)
+        with managed_span(
+            RLSpanGroup.GENERATION, "rl.vllm.generate", tracer=handle.tracer
+        ):
+            pass
+        return value * 2
+
+    @trace_fn(RLSpanGroup.GENERATION, "rl.vllm.generate_text", tracer=handle.tracer)
+    async def leaf() -> str:
+        await asyncio.sleep(0)
+        return "ok"
+
+    assert asyncio.run(job(21)) == 42
+    assert asyncio.run(leaf()) == "ok"
+    handle.shutdown()
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    # Opened after the await, so it nests only if the span is still current.
+    assert (
+        spans["rl.vllm.generate"].parent.span_id == spans["rl.test.job"].context.span_id
+    )
+    assert RL_BUCKET_ATTR not in spans["rl.test.job"].attributes
+    assert spans["rl.vllm.generate_text"].attributes[RL_BUCKET_ATTR] == "productive"
 
 
 @requires_lens

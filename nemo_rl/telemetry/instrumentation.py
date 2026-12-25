@@ -1019,9 +1019,22 @@ def checkpoint_finalize_span(
 def trace_fn(
     group: str, name: str, tracer: Optional[Tracer] = None
 ) -> Callable[[_F], _F]:
-    """Decorator that wraps a function in a bucket-tagged ``managed_span``."""
+    """Decorator that wraps a function in a bucket-tagged ``managed_span``.
+
+    An ``async def`` is wrapped so the span covers its whole await, not just
+    the creation of its coroutine.
+    """
 
     def decorator(func: _F) -> _F:
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                with managed_span(group, name, tracer=tracer):
+                    return await func(*args, **kwargs)
+
+            return cast(_F, async_wrapper)
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             with managed_span(group, name, tracer=tracer):
@@ -1038,10 +1051,20 @@ def umbrella_trace_fn(
     """Decorator form of :func:`umbrella_span`, for whole-function umbrellas.
 
     The ``rl.<algo>.job`` spans are all of this shape: one span over one call,
-    covering everything the run does.
+    covering everything the run does. An ``async def`` is wrapped so the span
+    covers its whole await.
     """
 
     def decorator(func: _F) -> _F:
+        if inspect.iscoroutinefunction(func):
+
+            @functools.wraps(func)
+            async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+                with umbrella_span(group, name, tracer=tracer):
+                    return await func(*args, **kwargs)
+
+            return cast(_F, async_wrapper)
+
         @functools.wraps(func)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
             with umbrella_span(group, name, tracer=tracer):

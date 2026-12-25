@@ -64,6 +64,29 @@ One consequence worth knowing: registration is an *import side effect*, so a gro
 | `data_plane` | RL | `rl.data_plane.<op>` — one span per transfer-queue operation from a batch-shaped caller. The twelve ops give `rl.data_plane.register`, `rl.data_plane.claim_meta`, `rl.data_plane.get_data`, `rl.data_plane.check_consumption_status`, `rl.data_plane.put`, `rl.data_plane.get`, `rl.data_plane.list_sample_ids`, `rl.data_plane.clear`, `rl.data_plane.capture_checkpoint`, `rl.data_plane.save_checkpoint`, `rl.data_plane.load_checkpoint`, `rl.data_plane.close`. The nixl backend's checkpoint restore adds `rl.data_plane.restore_shards`, which covers reading the saved shards back into the store |
 | `per_prompt` | RL | spans emitted once per prompt: `rl.sc.generate_and_push`, the rollout path's `rl.data_plane.put`, and `rl.gym.run_rollouts` when the single controller dispatches it. A cardinality axis rather than a phase — see [Per-prompt spans](#per-prompt-spans) |
 | `efficiency` | RL | idle phases on async GRPO — driver-side `rl.idle.buffer_starvation`, `rl.idle.refit_bubble`, and collector-side `rl.idle.refit_event_wait`, `rl.idle.generation_limit_pause` |
+| `checkpoint_detail` | RL | opt-in only, not in `default` or `per_step`: `rl.checkpoint.detail.<phase>` for Gym checkpoint control and the prefix pipeline. See [Checkpoint detail](#checkpoint-detail-opt-in) |
+
+### Checkpoint detail (opt-in)
+
+Add `checkpoint_detail` explicitly (for example, `telemetry.span_groups: "default,checkpoint_detail"`) to trace checkpoint control and prefix preparation without enabling per-prompt traces. It is absent from the `default` and `per_step` presets and included in `all`. The group emits spans only; the per-snapshot Gym step timings in [Metrics](metrics.md) are always on.
+
+| Span | What it covers |
+|---|---|
+| `rl.checkpoint.detail.coordinator.prepare`, `rl.checkpoint.detail.coordinator.commit`, `rl.checkpoint.detail.coordinator.retire`, `rl.checkpoint.detail.coordinator.forget`, `rl.checkpoint.detail.coordinator.renew`, `rl.checkpoint.detail.coordinator.restore`, `rl.checkpoint.detail.coordinator.resume` | One coordinated operation, including dispatch, replies and local bookkeeping. |
+| `rl.checkpoint.detail.control.reply` | One replica's reply after submission, carrying `rl.checkpoint.control_operation` and `rl.checkpoint.instance_id`. Includes admission, remote work and reply delivery, not a pure Ray queue measurement. |
+| `rl.checkpoint.detail.gym.prepare`, `rl.checkpoint.detail.gym.commit`, `rl.checkpoint.detail.gym.retire`, `rl.checkpoint.detail.gym.forget`, `rl.checkpoint.detail.gym.renew`, `rl.checkpoint.detail.gym.restore`, `rl.checkpoint.detail.gym.resume` | Actor-side operation through the Gym adapter, after Ray schedules the method. |
+| `rl.checkpoint.detail.prefix.cut` | One generation cut on a vLLM worker, from submission to its receipt, carrying `rl.checkpoint.id`. The parent of that cut's other prefix spans. |
+| `rl.checkpoint.detail.prefix.prepare` | One generator advance: progress capture, record/digest construction and transaction preparation, until the next write is yielded. A cut's first one carries `rl.checkpoint.queue_seconds`, the wait from admission to first preparation. |
+| `rl.checkpoint.detail.prefix.settle` | Applying durable write replies and sealing transactions. |
+| `rl.checkpoint.detail.prefix.write` | A coalesced write, including retries/fallbacks handled by the pipeline, carrying its size: `rl.checkpoint.rows`, `rl.checkpoint.delta_positions` (new token positions, including first-chunk prompt positions), `rl.checkpoint.estimated_payload_bytes` (the reservation estimate, not wire traffic) and `rl.checkpoint.route_bytes`. With prefix writer actors it also carries `rl.checkpoint.writer.reconstruct_seconds` and `rl.checkpoint.writer.write_seconds`, the slowest writer's time to rebuild its share's attachments and to build and write its rows; the writers send no spans of their own. |
+| `rl.checkpoint.detail.prefix.encode` | Encoding rows into numeric columns and a TensorDict, when the worker writes its own rows (no prefix writer actors). |
+| `rl.checkpoint.detail.prefix.put` | The sink's PUT, when the worker writes its own rows. |
+
+The prepare or settle span that finishes a cut carries `rl.checkpoint.uncut.<reason>` for each reason calls were left uncut, with the count; the same reasons are in the worker's INFO log.
+
+These are umbrella spans, with no goodput bucket: phases nest, overlap, and run in different processes. Do not add them to derive blocking time. Keep using `gym_parked_seconds`, `exclusive_hold_seconds` and the existing snapshot timing metrics for end-to-end pause measurements.
+
+Trace context uses the existing Ray carrier helpers on coordinator-to-Gym calls. A cut reaches the vLLM worker as Gym's HTTP call, which carries no trace context, so each cut opens its own `prefix.cut` trace: the pipeline threads reattach it in preparation, write and settle, and it is not linked to the coordinator's trace. Match the two by the checkpoint ID. A coalesced write uses its first inventory's parent and is sized once, not once per parent.
 
 ## Examples
 
@@ -199,7 +222,7 @@ Leaf groups are tagged automatically when using `nemo_rl.telemetry.instrumentati
 
 | Group | `rl.bucket` |
 |---|---|
-| `job`, `step`, `rollout`, `model_init`, `evaluate`, `setup`, `per_prompt` (aliased `U_JOB`, `U_STEP`, …) | *(none — umbrella)* |
+| `job`, `step`, `rollout`, `model_init`, `evaluate`, `setup`, `per_prompt`, `checkpoint_detail` (aliased `U_JOB`, `U_STEP`, …) | *(none — umbrella)* |
 | `generation`, `reward`, `policy_update` | `productive` |
 | `data_processing`, `data_plane`, `checkpoint`, `logprob`, `advantage` | `overhead` — except `rl.checkpoint.finalize` and `rl.sc.rollout_checkpoint.save`, which are unbucketed because they overlap training (see below) |
 | `efficiency` | `idle` for the two driver-side phases; *none* for the two collector-side ones (see below) |
