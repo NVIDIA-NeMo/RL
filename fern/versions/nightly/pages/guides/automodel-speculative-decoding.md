@@ -143,6 +143,12 @@ Architecture fields (block size, target layer ids, mask token id, aux capture la
 
 - Not compatible with `policy.automodel_cfg.sequence_parallel`, `policy.automodel_cfg.lora_cfg.enabled`, or `policy.sequence_packing.enabled`.
 
+### Draft Training Time
+
+With a drafter enabled, GRPO logs `timing/train/policy_training/draft_train`: the seconds the first policy worker spent in that step on the drafter's own training work, which is its forward and loss on every microbatch plus its gradient sync and clip.
+The drafter's share of the shared backward pass and optimizer step cannot be separated from the policy's, so the value is a lower bound on the cost of co-training.
+It is measured with CUDA events read after the step's existing host synchronization, so it adds no device synchronization.
+
 ## How It Works
 
 Speculative decoding needs a small drafter that stays well-aligned with the serving policy to get useful acceptance rates. A drafter trained once and never updated drifts out of sync as RL moves the policy's distribution, degrading acceptance length over training. Co-training closes that loop: the drafter is trained every step on the same data the policy trains on, and refit alongside the policy so rollout always speculates with an up-to-date drafter.
