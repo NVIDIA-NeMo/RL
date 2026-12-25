@@ -4106,17 +4106,11 @@ class MegatronPolicyWorkerImpl(
         """Stream ``draft.*`` weights from the PP owner stage to this lane."""
         from nemo_rl.models.megatron.draft.refit import stream_draft_weights_for_refit
 
-        export_weights = None
-        if self.draft_model is not None:
-            draft_provider = getattr(self, "draft_provider", None)
-            if draft_provider is None:
-                raise RuntimeError("attached draft model has no training provider")
-            export_weights = draft_provider.export_weights
-
+        provider = getattr(self, "draft_provider", None)
         return stream_draft_weights_for_refit(
             self.draft_model,
             self.cfg.get("draft"),
-            export_weights=export_weights,
+            export_weights=provider.export_weights if provider is not None else None,
             metadata_only=metadata_only,
         )
 

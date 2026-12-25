@@ -25,7 +25,11 @@ from torch import Tensor
 
 from nemo_rl.distributed.collectives import collective_device
 from nemo_rl.models.megatron.pipeline_parallel import broadcast_obj_from_pp_rank
-from nemo_rl.models.policy.draft_config import DraftConfig, draft_refit_enabled
+from nemo_rl.models.policy.draft_config import (
+    DraftConfig,
+    coerce_draft_config,
+    draft_refit_enabled,
+)
 
 DRAFT_REFIT_PREFIX = "draft."
 
@@ -42,19 +46,20 @@ def _draft_refit_error(code: str, detail: str) -> ValueError:
     return ValueError(f"[draft refit {code}] {detail}")
 
 
-def _default_draft_exporter() -> DraftWeightExporter:
-    from nemo_rl.models.megatron.draft import export_eagle_weights_to_hf
-
-    return export_eagle_weights_to_hf
-
-
 def _export_owner_manifest(
     draft_model: torch.nn.Module,
+    draft_cfg: DraftConfig | Mapping[str, Any] | None,
     export_weights: DraftWeightExporter | None,
 ) -> tuple[str, str, list[tuple[str, Tensor]], list[_TensorSpec]]:
-    exporter = export_weights or _default_draft_exporter()
     try:
-        weights = list(exporter(draft_model))
+        if export_weights is None:
+            from nemo_rl.models.megatron.draft import export_eagle_weights_to_hf
+
+            config = coerce_draft_config(draft_cfg)
+            if config is not None and config.speculator_type != "eagle3":
+                raise ValueError(f"missing exporter for {config.speculator_type}")
+            export_weights = export_eagle_weights_to_hf
+        weights = list(export_weights(draft_model))
     except Exception as error:
         return (
             _STATUS_EXPORTER_ERROR,
@@ -105,8 +110,7 @@ def stream_draft_weights_for_refit(
         draft_model: The local draft model. ``None`` on non-owner PP stages.
         draft_cfg: The ``policy.draft`` config, used to tell non-owner stages
             that draft refit is enabled.
-        export_weights: Owner-side HF exporter for the draft method. ``None``
-            uses the EAGLE exporter.
+        export_weights: Owner-side HF exporter. Only EAGLE can use the default.
         metadata_only: Yield meta tensors with the manifest shapes and dtypes.
             No tensor broadcast runs.
 
@@ -120,7 +124,7 @@ def stream_draft_weights_for_refit(
     owner_manifest = None
     if draft_model is not None:
         status, detail, weights, specs = _export_owner_manifest(
-            draft_model, export_weights
+            draft_model, draft_cfg, export_weights
         )
         owner_manifest = (status, detail, dist.get_rank(), specs)
     status, detail, owner_global_rank, specs = broadcast_obj_from_pp_rank(
