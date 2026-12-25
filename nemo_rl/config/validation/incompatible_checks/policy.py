@@ -523,3 +523,15 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             optimizer = draft.optimizer
             if optimizer.min_lr is not None and optimizer.min_lr > optimizer.lr:
                 raise ValueError(f"{path}.draft.optimizer.min_lr must not exceed lr.")
+
+        # draft lr warm-up
+        if (
+            draft
+            and draft.enabled
+            and draft.speculator_type == "eagle3"
+            and (draft.model_extra or {}).get("lr_warmup_steps") is not None
+        ):
+            raise ValueError(
+                f"{path}.draft.lr_warmup_steps requires speculator_type dspark or "
+                "dflash, got eagle3. Remove it to keep the draft on policy.scheduler."
+            )

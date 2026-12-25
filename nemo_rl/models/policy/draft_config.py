@@ -112,6 +112,9 @@ class _BlockDraftConfig(_DraftConfigBase):
     # distribution drift (dspark pretraining used 6e-4; the policy trains at
     # ~1e-6).
     learning_rate: float = 1.0e-4
+    # Linear warm-up of the draft group's lr over its own first N optimizer
+    # steps, then constant, instead of policy.scheduler; null keeps policy.scheduler.
+    lr_warmup_steps: Annotated[int, Field(ge=0)] | None = None
     # Cross-entropy weight against the rollout tokens.
     ce_loss_alpha: Annotated[float, Field(ge=0)] = 0.1
     # Total-variation distillation weight against the policy's raw logits.
