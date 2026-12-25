@@ -89,6 +89,8 @@ During the policy forward pass, NeMo RL captures:
 
 Those captured activations are the Eagle inputs. NeMo RL captures an early/middle/late-style set of policy layers for Eagle3, then the draft model predicts logits with its own draft LM head. That LM head is loaded from the draft checkpoint when `lm_head.weight` is present and otherwise initialized from the current policy output layer.
 
+With `policy.megatron_cfg.pipeline_model_parallel_size > 1`, the last stage owns the draft. Earlier stages send their detached embeddings and auxiliary layer outputs directly to that stage. Packed and unpacked inputs both work with non-interleaved pipeline schedules. During refit, the last stage broadcasts the draft weights to the other stages.
+
 ### Draft Loss and Time-Step Alignment
 
 The draft loss compares draft logits against detached policy logits, but only after aligning both sides to the same next-token event.
@@ -172,4 +174,4 @@ where `lambda` is `policy.draft.loss_weight`.
   `total_loss` is only emitted when the draft loss wrapper is active.
 - Resume checkpoints include the nested draft model state when `policy.draft.enabled=true`.
 - If speculative decoding is enabled without trainer-owned draft weights, vLLM must load real draft weights at startup. When the trainer owns the draft model, the first refit pushes both policy and draft parameters.
-- Online draft training supports `policy.sequence_packing.enabled=true`; it does not currently support `policy.megatron_cfg.context_parallel_size > 1`, and the packed path additionally requires `policy.megatron_cfg.pipeline_model_parallel_size = 1`.
+- With sequence packing, the trainer shifts the captured embeddings and teacher logits within each document. Padding and predictions across document boundaries do not contribute to the draft loss.

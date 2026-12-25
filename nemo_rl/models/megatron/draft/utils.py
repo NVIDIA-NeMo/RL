@@ -1159,6 +1159,28 @@ def export_eagle_weights_to_hf(
     return hf_state
 
 
+def iter_eagle_weights_for_refit(
+    model: torch.nn.Module | None, pp_group: dist.ProcessGroup
+) -> Iterator[tuple[str, Tensor]]:
+    """Send each exported tensor to the other stages in refit order."""
+    weights = export_eagle_weights_to_hf(model) if model is not None else []
+    if pp_group.size() == 1:
+        yield from weights
+        return
+
+    owner = dist.get_global_rank(pp_group, pp_group.size() - 1)
+    metadata = [[(name, tensor.shape, tensor.dtype) for name, tensor in weights]]
+    dist.broadcast_object_list(metadata, src=owner, group=pp_group)
+    for i, (name, shape, dtype) in enumerate(metadata[0]):
+        tensor = (
+            weights[i][1].contiguous()
+            if model is not None
+            else torch.empty(shape, dtype=dtype, device="cuda")
+        )
+        dist.broadcast(tensor, src=owner, group=pp_group)
+        yield name, tensor
+
+
 def validate_dflash_export_state_dict(
     state_dict: Mapping[str, Tensor],
 ) -> None:
@@ -1437,7 +1459,6 @@ def build_draft_model(
     # Tag draft params before optimizer construction so
     # copy_optimizer_param_metadata propagates the group to the distributed
     # optimizer's shard/fp32 main params and they are clipped separately.
-    register_draft_grad_norm_group()
     for param in draft_model.parameters():
         param.grad_norm_group = DRAFT_GRAD_NORM_GROUP
 
