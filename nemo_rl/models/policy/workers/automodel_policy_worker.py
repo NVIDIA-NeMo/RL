@@ -1203,6 +1203,9 @@ class AutomodelPolicyWorkerImpl(
             # dynamic batch and sequence dims causes alot of fragmentation, so clear
             # the memory allocator before moving on
             torch.cuda.empty_cache()
+            # The interval peak covers this whole step; no split-API boundary
+            # (chunk_enter/chunk_exit/step_finish) runs on this path.
+            self._log_gpu_mem("train_exit")
 
             # Aggregate training statistics across microbatches and ranks
             metrics = aggregate_training_statistics(
@@ -1301,11 +1304,14 @@ class AutomodelPolicyWorkerImpl(
             raise RuntimeError(
                 "AutoModel SC accepts exactly one full-batch dispatch per step"
             )
+        self._log_gpu_mem("chunk_enter")
         try:
-            return self._train_microbatch_body(state, data)
+            result = self._train_microbatch_body(state, data)
         except Exception:
             state.failed = True
             raise
+        self._log_gpu_mem("chunk_exit")
+        return result
 
     def _train_microbatch_body(
         self, state: _TrainStepState, data: BatchedDataDict[Any]
@@ -1528,6 +1534,7 @@ class AutomodelPolicyWorkerImpl(
             release_moe_dispatcher_state(self.model)
             torch.cuda.empty_cache()
         self._train_step_commit_failed = False
+        self._log_gpu_mem("step_finish")
         return state.metrics
 
     def abort_train_step(self) -> None:
@@ -2389,6 +2396,7 @@ class AutomodelPolicyWorkerImpl(
                 backend there is nothing here that could discard them; the flag
                 only suppresses the per-chunk optimizer round trip.
         """
+        self._log_gpu_mem("lp_prep_enter")
         # onload model to cuda
         if not self.cpu_offload:
             self.move_to_cuda(self.model)
@@ -2408,6 +2416,7 @@ class AutomodelPolicyWorkerImpl(
 
         gc.collect()
         torch.cuda.empty_cache()
+        self._log_gpu_mem("lp_prep_exit")
 
     @wrap_with_nvtx_name("automodel_policy_worker/prepare_for_training")
     def prepare_for_training(self, *args, **kwargs) -> None:
@@ -2427,6 +2436,8 @@ class AutomodelPolicyWorkerImpl(
             self.move_optimizer_to_device("cuda")
 
         torch.cuda.empty_cache()
+        # The interval peak covers the logprob passes and the optimizer onload.
+        self._log_gpu_mem("train_prep_exit")
 
     def finish_inference(self) -> None:
         """Offload model params to CPU after inference. Only used in PPO."""

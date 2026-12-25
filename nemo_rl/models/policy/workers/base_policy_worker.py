@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import logging
 from typing import Any, Optional
 
 import ray
@@ -25,6 +26,8 @@ from nemo_rl.models.policy.utils import (
 )
 from nemo_rl.telemetry.setup import shutdown_telemetry
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
+
+log = logging.getLogger(__name__)
 
 
 class AbstractPolicyWorker:
@@ -295,6 +298,46 @@ class AbstractPolicyWorker:
     def reset_peak_memory_stats(self) -> None:
         """Reset peak memory statistics."""
         torch.cuda.reset_peak_memory_stats()
+
+    def _log_gpu_mem(self, tag: str) -> None:
+        """Emit per-rank CUDA allocator counters for memory forensics.
+
+        The ``max_*`` figures are interval peaks: the peak counters are reset on
+        every call, so each line reports the high-water mark since the previous
+        boundary rather than since process start. ``driver_used`` comes from the
+        driver and therefore includes NCCL's own device allocations and any other
+        process on the device, which the torch counters do not see. ``retries``
+        (allocator cache flushes) and ``ooms`` count from process start, so an
+        increase between two lines places the event in that interval.
+
+        Resetting the peak counters is observable to anything else reading them,
+        so skip the whole body when the level is off rather than sampling and
+        discarding. Run with ``NRL_LOG_LEVEL=DEBUG`` to turn these on.
+
+        Args:
+            tag: Phase-boundary name this sample belongs to.
+        """
+        if not log.isEnabledFor(logging.DEBUG) or not torch.cuda.is_available():
+            return
+        dev = torch.cuda.current_device()
+        gib = float(1024**3)
+        free_b, total_b = torch.cuda.mem_get_info(dev)
+        stats = torch.cuda.memory_stats(dev)
+        log.debug(
+            "[gpumem] tag=%s rank=%d alloc=%.2f max_alloc=%.2f reserved=%.2f "
+            "max_reserved=%.2f driver_used=%.2f total=%.2f retries=%d ooms=%d",
+            tag,
+            self.rank,
+            torch.cuda.memory_allocated(dev) / gib,
+            torch.cuda.max_memory_allocated(dev) / gib,
+            torch.cuda.memory_reserved(dev) / gib,
+            torch.cuda.max_memory_reserved(dev) / gib,
+            (total_b - free_b) / gib,
+            total_b / gib,
+            stats["num_alloc_retries"],
+            stats["num_ooms"],
+        )
+        torch.cuda.reset_peak_memory_stats(dev)
 
     def get_gpu_info(self) -> dict[str, Any]:
         """Return information about the GPU being used by this worker."""
