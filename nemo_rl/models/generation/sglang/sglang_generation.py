@@ -15,7 +15,7 @@
 import asyncio
 import logging
 import os
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
+from typing import Any, AsyncGenerator, Optional
 
 import ray
 import torch
@@ -33,6 +33,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     reject_unenforceable_refit_deadline,
     verify_right_padding,
 )
@@ -60,9 +61,6 @@ from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.venvs import make_actor_runtime_env
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
-if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
-
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
@@ -88,38 +86,6 @@ class SGLangGeneration(GenerationInterface):
     # The instance built here owns the engines, router and lock; a copy unpickled in
     # another process does not (see ``__getstate__``). Class default for shutdown().
     _owns_engines: bool = True
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject SingleController settings SGLang cannot honor.
-
-        The SingleController pickles this handle into its actor, and the
-        RolloutHealthMonitor thread cannot follow it (see ``__getstate__``).
-        Fleet health tracks a worker group's shards, which SGLang does not have.
-        SGLang workers cannot abort a refit, so a refit deadline is refused too.
-        """
-        generation_config = cast(SGLangConfig, master_config.policy["generation"])
-        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
-            generation_config["sglang_cfg"]["sglang_fault_tolerance_config"]
-        )
-        if fault_tolerance.use_fault_tolerance:
-            raise NotImplementedError(
-                "SGLang fault tolerance is not supported on the SingleController: "
-                "set policy.generation.sglang_cfg.sglang_fault_tolerance_config."
-                "use_fault_tolerance to false. Support is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/5354."
-            )
-        if master_config.async_rl.generation_fleet_health.enabled:
-            raise NotImplementedError(
-                "async_rl.generation_fleet_health.enabled=true is not supported with "
-                "policy.generation.backend='sglang'. Set "
-                "async_rl.generation_fleet_health.enabled=false."
-            )
-        # The SGLang synchronizers never reach the check in
-        # ``update_weights_from_collective``, so this is the only one on this path.
-        reject_unenforceable_refit_deadline(
-            "SGLang", master_config.async_rl.generation_fleet_health.refit_timeout_s
-        )
 
     def __init__(
         self,
@@ -778,6 +744,7 @@ class SGLangGeneration(GenerationInterface):
         greedy: bool,
         max_new_tokens: int,
         stop_strings: list[str] | None = None,
+        override: GenerationSamplingParams | None = None,
     ) -> dict[str, Any]:
         """Build sampling parameters dictionary for SGLang API.
 
@@ -786,26 +753,30 @@ class SGLangGeneration(GenerationInterface):
             max_new_tokens: Max new tokens for this sample (already clamped by caller
                 against ``context_length - input_length - 1``).
             stop_strings: Merged stop strings for this sample.
+            override: Request-local sampling profile for validation.
 
         Returns:
             Dictionary of sampling parameters compatible with SGLang API.
         """
-        temperature = 0.0 if greedy else self.sglang_cfg["temperature"]
-        top_k_cfg = self.sglang_cfg.get("top_k")
-        top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.sglang_cfg)
+            if override is None
+            else override
+        )
+        temperature, top_p, top_k = profile.temperature, profile.top_p, profile.top_k
 
-        # Build sampling params dict first, then patch in optional fields so we
-        # never reference ``sampling_params`` before it's bound.
         sampling_params: dict[str, Any] = {
-            "temperature": temperature,
-            "top_p": self.sglang_cfg.get("top_p", 1.0),
+            "temperature": 0.0 if greedy else temperature,
+            "top_p": top_p,
             "max_new_tokens": max_new_tokens,
             "no_stop_trim": True,
             "spaces_between_special_tokens": False,
         }
 
-        if top_k_val != -1:
-            sampling_params["top_k"] = top_k_val
+        if greedy:
+            sampling_params["top_k"] = 1
+        elif top_k is not None and top_k != -1:
+            sampling_params["top_k"] = top_k
 
         stop_token_ids = self.sglang_cfg.get("stop_token_ids")
         if stop_token_ids is not None:
@@ -882,6 +853,9 @@ class SGLangGeneration(GenerationInterface):
                 continue
 
             sample_sampling_params = self._build_sampling_params(
+                override=data["sampling_params"][i]
+                if "sampling_params" in data
+                else None,
                 greedy=greedy,
                 max_new_tokens=max_new_tokens,
                 stop_strings=stop_strings[i] if i < len(stop_strings) else None,
@@ -1073,6 +1047,9 @@ class SGLangGeneration(GenerationInterface):
         )
 
         sampling_params = self._build_sampling_params(
+            override=data["sampling_params"][sample_idx]
+            if "sampling_params" in data
+            else None,
             greedy=greedy,
             max_new_tokens=max_new_tokens,
             stop_strings=per_sample_stop_strings,

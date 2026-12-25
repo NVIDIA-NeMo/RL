@@ -202,9 +202,13 @@ def test_failed_constructor_cleanup_is_repeatable_and_destructor_safe(
     monkeypatch.setattr(sys, "unraisablehook", unraisable_errors.append)
     destructor_calls = []
     original_destructor = SGLangGeneration.__del__
+    generation = object.__new__(SGLangGeneration)
+    generation_id = id(generation)
 
     def record_destructor(instance):
-        destructor_calls.append(True)
+        # gc.collect() may also finalize engines retained by earlier tests.
+        if id(instance) == generation_id:
+            destructor_calls.append(True)
         original_destructor(instance)
 
     monkeypatch.setattr(SGLangGeneration, "__del__", record_destructor)
@@ -219,7 +223,6 @@ def test_failed_constructor_cleanup_is_repeatable_and_destructor_safe(
     )
     # Keep the failed instance reachable so cleanup is checked synchronously,
     # then let real garbage collection invoke its actual destructor too.
-    generation = object.__new__(SGLangGeneration)
     with pytest.raises(expected_error, match=expected_message):
         generation.__init__(cluster, config)
 

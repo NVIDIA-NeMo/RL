@@ -8,8 +8,8 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](/guides/single-controller) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, and `in_order` sampling at any lookahead.
-Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches.
+Supported scope is text GRPO, full-parameter training or LoRA with FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, and `in_order` sampling at any lookahead.
+Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
@@ -17,8 +17,10 @@ Configure expert parallelism and the dispatcher through the existing AutoModel s
 Native GRPO supports [Router Replay (R3)](/guides/router-replay#automodel-policy-backend) with or without context parallelism. Set `policy.router_replay.enabled: true` and keep vLLM prefix caching enabled.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
-Configuration validation rejects unsupported combinations before allocation.
+The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
+
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
+Setup validates the configuration before allocation and checks MoE gates after loading the model.
 
 ## Configuration entrypoint
 
@@ -42,7 +44,7 @@ Model-specific examples inherit the same exemplar:
 | [Gemma4 E2B IT, lookahead one](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
 | [Qwen3.5-35B-A3B Base](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
 
-One rollout batch must supply exactly one global training batch:
+The configured global batch size (GBS) must match the target rollout size.
 
 ```text
 GBS = num_prompts_per_step × num_generations_per_prompt
@@ -50,7 +52,7 @@ GBS % DP size = 0
 ```
 
 Fixed microbatches additionally require `GBS % (DP size × MBS) = 0`.
-Full-batch admission waits for all prompt groups before dispatch.
+With [dynamic sampling](/guides/single-controller#dynamic-sampling), full-batch dispatch can include fewer groups if the dataloader runs out of replacement prompts.
 The worker then accumulates gradients over its local microbatches.
 For example, GBS=32, DP=16, and MBS=1 gives two forward/backward microbatches per rank and one optimizer update.
 The full-batch restriction describes the dispatch boundary, not the number of model forward/backward calls.
@@ -73,9 +75,7 @@ loss_fn:
 ```
 
 The capacities must cover the current and the `N` lookahead prompt batches, so both are `(N + 1) × num_prompts_per_step`; each prompt group contains `num_generations_per_prompt` responses.
-The worker is unaware of lookahead: it always receives one complete batch, and `train/weight_version_lag_max` reports how many policy versions behind the trainer each batch was generated, at most `N`.
-Selection remains in target-step order and waits for every prompt group in the current batch.
-Training still accumulates the complete batch before one optimizer step.
+The controller still dispatches batches in target-step order. `train/weight_version_lag_max` reports the largest policy version lag in the batch, at most `N`.
 
 The Gemma4 E2B recipe above was also run for 50 steps at `max_lookahead_versions: 4` with both capacities at `5 × num_prompts_per_step`.
 The lag climbed one version per step and held at four from step five onward; mean `gen_kl_error` was 4.6e-4 and the median token-multiplier error 1.009, matching the lookahead-one nightly.
@@ -122,8 +122,8 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 
 Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
-In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
+If the controller skips a step after training begins, `abort_train_step` discards the accumulated gradients.
+DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
@@ -147,8 +147,9 @@ SC implements the split lifecycle using the same numerical primitives, so model 
 | `aggregate_training_statistics` | Existing metric reductions. |
 | `scale_grads_and_clip_grad_norm` | Existing distributed clipping and norm calculation. |
 
-The dispatch uses `num_global_batches=1` and known global denominators.
+The dispatch uses `num_global_batches=1`.
 It may perform many forward/backward passes.
+If the first dispatch is smaller than the configured batch, `finish_train_step` normalizes gradients using the actual valid token or sequence count.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
 Retained-gradient logprob phases are allowed for `PP=1` streaming; full-batch runs compute logprobs before `begin_train_step`, and finish restores training mode before the model's gate-bias update hook.

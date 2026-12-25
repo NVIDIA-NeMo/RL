@@ -26,6 +26,7 @@ import zmq
 from torch.distributed._tensor import Shard
 
 from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import is_speculator_type
 from nemo_rl.models.generation.vllm.checkpoint_engine import (
     VllmCheckpointEngineMixin,
     preinit_nixl_from_vllm_config,
@@ -58,7 +59,6 @@ from nemo_rl.models.generation.vllm.speculator_runtime import (
     ModelUpdateManifest,
     SpeculatorRuntimeError,
     find_draft_model,
-    is_speculator_type,
 )
 from nemo_rl.models.generation.vllm.utils import _format_refit_key_error
 from nemo_rl.models.policy.utils import (

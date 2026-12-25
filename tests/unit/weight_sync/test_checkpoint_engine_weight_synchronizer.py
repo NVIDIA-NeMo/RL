@@ -19,17 +19,18 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 
 from nemo_rl.models.generation.constants import (
-    MEGATRON_BACKEND,
     SGLANG_BACKEND,
     VLLM_BACKEND,
 )
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
+from nemo_rl.models.generation.vllm.config import VllmCheckpointEnginePluginConfig
 from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
     CheckpointEngineWeightSynchronizer,
     _ordered_generation_metadata,
     _sort_ranked_metadata,
 )
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
+from tests.unit.models.generation.config_validation import check_generation
 
 
 def _mock_policy(**overrides):
@@ -103,10 +104,13 @@ def _sglang_refit_cfg(*, release_after_refit=False):
     """A config the SGLang guards accept, so each test can break one key."""
     cfg = _nixl_refit_cfg(release_after_refit=release_after_refit)
     cfg["backend"] = SGLANG_BACKEND
+    cfg.pop("vllm_cfg")
+    cfg["colocated"] = {"enabled": False}
     cfg["sglang_cfg"] = {
         "dp_size": 1,
         "pp_size": 1,
         "quantization": {"scheme": "bf16"},
+        "sglang_server_config": {"pause_generation_mode": "retract"},
         "sglang_fault_tolerance_config": {"use_fault_tolerance": False},
     }
     return cfg
@@ -1093,32 +1097,19 @@ class TestCheckpointEngineWeightSynchronizer:
 
 class TestCheckpointEngineFactory:
     def test_sglang_requires_the_current_nested_fault_tolerance_config(self):
-        generation = _mock_generation(cfg=_sglang_refit_cfg())
-        del generation.cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
-        generation.cfg["sglang_cfg"]["use_fault_tolerance"] = True
-        generation.pause_generation_mode = "retract"
-
+        cfg = _sglang_refit_cfg()
+        del cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
+        cfg["sglang_cfg"]["use_fault_tolerance"] = True
         with pytest.raises(KeyError, match="sglang_fault_tolerance_config"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=generation,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+            check_generation(cfg)
 
     def test_sglang_fault_tolerance_defaults_to_disabled(self):
-        generation = _mock_generation(cfg=_sglang_refit_cfg())
-        generation.cfg["sglang_cfg"]["sglang_fault_tolerance_config"] = {}
-        generation.pause_generation_mode = "retract"
-
-        sync = create_weight_synchronizer(
-            policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-            generation=generation,
-            generation_backend=SGLANG_BACKEND,
-            colocated=False,
-        )
-
-        assert isinstance(sync, CheckpointEngineWeightSynchronizer)
+        cfg = _sglang_refit_cfg()
+        cfg["sglang_cfg"]["sglang_fault_tolerance_config"] = {}
+        plugin = "my_plugin.engines:MooncakeCheckpointEngine"
+        cfg["refit_transport"] = plugin
+        cfg["refit_cfg"] = {plugin: {}}
+        check_generation(cfg)
 
     def test_sglang_rejects_multi_node_logical_engine_at_setup(self):
         generation = _mock_generation(
@@ -1134,40 +1125,27 @@ class TestCheckpointEngineFactory:
                 colocated=False,
             )
 
+    @pytest.mark.parametrize("backend", [VLLM_BACKEND, SGLANG_BACKEND])
     @pytest.mark.parametrize(
-        ("backend", "colocated", "expected"),
-        [
-            (VLLM_BACKEND, False, CheckpointEngineWeightSynchronizer),
-            (VLLM_BACKEND, True, ValueError),
-            (SGLANG_BACKEND, False, CheckpointEngineWeightSynchronizer),
-            # Main now supports this route but requires both cluster handles.
-            (MEGATRON_BACKEND, False, ValueError),
-        ],
+        "transport", ["nixl", "package.engine:CustomCheckpointEngine"]
     )
-    def test_checkpoint_engine_factory_routing(self, backend, colocated, expected):
-        policy = _mock_policy(cfg={"offload_policy_before_refit": False})
-        gen = _mock_generation(
-            cfg=_sglang_refit_cfg() if backend == SGLANG_BACKEND else _nixl_refit_cfg()
+    def test_checkpoint_engine_factory_routing(self, backend, transport):
+        cfg = _sglang_refit_cfg() if backend == SGLANG_BACKEND else _nixl_refit_cfg()
+        cfg["refit_transport"] = transport
+        cfg["refit_cfg"] = {transport: {}}
+        check_generation(cfg)
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
+            generation=_mock_generation(cfg=cfg),
+            generation_backend=backend,
+            colocated=False,
         )
-        gen.pause_generation_mode = "retract"
-        if isinstance(expected, type) and issubclass(expected, Exception):
-            with pytest.raises(expected):
-                create_weight_synchronizer(
-                    policy=policy,
-                    generation=gen,
-                    generation_backend=backend,
-                    colocated=colocated,
-                )
-            return
-        assert isinstance(
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=backend,
-                colocated=colocated,
-            ),
-            expected,
-        )
+        assert isinstance(sync, CheckpointEngineWeightSynchronizer)
+        assert sync._checkpoint_engine_config["backend"] == transport
+
+    def test_vllm_rejects_colocated_checkpoint_engine(self):
+        with pytest.raises(ValueError, match="colocated generation"):
+            check_generation({**_nixl_refit_cfg(), "colocated": {"enabled": True}})
 
     @pytest.mark.parametrize(
         "cfg",
@@ -1191,49 +1169,36 @@ class TestCheckpointEngineFactory:
             CheckpointEngineWeightSynchronizer,
         )
 
-    def test_checkpoint_engine_rejects_sglang_sharded_experts(self):
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-        gen.cfg["refit_cfg"]["nixl"]["shard_expert_weights"] = True
+    @pytest.mark.parametrize(
+        ("transport", "scope"),
+        [
+            ("nixl", {"shard_expert_weights": True}),
+            ("package.engine:CustomCheckpointEngine", {"shard_expert_weights": True}),
+            (
+                "package.engine:CustomCheckpointEngine",
+                VllmCheckpointEnginePluginConfig(shard_expert_weights=True),
+            ),
+        ],
+    )
+    def test_checkpoint_engine_rejects_sglang_sharded_experts(self, transport, scope):
+        cfg = _sglang_refit_cfg()
+        cfg["refit_transport"] = transport
+        cfg["refit_cfg"] = {transport: scope}
+        with pytest.raises(ValueError, match="shard_expert_weights"):
+            check_generation(cfg)
 
-        with pytest.raises(NotImplementedError, match="shard_expert_weights"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
-
-    def test_checkpoint_engine_rejects_sglang_data_parallelism(self):
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-        gen.cfg["sglang_cfg"]["dp_size"] = 2
-
-        with pytest.raises(NotImplementedError, match="dp_size=1"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    @pytest.mark.parametrize("key", ["dp_size", "pp_size"])
+    def test_checkpoint_engine_rejects_sglang_parallelism(self, key):
+        cfg = _sglang_refit_cfg()
+        cfg["sglang_cfg"][key] = 2
+        with pytest.raises(ValueError, match=f"{key}=1"):
+            check_generation(cfg)
 
     def test_checkpoint_engine_rejects_sglang_in_place_pause(self):
-        """``in_place`` keeps KV entries produced by the outgoing weights.
-
-        The sibling SGLang synchronizer rejects it for the same reason; the
-        checkpoint-engine transport pauses through the same hook, so it needs
-        the same guard.
-        """
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "in_place"
-
+        cfg = _sglang_refit_cfg()
+        cfg["sglang_cfg"]["sglang_server_config"]["pause_generation_mode"] = "in_place"
         with pytest.raises(ValueError, match="in_place"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+            check_generation(cfg)
 
     def test_checkpoint_engine_in_place_guard_is_sglang_only(self):
         """``pause_generation_mode`` is an SGLang concept; vLLM has no pause."""
@@ -1250,94 +1215,25 @@ class TestCheckpointEngineFactory:
             CheckpointEngineWeightSynchronizer,
         )
 
-    def test_checkpoint_engine_rejects_sglang_pipeline_parallelism(self):
-        """One receiver is created per engine GPU, but SGLang indexes the
-        payload list by TP rank, and pp_size>1 makes those counts differ."""
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-        gen.cfg["sglang_cfg"]["pp_size"] = 2
-
-        with pytest.raises(NotImplementedError, match="pp_size=1"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
-
     @pytest.mark.parametrize("as_model", [False, True])
     def test_checkpoint_engine_rejects_sglang_fault_tolerance_on_custom_backend(
-        self,
-        as_model,
+        self, as_model
     ):
-        """Recovery rebinds through the built-in NIXL disconnect-before-connect
-        path; a plugin engine has no reconnect contract, so FT must refuse it
-        at setup instead of silently reusing stale transport after a restart."""
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-        # Custom engines are selected by a module:ClassName path (a bare name
-        # fails transport validation before the guard under test is reached).
-        plugin = "my_plugin.engines:MooncakeCheckpointEngine"
-        gen.cfg["refit_transport"] = plugin
-        gen.cfg["refit_cfg"] = {plugin: {"device": "cpu", "release_after_refit": False}}
-        ft_config = {"use_fault_tolerance": True}
-        gen.cfg["sglang_cfg"]["sglang_fault_tolerance_config"] = (
-            SGLangFaultToleranceConfig.model_validate(ft_config)
+        cfg = _sglang_refit_cfg()
+        cfg["sglang_cfg"]["sglang_fault_tolerance_config"] = (
+            SGLangFaultToleranceConfig(use_fault_tolerance=True)
             if as_model
-            else ft_config
+            else {"use_fault_tolerance": True}
         )
-
-        with pytest.raises(NotImplementedError, match="built-in 'nixl' backend"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+        check_generation(cfg)
+        plugin = "my_plugin.engines:MooncakeCheckpointEngine"
+        cfg["refit_transport"] = plugin
+        cfg["refit_cfg"] = {plugin: {"device": "cpu", "release_after_refit": False}}
+        with pytest.raises(ValueError, match="built-in 'nixl' backend"):
+            check_generation(cfg)
 
     def test_checkpoint_engine_rejects_sglang_quantized_schemes(self):
-        """The sender streams raw BF16 tensors without the quantized
-        weight-group expansion; anything but bf16 must fail at setup.
-
-        Today a non-bf16 scheme already fails schema validation (ValueError);
-        the factory's own NotImplementedError takes over once the supported
-        set grows. Either way: loud, and before any transfer.
-        """
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-        gen.cfg["sglang_cfg"]["quantization"] = {"scheme": "fp8"}
-
-        with pytest.raises((NotImplementedError, ValueError), match="bf16"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
-
-    def test_checkpoint_engine_factory_guard_rejects_non_bf16_schemes(
-        self, monkeypatch
-    ):
-        """Mutation test for the factory's OWN bf16 guard.
-
-        Schema validation currently rejects non-bf16 first, so the guard is
-        forward-protection for when the supported set grows. Bypass the schema
-        by patching the scheme accessor: the factory itself must still refuse.
-        """
-        from nemo_rl.models.generation.sglang import config as sglang_config
-
-        monkeypatch.setattr(
-            sglang_config,
-            "get_sglang_quantization_scheme",
-            lambda quantization_config: "fp8",
-        )
-        gen = _mock_generation(cfg=_sglang_refit_cfg())
-        gen.pause_generation_mode = "retract"
-
-        with pytest.raises(NotImplementedError, match="'bf16' quantization scheme"):
-            create_weight_synchronizer(
-                policy=_mock_policy(cfg={"offload_policy_before_refit": False}),
-                generation=gen,
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+        cfg = _sglang_refit_cfg()
+        cfg["sglang_cfg"]["quantization"] = {"scheme": "fp8"}
+        with pytest.raises(ValueError, match="bf16"):
+            check_generation(cfg)

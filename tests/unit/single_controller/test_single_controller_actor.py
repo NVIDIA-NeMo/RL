@@ -82,7 +82,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
-    logprob_passes_required,
     resolve_grpo_chunk_alignment,
     resolve_grpo_group_multiple,
     resolve_ppo_chunk_alignment,
@@ -102,6 +101,7 @@ from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
 )
 from nemo_rl.algorithms.single_controller_utils.step_assembly import ShortfallCredit
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
+from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
@@ -595,7 +595,8 @@ def test_grpo_group_multiple_ignores_logprob_batch_size_without_a_logprob_pass()
     config.loss_fn = ClippedPGLossConfig(
         force_on_policy_ratio=True, reference_policy_kl_penalty=0
     )
-    assert not any(logprob_passes_required(config, config.grpo))
+    assert skip_policy_logprob(config.loss_fn, config.grpo)
+    assert skip_reference_logprob(config.loss_fn, config.grpo)
     # 32 x 4 = 128 samples is 8 groups of 16; lcm(4, 6) would give 384 -> 24.
     assert resolve_grpo_group_multiple(config, 32) == 8
 
@@ -930,32 +931,27 @@ def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
     assert len(fields) == len(set(fields))
 
 
-@pytest.mark.parametrize("token_capture", [False, True])
 def test_mooncake_checkpoint_workers_configured_before_restore(
-    monkeypatch, tmp_path, token_capture
+    monkeypatch, tmp_path
 ) -> None:
     configure = MagicMock()
     monkeypatch.setattr(single_controller, "configure_checkpoint_workers", configure)
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
-    master_config.token_capture.enabled = token_capture
+    master_config.token_capture.enabled = True
     master_config.checkpointing.enabled = True
     master_config.checkpointing.save_data_plane = True
     workers = [object() for _ in range(10)]
 
-    def group(members: list[object], leaders: tuple[int, ...] = ()) -> SimpleNamespace:
-        return SimpleNamespace(
-            worker_group=SimpleNamespace(
-                workers=members, dp_leader_worker_indices=list(leaders)
-            )
-        )
+    def group(members: list[object]) -> SimpleNamespace:
+        return SimpleNamespace(worker_group=SimpleNamespace(workers=members))
 
     actor_args = _actor_args_for_init(
         dp_client=MagicMock(),
         trainer_handle=group(workers[:2]),
         value_handle=group(workers[2:3]),
         teacher_worker_groups={"teacher": group(workers[3:4])},
-        gen_handle=group(workers[4:8], leaders=(0, 2)),
+        gen_handle=group(workers[4:8]),
         finalizer_actors=workers[8:9],
         # With storage units on they are the only memory owners, so a save
         # that dropped them would write no data-plane payload.
@@ -963,7 +959,7 @@ def test_mooncake_checkpoint_workers_configured_before_restore(
     )
 
     def stop_after_restore(**kwargs):
-        expected = workers[:4] + (workers[4:8:2] if token_capture else []) + workers[8:]
+        expected = workers[:4] + workers[8:]
         configure.assert_called_once_with(expected)
         raise RuntimeError("stop after checkpoint worker configuration")
 
@@ -1336,13 +1332,7 @@ class TestLookaheadSchedule:
         ctrl._sampler.set_gate_window.assert_called_once_with(expected)
 
     def test_steady_value_is_a_defensive_floor(self):
-        """Kept because ppo.py has it, but unreachable through a valid config.
-
-        The floor only binds when warmup < steady, which
-        InOrderSamplerConfig.validate_warmup_lookahead already rejects -- inside
-        the warmup branch the frontier term is always greater than steady. This
-        builds the config by hand to reach it at all.
-        """
+        """Exercise the defensive floor with a window that config validation rejects."""
         ctrl = _lookahead_controller(
             trainer_version=2,
             policy_training_start_step=100,
@@ -6739,8 +6729,11 @@ def test_advantage_stage_in_loss_seq_filter_keeps_legacy_participation(
         ),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
-    ctrl._policy_logprobs_required, ctrl._reference_logprobs_required = (
-        logprob_passes_required(ctrl._master_config, ctrl._algo_cfg)
+    ctrl._policy_logprobs_required = not skip_policy_logprob(
+        ctrl._master_config.loss_fn, ctrl._algo_cfg
+    )
+    ctrl._reference_logprobs_required = not skip_reference_logprob(
+        ctrl._master_config.loss_fn, ctrl._algo_cfg
     )
     ctrl._teacher_logprobs_required = False
     ctrl._train_data_dump = None

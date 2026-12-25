@@ -22,6 +22,7 @@ topology (colocated vs. non-colocated) and the generation backend:
 - vLLM non-colocated -> NCCL collective
 - SGLang colocated -> Ray CUDA-IPC bucket transfer
 - SGLang non-colocated -> NCCL broadcast over SGLang's own weight-update group
+- Non-colocated vLLM or SGLang with NIXL or a custom engine -> checkpoint engine
 """
 
 from typing import Any, Optional
@@ -32,40 +33,10 @@ from nemo_rl.models.generation.constants import (
     TRTLLM_BACKEND,
     VLLM_BACKEND,
 )
-from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
-
-
-def validate_refit_actor_transport(
-    *,
-    generation_backend: str,
-    colocated: bool,
-    refit_transport: Optional[str],
-) -> None:
-    """Validate the topology supported by async_rl.refit_actor.
-
-    The RefitActor runs the NCCL transports that ``create_weight_synchronizer`` builds
-    for non-colocated vLLM or TensorRT-LLM generation: collective (``refit_transport``
-    null) and nccl_reshard.
-    """
-    if colocated:
-        raise ValueError(
-            "async_rl.refit_actor.enabled requires non-colocated generation: a colocated "
-            "refit is the engine's own wake-up and has to run where the engines are. "
-            "Set policy.generation.colocated.enabled=false or disable the refit actor."
-        )
-    if generation_backend not in (VLLM_BACKEND, TRTLLM_BACKEND) or (
-        refit_transport not in (None, "nccl_reshard")
-    ):
-        raise ValueError(
-            "async_rl.refit_actor.enabled supports the NCCL refit transports of "
-            "non-colocated vLLM or TensorRT-LLM generation (policy.generation."
-            "refit_transport null for collective, or nccl_reshard), got backend "
-            f"{generation_backend!r} with refit_transport {refit_transport!r}."
-        )
 
 
 def create_weight_synchronizer(
@@ -116,85 +87,20 @@ def create_weight_synchronizer(
 
     offload_policy_before_refit = policy.cfg["offload_policy_before_refit"]
 
-    # Megatron owns its refit selectors (including "mcore"); the vLLM-oriented
-    # checkpoint-engine normalization rejects that valid Megatron value.
     checkpoint_engine_config = (
-        None
-        if generation_backend == MEGATRON_BACKEND
-        else checkpoint_engine_refit_config(generation.cfg)
+        checkpoint_engine_refit_config(generation.cfg)
+        if generation_backend in (VLLM_BACKEND, SGLANG_BACKEND)
+        else None
     )
     if checkpoint_engine_config is not None:
-        if colocated:
-            raise ValueError(
-                "checkpoint-engine refit is only supported for non-colocated "
-                "generation. Set policy.generation.colocated.enabled=false or "
-                "set policy.generation.refit_transport=null."
-            )
-        if generation_backend not in {VLLM_BACKEND, SGLANG_BACKEND}:
+        if (
+            generation_backend == SGLANG_BACKEND
+            and generation.num_gpus_per_engine > generation.num_gpus_per_node
+        ):
             raise NotImplementedError(
-                "checkpoint-engine non-colocated refit is only supported for "
-                "the vLLM and SGLang generation backends, got "
-                f"{generation_backend!r}. Support for other generation backends "
-                "is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/3288."
+                "SGLang checkpoint-engine refit currently requires each "
+                "logical engine to fit on one node."
             )
-        engine_kwargs = checkpoint_engine_config["engine_kwargs"][
-            checkpoint_engine_config["backend"]
-        ]
-        if generation_backend == SGLANG_BACKEND:
-            sglang_cfg = generation.cfg["sglang_cfg"]
-            if generation.num_gpus_per_engine > generation.num_gpus_per_node:
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit currently requires each "
-                    "logical engine to fit on one node."
-                )
-            if sglang_cfg["dp_size"] != 1:
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit currently requires "
-                    "sglang_cfg.dp_size=1."
-                )
-            if sglang_cfg["pp_size"] != 1:
-                # SGLang indexes per-rank payloads by TP rank; pp_size>1 breaks that mapping.
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit currently requires "
-                    "sglang_cfg.pp_size=1."
-                )
-            if engine_kwargs.get("shard_expert_weights"):
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit does not support "
-                    "shard_expert_weights=true; use full-weight MoE refit instead."
-                )
-            if (
-                SGLangFaultToleranceConfig.model_validate(
-                    sglang_cfg["sglang_fault_tolerance_config"]
-                ).use_fault_tolerance
-                and checkpoint_engine_config["backend"] != "nixl"
-            ):
-                # Only the built-in NIXL engine can disconnect and rebind peers after a restart.
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit with use_fault_tolerance=true "
-                    "supports only the built-in 'nixl' backend, got "
-                    f"{checkpoint_engine_config['backend']!r}. Disable fault "
-                    "tolerance or use refit_transport=nixl."
-                )
-            from nemo_rl.models.generation.sglang.config import (
-                get_sglang_quantization_scheme,
-            )
-
-            scheme = get_sglang_quantization_scheme(dict(sglang_cfg["quantization"]))
-            if scheme != "bf16":
-                # The sender streams raw BF16 tensors and does no quantized expansion.
-                raise NotImplementedError(
-                    "SGLang checkpoint-engine refit currently supports only the "
-                    f"'bf16' quantization scheme, got {scheme!r}."
-                )
-            if generation.pause_generation_mode == "in_place":
-                # in_place keeps KV entries built from the outgoing weights.
-                raise ValueError(
-                    "pause_generation_mode='in_place' is unsafe for weight refit "
-                    "because it preserves KV cache entries created by the "
-                    "previous weights."
-                )
 
         from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
             CheckpointEngineWeightSynchronizer,
@@ -203,9 +109,6 @@ def create_weight_synchronizer(
         return CheckpointEngineWeightSynchronizer(
             policy, generation, checkpoint_engine_config
         )
-
-    if refit_buffer_size_gb is not None and refit_buffer_size_gb <= 0:
-        raise ValueError("refit_buffer_size_gb must be > 0")
 
     if generation_backend == MEGATRON_BACKEND:
         from nemo_rl.weight_sync.megatron_weight_synchronizer import (
@@ -225,13 +128,8 @@ def create_weight_synchronizer(
         )
 
     if generation_backend == SGLANG_BACKEND:
-        # NOTE: this must stay *below* the checkpoint-engine branch above,
-        # which returns CheckpointEngineWeightSynchronizer for SGLang when
-        # refit_transport selects a checkpoint engine. Hoisting it would hand
-        # that config to the SGLang NCCL/IPC synchronizer instead.
-        #
-        # SGLang owns its own weight-update process group, established
-        # lazily on the first refit, so it needs neither cluster handle.
+        # Keep native SGLang after checkpoint-engine selection. Its own process
+        # group is established lazily on the first refit without cluster handles.
         from nemo_rl.weight_sync.sglang_weight_synchronizer import (
             SGLangColocatedWeightSynchronizer,
             SGLangDisaggregatedWeightSynchronizer,

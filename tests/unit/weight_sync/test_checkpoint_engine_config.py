@@ -16,15 +16,21 @@
 
 import pytest
 
-from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section,
 )
-from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
+)
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+    check_single_controller_generation,
+    check_vllm,
+    single_controller_config,
 )
 
 
@@ -69,43 +75,82 @@ def test_checkpoint_engine_refit_config_resolves_custom_backend_scope():
 
 def test_checkpoint_engine_refit_config_rejects_legacy_block():
     with pytest.raises(ValueError, match="checkpoint_engine was replaced"):
-        checkpoint_engine_refit_config(
-            {"checkpoint_engine": {"enabled": True, "backend": "nixl"}}
+        check_outdated_config(
+            {
+                "policy": {
+                    "generation": {
+                        "checkpoint_engine": {"enabled": True, "backend": "nixl"}
+                    }
+                }
+            }
         )
 
 
 def test_checkpoint_engine_refit_config_rejects_unknown_selector():
     with pytest.raises(ValueError, match="Unknown vLLM refit transport"):
-        checkpoint_engine_refit_config({"refit_transport": "nixll"})
+        check_vllm({"refit_transport": "nixll", "vllm_cfg": {}})
 
 
-@pytest.mark.parametrize(
-    ("transport", "colocated", "supported"),
-    [
-        ("nixl", False, True),
-        ("package.engine:CustomCheckpointEngine", False, True),
-        ("nixl", True, False),
-        ("nccl_reshard", False, False),
-        ("vllm_zmq_sparse", False, False),
-    ],
-)
-def test_sglang_checkpoint_engine_transport_validation(
-    transport: str, colocated: bool, supported: bool
-) -> None:
-    config = MasterConfig.model_construct(
-        policy={
-            "generation": {
+@pytest.mark.parametrize("transport", ["nixl", "package.engine:CustomCheckpointEngine"])
+def test_sglang_checkpoint_engine_transport_validation(transport: str) -> None:
+    generation = {
+        "backend": "sglang",
+        "colocated": {"enabled": False},
+        "refit_transport": transport,
+        "refit_cfg": {transport: {}},
+        "sglang_cfg": {
+            "dp_size": 1,
+            "pp_size": 1,
+            "quantization": {"scheme": "bf16"},
+            "sglang_fault_tolerance_config": {},
+            "sglang_server_config": {"pause_generation_mode": "retract"},
+        },
+    }
+    check_generation(generation)
+    config = single_controller_config({"generation": generation})
+    config.async_rl.generation_fleet_health.refit_timeout_s = None
+    check_single_controller_generation(config)
+
+    generation["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match="refit_transport"):
+        check_generation(generation)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
+def test_checkpoint_engine_requires_matching_plugin_scope(backend: str) -> None:
+    generation = {
+        "backend": backend,
+        "vllm_cfg": {},
+        "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+        "refit_transport": "package.engine:CustomCheckpointEngine",
+    }
+    with pytest.raises(ValueError, match="requires .*refit_cfg"):
+        check_generation(generation)
+
+
+@pytest.mark.parametrize("transport", [":Engine", "package.engine:", "a:b:c"])
+def test_sglang_rejects_malformed_engine_paths(transport: str) -> None:
+    with pytest.raises(ValueError, match="module:ClassName"):
+        check_generation(
+            {
                 "backend": "sglang",
-                "colocated": {"enabled": colocated},
+                "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                "refit_transport": transport,
+                "refit_cfg": {transport: {}},
+            }
+        )
+
+
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "nixll"])
+def test_sglang_rejects_other_refit_transports(transport: str) -> None:
+    with pytest.raises(ValueError, match="refit_transport"):
+        check_generation(
+            {
+                "backend": "sglang",
+                "sglang_cfg": {"quantization": {"scheme": "bf16"}},
                 "refit_transport": transport,
             }
-        }
-    )
-    if supported:
-        check_generation(config, entrypoint=EntryPoint.GRPO)
-    else:
-        with pytest.raises(ValueError, match="refit_transport"):
-            check_generation(config, entrypoint=EntryPoint.GRPO)
+        )
 
 
 @pytest.mark.parametrize(
@@ -122,7 +167,7 @@ def test_sglang_checkpoint_engine_transport_validation(
 def test_checkpoint_engine_draft_refit_validation(
     backend: str, transport: str | None, draft_enabled: bool, supported: bool
 ) -> None:
-    config = MasterConfig.model_construct(
+    config = GenerationTestConfig(
         policy={
             "draft": Eagle3DraftConfig(enabled=draft_enabled),
             "generation": {

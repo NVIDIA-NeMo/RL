@@ -119,16 +119,6 @@ class ObjectiveReduction:
         """Prepare declared fields while final masks and complete groups coexist."""
         return {}
 
-    def validate_loss_options(
-        self,
-        *,
-        sequence_level_importance_ratios: bool,
-        opd_full: bool,
-        positive_example_nll_weight: float,
-        seq_logprob_error_in_loss: bool,
-    ) -> None:
-        """Validate loss options that could change the reduction's meaning."""
-
     def per_response_weights(
         self, data: Mapping[str, torch.Tensor]
     ) -> torch.Tensor | None:
@@ -378,26 +368,6 @@ class GroupTokenMeanReduction(ObjectiveReduction):
     requires_explicit_denominator: ClassVar[bool] = True
     token_normalized: ClassVar[bool] = False
     extra_fields: ClassVar[tuple[str, ...]] = (GROUP_TOKEN_MEAN_WEIGHT,)
-
-    def validate_loss_options(
-        self,
-        *,
-        sequence_level_importance_ratios: bool,
-        opd_full: bool,
-        positive_example_nll_weight: float,
-        seq_logprob_error_in_loss: bool,
-    ) -> None:
-        """Reject options whose terms or masks would not share the group weights."""
-        if sequence_level_importance_ratios:
-            raise ValueError(
-                "group_token_mean requires sequence_level_importance_ratios=False"
-            )
-        if opd_full or positive_example_nll_weight != 0:
-            raise ValueError("group_token_mean does not support OPD-full or NLL")
-        if seq_logprob_error_in_loss:
-            raise ValueError(
-                "group_token_mean requires masks finalized before training"
-            )
 
     def prepare_batch(
         self,
