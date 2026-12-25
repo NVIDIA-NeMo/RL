@@ -111,6 +111,14 @@ def chunk_list_to_workers(to_chunk: list[Any], num_workers: int) -> list[list[An
     return chunks
 
 
+def resolve_env_name(env_name: str, is_vlm: bool) -> str:
+    """Return the ENV_REGISTRY key that builds the environment for env_name.
+
+    In a VLM run, a name that is not registered (a dataset name such as clevr-cogent) uses "vlm".
+    """
+    return "vlm" if is_vlm and env_name not in ENV_REGISTRY else env_name
+
+
 def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
     assert env_name in ENV_REGISTRY, (
         f"Env name {env_name} is not registered in ENV_REGISTRY. Please call register_env() to register the environment."
