@@ -1082,6 +1082,9 @@ def kd_data_processor(
                 "kd_data_processor expected 'tools' to be a list of objects or None"
             )
         output["tools"] = deepcopy(tools)
+    sample_id = datum_dict.get("sample_id")
+    if sample_id is not None:
+        output["sample_id"] = sample_id
     return output
 
 
