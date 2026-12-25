@@ -68,6 +68,7 @@ from nemo_rl.models.generation.vllm.draft_utils import (
 )
 from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
 from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
+from nemo_rl.models.generation.vllm.spec_decode_max_num_seqs import rollouts_per_engine
 from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
     assert_reload_refit_config_supported,
@@ -296,6 +297,13 @@ class VllmGeneration(GenerationInterface):
         assert self.dp_size % self.vllm_dp_size == 0, (
             f"Data parallel size ({self.dp_size}) must be a multiple of vLLM data parallel size ({self.vllm_dp_size})."
         )
+        per_engine = rollouts_per_engine(
+            self.cfg.get("_rollouts_per_generate_call"),
+            num_engines=self.dp_size,
+            async_engine=self.cfg["vllm_cfg"]["async_engine"],
+        )
+        if per_engine is not None:
+            self.cfg["_rollouts_per_engine"] = per_engine
 
         # Ensure all required VllmConfig fields are present
         missing_keys = [

@@ -78,6 +78,7 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
+    get_grpo_rollouts_per_generate_call,
     get_inference_resources,
     get_reward_model_config,
     get_reward_model_reservation,
@@ -1182,6 +1183,9 @@ def setup(
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
     generation_config["model_name"] = policy_config["model_name"]  # Needed for vLLM
     generation_config["_debug_payload_metrics"] = grpo_config.debug_payload_metrics
+    generation_config["_rollouts_per_generate_call"] = (
+        get_grpo_rollouts_per_generate_call(grpo_config, data_config)
+    )
     remote_transport = None
     remote_synchronizer_cls = None
     remote_baseline_init_refs: list[Any] = []
