@@ -20,8 +20,11 @@ from pydantic import ValidationError
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.models.policy.draft_config import (
+    DFlashDraftConfig,
     DraftOptimizerConfig,
+    DSparkDraftConfig,
     Eagle3DraftConfig,
+    draft_duty_cycle,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
@@ -128,3 +131,32 @@ def test_raw_mapping_draft_config_requests_refit_when_enabled() -> None:
 
     assert draft_refit_enabled({"enabled": True}) is True
     assert draft_refit_enabled({"enabled": False}) is False
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        None,
+        DFlashDraftConfig(enabled=True),
+        DFlashDraftConfig(enabled=True, train_interval=4, train_burst=4),
+        DSparkDraftConfig(enabled=False, train_interval=4, train_burst=1),
+        Eagle3DraftConfig(enabled=True),
+    ],
+    ids=["none", "default", "burst_equals_interval", "disabled", "eagle3"],
+)
+def test_draft_duty_cycle_is_none_when_the_draft_trains_every_update(config) -> None:
+    assert draft_duty_cycle(config) is None
+
+
+def test_draft_duty_cycle_reads_a_block_drafter_model_or_raw_mapping() -> None:
+    assert draft_duty_cycle(
+        DSparkDraftConfig(enabled=True, train_interval=12, train_burst=2)
+    ) == (12, 2)
+    assert draft_duty_cycle(
+        {
+            "speculator_type": "dflash",
+            "enabled": True,
+            "train_interval": 24,
+            "train_burst": 1,
+        }
+    ) == (24, 1)

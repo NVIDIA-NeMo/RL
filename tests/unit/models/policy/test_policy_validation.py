@@ -448,6 +448,83 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     mock_from_config.assert_called_once_with("test/model", model_config)
 
 
+def _duty_cycled_draft_config(speculator_type, *, train_interval, train_burst):
+    config = create_automodel_config("test-model", tp=1)
+    config["dynamic_batching"]["enabled"] = False
+    config["draft"] = {
+        "speculator_type": speculator_type,
+        "enabled": True,
+        "model_name": "draft",
+        "train_interval": train_interval,
+        "train_burst": train_burst,
+    }
+    return MasterConfig.model_construct(policy=config)
+
+
+@pytest.mark.parametrize(
+    "make_policy", [create_automodel_config, create_megatron_config]
+)
+@pytest.mark.parametrize("key", ["train_interval", "train_burst"])
+def test_eagle3_draft_rejects_a_duty_cycle(make_policy, key):
+    """EAGLE-3 trains every update, so a duty-cycle key must not pass silently."""
+    policy = make_policy("test-model", tp=1)
+    policy["draft"] = {
+        "speculator_type": "eagle3",
+        "enabled": True,
+        "model_name": "draft",
+        key: 4,
+    }
+
+    with pytest.raises(
+        ValueError, match=f"draft.{key}.*speculator_type dspark or dflash"
+    ):
+        check_policy(
+            MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
+        )
+
+
+@pytest.mark.parametrize("speculator_type", ["dspark", "dflash"])
+def test_block_draft_rejects_a_train_burst_longer_than_its_interval(
+    speculator_type,
+):
+    config = _duty_cycled_draft_config(speculator_type, train_interval=4, train_burst=5)
+
+    with pytest.raises(ValueError, match="train_burst.*train_interval"):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(("train_interval", "train_burst"), [(12, 1), (4, 4)])
+def test_block_draft_accepts_a_train_burst_within_its_interval(
+    train_interval, train_burst
+):
+    config = _duty_cycled_draft_config(
+        "dflash", train_interval=train_interval, train_burst=train_burst
+    )
+
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [EntryPoint.SFT, EntryPoint.DPO, EntryPoint.PPO, EntryPoint.DISTILLATION],
+)
+def test_draft_duty_cycle_is_unsupported_outside_grpo(entrypoint):
+    """Only the GRPO loops pass the update index that picks the training updates."""
+    config = _duty_cycled_draft_config("dflash", train_interval=12, train_burst=1)
+
+    with pytest.raises(ValueError, match="draft.train_interval"):
+        check_policy_support(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL, EntryPoint.NONE]
+)
+def test_draft_duty_cycle_is_supported_for_grpo(entrypoint):
+    config = _duty_cycled_draft_config("dflash", train_interval=12, train_burst=1)
+
+    check_policy_support(config, entrypoint=entrypoint)
+
+
 def test_nvfp4_pertoken_rejects_automodel_training_backend():
     config = create_automodel_config("test-model", tp=1)
     config["generation"]["backend"] = "vllm"
