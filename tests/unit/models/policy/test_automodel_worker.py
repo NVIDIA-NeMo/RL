@@ -329,6 +329,32 @@ def test_prepare_for_lp_inference_keep_train_buffers(monkeypatch, keep_train_buf
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_inference_and_training_prep_sample_gpu_memory(monkeypatch):
+    """The same phase boundaries as the Megatron worker's allocator samples."""
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    tags = []
+
+    worker.model = _FakeTrainableModel()
+    worker.optimizer = object()
+    worker.cpu_offload = False
+    worker.offload_optimizer_for_logprob = True
+    worker.move_to_cuda = lambda model: model
+    worker.move_optimizer_to_device = lambda device: None
+    worker._log_gpu_mem = tags.append
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: MagicMock())
+
+    AutomodelPolicyWorkerImpl.prepare_for_lp_inference(worker)
+    AutomodelPolicyWorkerImpl.prepare_for_training(worker)
+
+    assert tags == ["lp_prep_enter", "lp_prep_exit", "train_prep_exit"]
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 @pytest.mark.parametrize("entry", ["offload_before_refit", "offload_after_refit"])
 def test_offload_releases_moe_dispatcher_state_before_empty_cache(monkeypatch, entry):
     """MoE dispatch state must be released before the allocator cache is emptied.
