@@ -841,8 +841,23 @@ class AutomodelPolicyWorkerImpl(
         # Initialize reference model if requested. With deferred loading the
         # model still holds the base (model_name) weights here, so the KL
         # reference stays anchored to the same policy across resumes.
+        lora_cfg = (config.get("automodel_cfg") or {}).get("lora_cfg") or {}
+        self.reference_policy_mode = (
+            str(lora_cfg.get("reference_policy_mode", "init_snapshot"))
+            if self.lora_enabled
+            else "init_snapshot"
+        )
+        if self.reference_policy_mode not in ("init_snapshot", "base_adapter"):
+            raise ValueError(
+                "lora_cfg.reference_policy_mode must be 'init_snapshot' or "
+                f"'base_adapter', got {self.reference_policy_mode!r}"
+            )
+        if self.reference_policy_mode == "base_adapter" and lora_cfg.get("use_dora"):
+            raise ValueError(
+                "lora_cfg.reference_policy_mode='base_adapter' does not support use_dora=true."
+            )
         self.reference_model_state_dict = None
-        if init_reference_model:
+        if init_reference_model and self.reference_policy_mode != "base_adapter":
             self.reference_model_state_dict = setup_reference_model_state(
                 self.model, lora_enabled=self.lora_enabled
             )
@@ -1549,6 +1564,7 @@ class AutomodelPolicyWorkerImpl(
         data: BatchedDataDict[Any],
         micro_batch_size: Optional[int] = None,
         require_router_replay: bool = True,
+        apply_sampling_filter: Optional[bool] = None,
     ) -> BatchedDataDict[LogprobOutputSpec]:
         """Get the logprobs of the model for a batch of data.
 
@@ -1577,11 +1593,19 @@ class AutomodelPolicyWorkerImpl(
         all_log_probs = []
         self.model.eval()
 
+        effective_sampling_params = self.sampling_params
+        if apply_sampling_filter is False and effective_sampling_params is not None:
+            effective_sampling_params = TrainingSamplingParams(
+                top_k=None,
+                top_p=1.0,
+                temperature=effective_sampling_params.temperature,
+            )
+
         # Create logprobs post-processor
         logprobs_post_processor = LogprobsPostProcessor(
             cfg=self.cfg,
             enable_seq_packing=self.enable_seq_packing,
-            sampling_params=self.sampling_params,
+            sampling_params=effective_sampling_params,
         )
 
         if self.pipeline is not None:
@@ -2013,14 +2037,45 @@ class AutomodelPolicyWorkerImpl(
 
     @contextmanager
     def use_reference_model(self) -> Generator[None, None, None]:
-        """Context manager that temporarily swaps the reference model and active model.
+        """Context manager that temporarily exposes the reference policy weights.
 
-        On entry: Moves model to CPU, moves reference_model to CUDA. Swaps the references.
-                  Also disables top-k/top-p filtering since the reference policy's distribution
-                  is different from the current policy, making filtered logprobs incompatible.
-        On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
+        In ``reference_policy_mode="base_adapter"`` (LoRA only), temporarily sets
+        adapter scales to 0.0 (zero CPU snapshot overhead, zero extra VRAM).
+        Otherwise swaps in ``self.reference_model_state_dict`` and restores on exit.
         """
         with torch.no_grad():
+            saved_sampling_params = self.sampling_params
+            if saved_sampling_params is not None:
+                self.sampling_params = TrainingSamplingParams(
+                    top_k=None,
+                    top_p=1.0,
+                    temperature=saved_sampling_params.temperature,
+                )
+            else:
+                self.sampling_params = None
+
+            if (
+                self.lora_enabled
+                and getattr(self, "reference_policy_mode", "init_snapshot")
+                == "base_adapter"
+            ):
+                saved_scales: list[tuple[nn.Module, float]] = []
+                for module in self.model.modules():
+                    if isinstance(module, LinearLoRA) or hasattr(
+                        module, "lora_gate_and_up_A"
+                    ):
+                        saved_scales.append(
+                            (module, float(getattr(module, "scale", 1.0)))
+                        )
+                        module.scale = 0.0
+                try:
+                    yield
+                finally:
+                    self.sampling_params = saved_sampling_params
+                    for module, orig_scale in saved_scales:
+                        module.scale = orig_scale
+                return
+
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
                 reference_model_state_items(self.model, lora_enabled=self.lora_enabled),
@@ -2034,34 +2089,18 @@ class AutomodelPolicyWorkerImpl(
                 val = to_local_if_dtensor(v)
                 val.copy_(self.reference_model_state_dict[k])
 
-            # Temporarily disable top-k/top-p filtering for reference policy logprobs.
-            # The reference policy has different weights, so its top-k/top-p set is
-            # inherently different from the current policy. Using filtered logprobs
-            # would cause -inf mismatches that cannot be resolved by masking.
-            # Note: We keep temperature scaling since it was applied to prev_logprobs.
-            saved_sampling_params = self.sampling_params
-            if saved_sampling_params is not None:
-                self.sampling_params = TrainingSamplingParams(
-                    top_k=None,
-                    top_p=1.0,
-                    temperature=saved_sampling_params.temperature,
-                )
-            else:
-                self.sampling_params = None
+            try:
+                yield
+            finally:
+                # Restore sampling_params
+                self.sampling_params = saved_sampling_params
 
-            # - self.model is the original reference_model, now on CUDA
-            # - curr_state_dict is the train model, now on CPU
-            yield
-
-            # Restore sampling_params
-            self.sampling_params = saved_sampling_params
-
-            # Restore train model state_dict
-            for k, v in reference_model_state_items(
-                self.model, lora_enabled=self.lora_enabled
-            ):
-                val = to_local_if_dtensor(v)
-                val.copy_(curr_state_dict[k])
+                # Restore train model state_dict
+                for k, v in reference_model_state_items(
+                    self.model, lora_enabled=self.lora_enabled
+                ):
+                    val = to_local_if_dtensor(v)
+                    val.copy_(curr_state_dict[k])
 
     def _add_noise_to_weights(self) -> None:
         """Add small Gaussian noise to the weights of the model. Note that this is used for testing purposes only."""
