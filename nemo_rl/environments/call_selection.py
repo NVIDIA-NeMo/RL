@@ -298,13 +298,12 @@ class TerminalNotIdentified(ValueError):
 
 
 def resolve_scored_terminal(
-    records: list[CallRecord], result: dict[str, Any]
+    records: list[CallRecord], result: dict[str, Any], *, allow_heuristic: bool = False
 ) -> tuple[CallRecord, str, str]:
-    """Name the scored call: witness attribution, else the parent-link heuristic.
+    """Return the scored call, selection method and attribution reason.
 
-    Returns ``(record, terminal_selection, attribution_reason)``. A declared
-    terminal that no witness confirms never falls back to the heuristic.
-    Raises ``TerminalNotIdentified`` when neither stage names a call.
+    Only telemetry may enable graph inference when no terminal was declared.
+    Raise ``TerminalNotIdentified`` if no permitted method identifies the call.
     """
     # Defer the optional Gym dependency until the policy is executed.
     from nemo_gym.token_id_capture.staging import resolve_terminal, select_terminal_call
@@ -324,6 +323,8 @@ def resolve_scored_terminal(
         raise TerminalNotIdentified(
             "declared terminal is not attributable: " + attribution.reason
         )
+    if not allow_heuristic:
+        raise TerminalNotIdentified("no scored terminal: " + attribution.reason)
     heuristic = select_terminal_call(records)
     if heuristic.terminal_model_call_id is None:
         raise TerminalNotIdentified(
