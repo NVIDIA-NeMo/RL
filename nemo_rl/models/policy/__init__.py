@@ -247,6 +247,9 @@ class AutomodelConfig(TypedDict):
     # Bitwise-reproducible forward/backward via deterministic kernels, at some
     # step-time cost. Applies to policy workers only.
     deterministic: NotRequired[bool]
+    # Chunked logprob backward writes its grad into the logits' storage (one fewer
+    # logits-sized buffer); needs logprob_chunk_size, TP=CP=1, no packing or top-k/top-p.
+    reuse_logits_storage: NotRequired[bool]
 
 
 class SequencePackingConfigDisabled(TypedDict):
