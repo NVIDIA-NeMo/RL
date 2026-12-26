@@ -71,9 +71,10 @@ def test_grpo_rollouts_per_generate_call(grpo, expected):
     assert get_grpo_rollouts_per_generate_call(grpo, SINGLE_DATALOADER) == expected
 
 
-def test_multiple_dataloaders_use_the_larger_of_step_and_loader_prompts():
+def test_multiple_dataloaders_generate_the_whole_step():
+    # Each call carries the whole step; GRPO requires the loader size to divide it.
     grpo = GRPOConfig(
         num_prompts_per_step=16, num_generations_per_prompt=8, val_batch_size=None
     )
-    data = {"use_multiple_dataloader": True, "num_prompts_per_dataloader": 24}
-    assert get_grpo_rollouts_per_generate_call(grpo, data) == 24 * 8
+    data = {"use_multiple_dataloader": True, "num_prompts_per_dataloader": 8}
+    assert get_grpo_rollouts_per_generate_call(grpo, data) == 16 * 8
