@@ -130,7 +130,11 @@ def convert_draft_dcp_to_hf(
             raise RuntimeError(
                 f"{weights_path} does not read back as the exported draft tensors."
             )
-        shutil.copy(os.path.join(original_dir, "config.json"), staging_dir)
+        # copyfile, not copy: the umask, not the source file's mode, sets config.json's mode.
+        shutil.copyfile(
+            os.path.join(original_dir, "config.json"),
+            os.path.join(staging_dir, "config.json"),
+        )
         os.rename(staging_dir, hf_ckpt_path)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
