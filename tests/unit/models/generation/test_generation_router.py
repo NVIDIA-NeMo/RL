@@ -185,6 +185,36 @@ class TestEndpointSurface:
 
 
 class TestBackendSelection:
+    def test_serial_requests_share_idle_backends(self) -> None:
+        busy, first, second = _Backend("busy"), _Backend("first"), _Backend("second")
+
+        async def _main() -> None:
+            async with _Harness([busy, first, second]) as harness:
+                harness.router._inflight[busy.url] = 1
+                for _ in range(6):
+                    status, _, _ = await harness.call("/v1/chat/completions")
+                    assert status == 200
+                assert busy.requests == []
+                assert len(first.requests) == len(second.requests) == 3
+
+        asyncio.run(_main())
+
+    def test_client_retry_after_backend_500_reaches_another_idle_backend(self) -> None:
+        first, second = sorted([_Backend("a"), _Backend("b")], key=lambda b: b.url)
+        first.status = 500
+
+        async def _main() -> None:
+            async with _Harness([first, second]) as harness:
+                status, _, _ = await harness.call("/v1/chat/completions")
+                assert status == 500
+                assert second.requests == []
+                harness.router.set_serving_backends([second.url, first.url])
+                status, _, _ = await harness.call("/v1/chat/completions")
+                assert status == 200
+                assert len(first.requests) == len(second.requests) == 1
+
+        asyncio.run(_main())
+
     def test_only_serving_backends_receive_traffic(self):
         alive, dead = _Backend("alive"), _Backend("dead")
 
@@ -524,8 +554,7 @@ class TestBackendErrorHandling:
         asyncio.run(_main())
 
     def test_the_failing_backend_leaves_the_serving_set(self):
-        """The reflex. Without it least-outstanding returns the corpse to inflight=0 and
-        picks it for every subsequent request -- worse than the round-robin replaced."""
+        """Even when its inflight count returns to zero, a failed backend stays out."""
         wedged, healthy = _HangingBackend("wedged"), _Backend("healthy")
 
         async def _main():
