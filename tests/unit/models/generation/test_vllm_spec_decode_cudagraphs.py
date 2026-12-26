@@ -240,3 +240,22 @@ def test_vllm_eager_mode_is_reported_as_none():
         ),
     )
     assert report_cudagraph_modes(runner) == {"target": "NONE"}
+
+
+@pytest.mark.vllm
+def test_worker_extension_rpc_reports_its_model_runner_graph_modes():
+    from nemo_rl.models.generation.vllm.vllm_backend import (
+        VllmInternalWorkerExtension,
+    )
+
+    ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
+    ext.model_runner = SimpleNamespace(
+        cudagraph_manager=_manager(FakeCUDAGraphMode.FULL_AND_PIECEWISE),
+        speculator=SimpleNamespace(
+            query_cudagraph_manager=_manager(FakeCUDAGraphMode.FULL_DECODE_ONLY)
+        ),
+    )
+    assert ext.report_cudagraph_modes() == {
+        "target": "FULL_AND_PIECEWISE",
+        "speculator.query_cudagraph_manager": "FULL_DECODE_ONLY",
+    }
