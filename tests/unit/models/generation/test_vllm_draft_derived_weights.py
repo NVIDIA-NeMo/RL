@@ -160,9 +160,12 @@ def test_refresh_without_a_runner_hook_does_nothing(runner):
 @pytest.mark.vllm
 def test_swap_with_vllms_helpers(monkeypatch):
     torch = pytest.importorskip("torch")
-    lm_head_module = pytest.importorskip(LM_HEAD_MODULE)
-    if not hasattr(lm_head_module, "share_source_lm_heads"):
-        pytest.skip("this vLLM has no quantized lm_head copies")
+    from vllm.model_executor.layers.quantization.online import lm_head as lm_head_module
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    # Fail, not skip: the refit silently drops the swap and the refresh when the
+    # pinned vLLM lacks these.
+    assert callable(getattr(GPUModelRunner, "on_target_weights_replaced", None))
 
     source = torch.nn.Linear(4, 8, bias=False)
     copy = torch.nn.Linear(4, 8, bias=False)
