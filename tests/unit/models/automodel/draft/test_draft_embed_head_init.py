@@ -164,3 +164,14 @@ def test_fsdp2_sharded_policy_weights_are_gathered(tmp_path):
             torch.distributed.destroy_process_group()
     assert torch.equal(draft.embed_tokens.weight, embed.to(torch.bfloat16))
     assert torch.equal(draft.lm_head.weight, head.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_copy_is_logged_on_rank_zero_only(tmp_path, monkeypatch, capsys, rank):
+    config = _draft_config()
+    path = _write_checkpoint(tmp_path, config, omit=("lm_head.weight",))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: rank)
+    _load(path, config, _Policy())
+    logged = "copied the policy's values" in capsys.readouterr().out
+    assert logged == (rank == 0)
