@@ -147,7 +147,7 @@ With `draft_sample_method: "probabilistic"`, vLLM keeps a `[max_num_seqs, num_sp
 | --- | --- | --- | --- |
 | `grpo-qwen3-8b-4n8g-automodel-dflash.yaml`: `num_speculative_tokens: 7`, 32 colocated engines at TP 1; train 32 x 16, validation 960 x 1 | 30 | `32` (was `1024`) | 0.06 GiB (was 2.03 GiB) |
 
-An explicit `policy.generation.vllm_kwargs.max_num_seqs` always wins, including `null` for vLLM's default. NeMo RL warns when an explicit value is more than twice the derived one, and when it cannot derive a value (the async engine, or an entrypoint other than GRPO's), with the cache size at 1,024 slots (the synchronous engine's default on H100, H200 and B200 GPUs).
+An explicit `policy.generation.vllm_kwargs.max_num_seqs` always wins, including `null` for vLLM's default. NeMo RL warns when an explicit value is more than twice the derived one, and when it cannot derive a value (the async engine, or an entrypoint other than GRPO's), with the cache size at 1,024 slots (the synchronous engine's default on GPUs with at least 70 GiB other than A100 and GB10).
 
 ### Limitations
 

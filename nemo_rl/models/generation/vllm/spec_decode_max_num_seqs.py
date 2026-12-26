@@ -20,7 +20,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# vLLM's largest default max_num_seqs (the LLM class on GPUs with 70 GiB or more).
+# vLLM's default max_num_seqs for the synchronous engine on GPUs with at least
+# 70 GiB other than A100 and GB10.
 VLLM_SYNC_DEFAULT_MAX_NUM_SEQS = 1024
 # vLLM's CUDA-graph batch sizes are multiples of 8.
 MAX_NUM_SEQS_ALIGNMENT = 8
@@ -120,9 +121,10 @@ def spec_decode_max_num_seqs(
             "Speculative decoding with probabilistic drafts and no max_num_seqs "
             "(unset with an unknown per-engine rollout count, as with the async "
             "engine or a non-GRPO entrypoint, or set to null), so vLLM's default "
-            "applies. At %d slots (the synchronous engine's default on H100, H200 "
-            "and B200 GPUs; the async engine's is 128) %s, plus a profiling "
-            "transient of the same size, that the KV cache could use. Set "
+            "applies. At %d slots (the synchronous engine's default on GPUs with at "
+            "least 70 GiB other than A100 and GB10; the async engine's is 128) %s, "
+            "plus a profiling transient of the same size, that the KV cache could "
+            "use. Set "
             "policy.generation.vllm_kwargs.max_num_seqs to the most requests one "
             "engine runs at once.",
             VLLM_SYNC_DEFAULT_MAX_NUM_SEQS,
