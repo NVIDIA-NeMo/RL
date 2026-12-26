@@ -21,7 +21,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 # vLLM's largest default max_num_seqs (the LLM class on GPUs with 70 GiB or more).
-VLLM_LARGEST_DEFAULT_MAX_NUM_SEQS = 1024
+VLLM_SYNC_DEFAULT_MAX_NUM_SEQS = 1024
 # vLLM's CUDA-graph batch sizes are multiples of 8.
 MAX_NUM_SEQS_ALIGNMENT = 8
 # An explicit max_num_seqs above this multiple of the derived value warns.
@@ -125,9 +125,9 @@ def spec_decode_max_num_seqs(
             "transient of the same size, that the KV cache could use. Set "
             "policy.generation.vllm_kwargs.max_num_seqs to the most requests one "
             "engine runs at once.",
-            VLLM_LARGEST_DEFAULT_MAX_NUM_SEQS,
+            VLLM_SYNC_DEFAULT_MAX_NUM_SEQS,
             _draft_logits_memory(
-                VLLM_LARGEST_DEFAULT_MAX_NUM_SEQS,
+                VLLM_SYNC_DEFAULT_MAX_NUM_SEQS,
                 num_speculative_tokens,
                 vllm_kwargs,
                 hf_config,
