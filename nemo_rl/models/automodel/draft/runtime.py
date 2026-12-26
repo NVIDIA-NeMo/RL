@@ -193,7 +193,7 @@ class DSparkRuntime(_DraftRuntimeBase):
                 -1, self.draft_model._get_d2t_target_ids().to(teacher_logits.device)
             )
         # Targets that train without autocast (non-HF MoE) can capture float32; cast
-        # before the CP gather, as the EAGLE-3 path does.
+        # before the CP gather.
         target_hidden_states = self.capture.collect().to(
             self.draft_model.fc.weight.dtype
         )
