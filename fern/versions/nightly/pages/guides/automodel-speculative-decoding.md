@@ -146,7 +146,8 @@ Architecture fields (block size, target layer ids, mask token id, aux capture la
 ### Draft Training Time
 
 With a drafter enabled, GRPO logs `timing/train/policy_training/draft_train`: the seconds the first policy worker spent in that step on the drafter's own training work, which is its forward and loss on every microbatch plus its gradient sync and clip.
-The drafter's share of the shared backward pass and optimizer step cannot be separated from the policy's, so the value is a lower bound on the cost of co-training.
+It leaves out the drafter's share of the shared backward pass and optimizer step, which cannot be separated from the policy's.
+It also includes time the first worker waits inside the drafter's data-parallel collectives for slower workers to catch up, so read it as an estimate of the cost of co-training, not a lower bound.
 It is measured with CUDA events read after the step's existing host synchronization, so it adds no device synchronization.
 
 ## How It Works
