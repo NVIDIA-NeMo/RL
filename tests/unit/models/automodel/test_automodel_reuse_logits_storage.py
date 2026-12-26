@@ -30,6 +30,7 @@ except ImportError:
 
 from nemo_rl.algorithms.loss.interfaces import LossInputType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel.data import ProcessedInputs
 from nemo_rl.models.automodel.train import LossPostProcessor
 
 pytestmark = pytest.mark.automodel
@@ -274,3 +275,84 @@ def test_reuse_is_refused_off_the_chunked_logprob_path(
     )
     with pytest.raises(ValueError, match="reuse_logits_storage"):
         processor(logits, data, None, torch.tensor(1), torch.tensor(8), cp_sharder=None)
+
+
+class _CanonicalTokenLayout:
+    """A context-parallel token layout that keeps every token in place."""
+
+    def shard_token_tensor(
+        self, tensor: torch.Tensor, *, seq_dim: int, fill: int
+    ) -> torch.Tensor:
+        return tensor
+
+    def gather_token_tensor(
+        self, tensor: torch.Tensor, *, seq_dim: int, trim: bool
+    ) -> torch.Tensor:
+        return tensor
+
+
+def _reuse_processor(
+    tp_mesh: Any, *, cp_size: int = 1, packing: bool = False
+) -> LossPostProcessor:
+    return LossPostProcessor(
+        loss_fn=WeightedTokenLoss(),
+        cfg={
+            "logprob_chunk_size": CHUNK,
+            "automodel_cfg": {"reuse_logits_storage": True},
+        },
+        cp_mesh=tp_mesh,
+        cp_size=cp_size,
+        dp_size=1,
+        enable_seq_packing=packing,
+        tp_mesh=tp_mesh,
+    )
+
+
+def test_reuse_is_refused_under_context_parallelism(singleton_tp_mesh):
+    """The CP branch does not pass the flag on, so the key must fail rather than be ignored."""
+    processor = _reuse_processor(singleton_tp_mesh, cp_size=2)
+    logits = torch.randn(1, SEQ, VOCAB, requires_grad=True) * 1.0
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.randint(0, VOCAB, (1, SEQ)),
+            "weights": torch.randn(1, SEQ - 1),
+        }
+    )
+    with pytest.raises(ValueError, match="reuse_logits_storage"):
+        loss, _ = processor(
+            logits,
+            data,
+            None,
+            torch.tensor(1),
+            torch.tensor(SEQ - 1),
+            cp_sharder=_CanonicalTokenLayout(),
+        )
+        loss.backward()
+
+
+def test_reuse_is_refused_with_sequence_packing(singleton_tp_mesh):
+    """Packed sequences are views of one logits tensor, so one grad write breaks the next backward."""
+    processor = _reuse_processor(singleton_tp_mesh, packing=True)
+    length = 6
+    logits = torch.randn(1, 2 * length, VOCAB, requires_grad=True) * 1.0
+    input_ids = torch.randint(0, VOCAB, (2, length))
+    data = BatchedDataDict(
+        {"input_ids": input_ids, "weights": torch.randn(2, length - 1)}
+    )
+    processed_inputs = ProcessedInputs(
+        input_ids=input_ids.reshape(1, -1),
+        seq_len=2 * length,
+        flash_attn_kwargs=SimpleNamespace(
+            cu_seqlens_q=torch.tensor([0, length, 2 * length], dtype=torch.int32)
+        ),
+    )
+    with pytest.raises(ValueError, match="reuse_logits_storage"):
+        loss, _ = processor(
+            logits,
+            data,
+            processed_inputs,
+            torch.tensor(2),
+            torch.tensor(2 * (length - 1)),
+            cp_sharder=None,
+        )
+        loss.backward()
