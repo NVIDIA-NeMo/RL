@@ -69,7 +69,7 @@ def _draft_logits_memory(
         vocab_size=vocab_size,
         head_dtype_bytes=4 if head_dtype == "float32" else 2,
     )
-    return f"vLLM keeps {gib:.2f} GiB of draft logits"
+    return f"vLLM keeps about {gib:.2f} GiB of draft logits"
 
 
 def spec_decode_max_num_seqs(
@@ -120,8 +120,9 @@ def spec_decode_max_num_seqs(
             "Speculative decoding with probabilistic drafts and no max_num_seqs "
             "(unset with an unknown per-engine rollout count, as with the async "
             "engine or a non-GRPO entrypoint, or set to null), so vLLM's default "
-            "applies. At up to %d slots %s, plus a profiling transient of the same "
-            "size, that the KV cache could use. Set "
+            "applies. At %d slots (the synchronous engine's default on H100, H200 "
+            "and B200 GPUs; the async engine's is 128) %s, plus a profiling "
+            "transient of the same size, that the KV cache could use. Set "
             "policy.generation.vllm_kwargs.max_num_seqs to the most requests one "
             "engine runs at once.",
             VLLM_LARGEST_DEFAULT_MAX_NUM_SEQS,
