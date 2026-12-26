@@ -154,7 +154,7 @@ def _adapt_zlab_dflash_config(
     if not hasattr(flat_config, "enable_confidence_head"):
         flat_config.enable_confidence_head = False
     # vLLM serves sliding_attention layers causally inside the block, with their window;
-    # is_causal (else dflash_config.causal) overrides causality; use_swa windows all.
+    # is_causal (else dflash_config.causal) overrides causality; use_swa windows every layer when none is sliding.
     causal = getattr(flat_config, "is_causal", None)
     if causal is None:
         causal = dflash_config.get("causal")
