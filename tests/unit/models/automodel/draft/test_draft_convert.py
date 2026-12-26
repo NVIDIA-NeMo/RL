@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import stat
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -308,3 +309,32 @@ def test_the_export_gets_the_modes_os_makedirs_and_open_give(tmp_path, umask):
 
     assert mode(tmp_path / "hf") == mode(tmp_path / "plain_dir")
     assert mode(tmp_path / "hf" / "model.safetensors") == mode(tmp_path / "plain_file")
+
+
+def test_cli_passes_draft_model_name_and_omit_embed_and_head(tmp_path, monkeypatch):
+    """--draft-model-name finds a starting checkpoint that moved after the run."""
+    from examples.converters import convert_draft_dcp_to_hf as cli
+
+    run = _save_run(tmp_path)
+    moved = tmp_path / "moved"
+    run.original_dir.rename(moved)
+    out = tmp_path / "hf"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "convert_draft_dcp_to_hf.py",
+            "--dcp-ckpt-path",
+            run.weights_path,
+            "--hf-ckpt-path",
+            str(out),
+            "--draft-model-name",
+            str(moved),
+            "--omit-embed-and-head",
+        ],
+    )
+
+    cli.main()
+
+    exported = load_file(str(out / "model.safetensors"))
+    assert set(exported) == set(load_file(str(moved / "model.safetensors")))
