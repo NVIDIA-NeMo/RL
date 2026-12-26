@@ -28,6 +28,7 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_megatron_enabled,
     is_validation_enabled,
+    windowed_can_close_short,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -513,6 +514,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         lora_enabled = bool(lora and lora["enabled"])
         draft = get_draft_config(policy)
         dapo = grpo is not None and grpo.use_dynamic_sampling
+        supported_samplers = ("in_order", "ready_first", "weight_fifo", "windowed")
 
         # streaming training
         if pp_enabled and grpo is not None and streaming:
@@ -520,6 +522,26 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",
                 suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+            )
+        if (
+            streaming
+            and sampler.name in supported_samplers
+            and sampler.name != "in_order"
+        ):
+            raise_unsupported_feature(
+                feature=f"async_rl.sampler.name='{sampler.name}' with Automodel streaming",
+                condition="using SingleController",
+                suggestion=(
+                    "use async_rl.sampler.name=in_order, or switch to full-batch dispatch "
+                    "by setting async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step."
+                ),
+            )
+
+        if pp_enabled and windowed_can_close_short(config):
+            raise_unsupported_feature(
+                feature=f"policy.automodel_cfg.pipeline_parallel_size={automodel['pipeline_parallel_size']} with windowed sampling",
+                condition="using SingleController with Automodel and finite epochs",
+                suggestion="set grpo.max_num_epochs=null to cycle the data or set policy.automodel_cfg.pipeline_parallel_size=1.",
             )
 
         unsupported = {
@@ -564,7 +586,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
             "token_capture.enabled": token_capture.enabled,
-            "async_rl.sampler.name": sampler.name != "in_order",
+            "async_rl.sampler.name": sampler.name not in supported_samplers,
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
                 failure.max_consecutive_dropped_prompts
@@ -577,9 +599,15 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using SingleController with Automodel",
                 suggestion=(
                     "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
-                    "in_order sampling and no prompt drops, or switch to Megatron. "
+                    f"a supported async_rl.sampler.name ({', '.join(supported_samplers)}), "
+                    "and no prompt drops, or switch to Megatron. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
+                ),
+                tracking_url=(
+                    "https://github.com/NVIDIA-NeMo/RL/issues/5090"
+                    if "async_rl.sampler.name" in enabled
+                    else None
                 ),
             )
 

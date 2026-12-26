@@ -108,6 +108,7 @@ from nemo_rl.config.utils import (
     is_ppo_run,
     rollout_snapshots_enabled,
     uses_reward_model,
+    windowed_can_close_short,
 )
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
@@ -2326,6 +2327,7 @@ def setup_single_controller(
                     < algo_cfg.num_prompts_per_step
                     or policy_config["dynamic_batching"]["enabled"]
                     or algo_cfg.use_dynamic_sampling
+                    or windowed_can_close_short(master_config)
                 ):
                     trainer.run_all_workers_single_data("validate_sc_moe_gates")
                 if is_lora_enabled(policy_config):

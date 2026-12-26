@@ -25,6 +25,9 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
     from nemo_rl.algorithms.ppo import PPOConfig
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
     from nemo_rl.data import DataConfig
     from nemo_rl.environments.reward_model_environment import (
         RewardModelEnvironmentConfig,
@@ -249,6 +252,15 @@ def rollout_snapshots_enabled(config: BaseModel) -> bool:
     return (
         config.rollout_checkpointing.snapshot_attempt_interval_s is not None
         or config.rollout_recovery.turn_checkpointing_enabled
+    )
+
+
+def windowed_can_close_short(config: SingleControllerMasterConfig) -> bool:
+    """Windowed evictions can leave a partial batch when the dataset runs out."""
+    return (
+        config.async_rl.sampler.name == "windowed"
+        and config.grpo is not None
+        and config.grpo.max_num_epochs is not None
     )
 
 

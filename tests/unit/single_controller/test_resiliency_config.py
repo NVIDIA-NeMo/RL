@@ -33,6 +33,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     QueueRecycleSamplerConfig,
     SamplerConfig,
+    WeightFifoSamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
@@ -332,6 +333,48 @@ def test_queue_recycle_inflight_limits(
         max_inflight_prompts=inflight_prompts,
     )
     cfg.grpo.max_num_epochs = None
+    with expectation:
+        check_single_controller(cfg)
+
+
+@pytest.mark.parametrize(
+    "groups,minimum,lookahead,inflight,colocated,expectation",
+    [
+        (2, 2, 0, 1, False, nullcontext()),
+        (1, 1, 2, 1, False, nullcontext()),
+        (2, 2, 1, 1, False, pytest.raises(ValueError, match="weight_fifo.*at least 2")),
+        (2, 2, 1, 2, False, nullcontext()),
+        (2, 2, 2, 3, False, pytest.raises(ValueError, match="weight_fifo.*at least 4")),
+        (2, 2, 2, 4, False, nullcontext()),
+        (4, 1, 1, 1, False, nullcontext()),
+        (4, 2, 1, 3, False, pytest.raises(ValueError, match="weight_fifo.*at least 4")),
+        (4, 2, 1, 4, False, nullcontext()),
+        (2, 2, 0, 1, True, nullcontext()),
+        (2, 2, 1, 2, True, pytest.raises(ValueError, match="weight_fifo.*at least 4")),
+        (2, 2, 1, 3, True, pytest.raises(ValueError, match="weight_fifo.*at least 4")),
+        (2, 2, 1, 4, True, nullcontext()),
+    ],
+)
+def test_weight_fifo_inflight_limits(
+    groups: int,
+    minimum: int,
+    lookahead: int,
+    inflight: int,
+    colocated: bool,
+    expectation: AbstractContextManager,
+) -> None:
+    cfg = _master_config(
+        sampler=WeightFifoSamplerConfig(max_staleness_versions=lookahead),
+        num_prompts_per_step=groups,
+        max_inflight_prompts=inflight,
+        max_buffered_rollouts=groups * (lookahead + 1),
+    )
+    cfg.async_rl.min_groups_for_streaming_train = minimum
+    if colocated:
+        cfg.policy["generation"] = {
+            "backend": "megatron",
+            "colocated": {"enabled": True},
+        }
     with expectation:
         check_single_controller(cfg)
 
