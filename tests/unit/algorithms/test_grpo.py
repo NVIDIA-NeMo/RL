@@ -4412,6 +4412,31 @@ def test_automodel_fp8_kv_cache_guard(
         check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
+def test_setup_rejects_a_refit_not_waiting_for_rewards_with_nemo_gym(
+    mock_grpo_components,
+):
+    """NeMo-Gym rollouts do not report a sample's last generation, so the refit would still wait."""
+    from nemo_rl.algorithms.grpo import setup
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.async_grpo.enabled = True
+    master_config.grpo.async_grpo.refit_waits_for_rewards = False
+
+    with (
+        patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True),
+        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
+        pytest.raises(ValueError, match="refit_waits_for_rewards=false needs"),
+    ):
+        setup(
+            master_config,
+            tokenizer=MagicMock(),
+            dataset=MagicMock(),
+            val_dataset=None,
+        )
+
+    mock_logger.assert_not_called()
+
+
 def test_legacy_grpo_rejects_agent_overrides(mock_grpo_components):
     """Only the SingleController advantage stage applies grpo.agent_overrides."""
     master_config = mock_grpo_components["master_config"]

@@ -135,6 +135,30 @@ def _caused_by_ray_actor_death(error: BaseException) -> bool:
     return False
 
 
+class _BatchGeneration:
+    """Whether a rollout batch still has a generation request outstanding.
+
+    ``finished`` is set once every sample of the batch has received its last
+    generation, or when the batch worker ends, whichever comes first. Samples
+    report from the batch worker's event loop; the refit reads from the actor.
+    """
+
+    def __init__(self, num_samples: int) -> None:
+        self._remaining = num_samples
+        self._lock = _threading.Lock()
+        self.finished = _threading.Event()
+
+    def sample_done(self) -> None:
+        with self._lock:
+            self._remaining -= 1
+            last = self._remaining == 0
+        if last:
+            self.finished.set()
+
+    def finish(self) -> None:
+        self.finished.set()
+
+
 @ray.remote  # pragma: no cover
 class AsyncTrajectoryCollector:
     """Collects trajectories asynchronously and adds them to replay buffer."""
@@ -182,6 +206,7 @@ class AsyncTrajectoryCollector:
             )
             self._debug_payload_metrics = algorithm_config.debug_payload_metrics
             self._max_generation_failures = async_config.max_generation_failures
+            self._refit_waits_for_rewards = async_config.refit_waits_for_rewards
             # Matches the driver-side span the sync path opens, so a rollout
             # reads the same on either path. Spelled per branch rather than
             # interpolated so both names stay greppable from the emit site.
@@ -192,6 +217,7 @@ class AsyncTrajectoryCollector:
             self._deduplicate_multimodal_data = False
             self._debug_payload_metrics = False
             self._max_generation_failures = 0
+            self._refit_waits_for_rewards = True
             self._rollout_span_name = "rl.ppo.generation"
         else:
             raise TypeError(
@@ -260,6 +286,9 @@ class AsyncTrajectoryCollector:
         # whereas telemetry teardown needs to know which threads could still be
         # writing spans. Entries here survive until the thread itself is dead.
         self._live_threads: set[_threading.Thread] = set()
+        # Generation state of each in-flight batch worker; the refit waits on
+        # it rather than on the worker when it does not wait for rewards.
+        self._batch_generations: dict[_threading.Thread, _BatchGeneration] = {}
         self._threads_lock: _threading.Lock = _threading.Lock()
 
         # Simple lock to prevent race conditions when checking/spawning workers
@@ -935,6 +964,8 @@ class AsyncTrajectoryCollector:
                 )
             )
 
+            batch_generation = _BatchGeneration(repeated_batch.size)
+
             def _run_rollout_batch() -> None:
                 # Reattached here too: this is a fresh thread, which inherits no
                 # contextvars from the loop thread that spawned it.
@@ -968,6 +999,7 @@ class AsyncTrajectoryCollector:
                             target_weight_version=reserved_target,
                             num_generations=num_generations,
                             use_nemo_gym=use_nemo_gym,
+                            batch_generation=batch_generation,
                             dispatched_task_indices=dispatched_task_indices,
                         )
                     )
@@ -981,6 +1013,7 @@ class AsyncTrajectoryCollector:
                 with self._threads_lock:
                     self._inflight_threads.add(worker)
                     self._live_threads.add(worker)
+                    self._batch_generations[worker] = batch_generation
                 if dispatched_task_indices:
                     with self._outstanding_lock:
                         self._outstanding_task_indices.update(dispatched_task_indices)
@@ -990,6 +1023,8 @@ class AsyncTrajectoryCollector:
                 with self._threads_lock:
                     self._inflight_threads.discard(worker)
                     self._live_threads.discard(worker)
+                    self._batch_generations.pop(worker, None)
+                batch_generation.finish()
                 if dispatched_task_indices:
                     with self._outstanding_lock:
                         self._outstanding_task_indices.difference_update(
@@ -1054,7 +1089,11 @@ class AsyncTrajectoryCollector:
         keep-mode pause. Backends without pause support warn and retain their
         existing behavior.
 
-        For non-async engines, waits for all pending generations to complete before refit.
+        Otherwise waits until no in-flight batch has a generation request
+        outstanding; with ``refit_waits_for_rewards`` also until the batches'
+        environment steps (rewards) are done. Without it, a batch whose samples
+        have all received their last generation keeps scoring through the
+        refit, and its trajectories keep the weight version that generated them.
         """
         start_time = time.time()
         print("🔄 Preparing for refit: pausing new generations...")
@@ -1088,12 +1127,18 @@ class AsyncTrajectoryCollector:
                 print(
                     f"   {len(self._inflight_threads)} ongoing generations will complete with current weights"
                 )
-        else:
+        elif self._refit_waits_for_rewards:
             # For non-async engines, wait for all pending generations to complete
             print(
                 "⏸️ Non-async engine: waiting for all pending generations to complete..."
             )
             self.wait_for_pending_generations()
+        else:
+            print(
+                "⏸️ Waiting for in-flight generation requests; their rewards "
+                "continue through the refit..."
+            )
+            self.wait_for_generation_requests()
 
         elapsed = time.time() - start_time
         print(f"✅ Ready for refit (took {elapsed:.2f}s)")
@@ -1166,6 +1211,32 @@ class AsyncTrajectoryCollector:
                 f"⏳ Waiting for {pending_count} pending generation threads... ({elapsed:.1f}s elapsed)"
             )
             time.sleep(0.5)
+
+    def wait_for_generation_requests(self) -> None:
+        """Wait until no in-flight batch has a generation request outstanding.
+
+        Batches that have received every generation may still be computing
+        rewards; they are not waited for. The set is re-read after every wait,
+        so a batch worker registered meanwhile is waited for too.
+        """
+        start_time = time.time()
+        while True:
+            with self._threads_lock:
+                generating = [
+                    batch_generation
+                    for batch_generation in self._batch_generations.values()
+                    if not batch_generation.finished.is_set()
+                ]
+            elapsed = time.time() - start_time
+            if not generating:
+                print(f"✅ No generation request in flight ({elapsed:.1f}s elapsed)")
+                return
+            print(
+                f"⏳ Waiting for {len(generating)} batches with generation "
+                f"requests in flight... ({elapsed:.1f}s elapsed)"
+            )
+            for batch_generation in generating:
+                batch_generation.finished.wait(timeout=10.0)
 
     def get_dataloader_state(self) -> dict:
         """Get the current dataloader state for checkpointing."""
@@ -1498,8 +1569,14 @@ class AsyncTrajectoryCollector:
         num_generations: int,
         use_nemo_gym: bool,
         task_index_to_group_index: dict[int, int],
+        batch_generation: Optional[_BatchGeneration] = None,
     ) -> AsyncGenerator[RolloutGroupResult, None]:
-        """Yield prompt groups from either backend through one result type."""
+        """Yield prompt groups from either backend through one result type.
+
+        Native samples report the end of their generation to
+        ``batch_generation``; a NeMo-Gym batch counts as generating until its
+        worker ends.
+        """
         if use_nemo_gym:
             # Import here to keep the NeMo-Gym dependency local to its backend.
             from nemo_rl.experience.rollouts import (
@@ -1576,6 +1653,9 @@ class AsyncTrajectoryCollector:
             max_rollout_turns=self._max_rollout_turns,
             greedy=False,
             deduplicate_multimodal_data=self._deduplicate_multimodal_data,
+            on_sample_generation_done=(
+                batch_generation.sample_done if batch_generation is not None else None
+            ),
         ):
             yield rollout_result
 
@@ -1586,6 +1666,7 @@ class AsyncTrajectoryCollector:
         target_weight_version: int,
         num_generations: int,
         use_nemo_gym: bool,
+        batch_generation: Optional[_BatchGeneration] = None,
         dispatched_task_indices: Optional[list[int]] = None,
     ) -> None:
         """Own one target reservation while collecting its rollout batch."""
@@ -1598,6 +1679,7 @@ class AsyncTrajectoryCollector:
                 target_weight_version=target_weight_version,
                 num_generations=num_generations,
                 use_nemo_gym=use_nemo_gym,
+                batch_generation=batch_generation,
             )
             with self._failure_lock:
                 if self._fatal_error_message is None:
@@ -1652,8 +1734,11 @@ class AsyncTrajectoryCollector:
                         dispatched_task_indices
                     )
             self._release_target(target_weight_version)
+            if batch_generation is not None:
+                batch_generation.finish()
             with self._threads_lock:
                 self._inflight_threads.discard(_threading.current_thread())
+                self._batch_generations.pop(_threading.current_thread(), None)
             if wake_generation_limits_after_cleanup:
                 self._generation_limit_cleared.set()
 
@@ -1823,6 +1908,7 @@ class AsyncTrajectoryCollector:
         target_weight_version: int,
         num_generations: int,
         use_nemo_gym: bool,
+        batch_generation: Optional[_BatchGeneration] = None,
     ) -> None:
         """Run one backend batch and enqueue every completed prompt group."""
         collection_started_at = time.perf_counter()
@@ -1875,6 +1961,7 @@ class AsyncTrajectoryCollector:
                     num_generations=num_generations,
                     use_nemo_gym=use_nemo_gym,
                     task_index_to_group_index=task_index_to_group_index,
+                    batch_generation=batch_generation,
                 ):
                     group_index = rollout_result.group_index
                     if group_index not in expected_group_indices:
