@@ -297,14 +297,6 @@ class VllmGeneration(GenerationInterface):
         assert self.dp_size % self.vllm_dp_size == 0, (
             f"Data parallel size ({self.dp_size}) must be a multiple of vLLM data parallel size ({self.vllm_dp_size})."
         )
-        per_engine = rollouts_per_engine(
-            self.cfg.get("_rollouts_per_generate_call"),
-            num_engines=self.dp_size,
-            async_engine=self.cfg["vllm_cfg"]["async_engine"],
-        )
-        if per_engine is not None:
-            self.cfg["_rollouts_per_engine"] = per_engine
-
         # Ensure all required VllmConfig fields are present
         missing_keys = [
             key for key in VllmConfig.__required_keys__ if key not in self.cfg
@@ -371,6 +363,15 @@ class VllmGeneration(GenerationInterface):
         self.http_server_api_key, worker_config = http_server_api_key_and_worker_config(
             config
         )
+        # The per-engine rollout count also goes only in the workers' copy, so a
+        # later VllmGeneration built from the same config does not inherit it.
+        per_engine = rollouts_per_engine(
+            self.cfg.get("_rollouts_per_generate_call"),
+            num_engines=self.dp_size,
+            async_engine=self.cfg["vllm_cfg"]["async_engine"],
+        )
+        if per_engine is not None:
+            worker_config = {**worker_config, "_rollouts_per_engine": per_engine}
         if self.cfg["vllm_cfg"]["async_engine"]:
             worker_builder = RayWorkerBuilder(
                 worker_cls, worker_config, defer_model_load=defer_model_load
