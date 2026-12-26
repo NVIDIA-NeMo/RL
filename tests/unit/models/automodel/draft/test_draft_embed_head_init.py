@@ -24,6 +24,9 @@ except ImportError:
 import torch
 from safetensors.torch import save_file
 from torch import nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import fully_shard
+from torch.distributed.tensor import DTensor
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from nemo_rl.models.automodel.draft import setup as draft_setup
@@ -136,3 +139,28 @@ def test_policy_vocab_mismatch_fails_loudly(tmp_path):
     )
     with pytest.raises(ValueError, match="embed_tokens.weight"):
         _load(path, config, _Policy(vocab_size=_VOCAB + 8))
+
+
+def test_fsdp2_sharded_policy_weights_are_gathered(tmp_path):
+    config = _draft_config()
+    path = _write_checkpoint(
+        tmp_path, config, omit=("embed_tokens.weight", "lm_head.weight")
+    )
+    policy = _Policy()
+    embed = policy.model.embed_tokens.weight.detach().clone()
+    head = policy.lm_head.weight.detach().clone()
+    owns_group = not torch.distributed.is_initialized()
+    if owns_group:
+        torch.distributed.init_process_group(
+            "gloo", init_method=f"file://{tmp_path / 'pg'}", rank=0, world_size=1
+        )
+    try:
+        # Real runs reach the loader with an FSDP2-sharded policy (DTensor weights).
+        fully_shard(policy, mesh=init_device_mesh("cpu", (1,)))
+        assert isinstance(policy.lm_head.weight, DTensor)
+        draft = _load(path, config, policy)
+    finally:
+        if owns_group:
+            torch.distributed.destroy_process_group()
+    assert torch.equal(draft.embed_tokens.weight, embed.to(torch.bfloat16))
+    assert torch.equal(draft.lm_head.weight, head.to(torch.bfloat16))
