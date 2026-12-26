@@ -302,20 +302,33 @@ def test_zlab_dflash_sample_from_anchor_rejected(tmp_path, nested):
 
 
 @pytest.mark.parametrize(
-    "layer_types, extra, warns",
+    "layer_types, extra, top_level, warns",
     [
-        (_ZLAB_DFLASH_CONFIG["layer_types"], {}, True),  # the real 35B-A3B layers
-        (["full_attention"] * 6, {}, False),
-        (["full_attention"] * 6, {"causal": True}, True),
-        (["full_attention"] * 6, {"causal": False}, False),
+        (_ZLAB_DFLASH_CONFIG["layer_types"], {}, {}, True),  # the real 35B-A3B layers
+        (["full_attention"] * 6, {}, {}, False),
+        (["full_attention"] * 6, {"causal": True}, {}, True),
+        (["full_attention"] * 6, {"causal": False}, {}, False),
+        (["full_attention"] * 6, {"use_swa": True}, {}, True),
+        (["full_attention"] * 6, {}, {"is_causal": True}, True),
+        (["full_attention"] * 6, {"causal": True}, {"is_causal": False}, False),
     ],
-    ids=["sliding_layers", "all_full", "causal_true", "causal_false"],
+    ids=[
+        "sliding_layers",
+        "all_full",
+        "causal_true",
+        "causal_false",
+        "use_swa",
+        "is_causal_true",
+        "is_causal_false_overrides_causal",
+    ],
 )
 def test_zlab_dflash_warns_when_vllm_serves_other_attention(
-    tmp_path, layer_types, extra, warns
+    tmp_path, layer_types, extra, top_level, warns
 ):
     nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], **extra)
-    config = dict(_ZLAB_DFLASH_CONFIG, layer_types=layer_types, dflash_config=nested)
+    config = dict(
+        _ZLAB_DFLASH_CONFIG, layer_types=layer_types, dflash_config=nested, **top_level
+    )
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         adapted = load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
