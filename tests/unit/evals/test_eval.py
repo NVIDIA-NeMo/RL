@@ -14,6 +14,9 @@
 
 
 import asyncio
+import itertools
+import random
+from collections import Counter
 from types import SimpleNamespace
 
 import pytest
@@ -162,41 +165,57 @@ def test_eval_cons_k_multiple_groups():
     average_score = score / group_size
 
     """
-    For the first group, the extracted answers are [Correct, Wrong1, Correct, Wrong2, Correct]
-    When calculating unbiased estimate of cons@3(k=3), we need to consider the majority vote of all Combination(5, 3) = 10 cases.
-    The 10 cases are:
-    - Correct, Wrong1, Correct      Majority: Correct
-    - Correct, Wrong1, Wrong2       Majority: Correct(Choose the first one when there is a tie)
-    - Correct, Wrong1, Correct      Majority: Correct
-    - Correct, Correct, Wrong2      Majority: Correct
-    - Correct, Correct, Correct     Majority: Correct
-    - Correct, Wrong2, Correct      Majority: Correct
-    - Wrong1, Correct, Wrong2       Majority: Wrong1 (Choose the first one when there is a tie)
-    - Wrong1, Correct, Correct      Majority: Correct
-    - Wrong1, Wrong2, Correct       Majority: Wrong1 (Choose the first one when there is a tie)
-    - Correct, Wrong2, Correct      Majority: Correct
-    The final result is 8/10.
-
-    For the second group, the extracted answers are [Wrong3, Correct, Wrong4, Correct, Wrong4]
-    When calculating unbiased estimate of cons@3(k=3), we need to consider the majority vote of all Combination(5, 3) = 10 cases.
-    The 10 cases are:
-    - Wrong3, Correct, Wrong4       Majority: Wrong3 (Choose the first one when there is a tie)
-    - Wrong3, Correct, Correct      Majority: Correct
-    - Wrong3, Correct, Wrong4       Majority: Wrong3 (Choose the first one when there is a tie)
-    - Wrong3, Wrong4, Correct       Majority: Wrong3 (Choose the first one when there is a tie)
-    - Wrong3, Wrong4, Wrong4        Majority: Wrong4
-    - Wrong3, Correct, Wrong4       Majority: Wrong3 (Choose the first one when there is a tie)
-    - Correct, Wrong4, Correct      Majority: Correct
-    - Correct, Wrong4, Wrong4       Majority: Wrong4 (Choose the first one when there is a tie)
-    - Correct, Correct, Wrong4      Majority: Correct
-    - Wrong4, Correct, Wrong4       Majority: Wrong4
-    The final result is 3/10.
-    Since there len(rewards)/num_tests_per_prompt = 10/5 = 2 groups
-    The final result is( 8/10 + 3/10 ) / 2 = 11/20 = 0.55
+    Group 1 [Correct, Wrong1, Correct, Wrong2, Correct]: of the C(5, 3) = 10 subsets,
+    7 hold Correct at least twice and 3 are a three-way tie worth 1/3 each, so 8/10.
+    Group 2 [Wrong3, Correct, Wrong4, Correct, Wrong4]: 3 subsets hold Correct twice,
+    4 are a three-way tie worth 1/3 each and 3 hold Wrong4 twice, so 13/30.
+    The mean over the 2 groups is (8/10 + 13/30) / 2 = 37/60.
     """
-    expected = 11 / 20
+    expected = 37 / 60
     assert isinstance(average_score, float)
     assert average_score == pytest.approx(expected, rel=1e-6)
+
+
+def test_eval_cons_k_tie_does_not_depend_on_order():
+    """A tie gives each tied answer equal credit, whichever came first."""
+    first = eval_cons_k(torch.tensor([0.0, 1.0]), 2, 2, ["Wrong", "Correct"])
+    second = eval_cons_k(torch.tensor([1.0, 0.0]), 2, 2, ["Correct", "Wrong"])
+    assert first == pytest.approx(0.5)
+    assert second == pytest.approx(0.5)
+
+
+def test_eval_cons_k_failed_extractions_do_not_vote():
+    """None answers abstain; a subset with no valid answer scores 0, as in pass@k."""
+    rewards = torch.tensor([0.0, 0.0, 1.0])
+    assert eval_cons_k(rewards, 3, 3, [None, None, "Correct"]) == pytest.approx(1.0)
+    assert eval_cons_k(rewards, 3, 1, [None, None, "Correct"]) == pytest.approx(1 / 3)
+
+
+def test_eval_cons_k_matches_enumerating_every_subset():
+    """The count-based score equals the mean over all C(n, k) subsets."""
+
+    def enumerated(answers, correct, k):
+        total = 0.0
+        subsets = list(itertools.combinations(range(len(answers)), k))
+        for subset in subsets:
+            votes = Counter(answers[i] for i in subset if answers[i] is not None)
+            if votes:
+                top = max(votes.values())
+                tied = [answer for answer, count in votes.items() if count == top]
+                total += sum(answer in correct for answer in tied) / len(tied)
+        return total / len(subsets)
+
+    rng = random.Random(0)
+    for n in range(1, 8):
+        for k in range(1, n + 1):
+            for _ in range(20):
+                answers = [rng.choice(["A", "B", "C", None]) for _ in range(n)]
+                correct = {a for a in ("A", "B", "C") if rng.random() < 0.5}
+                rewards = torch.tensor([float(a in correct) for a in answers])
+                score = eval_cons_k(rewards, n, k, answers)
+                assert score == pytest.approx(
+                    enumerated(answers, correct, k), abs=1e-12
+                )
 
 
 def test_run_env_eval_impl_builds_vllm_multi_modal_prompts(
