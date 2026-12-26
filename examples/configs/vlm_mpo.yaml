@@ -52,6 +52,7 @@ policy:
       PYTORCH_CUDA_ALLOC_CONF: ""
     enabled: false
     cpu_offload: false
+    offload_optimizer_in_train: false  # Optimizer state on CPU during train() forward/backward, back on GPU for the step
     sequence_parallel: false
     activation_checkpointing: false
     tensor_parallel_size: 1
