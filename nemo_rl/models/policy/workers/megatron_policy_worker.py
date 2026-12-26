@@ -516,8 +516,8 @@ class MegatronReshardParamSpecCollection:
     ) -> LocalParamSpec:
         """Prepare this rank's experts as ``[E_local, *hf_shard_shape]``.
 
-        ``pre`` decodes ``[E_local, *source_shard_shape]`` before selecting the
-        HF projection, including the gate/up split. Transfer metadata describes
+        ``pre`` stacks selected HF views for unquantized sources and decodes
+        quantized groups before selection. Transfer metadata describes
         ``[E_global, *hf_global_shape]`` so NCCL can reshard these local buffers.
         """
         prefix = grouped_name.rsplit(f".{proj}.weight", 1)[0]
@@ -549,6 +549,16 @@ class MegatronReshardParamSpecCollection:
             )
 
         def pre(base: tuple[_RefitSource, ...]) -> RefitCtx:
+            first = base[0].tensor
+            if isinstance(first, torch.Tensor) and not _is_quantized_refit_source(
+                first
+            ):
+                # Slice before copying so fused gate/up weights need only the send buffer.
+                return RefitCtx(
+                    buf=torch.stack(
+                        [source.hf_spec.select(source.tensor) for source in base]
+                    )
+                )
             logical = _dequantize_refit_source_group(
                 tuple(source.tensor for source in base)
             )
