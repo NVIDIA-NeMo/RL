@@ -5856,6 +5856,10 @@ def test_grpo_passes_the_update_index_to_policy_train(
         master_config.policy["generation"]["colocated"]["enabled"] = False
         loop_patches = mock_async_grpo_infrastructure(mock_batch, mock_rollout_metrics)
     else:
+        # Two-batch epochs: update 3 opens epoch 2, where current_step restarts at 0.
+        train_dataloader = mock_grpo_components["train_dataloader"]
+        train_dataloader.__iter__ = lambda _self: iter([mock_batch] * 2)
+        train_dataloader.__len__.return_value = 2
         loop_patches = ExitStack()
         for target, value in (
             ("run_multi_turn_rollout", (mock_batch, mock_rollout_metrics)),
