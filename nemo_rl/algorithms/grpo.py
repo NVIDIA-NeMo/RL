@@ -1897,10 +1897,8 @@ def dynamic_sampling(
         master_config.grpo.num_prompts_per_step
         * master_config.grpo.num_generations_per_prompt
     )
-    # Store the baseline, std and total_reward for the current unfiltered batch.
     repeated_batch["baseline"] = baseline
     repeated_batch["std"] = std
-    total_rewards = repeated_batch["total_reward"]
     dynamic_sampling_metrics = {}
 
     # Dynamic sampling algorithm (used in DAPO algorithm)
@@ -1923,19 +1921,14 @@ def dynamic_sampling(
             )[non_trivial_reward_mask].tolist()
 
             # Only select the inputs that have non-zero std
-            # total_reward is already a part of repeated_batch so we don't need to add it again
             filtered_repeated_batch = repeated_batch.select_indices(keep_prompt_indices)
             filtered_repeated_batch["std"] = std[keep_prompt_indices]
             filtered_repeated_batch["baseline"] = baseline[keep_prompt_indices]
 
-            # Store filtered and total rewards to track them separately
-            filtered_rewards = filtered_repeated_batch["total_reward"]
-            filtered_repeated_batch["total_reward"] = total_rewards
-            filtered_repeated_batch["filtered_reward"] = filtered_rewards
+            filtered_repeated_batch["filtered_reward"] = filtered_repeated_batch[
+                "total_reward"
+            ]
 
-            # Store the total_reward for the current filtered batch.
-            # If none of the prompts in current batch have non-zero std, filtered_repeated_batch.size will be 0.
-            # In this case, the current batch will be ignored and the next batch will be processed and we generate responses for it.
             if filtered_repeated_batch.size > 0:
                 # Concatenate the previous partially filled batch with the current batch. This serves as a cache to store and collect the prompts with non-zero std.
                 # This is used in the next iteration when the current batch is not enough to fill the buffer.
@@ -3314,6 +3307,8 @@ def _grpo_train_impl(
         batch_cache: BatchedDataDict[DatumSpec] = None
         # This is the number of batches we processed so far at each step to generate responses whose std is non-zero. Maximum threshold is set by dynamic_sampling_max_gen_batches. Used in the case of dynamic sampling.
         dynamic_sampling_num_gen_batches = 0
+        unfiltered_reward_sum = 0.0
+        unfiltered_reward_count = 0
         next_prompt_group_id = 0
 
         # Run grpo/dapo training loop (single-turn)
@@ -3667,6 +3662,11 @@ def _grpo_train_impl(
                                 leave_one_out_baseline=master_config.grpo.use_leave_one_out_baseline,
                             )
                         )
+
+                    # Count every generated row, including rounds where no group survives.
+                    if master_config.grpo.use_dynamic_sampling:
+                        unfiltered_reward_sum += rewards.sum().item()
+                        unfiltered_reward_count += rewards.numel()
 
                     # Apply dynamic sampling to filter prompts with non-zero std (DAPO algorithm)
                     repeated_batch, is_batch_complete, batch_cache, ds_metrics = (
@@ -4120,10 +4120,6 @@ def _grpo_train_impl(
                     metrics["draft_grad_norm"] = train_results[
                         "draft_grad_norm"
                     ].numpy()
-                if master_config.grpo.use_dynamic_sampling:
-                    metrics["unfiltered_reward"] = repeated_batch[
-                        "total_reward"
-                    ].numpy()
 
                 metrics.update(train_results["all_mb_metrics"])
                 metrics.update(gen_step_metrics)
@@ -4144,7 +4140,6 @@ def _grpo_train_impl(
                         "draft_lr",
                         "wd",
                         "reward",
-                        "unfiltered_reward",
                         "global_valid_seqs",
                         "global_valid_toks",
                         "mean_prompt_length",
@@ -4154,6 +4149,10 @@ def _grpo_train_impl(
                         metrics[k] = np.sum(v).item()
                     else:
                         print(f"Skipping aggregation for {k} ({type(v)})")
+                if master_config.grpo.use_dynamic_sampling:
+                    metrics["unfiltered_reward"] = (
+                        unfiltered_reward_sum / unfiltered_reward_count
+                    )
                 finalize_draft_ratio_metrics(metrics)
 
                 _update_adaptive_loss_state(loss_fn, metrics)
@@ -4370,9 +4369,7 @@ def _grpo_train_impl(
             )
             print(f"  • Avg Reward: {np.mean(rewards.numpy()):.4f}")
             if master_config.grpo.use_dynamic_sampling:
-                print(
-                    f"  • Avg Unfiltered Reward: {np.mean(repeated_batch['total_reward'].numpy()):.4f}"
-                )
+                print(f"  • Avg Unfiltered Reward: {metrics['unfiltered_reward']:.4f}")
             print(
                 f"  • Mean Generation Length: {metrics_logging_data['mean_gen_tokens_per_sample']:.4f}",
                 flush=True,
@@ -4433,6 +4430,8 @@ def _grpo_train_impl(
             # Reset the batch and set dynamic_sampling_num_gen_batches to 0
             batch_cache = None
             dynamic_sampling_num_gen_batches = 0
+            unfiltered_reward_sum = 0.0
+            unfiltered_reward_count = 0
 
             # Clear mem
             memory_tracker.snapshot_start_of_stage("After CPU memory clear", dir())
