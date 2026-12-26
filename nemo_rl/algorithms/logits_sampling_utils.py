@@ -123,6 +123,136 @@ def _apply_top_k_only_fn(
 
 
 @torch.no_grad()
+def _sort_top_k_top_p_chunk(
+    chunk_logits: torch.Tensor,
+    top_k: int | None,
+    top_p: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact full-vocabulary sort reference for a 2D ``[N, V]`` chunk."""
+    logits_sort, logits_idx = chunk_logits.sort(dim=-1, descending=False, stable=True)
+    top_k_keep_mask_chunk = None
+
+    if _need_top_k_filtering(top_k):
+        assert top_k is not None  # Type narrowing
+        eff_k = min(top_k, logits_sort.size(-1))
+        top_k_index = logits_sort.size(-1) - eff_k
+        index_tensor = torch.full(
+            logits_sort.shape[:-1],
+            top_k_index,
+            device=logits_sort.device,
+            dtype=torch.long,
+        )
+        top_k_threshold = logits_sort.gather(-1, index_tensor.unsqueeze(-1))
+        top_k_keep_mask_chunk = logits_sort >= top_k_threshold
+        logits_sort.masked_fill_(~top_k_keep_mask_chunk, -float("inf"))
+
+    # Apply top-p
+    probs_sort = logits_sort.softmax(dim=-1)
+    probs_sum = torch.cumsum(probs_sort, dim=-1)
+    top_p_keep_mask_chunk = probs_sum > 1 - top_p
+    # at least one
+    top_p_keep_mask_chunk[..., -1] = True
+    logits_sort.masked_fill_(~top_p_keep_mask_chunk, -float("inf"))
+
+    # Scatter back to original order
+    chunk_filtered = logits_sort.scatter(dim=-1, index=logits_idx, src=logits_sort)
+    if top_k_keep_mask_chunk is not None:
+        chunk_mask = torch.logical_and(top_k_keep_mask_chunk, top_p_keep_mask_chunk)
+    else:
+        chunk_mask = top_p_keep_mask_chunk
+    chunk_mask = chunk_mask.scatter(dim=-1, index=logits_idx, src=chunk_mask)
+    return chunk_filtered, chunk_mask
+
+
+def _sort_topk_candidates_ascending(
+    vals: torch.Tensor,
+    idx: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Order ``[N, K]`` top-k candidates identically to ``stable=True`` ascending full sort."""
+    idx_order = idx.argsort(dim=-1)
+    vals_by_idx = vals.gather(-1, idx_order)
+    idx_by_idx = idx.gather(-1, idx_order)
+    vals_asc, val_order = vals_by_idx.sort(dim=-1, descending=False, stable=True)
+    idx_asc = idx_by_idx.gather(-1, val_order)
+    return vals_asc, idx_asc
+
+
+@torch.no_grad()
+def _topk_then_top_p_chunk(
+    chunk_logits: torch.Tensor,
+    top_k: int,
+    top_p: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """O(K) top-k + top-p path avoiding full-vocab sort, with exact fallback on boundary ties.
+
+    Probing ``k + 1`` largest logits verifies in a single ``torch.topk`` call whether any
+    row ties at the ``k``-th threshold (or contains NaNs). Tie-free rows compute softmax
+    and cumsum strictly over the ``k`` retained candidates in native dtype; any tied row
+    delegates to :func:`_sort_top_k_top_p_chunk` for exact boundary parity.
+    """
+    num_rows, vocab_size = chunk_logits.shape
+    probe_vals, probe_idx = torch.topk(
+        chunk_logits, k=top_k + 1, dim=-1, largest=True, sorted=True
+    )
+    # Strict inequality rules out both exact boundary ties and NaNs.
+    tie_free = probe_vals[:, top_k] < probe_vals[:, top_k - 1]
+
+    chunk_filtered = torch.full_like(chunk_logits, -float("inf"))
+    chunk_mask = torch.zeros(
+        num_rows, vocab_size, dtype=torch.bool, device=chunk_logits.device
+    )
+
+    if tie_free.any():
+        if tie_free.all():
+            vals_asc, idx_asc = _sort_topk_candidates_ascending(
+                probe_vals[:, :top_k], probe_idx[:, :top_k]
+            )
+            probs_asc = vals_asc.softmax(dim=-1)
+            probs_sum = torch.cumsum(probs_asc, dim=-1)
+            keep_asc = probs_sum > 1 - top_p
+            keep_asc[..., -1] = True
+            kept_vals = vals_asc.masked_fill(~keep_asc, -float("inf"))
+            chunk_filtered.scatter_(-1, idx_asc, kept_vals)
+            chunk_mask.scatter_(-1, idx_asc, keep_asc)
+            return chunk_filtered, chunk_mask
+
+        fast_rows = tie_free.nonzero(as_tuple=True)[0]
+        vals_asc, idx_asc = _sort_topk_candidates_ascending(
+            probe_vals[fast_rows, :top_k], probe_idx[fast_rows, :top_k]
+        )
+        probs_asc = vals_asc.softmax(dim=-1)
+        probs_sum = torch.cumsum(probs_asc, dim=-1)
+        keep_asc = probs_sum > 1 - top_p
+        keep_asc[..., -1] = True
+        kept_vals = vals_asc.masked_fill(~keep_asc, -float("inf"))
+        fast_filtered = torch.full(
+            (fast_rows.numel(), vocab_size),
+            -float("inf"),
+            dtype=chunk_logits.dtype,
+            device=chunk_logits.device,
+        )
+        fast_mask = torch.zeros(
+            (fast_rows.numel(), vocab_size),
+            dtype=torch.bool,
+            device=chunk_logits.device,
+        )
+        fast_filtered.scatter_(-1, idx_asc, kept_vals)
+        fast_mask.scatter_(-1, idx_asc, keep_asc)
+        chunk_filtered[fast_rows] = fast_filtered
+        chunk_mask[fast_rows] = fast_mask
+
+    slow_rows = (~tie_free).nonzero(as_tuple=True)[0]
+    if slow_rows.numel() > 0:
+        slow_filtered, slow_mask = _sort_top_k_top_p_chunk(
+            chunk_logits[slow_rows], top_k=top_k, top_p=top_p
+        )
+        chunk_filtered[slow_rows] = slow_filtered
+        chunk_mask[slow_rows] = slow_mask
+
+    return chunk_filtered, chunk_mask
+
+
+@torch.no_grad()
 def _apply_top_k_top_p_fn(
     logits: torch.Tensor,
     top_k: int | None,
@@ -131,11 +261,10 @@ def _apply_top_k_top_p_fn(
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Apply top-k and top-p masks to the logits with chunking for memory efficiency.
 
-    The sort operation in top-p filtering is memory intensive because it creates
-    intermediate tensors of shape [num_tokens, vocab_size] for both sorted values
-    and indices. For large vocab sizes (e.g., 152K) and many tokens, this can cause OOM.
-    This function flattens the input to 2D and processes in chunks along the token
-    dimension (controlled by chunk_size) to reduce peak memory.
+    When ``top_k`` is positive and smaller than ``vocab_size``, uses an O(K) ``torch.topk``
+    fast path (with exact full-sort fallback on boundary ties) so large-vocabulary models
+    avoid sorting and taking cumsum over the entire vocabulary. Otherwise falls back to
+    chunked full-vocabulary sorting.
 
     Based on VLLM's implementation:
     https://github.com/vllm-project/vllm/blob/34a20c49b3f81f64133428b3a0d62309db1256f9/vllm/v1/sample/ops/topk_topp_sampler.py
@@ -170,6 +299,9 @@ def _apply_top_k_top_p_fn(
     num_tokens = logits.shape[0]
 
     chunk_size = chunk_size if chunk_size is not None else num_tokens
+    use_topk_fast_path = (
+        _need_top_k_filtering(top_k) and top_k is not None and top_k < vocab_size
+    )
 
     # Pre-allocate output tensors
     filtered_logits = torch.empty_like(logits)
@@ -181,39 +313,15 @@ def _apply_top_k_top_p_fn(
         end_idx = min(start_idx + chunk_size, num_tokens)
         chunk_logits = logits[start_idx:end_idx, :]
 
-        # Sort this chunk
-        logits_sort, logits_idx = chunk_logits.sort(dim=-1, descending=False)
-        top_k_keep_mask_chunk = None
-
-        if _need_top_k_filtering(top_k):
-            assert top_k is not None  # Type narrowing
-            # Apply top-k first
-            top_k_index = logits_sort.size(-1) - top_k
-            index_tensor = torch.full(
-                logits_sort.shape[:-1],
-                top_k_index,
-                device=logits_sort.device,
-                dtype=torch.long,
+        if use_topk_fast_path:
+            assert top_k is not None
+            chunk_filtered, chunk_mask = _topk_then_top_p_chunk(
+                chunk_logits, top_k=top_k, top_p=top_p
             )
-            top_k_threshold = logits_sort.gather(-1, index_tensor.unsqueeze(-1))
-            top_k_keep_mask_chunk = logits_sort >= top_k_threshold
-            logits_sort.masked_fill_(~top_k_keep_mask_chunk, -float("inf"))
-
-        # Apply top-p
-        probs_sort = logits_sort.softmax(dim=-1)
-        probs_sum = torch.cumsum(probs_sort, dim=-1)
-        top_p_keep_mask_chunk = probs_sum > 1 - top_p
-        # at least one
-        top_p_keep_mask_chunk[..., -1] = True
-        logits_sort.masked_fill_(~top_p_keep_mask_chunk, -float("inf"))
-
-        # Scatter back to original order
-        chunk_filtered = logits_sort.scatter(dim=-1, index=logits_idx, src=logits_sort)
-        if top_k_keep_mask_chunk is not None:
-            chunk_mask = torch.logical_and(top_k_keep_mask_chunk, top_p_keep_mask_chunk)
         else:
-            chunk_mask = top_p_keep_mask_chunk
-        chunk_mask = chunk_mask.scatter(dim=-1, index=logits_idx, src=chunk_mask)
+            chunk_filtered, chunk_mask = _sort_top_k_top_p_chunk(
+                chunk_logits, top_k=top_k, top_p=top_p
+            )
 
         # Store results
         filtered_logits[start_idx:end_idx, :] = chunk_filtered
