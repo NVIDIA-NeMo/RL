@@ -103,6 +103,8 @@ policy:
 
 `speculator_type` defaults to `"eagle3"` when omitted, so it can be left out (as in the snippet above) unless you want it explicit for readability.
 
+Keep `policy.generation.vllm_cfg.enforce_eager: false` for speculative engines. At start-up each speculative engine logs the CUDA-graph mode of its target and of its drafter's graph managers, and warns when the target runs without CUDA graphs: one 35B-A3B DFlash engine at TP 2 generated about 4x fewer tokens/s eager at the same acceptance length, so throughput or draft-length comparisons made eager do not carry over to graph mode.
+
 ### Config Reference
 
 `policy.draft` is a discriminated union keyed on `speculator_type`, with each family's fields declared directly on `policy.draft` (no nested sub-blocks).
