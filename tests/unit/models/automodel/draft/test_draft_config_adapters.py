@@ -290,9 +290,13 @@ def test_zlab_dflash_conflicting_top_level_field_rejected(tmp_path):
         load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
 
 
-def test_zlab_dflash_sample_from_anchor_rejected(tmp_path):
-    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], sample_from_anchor=True)
-    config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=nested)
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "top_level"])
+def test_zlab_dflash_sample_from_anchor_rejected(tmp_path, nested):
+    if nested:
+        inner = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], sample_from_anchor=True)
+        config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=inner)
+    else:
+        config = dict(_ZLAB_DFLASH_CONFIG, sample_from_anchor=True)
     with pytest.raises(ValueError, match="sample_from_anchor"):
         load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
 
