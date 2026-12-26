@@ -107,9 +107,14 @@ def convert_draft_dcp_to_hf(
 
     parent_dir = os.path.dirname(os.path.abspath(hf_ckpt_path))
     os.makedirs(parent_dir, exist_ok=True)
+    # mkdtemp makes the directory 0700 and safetensors writes 0600 files; the export
+    # gets the modes os.makedirs and open() give instead, so other accounts can read it.
+    umask = os.umask(0)
+    os.umask(umask)
     # Staged beside the output and renamed into place, so a failed run leaves nothing behind.
     staging_dir = tempfile.mkdtemp(prefix=".draft_export_", dir=parent_dir)
     try:
+        os.chmod(staging_dir, 0o777 & ~umask)
         state_path = os.path.join(staging_dir, "draft_state.pt")
         dcp_to_torch_save(draft_dir, state_path)
         state_dict = torch.load(state_path, map_location="cpu", weights_only=True)
@@ -117,6 +122,7 @@ def convert_draft_dcp_to_hf(
         tensors = _export_tensors(state_dict, original, omit_embed_and_head)
         weights_path = os.path.join(staging_dir, "model.safetensors")
         save_file(tensors, weights_path, metadata={"format": "pt"})
+        os.chmod(weights_path, 0o666 & ~umask)
         written = load_file(weights_path)
         if written.keys() != tensors.keys() or not all(
             _same_bytes(written[name], tensor) for name, tensor in tensors.items()
