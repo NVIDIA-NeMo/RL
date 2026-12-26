@@ -202,6 +202,16 @@ class ColocatablePolicyInterface(PolicyInterface):
         """Materialize the latest policy parameters before weight transfer."""
         pass
 
+    def export_weights(
+        self,
+        exporter_fqn: str,
+        exporter_kwargs: Optional[dict[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        """Stream gathered HF-layout policy weights into a user-supplied exporter."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement export_weights()."
+        )
+
     @abstractmethod
     def offload_before_refit(self) -> None:
         pass
