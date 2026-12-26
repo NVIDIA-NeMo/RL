@@ -974,6 +974,12 @@ def calculate_rewards(
         get_keys_from_message_log(batch["message_log"][i], ["role", "content"])
         for i in range(len(batch["message_log"]))
     ]
+    # Content was decoded with skip_special_tokens, so a response also carries its ids.
+    # Cloned: they are a view of the whole generation output, which Ray would send too.
+    for sent_log, message_log in zip(to_env, batch["message_log"]):
+        for sent, message in zip(sent_log, message_log):
+            if message["role"] == "assistant":
+                sent["token_ids"] = message["token_ids"].clone()
     task_names = batch["task_name"]
 
     # Group messages by task type
