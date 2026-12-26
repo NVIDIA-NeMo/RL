@@ -275,6 +275,14 @@ def test_vllm_generation_gives_workers_their_rollouts_per_engine(
     assert _worker_config(config).get("_rollouts_per_engine") == expected
 
 
+def test_async_vllm_generation_from_a_reused_config_gets_no_rollout_count():
+    config = deepcopy(basic_vllm_test_config)
+    config["_rollouts_per_generate_call"] = 960
+    _worker_config(config)
+    config["vllm_cfg"]["async_engine"] = True
+    assert "_rollouts_per_engine" not in _worker_config(config)
+
+
 @pytest.mark.parametrize(
     ("explicit", "expected"),
     [({}, 32), ({"max_num_seqs": None}, None), ({"max_num_seqs": 128}, 128)],
