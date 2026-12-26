@@ -296,6 +296,8 @@ class GenerationConfig(TypedDict):
     # Internal debug-only measurement of exact Ray generation arguments.
     # Populated from grpo.debug_payload_metrics; not meant to be set by the user.
     _debug_payload_metrics: NotRequired[bool]
+    # Most rollouts one generate call carries; populated by GRPO setup, not the user.
+    _rollouts_per_generate_call: NotRequired[int]
 
     # The layout, in the terms every backend shares. How a backend *implements*
     # disaggregation goes in that backend's own block.

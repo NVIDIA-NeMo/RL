@@ -187,6 +187,17 @@ def get_grpo_batch_sizes(grpo: GRPOConfig, data: DataConfig) -> tuple[int, int]:
     return step_size, loader_size
 
 
+def get_grpo_rollouts_per_generate_call(grpo: GRPOConfig, data: DataConfig) -> int:
+    """Return the most rollouts one training or validation generate call carries."""
+    step_size, loader_size = get_grpo_batch_sizes(grpo, data)
+    rollouts = max(step_size, loader_size) * grpo.num_generations_per_prompt
+    if grpo.val_batch_size is not None:
+        rollouts = max(
+            rollouts, grpo.val_batch_size * grpo.val_num_generations_per_prompt
+        )
+    return rollouts
+
+
 # =============================================================================
 # Feature flags
 # =============================================================================
