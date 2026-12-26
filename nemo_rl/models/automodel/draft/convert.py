@@ -31,6 +31,7 @@ from nemo_rl.models.automodel.draft.checkpoint import (
     draft_checkpoint_dir,
 )
 from nemo_rl.models.automodel.draft.runtime import draft_refit_export_name
+from nemo_rl.models.automodel.draft.setup import eagle3_checkpoint_key_to_module_name
 
 # The drafter's copies of target-owned modules; vLLM shares the target's when a checkpoint omits them.
 EMBED_AND_HEAD_NAMES = frozenset({"embed_tokens.weight", "lm_head.weight"})
@@ -85,9 +86,10 @@ def convert_draft_dcp_to_hf(
         raise FileExistsError(
             f"HF checkpoint already exists at {hf_ckpt_path}. Delete it to run."
         )
+    with open(meta_path) as f:
+        meta = json.load(f)
     if draft_model_name is None:
-        with open(meta_path) as f:
-            draft_model_name = json.load(f)["model_name"]
+        draft_model_name = meta["model_name"]
     original_dir = (
         draft_model_name
         if os.path.isdir(draft_model_name)
@@ -96,6 +98,12 @@ def convert_draft_dcp_to_hf(
         )
     )
     original = _tensor_layout(original_dir)
+    if meta.get("algo") == "eagle3":
+        # Compare under the refit's names: SpecForge checkpoints store layer 0 as midlayer.*.
+        original = {
+            draft_refit_export_name(eagle3_checkpoint_key_to_module_name(name)): layout
+            for name, layout in original.items()
+        }
 
     parent_dir = os.path.dirname(os.path.abspath(hf_ckpt_path))
     os.makedirs(parent_dir, exist_ok=True)
