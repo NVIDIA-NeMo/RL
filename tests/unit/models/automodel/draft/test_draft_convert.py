@@ -216,16 +216,21 @@ class _Eagle3Layout(nn.Module):
         self.model = nn.Module()
         self.model.embed_tokens = nn.Embedding(8, 4)
         self.model.fc = nn.Linear(12, 4, bias=False)
+        self.model.layers = nn.ModuleList([nn.Module()])
+        self.model.layers[0].hidden_norm = nn.LayerNorm(4, bias=False)
         self.lm_head = nn.Linear(4, 8, bias=False)
 
 
-def test_eagle3_body_names_lose_the_model_prefix(tmp_path):
+# speculators checkpoints name the one decoder layer layers.0., SpecForge ones midlayer.
+@pytest.mark.parametrize("layer_prefix", ["layers.0.", "midlayer."])
+def test_eagle3_body_names_lose_the_model_prefix(tmp_path, layer_prefix):
     draft_model = _Eagle3Layout()
     original_dir = tmp_path / "original"
     original_dir.mkdir()
     save_file(
         {
             "fc.weight": torch.zeros(4, 12, dtype=torch.bfloat16),
+            f"{layer_prefix}hidden_norm.weight": torch.zeros(4, dtype=torch.bfloat16),
             "lm_head.weight": torch.zeros(8, 4, dtype=torch.bfloat16),
         },
         str(original_dir / "model.safetensors"),
@@ -241,7 +246,12 @@ def test_eagle3_body_names_lose_the_model_prefix(tmp_path):
     _convert(str(weights_path), str(tmp_path / "hf"))
 
     exported = load_file(str(tmp_path / "hf" / "model.safetensors"))
-    assert set(exported) == {"embed_tokens.weight", "fc.weight", "lm_head.weight"}
+    assert set(exported) == {
+        "embed_tokens.weight",
+        "fc.weight",
+        "layers.0.hidden_norm.weight",
+        "lm_head.weight",
+    }
     assert torch.equal(
         exported["fc.weight"], draft_model.model.fc.weight.detach().to(torch.bfloat16)
     )
