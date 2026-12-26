@@ -126,7 +126,7 @@ Shared across all three:
 | `l1_loss_alpha` | `0.9` | Total-variation distillation weight against the policy's raw logits. |
 | `confidence_loss_alpha` | `1.0` (dspark) / `0.0` (dflash) | Confidence-head BCE weight; `dflash` has no confidence head, so its default is `0.0`. |
 | `loss_decay_gamma` | `4.0` | Exponential per-block-position decay on the loss mask. |
-| `train_embed_and_head` | `true` | Train the draft's `embed_tokens`/`lm_head` instead of keeping the checkpoint copies frozen. A checkpoint that ships no `embed_tokens` or `lm_head` (vLLM serves it with the target's) starts from a copy of the policy's, and a policy whose vocabulary or hidden size differs from the draft's fails at startup. Megatron backends handle embedding/lm_head ownership differently; see [NVIDIA-NeMo/RL#4691](https://github.com/NVIDIA-NeMo/RL/issues/4691). |
+| `train_embed_and_head` | `true` | Train the draft's `embed_tokens`/`lm_head` instead of keeping the checkpoint copies frozen. A checkpoint that ships no `embed_tokens` or `lm_head` (it expects the target's) starts from a copy of the policy's; such a checkpoint fails at startup if the policy's vocabulary or hidden size differs from the draft's. Megatron backends handle embedding/lm_head ownership differently; see [NVIDIA-NeMo/RL#4691](https://github.com/NVIDIA-NeMo/RL/issues/4691). |
 
 `speculator_type: "eagle3"`:
 
