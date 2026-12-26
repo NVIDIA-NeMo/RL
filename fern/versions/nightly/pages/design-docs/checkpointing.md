@@ -42,7 +42,7 @@ uv run --extra automodel examples/converters/convert_draft_dcp_to_hf.py --dcp-ck
 
 The output holds `model.safetensors` and the `config.json` of the draft checkpoint the run started from (`policy.draft.model_name`, recorded with the draft checkpoint; pass `--draft-model-name` if it has moved). The converter refuses a drafter whose tensor names or shapes differ from that checkpoint's, casts each tensor to that checkpoint's dtype, and reads the written file back before the output directory appears.
 
-A co-trained drafter also carries its own `embed_tokens.weight` and `lm_head.weight`, which the converter keeps by default. Pass `--omit-embed-and-head` to leave them out: vLLM then serves the drafter with the target model's embedding and head, and the checkpoint carries no target-owned keys, the convention of the Megatron DFlash export. With `train_embed_and_head: true` (the default) the drafter trained its own copies, and leaving them out serves it with the target's instead. A drafter with a reduced vocabulary (a `d2t` map, as in EAGLE-3) always keeps its own, and the converter refuses the option for it.
+A co-trained drafter also carries its own `embed_tokens.weight` and `lm_head.weight`, which the converter keeps by default. Pass `--omit-embed-and-head` to leave them out: vLLM then serves the drafter with the target model's embedding and head, and the checkpoint carries no target-owned keys. With `train_embed_and_head: true` (the default) the drafter trained its own copies, and leaving them out serves it with the target's instead. A drafter with a reduced vocabulary (a `d2t` map, as in EAGLE-3) always keeps its own, and the converter refuses the option for it.
 
 ## Converting Megatron Checkpoints to Hugging Face Format
 
