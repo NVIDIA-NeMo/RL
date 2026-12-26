@@ -1,0 +1,31 @@
+# SWE1 scores single-turn tool calls with NeMo Gym. Use run_grpo_nemo_gym.py.
+defaults: ../grpo-qwen3-1.7b-1n8g-megatron-super-swe1.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-8b-2n4g-megatron-swe1
+
+policy:
+  model_name: Qwen/Qwen3-8B
+  megatron_cfg:
+    tensor_model_parallel_size: 2
+    context_parallel_size: 4
+    activation_checkpointing: true
+    recompute_granularity: full
+  generation:
+    vllm_cfg:
+      discard_weights_on_sleep: false
+    vllm_kwargs:
+      max_num_seqs: 16
+      compilation_config:
+        cudagraph_mode: FULL_AND_PIECEWISE
+        cudagraph_capture_sizes: null
+        decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 6, 8, 12, 16]
+
+logger:
+  log_dir: logs/grpo-qwen3-8b-2n4g-megatron-swe1
+  wandb:
+    name: grpo-qwen3-8b-2n4g-megatron-swe1
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 4
