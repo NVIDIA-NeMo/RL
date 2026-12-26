@@ -40,7 +40,12 @@ from nemo_rl.config.validation.unsupported_checks.cross_section import (
 from nemo_rl.config.validation.unsupported_checks.policy import (
     check_policy as check_policy_support,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import (
+    DFlashDraftConfig,
+    DSparkDraftConfig,
+    Eagle3DraftConfig,
+    PolicyConfig,
+)
 from nemo_rl.models.policy.lm_policy import Policy
 
 
@@ -448,32 +453,40 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     mock_from_config.assert_called_once_with("test/model", model_config)
 
 
-def _duty_cycled_draft_config(speculator_type, *, train_interval, train_burst):
+def _duty_cycled_draft_config(draft_config_cls, *, train_interval, train_burst):
     config = create_automodel_config("test-model", tp=1)
     config["dynamic_batching"]["enabled"] = False
-    config["draft"] = {
-        "speculator_type": speculator_type,
-        "enabled": True,
-        "model_name": "draft",
-        "train_interval": train_interval,
-        "train_burst": train_burst,
-    }
+    config["draft"] = draft_config_cls(
+        enabled=True,
+        model_name="draft",
+        train_interval=train_interval,
+        train_burst=train_burst,
+    )
     return MasterConfig.model_construct(policy=config)
 
 
 @pytest.mark.parametrize(
     "make_policy", [create_automodel_config, create_megatron_config]
 )
-@pytest.mark.parametrize("key", ["train_interval", "train_burst"])
-def test_eagle3_draft_rejects_a_duty_cycle(make_policy, key):
+@pytest.mark.parametrize(
+    ("key", "draft"),
+    [
+        pytest.param(
+            "train_interval",
+            Eagle3DraftConfig(enabled=True, model_name="draft", train_interval=4),
+            id="train_interval",
+        ),
+        pytest.param(
+            "train_burst",
+            Eagle3DraftConfig(enabled=True, model_name="draft", train_burst=4),
+            id="train_burst",
+        ),
+    ],
+)
+def test_eagle3_draft_rejects_a_duty_cycle(make_policy, key, draft):
     """EAGLE-3 trains every update, so a duty-cycle key must not pass silently."""
     policy = make_policy("test-model", tp=1)
-    policy["draft"] = {
-        "speculator_type": "eagle3",
-        "enabled": True,
-        "model_name": "draft",
-        key: 4,
-    }
+    policy["draft"] = draft
 
     with pytest.raises(
         ValueError, match=f"draft.{key}.*speculator_type dspark or dflash"
@@ -483,11 +496,13 @@ def test_eagle3_draft_rejects_a_duty_cycle(make_policy, key):
         )
 
 
-@pytest.mark.parametrize("speculator_type", ["dspark", "dflash"])
+@pytest.mark.parametrize("draft_config_cls", [DSparkDraftConfig, DFlashDraftConfig])
 def test_block_draft_rejects_a_train_burst_longer_than_its_interval(
-    speculator_type,
+    draft_config_cls,
 ):
-    config = _duty_cycled_draft_config(speculator_type, train_interval=4, train_burst=5)
+    config = _duty_cycled_draft_config(
+        draft_config_cls, train_interval=4, train_burst=5
+    )
 
     with pytest.raises(ValueError, match="train_burst.*train_interval"):
         check_policy(config, entrypoint=EntryPoint.GRPO)
@@ -498,7 +513,7 @@ def test_block_draft_accepts_a_train_burst_within_its_interval(
     train_interval, train_burst
 ):
     config = _duty_cycled_draft_config(
-        "dflash", train_interval=train_interval, train_burst=train_burst
+        DFlashDraftConfig, train_interval=train_interval, train_burst=train_burst
     )
 
     check_policy(config, entrypoint=EntryPoint.GRPO)
@@ -510,7 +525,9 @@ def test_block_draft_accepts_a_train_burst_within_its_interval(
 )
 def test_draft_duty_cycle_is_unsupported_outside_grpo(entrypoint):
     """Only the GRPO loops pass the update index that picks the training updates."""
-    config = _duty_cycled_draft_config("dflash", train_interval=12, train_burst=1)
+    config = _duty_cycled_draft_config(
+        DFlashDraftConfig, train_interval=12, train_burst=1
+    )
 
     with pytest.raises(ValueError, match="draft.train_interval"):
         check_policy_support(config, entrypoint=entrypoint)
@@ -520,7 +537,9 @@ def test_draft_duty_cycle_is_unsupported_outside_grpo(entrypoint):
     "entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL, EntryPoint.NONE]
 )
 def test_draft_duty_cycle_is_supported_for_grpo(entrypoint):
-    config = _duty_cycled_draft_config("dflash", train_interval=12, train_burst=1)
+    config = _duty_cycled_draft_config(
+        DFlashDraftConfig, train_interval=12, train_burst=1
+    )
 
     check_policy_support(config, entrypoint=entrypoint)
 
