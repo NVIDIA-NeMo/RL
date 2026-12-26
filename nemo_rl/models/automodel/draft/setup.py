@@ -19,6 +19,7 @@ builds the composite policy+draft optimizer used for checkpoint I/O.
 """
 
 import os
+import warnings
 from typing import Any, Optional
 
 import torch
@@ -151,6 +152,20 @@ def _adapt_zlab_dflash_config(
         flat_config.markov_rank = 0
     if not hasattr(flat_config, "enable_confidence_head"):
         flat_config.enable_confidence_head = False
+    # vLLM serves sliding_attention layers causally inside the block, with their window;
+    # is_causal (else dflash_config.causal) overrides causality; use_swa windows all.
+    causal = getattr(flat_config, "is_causal", None)
+    if causal is None:
+        causal = dflash_config.get("causal")
+    layer_types = getattr(flat_config, "layer_types", None) or ()
+    if "sliding_attention" in layer_types or dflash_config.get("use_swa") or causal:
+        warnings.warn(
+            f"z-lab DFlash checkpoint {model_name}: vLLM serves some draft layers "
+            "causally inside the block or with a sliding window (sliding_attention "
+            "layers get both), but the DFlash trainer applies one bidirectional "
+            "mask without a window to every layer, so those layers train a "
+            "different attention pattern."
+        )
     return flat_config
 
 
