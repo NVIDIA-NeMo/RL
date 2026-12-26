@@ -144,14 +144,24 @@ def test_export_round_trip_keeps_trained_values_in_the_original_dtypes(
         assert torch.equal(tensor, run.state_dict[name].to(dtype)), name
 
 
-def test_omit_embed_and_head_leaves_the_target_owned_tensors_out(tmp_path):
+@pytest.mark.parametrize("original_has_embed_and_head", [False, True])
+def test_omit_embed_and_head_leaves_the_target_owned_tensors_out(
+    tmp_path, original_has_embed_and_head
+):
     run = _save_run(tmp_path)
+    original_file = run.original_dir / "model.safetensors"
+    body = load_file(str(original_file))
+    if original_has_embed_and_head:
+        embed_and_head = {
+            n: run.state_dict[n].to(torch.bfloat16) for n in EMBED_AND_HEAD
+        }
+        save_file({**body, **embed_and_head}, str(original_file))
     out = tmp_path / "hf"
 
     _convert(run.weights_path, str(out), omit_embed_and_head=True)
 
     exported = load_file(str(out / "model.safetensors"))
-    assert set(exported) == set(load_file(str(run.original_dir / "model.safetensors")))
+    assert set(exported) == set(body)
     assert not {"embed_tokens", "lm_head"} & {
         part for name in exported for part in name.split(".")
     }
