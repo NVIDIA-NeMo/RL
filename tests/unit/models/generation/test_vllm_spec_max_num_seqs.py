@@ -172,7 +172,7 @@ def test_warning_without_a_vocab_size_omits_the_cache_size(caplog):
             _vllm_kwargs(), rollouts_per_engine=None, hf_config=hf_config
         )
     assert "max_num_seqs" in caplog.text
-    assert "GiB" not in caplog.text
+    assert "GiB of draft logits" not in caplog.text
 
 
 def test_unknown_concurrency_with_explicit_value_is_silent(caplog):
