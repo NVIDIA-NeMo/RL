@@ -80,12 +80,17 @@ def draft_full_refit_enabled(policy_cfg: dict) -> bool:
 
     True for Automodel draft co-training (dspark/dflash/eagle3), which
     exports the drafter's entire state_dict under the ``draft.`` prefix; the
-    megatron eagle3 path streams a partial set instead. Feeds the
-    ``draft_full_refit`` argument of :func:`configure_generation_config`.
+    megatron eagle3 path streams a partial set instead, and so does a draft
+    with ``share_embed_and_head_with_policy``, which leaves vLLM's module
+    sharing on. Feeds the ``draft_full_refit`` argument of
+    :func:`configure_generation_config`.
 
     automodel_cfg.enabled alone identifies the Automodel path.
     """
-    from nemo_rl.models.policy.draft_config import coerce_draft_config
+    from nemo_rl.models.policy.draft_config import (
+        coerce_draft_config,
+        draft_shares_embed_and_head,
+    )
 
     draft_config = coerce_draft_config(policy_cfg.get("draft"))
     automodel_cfg = policy_cfg.get("automodel_cfg") or {}
@@ -93,6 +98,7 @@ def draft_full_refit_enabled(policy_cfg: dict) -> bool:
         draft_config is not None
         and bool(draft_config.enabled)
         and bool(automodel_cfg.get("enabled", False))
+        and not draft_shares_embed_and_head(draft_config)
     )
 
 

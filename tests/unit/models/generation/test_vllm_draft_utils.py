@@ -13,8 +13,11 @@
 # limitations under the License.
 
 import pytest
+from torch import nn
 
+from nemo_rl.models.generation import draft_full_refit_enabled
 from nemo_rl.models.generation.vllm.draft_utils import (
+    _expected_draft_keys,
     draft_module_sharing_disable_required,
 )
 
@@ -61,3 +64,55 @@ def test_draft_module_sharing_disable_required(
 def test_draft_module_sharing_disable_required_no_speculative_config():
     config = {"vllm_cfg": {"load_format": "dummy"}, "vllm_kwargs": {}}
     assert draft_module_sharing_disable_required(config) is False
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_drafter_sharing_the_policy_embed_and_head_keeps_vllm_module_sharing(share):
+    policy = {
+        "automodel_cfg": {"enabled": True},
+        "draft": {
+            "speculator_type": "dflash",
+            "enabled": True,
+            "model_name": "draft",
+            "train_embed_and_head": not share,
+            "share_embed_and_head_with_policy": share,
+        },
+    }
+    draft_full_refit = draft_full_refit_enabled(policy)
+    config = _draft_config("dflash", draft_full_refit=draft_full_refit)
+
+    assert draft_full_refit is not share
+    assert draft_module_sharing_disable_required(config) is not share
+
+
+class _Target(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = nn.Module()
+        self.model.embed_tokens = nn.Embedding(8, 4)
+        self.lm_head = nn.Linear(4, 8, bias=False)
+
+
+class _VllmDrafter(nn.Module):
+    def __init__(self, target=None):
+        super().__init__()
+        self.model = nn.Module()
+        if target is None:
+            self.model.embed_tokens = nn.Embedding(8, 4)
+            self.lm_head = nn.Linear(4, 8, bias=False)
+        else:
+            self.model.embed_tokens = target.model.embed_tokens
+            self.lm_head = target.lm_head
+        self.model.fc = nn.Linear(4, 4, bias=False)
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_expected_draft_keys_leave_out_modules_shared_with_the_target(shared):
+    target = _Target()
+    drafter = _VllmDrafter(target if shared else None)
+
+    expected = _expected_draft_keys(drafter, "dflash", target)
+
+    assert "draft.fc.weight" in expected
+    shared_keys = {"draft.embed_tokens.weight", "draft.lm_head.weight"}
+    assert shared_keys.isdisjoint(expected) is shared
