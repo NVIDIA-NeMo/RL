@@ -18,9 +18,14 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import torch
+import transformers
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.generation.trtllm import ucx_env
+from nemo_rl.models.generation.trtllm import (
+    trtllm_http_server,
+    trtllm_worker_async,
+    ucx_env,
+)
 from nemo_rl.models.generation.trtllm.config import resolve_role_overrides
 from nemo_rl.models.generation.trtllm.trtllm_worker_async import (
     TrtllmAsyncGenerationWorkerImpl,
@@ -50,6 +55,9 @@ def _config():
         "temperature": 0.8,
         "top_p": 0.9,
         "top_k": 20,
+        "val_temperature": 1.0,
+        "val_top_p": 1.0,
+        "val_top_k": None,
         "stop_token_ids": [9],
         "stop_strings": None,
         "_pad_token_id": 0,
@@ -613,3 +621,66 @@ async def test_async_ipc_refit_checks_every_worker_result(result):
     worker.llm.collective_rpc.return_value = result
 
     assert await worker.update_weights_via_ipc_zmq_async() is False
+
+
+def _deferred_worker(monkeypatch, cfg, *, owner=True):
+    """Build a deferred worker whose model load only installs a fake engine."""
+
+    def fake_init_llm(self):
+        assert self.llm is None, "the model was loaded twice"
+        self.llm = SimpleNamespace(setup_async=AsyncMock())
+
+    monkeypatch.setattr(TrtllmAsyncGenerationWorkerImpl, "_init_llm", fake_init_llm)
+    monkeypatch.setattr(trtllm_worker_async, "_get_node_ip_local", lambda: "10.0.0.9")
+    return TrtllmAsyncGenerationWorkerImpl(
+        cfg,
+        bundle_indices=[0] if owner else None,
+        bundle_pg_idx=0 if owner else None,
+        defer_model_load=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_deferred_worker_serves_on_the_socket_it_reserved(monkeypatch):
+    cfg = _config()
+    cfg["trtllm_cfg"]["expose_http_server"] = True
+    cfg["port_range_low"], cfg["port_range_high"] = 3500, 3600
+    worker = _deferred_worker(monkeypatch, cfg)
+    reserved = worker._reserved_socket
+    assert reserved is not None and worker.llm is None
+    port = reserved.getsockname()[1]
+    assert 3500 <= port < 3600
+    assert await worker.get_reserved_url() == f"http://10.0.0.9:{port}/v1"
+
+    url = f"http://10.0.0.9:{port}/v1"
+    start_server = MagicMock(return_value=(MagicMock(), url, MagicMock()))
+    monkeypatch.setattr(trtllm_http_server, "start_server", start_server)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", MagicMock())
+    await worker.post_init_async()
+    worker.llm.setup_async.assert_awaited_once()
+    assert start_server.call_args.kwargs["reserved_socket"] is reserved
+    reserved.close()
+
+
+@pytest.mark.asyncio
+async def test_deferred_disagg_engine_reports_its_node_and_reserves_no_port(
+    monkeypatch,
+):
+    """Gym calls the PD frontends, whose URLs need only the engines' nodes."""
+    cfg = _disagg_worker_config()
+    cfg["trtllm_cfg"]["expose_http_server"] = True
+    worker = _deferred_worker(monkeypatch, cfg)
+    monkeypatch.setattr(
+        trtllm_worker_async.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "node-a"),
+    )
+    assert await worker.get_reserved_url() is None
+    assert await worker.report_node_addr() == {"host": "10.0.0.9", "node_id": "node-a"}
+
+
+@pytest.mark.asyncio
+async def test_post_init_loads_nothing_on_a_non_owner(monkeypatch):
+    worker = _deferred_worker(monkeypatch, _config(), owner=False)
+    await worker.post_init_async()
+    assert worker.llm is None

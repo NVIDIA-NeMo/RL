@@ -51,10 +51,12 @@ The third row is why `trtllm_http_server` forwards the conversation id (Gym's se
 
 `TrtllmGeneration` lays engines out replica by replica, contexts before generations, so membership is positional and needs no negotiation. Once every engine has initialised and reported its address, it builds the address pools for each replica — TRT-LLM still spells the two legs ctx/gen on the wire, so `type='ctx'` entries for that replica's prefill engines and `type='gen'` for its decode engines — and starts F `DisaggServerActor`s against them, collecting one URL each. Those N×F URLs become `dp_openai_server_base_urls`.
 
+SingleController does not wait for that. Placement and ports alone fix the N×F URLs, so with `defer_model_load=True` they are handed to NeMo-Gym before any engine loads, and `load_and_start()` then checks that the frontends came up at those addresses.
+
 Each frontend is a CPU-only Ray actor in its own process rather than a thread inside an engine worker: it is the request hot path for the whole replica, and sharing a process with an engine would couple the replica's routing latency to that one engine's load. Three properties are worth noting, all of which exist so a crashed frontend can come back at the *same* URL and Gym's sticky clients recover after their 5xx retries:
 
 - **Serving starts in `__init__`, not in `start()`.** Ray re-runs `__init__` on actor restart but never replays method calls. `start()` only waits for `/health` and asserts the serving thread is still alive.
-- **The node pin is hard.** Frontends spread round-robin over their own replica's engine nodes (`addrs[base + fe_idx % per_replica]`), so a frontend sits beside engines it talks to, and restarts are unlimited.
+- **The node pin is hard.** Frontends spread round-robin over their own replica's engine nodes (`_frontend_placement`), so a frontend sits beside engines it talks to, and restarts are unlimited.
 - **Ports are deterministic**: `frontend_base_port + replica_idx * num_frontend_workers + frontend_idx`. Both indices are needed — several replicas can share a node, and an offset carrying only `frontend_idx` would have every replica's frontend 0 ask for the same port. That failure is silent: `uvicorn`'s bind failure calls `sys.exit(1)`, which only unwinds the daemon thread, and the `/health` probe is then answered 200 by whichever frontend won the bind. Hence the liveness assert in `start()`.
 
 Every engine — context and generation alike — therefore has to run its own HTTP server, because an address is the only way `OpenAIDisaggServer` can reach one. That is the sole thing it is given about an engine.
@@ -150,7 +152,7 @@ replica width  = M * prefill_width + K * decode_width
 inference GPUs = num_replicas * replica width
 ```
 
-`num_frontend_workers` does not appear here: frontends are CPU-only actors (`num_cpus=1, num_gpus=0`), so F never changes the GPU budget or the engine layout.
+`num_frontend_workers` does not appear here: frontends are CPU-only actors, so F never changes the GPU budget or the engine layout. Ray reserves no CPU for them (`num_cpus=0`), so leave some cores free for them on the engine nodes.
 
 `TrtllmGeneration._plan_engines()` turns this into a per-engine `(role, width)` list — the single source of truth everything else derives from:
 

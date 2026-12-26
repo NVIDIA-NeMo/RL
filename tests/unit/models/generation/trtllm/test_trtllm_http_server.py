@@ -15,6 +15,7 @@
 import asyncio
 import base64
 import json
+import socket
 import sys
 import types
 from types import SimpleNamespace
@@ -24,6 +25,8 @@ import numpy as np
 import pytest
 
 from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
+from nemo_rl.models.generation.trtllm import trtllm_http_server
+from nemo_rl.models.generation.trtllm.trtllm_disagg_server import wait_ready
 from nemo_rl.models.generation.trtllm.trtllm_http_server import (
     _build_prompt_token_ids,
     _build_sampling_params,
@@ -711,3 +714,29 @@ def test_the_chat_route_serves_the_profile_the_request_pins(
     with pytest.raises(expected):
         TestClient(app).post("/v1/chat/completions", json=body)
     assert served_with.get("config") is served
+
+
+def test_start_server_serves_on_the_reserved_socket(monkeypatch):
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.get("/health")(lambda: {"status": "ok"})
+    monkeypatch.setattr(trtllm_http_server, "create_app", lambda *_a, **_kw: app)
+
+    reserved = socket.create_server(("", 0))
+    port = reserved.getsockname()[1]
+    thread, base_url, server = trtllm_http_server.start_server(
+        llm=MagicMock(),
+        tokenizer=MagicMock(),
+        model_name="m",
+        max_seq_len=16,
+        sampling_config=_TRAIN,
+        val_sampling_config=_VAL,
+        reserved_socket=reserved,
+    )
+    try:
+        assert base_url.endswith(f":{port}/v1")
+        wait_ready(f"http://127.0.0.1:{port}/v1", timeout_s=10.0)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10.0)

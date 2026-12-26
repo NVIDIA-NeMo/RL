@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
 from nemo_rl.models.generation.interfaces import DisaggConfig
-from nemo_rl.models.generation.trtllm import trtllm_generation
+from nemo_rl.models.generation.trtllm import trtllm_disagg_server, trtllm_generation
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmDisaggServerConfig,
     replica_width,
@@ -939,3 +939,148 @@ def test_trtllm_rejects_invalid_logprobs_mode_without_filtering():
         ValueError, match="Unsupported generation.trtllm_cfg.logprobs_mode"
     ):
         check_generation(_config(logprobs_mode="invalid"))
+
+
+def _generation_on_fake_engines(
+    monkeypatch, cluster, cfg, engine_replies, *, defer_model_load=True
+):
+    """Build a TrtllmGeneration on fake engines; also return the engine calls."""
+    calls = []
+
+    def fake_run_on_engines(self, method_name, *_args, **_kwargs):
+        calls.append(method_name)
+        return engine_replies.get(method_name)
+
+    monkeypatch.setattr(trtllm_generation.ray, "get", lambda refs, **_kwargs: refs)
+    monkeypatch.setattr(TrtllmGeneration, "_run_on_engines", fake_run_on_engines)
+    with (
+        patch.object(trtllm_generation, "RayWorkerBuilder") as builder,
+        patch.object(
+            trtllm_generation, "RayWorkerGroup", return_value=MagicMock(dp_size=2)
+        ),
+    ):
+        generation = TrtllmGeneration(cluster, cfg, defer_model_load=defer_model_load)
+    assert builder.call_args.kwargs["defer_model_load"] is defer_model_load
+    return generation, calls
+
+
+def test_deferred_load_publishes_urls_before_any_engine_starts(monkeypatch):
+    cfg = _config(expose_http_server=True)
+    cfg["colocated"]["enabled"] = False
+    urls = ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"]
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {
+            "get_reserved_url": urls,
+            "report_dp_openai_server_base_url": urls,
+            "report_device_id_async": [["gpu-0"], ["gpu-1"]],
+        },
+    )
+    assert generation.client_base_urls == urls
+    assert calls == ["get_reserved_url"]
+    # Setup hands this to Gym as policy_api_key; TRT-LLM servers check no key.
+    assert generation.http_server_api_key is None
+
+    generation.load_and_start()
+    assert "post_init_async" in calls
+    assert generation.client_base_urls == urls
+    assert generation.device_uuids == [["gpu-0"], ["gpu-1"]]
+
+
+def test_eager_load_starts_the_engines_in_the_constructor(monkeypatch):
+    cfg = _config(expose_http_server=True)
+    urls = ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"]
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {"report_dp_openai_server_base_url": urls},
+        defer_model_load=False,
+    )
+    assert calls[0] == "post_init_async"
+    assert generation.dp_openai_server_base_urls == urls
+
+
+def test_deferred_load_rejects_servers_on_other_addresses(monkeypatch):
+    """Gym already holds the reserved URLs, so a server elsewhere must not pass."""
+    cfg = _config(expose_http_server=True)
+    cfg["colocated"]["enabled"] = False
+    generation, _ = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=2),
+        cfg,
+        {
+            "get_reserved_url": ["http://10.0.0.1:3100/v1", "http://10.0.0.2:3101/v1"],
+            "report_dp_openai_server_base_url": [
+                "http://10.0.0.1:3100/v1",
+                "http://10.0.0.2:3999/v1",
+            ],
+        },
+    )
+    with pytest.raises(RuntimeError, match="different addresses"):
+        generation.load_and_start()
+
+
+def test_deferred_disagg_load_publishes_the_urls_its_frontends_serve(monkeypatch):
+    cfg = _config(
+        disaggregation={
+            "enabled": True,
+            "num_prefill_engines": 1,
+            "num_decode_engines": 1,
+            "num_frontend_workers": 3,
+            "frontend_base_port": 8300,
+        },
+        expose_http_server=True,
+    )
+    cfg["colocated"]["enabled"] = False
+    engines = [
+        {"host": f"10.0.0.{i}", "node_id": f"{i:056x}", "port": 3100 + i}
+        for i in range(4)
+    ]
+    host_of = {engine["node_id"]: engine["host"] for engine in engines}
+    monkeypatch.setattr(
+        TrtllmGeneration,
+        "_get_tied_worker_bundle_indices",
+        lambda self, cluster: [(0, [i]) for i in range(4)],
+    )
+    generation, calls = _generation_on_fake_engines(
+        monkeypatch,
+        _Cluster(world_size=4, gpus_per_node=4),
+        resolve_role_overrides(cfg),
+        {"report_node_addr": engines, "report_http_addr": engines},
+    )
+    # Three frontends per replica, round-robin over that replica's two engine nodes.
+    assert generation.client_base_urls == [
+        "http://10.0.0.0:8300/v1",
+        "http://10.0.0.1:8301/v1",
+        "http://10.0.0.0:8302/v1",
+        "http://10.0.0.2:8303/v1",
+        "http://10.0.0.3:8304/v1",
+        "http://10.0.0.2:8305/v1",
+    ]
+    assert calls == ["report_node_addr"]
+
+    def frontend_options(*, scheduling_strategy, **_options):
+        """Stand in for DisaggServerActor: serve on the pinned node and given port."""
+        host = host_of[scheduling_strategy.node_id]
+        actor = MagicMock()
+        actor.remote.side_effect = lambda *_args, port, **_kwargs: SimpleNamespace(
+            start=SimpleNamespace(remote=lambda: f"http://{host}:{port}/v1")
+        )
+        return actor
+
+    monkeypatch.setattr(
+        trtllm_disagg_server,
+        "DisaggServerActor",
+        SimpleNamespace(options=frontend_options),
+    )
+    monkeypatch.setattr(trtllm_disagg_server, "DisaggCaptureStateActor", MagicMock())
+    published = generation.client_base_urls
+    generation.load_and_start()
+    assert generation.client_base_urls == published
+
+    # Keep __del__ from handing the fake actors to Ray.
+    generation._disagg_actors = []
+    generation._disagg_capture_state = None

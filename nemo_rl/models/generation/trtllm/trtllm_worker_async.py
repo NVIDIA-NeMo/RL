@@ -22,12 +22,19 @@ Weight updates use llm.collective_rpc() to call NcclExtension on each RayGPUWork
 import asyncio
 import gc
 import os
+import socket
 from typing import Any, Literal, Optional
 
 import ray
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.distributed.virtual_cluster import (
+    DEFAULT_GENERATION_PORT_RANGE_HIGH,
+    DEFAULT_GENERATION_PORT_RANGE_LOW,
+    _bind_socket_in_range,
+    _get_node_ip_local,
+)
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -136,6 +143,7 @@ class TrtllmAsyncGenerationWorkerImpl:
         bundle_pg_idx: Optional[int] = None,
         fraction_of_gpus: float = 1.0,
         seed: Optional[int] = None,
+        defer_model_load: bool = False,
     ) -> None:
         self.cfg = config
         self._bundle_pg_idx = bundle_pg_idx
@@ -171,9 +179,38 @@ class TrtllmAsyncGenerationWorkerImpl:
         self._http_base_url: Optional[str] = None
         self._http_addr: Optional[tuple[str, int]] = None
         self._http_server = None
+        self._reserved_socket: Optional[socket.socket] = None
 
         if not self.is_model_owner:
             return
+
+        if defer_model_load:
+            # Under PD disaggregation NeMo-Gym calls the frontends, whose ports are
+            # fixed, so an engine's own port need not be known early.
+            if self._disagg_role is None and self.cfg["trtllm_cfg"].get(
+                "expose_http_server"
+            ):
+                self._reserve_port()
+            return
+
+        self._init_llm()
+
+    def _reserve_port(self) -> None:
+        """Hold a listening socket for the HTTP server, so its URL is known before the model loads."""
+        # Without SO_REUSEADDR: it would let two workers on a node bind the same
+        # port, and the second would then fail in listen() instead of retrying.
+        self._reserved_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        _bind_socket_in_range(
+            self._reserved_socket,
+            self.cfg.get("port_range_low", DEFAULT_GENERATION_PORT_RANGE_LOW),
+            self.cfg.get("port_range_high", DEFAULT_GENERATION_PORT_RANGE_HIGH),
+        )
+        self._reserved_socket.listen(128)
+        self._reserved_socket.setblocking(False)
+
+    def _init_llm(self) -> None:
+        """Build this engine's ``AsyncLLM``, which loads the model."""
+        assert self._bundle_indices is not None
 
         from ray.util.placement_group import get_current_placement_group
         from tensorrt_llm import AsyncLLM
@@ -396,8 +433,10 @@ class TrtllmAsyncGenerationWorkerImpl:
 
     async def post_init_async(self) -> None:
         """Finish async engine setup on the Ray actor's asyncio loop and (optionally) start HTTP server."""
-        if not self.is_model_owner or self.llm is None:
+        if not self.is_model_owner:
             return
+        if self.llm is None:
+            self._init_llm()
 
         print("[TrtllmAsyncWorker] post_init_async: awaiting setup_async…", flush=True)
         await self.llm.setup_async()
@@ -449,11 +488,14 @@ class TrtllmAsyncGenerationWorkerImpl:
         )
         tokenizer_backend = check_fastokens_applied(tokenizer)
         print(f"[TrtllmAsyncWorker] HTTP tokenizer backend: {tokenizer_backend}")
+        reserved_socket = self._reserved_socket
+        self._reserved_socket = None  # uvicorn owns it from here, and closes it
         self._http_thread, self._http_base_url, self._http_server = start_server(
             llm=self.llm,
             tokenizer=tokenizer,
             model_name=self.model_name,
             port=port,
+            reserved_socket=reserved_socket,
             # engine_cfg, not trtllm_cfg: the server must not accept requests
             # longer than the engine it fronts was built for, and a role may
             # have overridden that length.
@@ -497,6 +539,20 @@ class TrtllmAsyncGenerationWorkerImpl:
             self._http_thread = None
             self._http_base_url = None
             self._http_addr = None
+
+    async def get_reserved_url(self) -> Optional[str]:
+        """The URL this engine will serve on, or None when it reserved no port."""
+        if self._reserved_socket is None:
+            return None
+        port = self._reserved_socket.getsockname()[1]
+        return f"http://{_get_node_ip_local()}:{port}/v1"
+
+    async def report_node_addr(self) -> dict[str, Any]:
+        """This engine's ``{host, node_id}``, known before its HTTP server starts."""
+        return {
+            "host": _get_node_ip_local(),
+            "node_id": ray.get_runtime_context().get_node_id(),
+        }
 
     async def report_dp_openai_server_base_url(self) -> Optional[str]:
         return self._http_base_url
