@@ -67,9 +67,12 @@ def test_derived_value_is_logged(caplog):
     assert "max_num_seqs=64" in caplog.text
 
 
+@pytest.mark.parametrize("explicit", [{}, {"max_num_seqs": 1024}])
 @pytest.mark.parametrize("speculative_config", [None, {}])
-def test_engine_without_speculative_decoding_is_untouched(speculative_config, caplog):
-    vllm_kwargs = {"speculative_config": speculative_config, "max_num_seqs": 1024}
+def test_engine_without_speculative_decoding_is_untouched(
+    speculative_config, explicit, caplog
+):
+    vllm_kwargs = {"speculative_config": speculative_config, **explicit}
     with caplog.at_level(logging.INFO, logger=logger.name):
         assert (
             spec_decode_max_num_seqs(
