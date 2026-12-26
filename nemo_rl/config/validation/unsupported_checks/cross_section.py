@@ -31,6 +31,7 @@ from nemo_rl.config.utils import (
     get_policy_config,
     get_policy_configs,
     is_automodel_enabled,
+    is_checkpoint_engine_transport,
     is_lora_enabled,
     is_megatron_enabled,
     is_speculator_type,
@@ -105,7 +106,19 @@ def _check_draft_refit(config: BaseModel) -> None:
 
         # resolve config
         generation = policy.get("generation")
-        refit_transport = generation.get("refit_transport") if generation else None
+        if generation is None:
+            continue
+        refit_transport = generation.get("refit_transport")
+
+        # SGLang's checkpoint-engine receiver cannot load draft.* tensors
+        if generation.get("backend") == "sglang" and is_checkpoint_engine_transport(
+            refit_transport
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.generation.refit_transport={refit_transport}",
+                condition="co-training a draft model with SGLang checkpoint-engine refit",
+                suggestion=f"set {path}.draft.enabled=false to use this transport.",
+            )
 
         # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
         # weights, leaving the serving draft stale

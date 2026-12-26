@@ -320,6 +320,11 @@ def is_lora_enabled(policy: PolicyConfig) -> bool:
     return bool((lora and lora["enabled"]) or (peft and peft["enabled"]))
 
 
+def is_checkpoint_engine_transport(transport: object) -> TypeGuard[str]:
+    """Identify built-in NIXL and custom module:ClassName checkpoint engines."""
+    return transport == "nixl" or (isinstance(transport, str) and ":" in transport)
+
+
 def is_speculator_type(value: object) -> TypeGuard[str]:
     """Return whether the value names a supported draft speculator."""
     return value in SPECULATOR_TYPES

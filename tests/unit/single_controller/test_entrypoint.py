@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import io
+import pickle
 import sys
 import time
 from argparse import Namespace
@@ -37,9 +38,13 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
+from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
+    CheckpointEngineWeightSynchronizer,
+)
 
 _RECIPE_PATH = "config.yaml"
 _SIMULATOR_PATH = "simulator.yaml"
@@ -80,6 +85,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         env_handles={},
         val_env_handles={},
         gen_handle=SimpleNamespace(shutdown=MagicMock()),
+        weight_synchronizer=MagicMock(),
         trainer_handle=SimpleNamespace(shutdown=MagicMock()),
         value_handle=None,
     )
@@ -215,6 +221,82 @@ def test_cleanup_is_best_effort_and_preserves_run_error(
     trainer.shutdown.assert_called_once_with()
     output = capsys.readouterr().out
     assert "Generation shutdown failed: generation cleanup failed" in output
+
+
+@pytest.mark.parametrize("launch_fails", [False, True])
+def test_sglang_checkpoint_engine_cleanup_follows_controller_launch(
+    main_context: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_fails: bool,
+) -> None:
+    main_context.generation_config["backend"] = "sglang"
+    main_context.configured_generation["backend"] = "sglang"
+    gen = SGLangGeneration.__new__(SGLangGeneration)
+    gen.cfg = main_context.configured_generation
+    gen.num_gpus_per_engine = gen.num_gpus_per_node = 1
+    gen._health_monitor = None
+    gen._router_actor = None
+    gen._http_client = None
+    gen._async_loop = None
+    gen.all_engines = []
+    sync = CheckpointEngineWeightSynchronizer(
+        SimpleNamespace(),
+        gen,
+        {
+            "backend": "nixl",
+            "engine_kwargs": {"nixl": {}},
+            "update_weights_bucket_memory_ratio": 0.05,
+        },
+        _checkpoint_engine_ready=True,
+    )
+    gen.weight_synchronizer = sync
+    main_context.actor_args.gen_handle = gen
+    main_context.actor_args.weight_synchronizer = sync
+    remote = main_context.actor_options.return_value.remote
+    engine = MagicMock()
+    kill = MagicMock()
+    monkeypatch.setattr(entrypoint_utils.ray, "kill", kill)
+
+    def launch(*, actor_args: SimpleNamespace, **kwargs: Any) -> Any:
+        if launch_fails:
+            gen.all_engines = [engine]
+            raise RuntimeError("launch failed")
+        # Only the actor's serialized copy learns that the transfer failed.
+        client, controller_sync = pickle.loads(
+            pickle.dumps((actor_args.gen_handle, actor_args.weight_synchronizer))
+        )
+        try:
+            assert client.weight_synchronizer is controller_sync
+            controller_sync._set_terminal(RuntimeError("sender failed"))
+            controller_sync.shutdown()
+        finally:
+            client.shutdown()
+        gen.all_engines = [engine]
+        return remote.return_value
+
+    remote.side_effect = launch
+    finalize = MagicMock(return_value=[])
+    monkeypatch.setattr(CheckpointEngineWeightSynchronizer, "_run_policy", finalize)
+    if launch_fails:
+        with pytest.raises(RuntimeError, match="launch failed"):
+            run_single_controller.main()
+        finalize.assert_called_once_with("finalize_checkpoint_engine")
+        engine.finalize_checkpoint_engine.remote.assert_called_once_with()
+    else:
+        main_context.ray_get.side_effect = [
+            RuntimeError("sender failed"),
+            TimeoutError("receiver blocked"),
+        ]
+        with pytest.raises(RuntimeError, match="sender failed"):
+            run_single_controller.main()
+        finalize.assert_not_called()
+        engine.finalize_checkpoint_engine.remote.assert_not_called()
+    assert main_context.ray_get.call_args.args == (
+        [engine.shutdown.remote.return_value],
+    )
+    assert main_context.ray_get.call_args.kwargs["timeout"] > 0
+    kill.assert_called_once_with(engine)
+    main_context.actor_args.trainer_handle.shutdown.assert_called_once_with()
 
 
 def test_a_dedicated_ray_head_claims_the_whole_unit(

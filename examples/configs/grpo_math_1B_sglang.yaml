@@ -7,6 +7,7 @@ policy:
   generation:
     backend: "sglang"
     use_async_rollouts: false
+    # Non-colocated SGLang uses NCCL by default. Set refit_transport: nixl for NIXL.
     sglang_cfg:
       quantization:
         scheme: bf16

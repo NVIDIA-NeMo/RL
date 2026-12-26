@@ -194,6 +194,9 @@ class WeightSynchronizer(ABC):
         del absent_shards
         return None
 
+    def handoff_to_controller(self) -> None:
+        """Release driver-side cleanup duties after Ray has serialized the controller's copy."""
+
     @abstractmethod
     def shutdown(self) -> None:
         """Release all communication resources."""

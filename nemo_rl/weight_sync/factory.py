@@ -22,6 +22,7 @@ topology (colocated vs. non-colocated) and the generation backend:
 - vLLM non-colocated -> NCCL collective
 - SGLang colocated -> Ray CUDA-IPC bucket transfer
 - SGLang non-colocated -> NCCL broadcast over SGLang's own weight-update group
+- Non-colocated vLLM or SGLang with NIXL or a custom engine -> checkpoint engine
 """
 
 from typing import Any, Optional
@@ -88,10 +89,19 @@ def create_weight_synchronizer(
 
     checkpoint_engine_config = (
         checkpoint_engine_refit_config(generation.cfg)
-        if generation_backend == VLLM_BACKEND
+        if generation_backend in (VLLM_BACKEND, SGLANG_BACKEND)
         else None
     )
     if checkpoint_engine_config is not None:
+        if (
+            generation_backend == SGLANG_BACKEND
+            and generation.num_gpus_per_engine > generation.num_gpus_per_node
+        ):
+            raise NotImplementedError(
+                "SGLang checkpoint-engine refit currently requires each "
+                "logical engine to fit on one node."
+            )
+
         from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
             CheckpointEngineWeightSynchronizer,
         )
@@ -118,8 +128,8 @@ def create_weight_synchronizer(
         )
 
     if generation_backend == SGLANG_BACKEND:
-        # SGLang owns its own weight-update process group, established
-        # lazily on the first refit, so it needs neither cluster handle.
+        # Keep native SGLang after checkpoint-engine selection. Its own process
+        # group is established lazily on the first refit without cluster handles.
         from nemo_rl.weight_sync.sglang_weight_synchronizer import (
             SGLangColocatedWeightSynchronizer,
             SGLangDisaggregatedWeightSynchronizer,

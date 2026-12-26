@@ -36,6 +36,13 @@ run_test() {
 
 run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_sync.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_async.sh
+run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_nixl_non_colocated.sh
+# The TP2 and crash-recovery variants each need four GPUs (two policy senders
+# plus two SGLang ranks), while both H100 and GB200 L1 runners expose two. Keep
+# them as explicit standalone manual tests instead of registering guaranteed
+# skips whose green check would imply coverage they did not provide:
+#   uv run --no-sync bash tests/functional/grpo_sglang_nixl_non_colocated_tp2.sh
+#   uv run --no-sync bash tests/functional/grpo_sglang_nixl_recovery.sh
 run_test env EXPECT=survival uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test env EXPECT=bounded_failure uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_sglang.sh

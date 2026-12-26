@@ -29,6 +29,7 @@ from nemo_rl.config.utils import (
     get_policy_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    is_checkpoint_engine_transport,
     is_megatron_enabled,
     uses_async_rollouts,
 )
@@ -411,24 +412,16 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # refit transport
-    if transport not in (None, "nccl_reshard"):
-        if transport not in get_args(VllmRefitSelector) and ":" not in transport:
+    if transport not in (None, "nccl_reshard") and not is_checkpoint_engine_transport(
+        transport
+    ):
+        if transport not in get_args(VllmRefitSelector):
             raise ValueError(
                 f"Unknown vLLM refit transport {transport!r}: expected null, "
                 "'nccl_reshard', 'vllm_s3_sparse', 'vllm_zmq_sparse', 'nixl', or a "
                 "'module:ClassName' checkpoint-engine path."
             )
         refit = VllmRefitConfig.model_validate(generation.get("refit_cfg") or {})
-
-        # custom checkpoint engines
-        if ":" in transport:
-            plugin = (refit.model_extra or {}).get(transport)
-            if plugin is None:
-                raise ValueError(
-                    f"Custom checkpoint-engine transport {transport!r} requires "
-                    f"{path}.refit_cfg[{transport!r}]."
-                )
-            VllmCheckpointEnginePluginConfig.model_validate(plugin)
 
         # sparse storage
         if entrypoint == EntryPoint.GRPO and transport == "vllm_s3_sparse":
@@ -883,9 +876,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     top_p_enabled = top_p is not None and top_p != 1.0
     filtered = top_k_enabled or top_p_enabled
     transport = generation.get("refit_transport")
-    checkpoint_engine = transport == "nixl" or (
-        isinstance(transport, str) and ":" in transport
-    )
     buffer_size = policy.get("refit_buffer_size_gb") if policy else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
@@ -1092,8 +1082,32 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "policy.generation.disaggregation.enabled requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
         )
 
+    # checkpoint-engine refit
+    if backend in ("vllm", "sglang") and is_checkpoint_engine_transport(transport):
+        raw_refit = generation.get("refit_cfg")
+        refit = VllmRefitConfig.model_validate({} if raw_refit is None else raw_refit)
+
+        # custom checkpoint engines
+        if ":" in transport:
+            module, _, name = transport.partition(":")
+            if not module.strip() or not name.strip() or ":" in name:
+                raise ValueError(
+                    f"{path}.refit_transport={transport!r} must use a module:ClassName path."
+                )
+            plugin = (refit.model_extra or {}).get(transport)
+            if plugin is None:
+                raise ValueError(
+                    f"Custom checkpoint-engine transport {transport!r} requires "
+                    f"{path}.refit_cfg[{transport!r}]."
+                )
+            VllmCheckpointEnginePluginConfig.model_validate(plugin)
+
     # refit buffer
-    if not checkpoint_engine and buffer_size is not None and buffer_size <= 0:
+    if (
+        not is_checkpoint_engine_transport(transport)
+        and buffer_size is not None
+        and buffer_size <= 0
+    ):
         raise ValueError("policy.refit_buffer_size_gb must be > 0")
 
     # offload before refit
