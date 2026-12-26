@@ -174,7 +174,10 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterActor,
     GenerationRouterImpl,
 )
-from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.generation.interfaces import (
+    resolve_generation_max_seq_len,
+    sampler_replay_enabled,
+)
 from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
@@ -552,7 +555,7 @@ def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
 def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
     """GPUs one generation instance spans: the unit kept inside one NVLink domain.
 
-    vLLM: TP x PP. SGLang: gpus_per_server already covers every parallelism
+    vLLM: TP x PP. SGLang: num_gpus_per_engine already covers every parallelism
     dimension. Megatron: the NVLink-domain span of the generation parallelism.
     """
     generation_config = cast(dict[str, Any], master_config.policy["generation"])
@@ -563,7 +566,9 @@ def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
             "pipeline_parallel_size", 1
         )
     if backend == "sglang":
-        return generation_config["sglang_cfg"].get("gpus_per_server", 1)
+        return SGLangGeneration.nvlink_domain_span(
+            cast(SGLangConfig, generation_config)
+        )
     if backend == "trtllm":
         # Under PD disaggregation the unit to keep inside one NVLink
         # domain is the whole replica, not one engine (as in grpo.setup).
@@ -1142,26 +1147,6 @@ def _spinup_gym_after_generation(
         tokenizer=tokenizer,
         policy_api_key=None,
     )
-
-
-def _generation_max_seq_len(generation_config) -> int:
-    """Return the per-backend max sequence length.
-
-    vllm uses vllm_cfg.max_model_len;
-    sglang uses sglang_cfg.context_length; megatron uses
-    mcore_generation_config.max_model_len;
-    trtllm uses trtllm_cfg.max_model_len.
-    """
-    backend = generation_config["backend"]
-    if backend == "vllm":
-        return generation_config["vllm_cfg"]["max_model_len"]
-    if backend == "trtllm":
-        return generation_config["trtllm_cfg"]["max_model_len"]
-    if backend == "sglang":
-        return generation_config["sglang_cfg"]["context_length"]
-    if backend == "megatron":
-        return generation_config["mcore_generation_config"]["max_model_len"]
-    raise ValueError(f"Unknown generation backend: {backend!r}")
 
 
 # On the overlapped path the trainer build waits up to this long for the dataset. Within it, the trainer is built once
@@ -2977,6 +2962,8 @@ def setup_single_controller(
         ),
     )
 
+    rollout_max_seq_len = resolve_generation_max_seq_len(generation)
+
     def _create_finalizers() -> list[Any]:
         """Rollout reassembler pool; needs the token-capture result, not the communicator."""
         lane_t0 = time.perf_counter()
@@ -3000,7 +2987,7 @@ def setup_single_controller(
                     pad_token_id=pad_id,
                     router_replay_enabled=router_replay_enabled(policy_config),
                     defer_routed_experts_to_policy=token_capture_cfg.defer_routed_experts_to_policy,
-                    max_seq_len=_generation_max_seq_len(generation_config),
+                    max_seq_len=rollout_max_seq_len,
                     capture_media=capture_media,
                     media_columns=media_columns,
                     forest_penalty_scope=(
@@ -3124,7 +3111,7 @@ def setup_single_controller(
         tokenizer=tokenizer,
         task_to_env=env_handles,
         num_generations_per_prompt=algo_cfg.num_generations_per_prompt,
-        max_seq_len=_generation_max_seq_len(generation_config),
+        max_seq_len=rollout_max_seq_len,
         rollout_recovery_config=master_config.rollout_recovery,
         max_rollout_turns=algo_cfg.max_rollout_turns,
         policy_generation=generation,

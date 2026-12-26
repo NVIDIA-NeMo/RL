@@ -27,15 +27,26 @@ Model: Qwen/Qwen3-0.6B
 
 import asyncio
 import gc
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import ray
 import torch
+from ray import cloudpickle
+from ray.util import placement_group_table
 
+from nemo_rl.distributed import virtual_cluster
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
+from nemo_rl.models.generation.sglang import (
+    sglang_generation as sglang_generation_module,
+)
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.weight_sync.sglang_weight_synchronizer import (
+    SGLangColocatedWeightSynchronizer,
+)
 
 from .helpers import (
     make_generation_sampling_params,
@@ -72,9 +83,12 @@ EOS_TOKEN_ID = 151645
 # ---------------------------------------------------------------------------
 # SGLang config for SGLangGeneration (mirrors existing test pattern)
 # ---------------------------------------------------------------------------
-def _make_sglang_generation_cfg(pad_token_id=PAD_TOKEN_ID, tp_size=1):
+def _make_sglang_generation_cfg(
+    pad_token_id=PAD_TOKEN_ID, tp_size=1, *, context_length: int | None = 1024
+):
     return {
         "backend": "sglang",
+        "colocated": {"enabled": True},
         "model_name": MODEL_PATH,
         "model_path": MODEL_PATH,
         "tokenizer": {"name": MODEL_PATH},
@@ -91,7 +105,7 @@ def _make_sglang_generation_cfg(pad_token_id=PAD_TOKEN_ID, tp_size=1):
             "model_path": MODEL_PATH,
             "dtype": "bfloat16",
             "random_seed": 42,
-            "context_length": 1024,
+            "context_length": context_length,
             "log_level": "info",
             "skip_server_warmup": True,
             "tp_size": tp_size,
@@ -220,21 +234,131 @@ class _ImmediateAsyncLoop:
 
 
 def _make_minimal_sglang_gen_for_clamp_test(
-    *, context_length: int, max_new_tokens: int
-):
+    *, context_length: int, max_new_tokens: int, inferred: bool
+) -> SGLangGeneration:
     sglang_gen = SGLangGeneration.__new__(SGLangGeneration)
     sglang_gen.all_engines = []
+    sglang_gen.context_length = context_length
+    sglang_gen.weight_synchronizer = None
     sglang_gen._health_monitor = None
     sglang_gen._router_actor = None
     sglang_gen._http_client = None
     sglang_gen.sglang_cfg = _make_sglang_generation_cfg()
     sglang_gen.sglang_cfg["max_new_tokens"] = max_new_tokens
-    sglang_gen.sglang_cfg["sglang_cfg"]["context_length"] = context_length
+    sglang_gen.sglang_cfg["sglang_cfg"]["context_length"] = (
+        None if inferred else context_length
+    )
     sglang_gen.sglang_cfg["sglang_cfg"]["sglang_server_config"][
         "sglang_server_concurrency"
     ] = 1
     sglang_gen._async_loop = _ImmediateAsyncLoop()
     return sglang_gen
+
+
+def test_nemo_gym_url_uses_stable_router():
+    generation = SGLangGeneration.__new__(SGLangGeneration)
+    generation.router_ip = "[2001:db8::1]"
+    generation.router_port = 31000
+
+    assert generation.dp_openai_server_base_urls == ["http://[2001:db8::1]:31000/v1"]
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "with_synchronizer", [False, True], ids=["no_sync", "colocated"]
+)
+def test_pickle_copy_preserves_driver_placement_group(
+    monkeypatch: pytest.MonkeyPatch, ray_cluster: None, with_synchronizer: bool
+) -> None:
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[1], use_gpus=False, num_gpus_per_node=0
+    )
+    owner = SGLangGeneration.__new__(SGLangGeneration)
+    owner.cluster = cluster
+    owner.sglang_cfg = _make_sglang_generation_cfg()
+    owner.cfg = owner.sglang_cfg
+    owner.context_length = 8192
+    owner._health_monitor = None
+    owner.pause_generation_mode = "retract"
+    synchronizer = None
+    if with_synchronizer:
+        policy = SimpleNamespace(worker_group=SimpleNamespace(cluster=cluster))
+        synchronizer = SGLangColocatedWeightSynchronizer(policy, owner)
+    owner.weight_synchronizer = synchronizer
+    owner.rollout_engine_lock = None
+    owner.all_engines = []
+    owner._router_actor = None
+    owner._http_client = None
+    owner._async_loop = None
+    remove_group = MagicMock(wraps=virtual_cluster.remove_placement_group)
+    monkeypatch.setattr(virtual_cluster, "remove_placement_group", remove_group)
+    try:
+        owner.pg = cluster._init_placement_groups(use_unified_pg=True)[0]
+        restored = cloudpickle.loads(cloudpickle.dumps(owner))
+        assert restored.context_length == 8192
+        assert restored.pg.id == owner.pg.id
+        assert restored.cluster is None
+        assert restored.weight_synchronizer is None
+        restored.shutdown()
+        del restored
+        gc.collect()
+        remove_group.assert_not_called()
+        assert placement_group_table(owner.pg)["state"] == "CREATED"
+        assert owner.cluster is cluster
+        assert owner.weight_synchronizer is synchronizer
+    finally:
+        owner.shutdown()
+        cluster.shutdown()
+
+
+@pytest.mark.parametrize(
+    "configured_limit,omit_key",
+    [(None, True), (None, False), (1024, False)],
+    ids=["omitted", "null", "configured"],
+)
+def test_context_length_is_resolved_at_startup(
+    monkeypatch: pytest.MonkeyPatch, configured_limit: int | None, omit_key: bool
+) -> None:
+    cfg = _make_sglang_generation_cfg(context_length=configured_limit)
+    if omit_key:
+        del cfg["sglang_cfg"]["context_length"]
+    before = cfg["sglang_cfg"].copy()
+    cluster = MagicMock()
+    cluster.num_gpus_per_node = 2
+    cluster._init_placement_groups.return_value = [object()]
+    engines = [MagicMock(), MagicMock()]
+    for engine in engines:
+        engine.get_context_length.remote.return_value = 8192
+
+    def start_engines(generation, port_cursors):
+        generation.all_engines = engines
+        return [], {}
+
+    monkeypatch.setattr(SGLangGeneration, "_start_engines", start_engines)
+    monkeypatch.setattr(sglang_generation_module.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(
+        sglang_generation_module, "get_reordered_bundle", lambda group: ([], [], [])
+    )
+    monkeypatch.setattr(
+        sglang_generation_module,
+        "_start_router",
+        lambda config: ("localhost", 3000, None),
+    )
+    lock = MagicMock()
+    lock.options.return_value.remote.return_value = None
+    monkeypatch.setattr(sglang_generation_module, "Lock", lock)
+
+    generation = SGLangGeneration(cluster, cfg)
+    try:
+        assert generation.context_length == (configured_limit or 8192)
+        assert cfg["sglang_cfg"] == before
+        for engine in engines:
+            assert engine.get_context_length.remote.call_count == int(
+                configured_limit is None
+            )
+    finally:
+        generation._owns_engines = False
+        generation.shutdown()
 
 
 # ===================================================================
@@ -347,18 +471,29 @@ def test_generate_empty_input(sglang_gen):
     assert result["output_ids"].shape[0] == 0
 
 
-def test_generate_leaves_one_token_for_sglang_context_validation():
+@pytest.fixture
+def disable_nvtx(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+
+
+@pytest.mark.usefixtures("disable_nvtx")
+@pytest.mark.parametrize("inferred", [False, True], ids=["configured", "inferred"])
+def test_generate_leaves_one_token_for_sglang_context_validation(
+    inferred: bool,
+) -> None:
     """SGLang warns when input + max_new_tokens reaches context_length."""
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
         context_length=8,
         max_new_tokens=16,
+        inferred=inferred,
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
-        calls.append((sampling_params, input_ids, original_idx))
+    async def _generate_one_sample(sampling_params, input_ids, index):
+        calls.append((sampling_params, input_ids, index))
         return (
-            original_idx,
+            index,
             [99] * sampling_params["max_new_tokens"],
             [-0.1] * 2,
             False,
@@ -417,10 +552,11 @@ def test_generate_async_yields_single_sample(sglang_gen, tokenizer):
     assert batch["generation_lengths"][0].item() > 0
 
 
+@pytest.mark.usefixtures("disable_nvtx")
 @pytest.mark.parametrize("use_async", [True, False])
 def test_sampling_override_is_request_local(use_async: bool) -> None:
     generation = _make_minimal_sglang_gen_for_clamp_test(
-        context_length=8, max_new_tokens=16
+        context_length=8, max_new_tokens=16, inferred=False
     )
     generation.sglang_cfg["top_p"] = 0.9
     generation.sglang_cfg["top_k"] = 12
@@ -475,18 +611,22 @@ def test_sampling_override_is_request_local(use_async: bool) -> None:
     ]
 
 
-def test_generate_async_leaves_one_token_for_sglang_context_validation():
+@pytest.mark.parametrize("inferred", [False, True], ids=["configured", "inferred"])
+def test_generate_async_leaves_one_token_for_sglang_context_validation(
+    inferred: bool,
+) -> None:
     """Async generation uses the same context clamp as generate()."""
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
         context_length=8,
         max_new_tokens=16,
+        inferred=inferred,
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
-        calls.append((sampling_params, input_ids, original_idx))
+    async def _generate_one_sample(sampling_params, input_ids, index):
+        calls.append((sampling_params, input_ids, index))
         return (
-            original_idx,
+            index,
             [99] * sampling_params["max_new_tokens"],
             [-0.1] * 2,
             False,
