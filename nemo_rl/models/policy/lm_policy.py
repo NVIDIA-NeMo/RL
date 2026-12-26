@@ -45,7 +45,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
 )
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
-from nemo_rl.models.policy.draft_config import coerce_draft_config
+from nemo_rl.models.policy.draft_config import coerce_draft_config, draft_duty_cycle
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
     LogprobOutputSpec,
@@ -836,6 +836,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         mbs: Optional[int] = None,
         timer: Optional[Timer] = None,
         check_dim_skip_keys: Optional[Iterable[str]] = None,
+        draft_update: Optional[int] = None,
     ) -> dict[str, Any]:
         """Train the policy on a batch of data with a given loss function.
 
@@ -845,6 +846,9 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 pre-flight check. Used by cross-tokenizer distillation to
                 pass through teacher / alignment auxiliaries that ride on
                 the same data dict.
+            draft_update: The 1-based GRPO update index. A duty-cycled draft
+                (``policy.draft.train_interval``) trains only on its scheduled
+                updates; other configs ignore it.
         """
         batch_size = gbs or self.cfg["train_global_batch_size"]
         micro_batch_size = mbs or self.cfg["train_micro_batch_size"]
@@ -859,6 +863,16 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             else:
                 sharded_data = self._shard_for_train(data, batch_size)
         self._report_sharded_payload(sharded_data, "policy_train")
+        train_kwargs = {
+            "loss_fn": loss_fn,
+            "eval_mode": eval_mode,
+            "gbs": batch_size,
+            "mbs": micro_batch_size,
+            "check_dim_skip_keys": check_dim_skip_keys,
+        }
+        # Only a duty-cycled draft reads the index, so other workers keep their signature.
+        if draft_duty_cycle(self.cfg.get("draft")) is not None:
+            train_kwargs["draft_update"] = draft_update
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()
@@ -886,13 +900,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                     "tensor_parallel",
                     "pipeline_parallel",
                 ],
-                common_kwargs={
-                    "loss_fn": loss_fn,
-                    "eval_mode": eval_mode,
-                    "gbs": batch_size,
-                    "mbs": micro_batch_size,
-                    "check_dim_skip_keys": check_dim_skip_keys,
-                },
+                common_kwargs=train_kwargs,
             )
         results = self.worker_group.get_all_worker_results(futures)
 

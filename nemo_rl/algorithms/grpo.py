@@ -3991,6 +3991,7 @@ def _grpo_train_impl(
                         train_data,
                         loss_fn,
                         timer=timer,
+                        draft_update=total_steps + 1,
                     )
 
                 # Recompute KV scales after policy training if needed
@@ -5834,6 +5835,7 @@ def async_grpo_train(
                         train_data,
                         loss_fn,
                         timer=timer,
+                        draft_update=step + 1,
                     )
 
                 is_last_step = step + 1 == max_num_steps
