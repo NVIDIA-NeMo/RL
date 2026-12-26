@@ -13,7 +13,9 @@
 # limitations under the License.
 """Export of a co-trained draft checkpoint (DCP) to Hugging Face safetensors."""
 
+import json
 import os
+import shutil
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,9 +30,12 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+from huggingface_hub.utils import filter_repo_objects
 from safetensors.torch import load_file, save_file
 
 from nemo_rl.models.automodel.draft.checkpoint import (
+    DSPARK_META_FILENAME,
+    draft_checkpoint_dir,
     draft_meta_record,
     save_draft_checkpoint,
 )
@@ -191,6 +196,34 @@ def test_an_existing_output_is_never_overwritten(tmp_path):
     with pytest.raises(FileExistsError):
         _convert(run.weights_path, str(out))
     assert [p.name for p in out.iterdir()] == ["keep"]
+
+
+def test_a_hub_repo_id_recorded_by_the_run_is_downloaded(tmp_path, monkeypatch):
+    """Shipped recipes record a Hub repo id as policy.draft.model_name."""
+    from nemo_rl.models.automodel.draft import convert
+
+    run = _save_run(tmp_path)
+    meta_path = Path(draft_checkpoint_dir(run.weights_path)) / DSPARK_META_FILENAME
+    meta_path.write_text(
+        json.dumps({**json.loads(meta_path.read_text()), "model_name": "org/drafter"})
+    )
+    snapshot = tmp_path / "snapshot"
+
+    def fake_snapshot_download(repo_id, *, allow_patterns):
+        # Same file filter as huggingface_hub.snapshot_download.
+        assert repo_id == "org/drafter"
+        snapshot.mkdir()
+        names = [p.name for p in run.original_dir.iterdir()]
+        for name in filter_repo_objects(names, allow_patterns=allow_patterns):
+            shutil.copy(run.original_dir / name, snapshot)
+        return str(snapshot)
+
+    monkeypatch.setattr(convert, "snapshot_download", fake_snapshot_download)
+    out = tmp_path / "hf"
+
+    _convert(run.weights_path, str(out))
+
+    assert sorted(p.name for p in out.iterdir()) == ["config.json", "model.safetensors"]
 
 
 def test_a_file_that_does_not_read_back_is_refused(tmp_path, monkeypatch):
