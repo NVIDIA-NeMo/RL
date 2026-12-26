@@ -23,7 +23,7 @@ from typing import Optional
 import torch
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from safetensors.torch import _getdtype, load_file, save_file
+from safetensors.torch import load_file, save_file
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from nemo_rl.models.automodel.draft.checkpoint import (
@@ -35,6 +35,28 @@ from nemo_rl.models.automodel.draft.setup import eagle3_checkpoint_key_to_module
 
 # The drafter's copies of target-owned modules; vLLM shares the target's when a checkpoint omits them.
 EMBED_AND_HEAD_NAMES = frozenset({"embed_tokens.weight", "lm_head.weight"})
+
+# Torch dtype of each safetensors header dtype that safetensors' torch loader supports.
+SAFETENSORS_TORCH_DTYPES = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "U16": torch.uint16,
+    "I16": torch.int16,
+    "U32": torch.uint32,
+    "I32": torch.int32,
+    "U64": torch.uint64,
+    "I64": torch.int64,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E4M3FNUZ": torch.float8_e4m3fnuz,
+    "F8_E5M2FNUZ": torch.float8_e5m2fnuz,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "C64": torch.complex64,
+}
 
 
 def convert_draft_dcp_to_hf(
@@ -156,8 +178,15 @@ def _tensor_layout(checkpoint_dir: str) -> dict[str, tuple[torch.dtype, torch.Si
                     )
                 # Read from the header, so no tensor data is loaded.
                 header = f.get_slice(name)
+                dtype = header.get_dtype()
+                if dtype not in SAFETENSORS_TORCH_DTYPES:
+                    raise ValueError(
+                        f"Tensor {name} in {path} has the safetensors dtype {dtype}, "
+                        "which the converter does not support; supported dtypes: "
+                        f"{sorted(SAFETENSORS_TORCH_DTYPES)}."
+                    )
                 layout[name] = (
-                    _getdtype(header.get_dtype()),
+                    SAFETENSORS_TORCH_DTYPES[dtype],
                     torch.Size(header.get_shape()),
                 )
     return layout
