@@ -34,6 +34,8 @@ source-sensitive compatibility patches:
 
 import ast
 import asyncio
+import builtins
+import errno
 import gc
 import inspect
 import json
@@ -1466,3 +1468,61 @@ def test_packed_capture_refuses_an_unchecked_vllm(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
+
+
+def test_locked_file_patch_writes_under_lock_on_writable_install(tmp_path):
+    """The normal path still locks, yields content, and lands the write."""
+    target = tmp_path / "target.py"
+    target.write_text("ORIGINAL")
+
+    with patches._locked_file_patch(str(target), logging.getLogger(__name__)) as (
+        content,
+        write_back,
+    ):
+        assert content == "ORIGINAL"
+        write_back("PATCHED")
+
+    assert target.read_text() == "PATCHED"
+
+
+@pytest.mark.parametrize("lock_errno", [errno.EROFS, errno.EACCES])
+def test_locked_file_patch_degrades_to_lockless_read_on_read_only_install(
+    tmp_path, caplog, monkeypatch, lock_errno
+):
+    """EROFS/EACCES on the lock file yields the content and a declining writer.
+
+    The errno is injected rather than simulated with chmod: a read-only *mount*
+    raises EROFS, which no mode bit reproduces, and CI runs the container as
+    root, where mode bits are ignored entirely.
+    """
+    target = tmp_path / "target.py"
+    target.write_text("ORIGINAL")
+    real_open = builtins.open
+
+    def refuse_the_lock(file, mode="r", *args, **kwargs):
+        if str(file).endswith(".patch_lock"):
+            raise OSError(lock_errno, os.strerror(lock_errno), str(file))
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", refuse_the_lock)
+
+    with caplog.at_level(logging.WARNING):
+        with patches._locked_file_patch(str(target), logging.getLogger(__name__)) as (
+            content,
+            write_back,
+        ):
+            assert content == "ORIGINAL"
+            assert write_back("MUST_NOT_LAND") is False
+
+    assert target.read_text() == "ORIGINAL"
+    assert not (tmp_path / "target.py.patch_lock").exists()
+    assert "Read-only install" in caplog.text
+
+
+def test_locked_file_patch_still_raises_on_unrelated_oserror(tmp_path):
+    """Only EROFS/EACCES trigger the fallback; anything else propagates."""
+    with pytest.raises(FileNotFoundError):
+        with patches._locked_file_patch(
+            str(tmp_path / "missing" / "target.py"), logging.getLogger(__name__)
+        ):
+            pass
