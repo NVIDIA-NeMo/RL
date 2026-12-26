@@ -111,6 +111,66 @@ def test_copy_rejects_a_trainable_draft_embed_and_head():
         copy_policy_embed_and_head(draft, policy)
 
 
+def _check_dtensor_copy(rank: int, init_method: str) -> None:
+    from datetime import timedelta
+
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import Replicate, Shard, distribute_tensor
+
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        torch.manual_seed(5)
+        mesh = init_device_mesh("cpu", (2,))
+        # vocab 11 on 2 ranks: an uneven Shard(0), as FSDP2 shards a parameter.
+        policy, draft = _Policy(), _Draft()
+        expected = [
+            policy.model.embed_tokens.weight.detach().clone(),
+            policy.lm_head.weight.detach().clone(),
+        ]
+        for module in (policy.model.embed_tokens, policy.lm_head):
+            module.weight = nn.Parameter(
+                distribute_tensor(module.weight.detach(), mesh, [Shard(0)])
+            )
+        # The draft has its own mesh; a replicated head gives it another layout.
+        for module, placement in (
+            (draft.embed_tokens, Shard(0)),
+            (draft.lm_head, Replicate()),
+        ):
+            module.weight = nn.Parameter(
+                distribute_tensor(module.weight.detach(), mesh, [placement]),
+                requires_grad=False,
+            )
+        draft_params = [draft.embed_tokens.weight, draft.lm_head.weight]
+
+        copy_policy_embed_and_head(draft, policy)
+
+        # Copied in place, so FSDP keeps gathering the same parameters.
+        assert draft.embed_tokens.weight is draft_params[0]
+        assert draft.lm_head.weight is draft_params[1]
+        for param, value in zip(draft_params, expected):
+            torch.testing.assert_close(param.full_tensor(), value, rtol=0, atol=0)
+    finally:
+        torch.distributed.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not torch.distributed.is_gloo_available(), reason="Gloo is required"
+)
+def test_copy_handles_dtensor_policy_and_draft(tmp_path):
+    torch.multiprocessing.spawn(
+        _check_dtensor_copy,
+        args=(f"file://{tmp_path / 'rendezvous'}",),
+        nprocs=2,
+        join=True,
+    )
+
+
 def test_runtime_copies_the_policy_values_before_each_global_batch():
     runtime_module = pytest.importorskip("nemo_rl.models.automodel.draft.runtime")
 
