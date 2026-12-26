@@ -47,11 +47,18 @@ DSPARK_OPTIONS = {
 @pytest.fixture
 def singleton_tp_mesh(tmp_path):
     """A size-1 tensor-parallel mesh over a one-rank gloo group, as each FSDP rank has at TP=1."""
-    dist.init_process_group(
-        "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
-    )
-    yield SimpleNamespace(size=lambda: 1, get_group=lambda: dist.group.WORLD)
-    dist.destroy_process_group()
+    # Earlier tests in the same process may leave a default group (NCCL on GPU) alive.
+    initialized_here = not dist.is_initialized()
+    if initialized_here:
+        dist.init_process_group(
+            "gloo", init_method=f"file://{tmp_path / 'init'}", rank=0, world_size=1
+        )
+    group = dist.new_group(ranks=[0], backend="gloo")
+    yield SimpleNamespace(size=lambda: 1, get_group=lambda: group)
+    if initialized_here:
+        dist.destroy_process_group()
+    else:
+        dist.destroy_process_group(group)
 
 
 class WeightedTokenLoss:
