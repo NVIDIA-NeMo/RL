@@ -137,14 +137,15 @@ def _adapt_zlab_dflash_config(
                 "both dflash_config and the top level."
             )
         setattr(flat_config, field, nested if nested is not None else top_level)
-    # vLLM's DFlash proposer serves only the bonus-anchor layout: the anchor slot
+    # speculator_type=dflash trains only the bonus-anchor layout: the anchor slot
     # is unsupervised and each mask slot predicts the token at its own position.
     if dflash_config.get("sample_from_anchor") or getattr(
         flat_config, "sample_from_anchor", False
     ):
         raise ValueError(
-            f"z-lab DFlash checkpoint {model_name} declares sample_from_anchor=true, "
-            "but DFlash uses the bonus-anchor block layout."
+            f"z-lab DFlash checkpoint {model_name} declares sample_from_anchor=true "
+            "(anchor-first layout), but speculator_type=dflash trains only the "
+            "bonus-anchor layout."
         )
     flat_config.sample_from_anchor = False
     # Qwen3DSparkModel requires both fields; a DFlash draft has neither head.
