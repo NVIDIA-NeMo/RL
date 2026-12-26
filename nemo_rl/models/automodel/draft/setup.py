@@ -42,6 +42,17 @@ DSPARK_REQUIRED_CONFIG_FIELDS = ("block_size", "target_layer_ids", "mask_token_i
 NATIVE_FLAT_EAGLE3_ARCHS = ("LlamaForCausalLMEagle3",)
 
 
+def eagle3_checkpoint_key_to_module_name(key: str) -> str:
+    """Name in automodel's eagle3 drafter of a flat eagle3 checkpoint key (speculators or SpecForge)."""
+    if key in ("lm_head.weight", "d2t", "t2d"):
+        return key
+    if key.startswith("midlayer."):
+        return "model.layers.0." + key[len("midlayer.") :]
+    if key.startswith("layers.0."):
+        return "model.layers.0." + key[len("layers.0.") :]
+    return "model." + key
+
+
 def load_draft_hf_config(
     model_name: str,
     algo: str = "dspark",
@@ -514,16 +525,10 @@ def _load_eagle3_weights(
         else hf_hub_download(model_name, "model.safetensors")
     )
 
-    def _remap(key: str) -> str:
-        if key in ("lm_head.weight", "d2t", "t2d"):
-            return key
-        if key.startswith("midlayer."):
-            return "model.layers.0." + key[len("midlayer.") :]
-        if key.startswith("layers.0."):
-            return "model.layers.0." + key[len("layers.0.") :]
-        return "model." + key
-
-    state_dict = {_remap(key): value for key, value in load_file(weights_path).items()}
+    state_dict = {
+        eagle3_checkpoint_key_to_module_name(key): value
+        for key, value in load_file(weights_path).items()
+    }
 
     if needs_embed_tokens_from_policy:
         if policy_model is None:
