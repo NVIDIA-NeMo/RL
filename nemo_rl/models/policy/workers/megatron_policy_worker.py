@@ -969,7 +969,7 @@ class MegatronPolicyWorkerImpl(
 
         # Step 2: Validate and setup model paths
         hf_model_name, pretrained_path, pt_checkpoint_exists = validate_model_paths(
-            config
+            config, skip_weight_load=skip_weight_load
         )
         # Handle model import if needed. Subclasses (e.g. ModelOpt quant
         # worker) may set ``_model_import_post_wrap_hook`` and
@@ -5229,13 +5229,13 @@ class MegatronPolicyWorkerImpl(
         elif isinstance(
             model, (FullyShardedDataParallelV1, FullyShardedDataParallelV2)
         ):
+            # Megatron-FSDP's buffers have no CPU offload, so they stay on the GPU.
             if device == "cpu":
-                model.param_and_grad_buffer.offload_to_cpu(move_params, move_grads)
-            elif device == "cuda":
-                model.param_and_grad_buffer.reload_from_cpu(
-                    move_params=move_params, move_grads=move_grads
+                warnings.warn(
+                    "Megatron-FSDP has no CPU offload; its parameters and gradients "
+                    "stay on the GPU."
                 )
-            else:
+            elif device != "cuda":
                 raise ValueError(
                     f"Invalid device: {device}. Only strings 'cpu' and 'cuda' are supported."
                 )

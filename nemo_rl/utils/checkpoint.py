@@ -133,6 +133,22 @@ def _load_megatron_sharded_metadata_keys(iteration_dir: Path) -> set[str]:
     return {str(key) for key in load_sharded_metadata(str(iteration_dir))}
 
 
+def _load_megatron_fsdp_dtensor_keys(iteration_dir: Path) -> set[str]:
+    """Load the keys stored in an fsdp_dtensor (plain PyTorch DCP) checkpoint."""
+    # Deferred: only an fsdp_dtensor resume needs DCP, and MSC only for msc:// paths.
+    from torch.distributed.checkpoint import FileSystemReader
+
+    if is_msc_path(iteration_dir):
+        from multistorageclient.contrib.torch.filesystem import (
+            MultiStorageFileSystemReader,
+        )
+
+        reader: FileSystemReader = MultiStorageFileSystemReader(str(iteration_dir))
+    else:
+        reader = FileSystemReader(str(iteration_dir))
+    return set(reader.read_metadata().state_dict_metadata)
+
+
 def _is_megatron_optimizer_key(key: str) -> bool:
     """Return whether a flattened Megatron checkpoint key belongs to the optimizer."""
     # ChainedOptimizer prefixes every sharded key when a model has multiple
@@ -386,6 +402,12 @@ class CheckpointManager:
                     sharded_keys = _load_megatron_sharded_metadata_keys(iteration_dir)
                     if any(_is_megatron_optimizer_key(key) for key in sharded_keys):
                         return weights_path, optimizer_path
+            elif (iteration_dir / ".metadata").exists():
+                # Megatron-FSDP's fsdp_dtensor format is plain DCP: no metadata.json and
+                # no common state, so look for the optimizer among the stored keys.
+                dcp_keys = _load_megatron_fsdp_dtensor_keys(iteration_dir)
+                if any(_is_megatron_optimizer_key(key) for key in dcp_keys):
+                    return weights_path, optimizer_path
 
             warnings.warn(
                 f"Optimizer state not found at {optimizer_path} (Automodel path), and no embedded "

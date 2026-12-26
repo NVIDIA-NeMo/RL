@@ -9110,6 +9110,97 @@ def test_fused_linear_logprobs_config_skips_unfused_policy():
     check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
+def _megatron_fsdp_policy(
+    precision: str = "bfloat16", **optimizer: str
+) -> dict[str, Any]:
+    return {
+        "precision": precision,
+        "megatron_cfg": {
+            "enabled": True,
+            "pipeline_model_parallel_size": 1,
+            "distributed_data_parallel_config": {
+                "grad_reduce_in_fp32": False,
+                "use_megatron_fsdp": True,
+            },
+            "optimizer": optimizer,
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "optimizer",
+    [
+        {},
+        {"exp_avg_dtype": "fp32", "exp_avg_sq_dtype": "bf16"},
+        {"exp_avg_dtype": "fp8"},
+    ],
+)
+def test_megatron_fsdp_config_accepts_bf16_training(optimizer):
+    config = MasterConfig.model_construct(policy=_megatron_fsdp_policy(**optimizer))
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("precision", "optimizer", "message"),
+    [
+        ("float16", {}, "policy.precision=float16"),
+        ("float32", {}, "policy.precision=float32"),
+        ("bfloat16", {"exp_avg_dtype": "fp16"}, "exp_avg_dtype=fp16"),
+        ("bfloat16", {"exp_avg_sq_dtype": "torch.float16"}, "exp_avg_sq_dtype=torch"),
+        (
+            "bfloat16",
+            {"exp_avg_dtype": "fp8", "exp_avg_sq_dtype": "fp16"},
+            "set policy.megatron_cfg.optimizer.exp_avg_sq_dtype to",
+        ),
+    ],
+)
+def test_megatron_fsdp_config_rejects_non_bf16_training(precision, optimizer, message):
+    policy = _megatron_fsdp_policy(precision, **optimizer)
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=message):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("path", ["policy", "value"])
+def test_megatron_fsdp_config_rejects_grad_reduce_in_fp32(path):
+    policy, value = _megatron_fsdp_policy(), _megatron_fsdp_policy()
+    block = policy if path == "policy" else value
+    ddp = block["megatron_cfg"]["distributed_data_parallel_config"]
+    ddp["grad_reduce_in_fp32"] = True
+    config = PPOMasterConfig.model_construct(policy=policy, value=value)
+    key = rf"{path}\.megatron_cfg\.distributed_data_parallel_config"
+    with pytest.raises(
+        ValueError,
+        match=rf"{key}\.grad_reduce_in_fp32=true .* set {key}\.grad_reduce_in_fp32=false or {key}\.use_megatron_fsdp=false",
+    ):
+        check_policy(config, entrypoint=EntryPoint.PPO)
+
+
+def test_megatron_fsdp_config_skips_ddp_policy():
+    policy = _megatron_fsdp_policy("float32", exp_avg_dtype="fp16")
+    ddp = policy["megatron_cfg"]["distributed_data_parallel_config"]
+    ddp["grad_reduce_in_fp32"] = True
+    ddp["use_megatron_fsdp"] = False
+    config = MasterConfig.model_construct(policy=policy)
+    check_policy(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_megatron_fsdp_config_checks_only_trained_blocks():
+    fp32_block = _megatron_fsdp_policy("float32")
+    ddp = fp32_block["megatron_cfg"]["distributed_data_parallel_config"]
+    ddp["grad_reduce_in_fp32"] = True
+    config = DistillationMasterConfig.model_construct(
+        policy=_megatron_fsdp_policy(), teacher=fp32_block
+    )
+    check_policy(config, entrypoint=EntryPoint.DISTILLATION)
+
+    config = PPOMasterConfig.model_construct(
+        policy=_megatron_fsdp_policy(), value=_megatron_fsdp_policy("float32")
+    )
+    with pytest.raises(ValueError, match="value.precision=float32"):
+        check_policy(config, entrypoint=EntryPoint.PPO)
+
+
 @pytest.fixture
 def grpo_validation_config(mock_grpo_components):
     config = mock_grpo_components["master_config"]

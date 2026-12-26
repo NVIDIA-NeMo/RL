@@ -4046,8 +4046,10 @@ def get_basic_megatron_test_config(
             },
             "distributed_data_parallel_config": {
                 "grad_reduce_in_fp32": False,
+                "reduce_scatter_with_fp32_accumulation": False,
                 "overlap_grad_reduce": True,
                 "overlap_param_gather": False,
+                "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
             },
         },

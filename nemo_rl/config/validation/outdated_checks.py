@@ -48,6 +48,26 @@ def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
             )
 
 
+def reject_outdated_use_custom_fsdp(config: dict[str, Any]) -> None:
+    """Fail when a Megatron DDP block still names the Megatron-FSDP switch use_custom_fsdp.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    for path, policy_config in get_policy_configs(config):
+        megatron_cfg = policy_config.get("megatron_cfg")
+        if not isinstance(megatron_cfg, dict):
+            continue
+        ddp_config = megatron_cfg.get("distributed_data_parallel_config")
+        if isinstance(ddp_config, dict) and "use_custom_fsdp" in ddp_config:
+            raise ValueError(
+                f"{path}.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp "
+                "has been renamed to use_megatron_fsdp, the name Megatron-Core uses. "
+                "Rename the key. use_custom_fsdp was never passed to Megatron, so "
+                "use_megatron_fsdp: true is what turns Megatron-FSDP on."
+            )
+
+
 def reject_outdated_teacher_projection_matrix_path(config: dict[str, Any]) -> None:
     """Fail when an x-token teacher's projection path is outside its aligner block.
 
@@ -512,6 +532,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.
     """
     reject_outdated_automodel_block(config)
+    reject_outdated_use_custom_fsdp(config)
     reject_outdated_teacher_projection_matrix_path(config)
     reject_outdated_dataset_config(config)
     reject_outdated_checkpoint_fields(config)

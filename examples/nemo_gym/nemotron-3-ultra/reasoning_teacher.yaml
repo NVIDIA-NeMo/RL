@@ -250,10 +250,11 @@ policy:
 
     distributed_data_parallel_config:
       grad_reduce_in_fp32: false
+      reduce_scatter_with_fp32_accumulation: false
       overlap_grad_reduce: false
       overlap_param_gather: true
       average_in_collective: false
-      use_custom_fsdp: false
+      use_megatron_fsdp: false
       data_parallel_sharding_strategy: "optim_grads_params"
 
     fp8_cfg:

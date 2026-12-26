@@ -97,7 +97,7 @@ policy:
       overlap_grad_reduce: false
       overlap_param_gather: false
       data_parallel_sharding_strategy: optim_grads_params
-      use_custom_fsdp: false
+      use_megatron_fsdp: false
 
 data:
   max_input_seq_length: 32768

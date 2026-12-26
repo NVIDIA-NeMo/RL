@@ -314,6 +314,8 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     pp_enabled = megatron["pipeline_model_parallel_size"] > 1
     packing_enabled = bool(packing and packing["enabled"])
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
+    use_megatron_fsdp = bool(ddp and ddp["use_megatron_fsdp"])
+    grad_reduce_in_fp32 = bool(ddp and ddp["grad_reduce_in_fp32"])
     reward_model = policy.get("reward_model_cfg")
     router_replay = policy.get("router_replay")
     fp4 = megatron.get("fp4_cfg")
@@ -445,6 +447,43 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 feature="policy.generation.temperature != 1.0",
                 condition="using fused linear logprobs",
                 suggestion="set policy.generation.temperature=1.0 or policy.megatron_cfg.use_fused_linear_logprobs=false.",
+            )
+
+    # megatron fsdp training
+    if use_megatron_fsdp and path in ("policy", "value"):
+        # fp16 unscaling fails on empty fsdp grad shards and fsdp_dtensor drops the loss scale;
+        # fp32 fsdp_dtensor checkpoints fail to save or load
+        if policy["precision"] != "bfloat16":
+            raise_unsupported_feature(
+                feature=f"{path}.precision={policy['precision']}",
+                condition="training with Megatron-FSDP",
+                suggestion=f"set {path}.precision=bfloat16 or {path}.megatron_cfg.distributed_data_parallel_config.use_megatron_fsdp=false.",
+            )
+
+        # fsdp grad precision comes from megatron_fsdp_main_grads_dtype, which nemo-rl leaves unset,
+        # so bridge clears grad_reduce_in_fp32 and fsdp grads accumulate and reduce in bf16
+        if grad_reduce_in_fp32:
+            raise_unsupported_feature(
+                feature=f"{path}.megatron_cfg.distributed_data_parallel_config.grad_reduce_in_fp32=true",
+                condition="training with Megatron-FSDP",
+                suggestion=f"set {path}.megatron_cfg.distributed_data_parallel_config.grad_reduce_in_fp32=false or {path}.megatron_cfg.distributed_data_parallel_config.use_megatron_fsdp=false.",
+            )
+
+        # fsdp_dtensor checkpoints save fp16 Adam moments without their scales
+        optimizer = megatron["optimizer"]
+        fp16_moments = {
+            f"{path}.megatron_cfg.optimizer.{key}": optimizer[key]
+            for key in ("exp_avg_dtype", "exp_avg_sq_dtype")
+            if key in optimizer
+            and optimizer[key].lower().removeprefix("torch.") in ("fp16", "float16")
+        }
+        if fp16_moments:
+            raise_unsupported_feature(
+                feature=", ".join(
+                    f"{key}={dtype}" for key, dtype in fp16_moments.items()
+                ),
+                condition="training with Megatron-FSDP",
+                suggestion=f"set {' and '.join(fp16_moments)} to fp32 or bf16.",
             )
 
 
