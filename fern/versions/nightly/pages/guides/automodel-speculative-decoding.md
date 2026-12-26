@@ -137,7 +137,7 @@ Shared across all three:
 | `ttt_step_loss_decay` | `1.0` | Per-unroll-step loss decay factor. |
 | `train_embed_and_head` | `true` | Train the draft's `embed_tokens`/`lm_head`. |
 
-Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe. z-lab DFlash checkpoints, which ship no `embed_tokens`/`lm_head`, load as published: `mask_token_id` and `target_layer_ids` come from `dflash_config`, and `block_size` from `dflash_config` or the top level. Their `sliding_attention` layers (five of six in the Qwen3.5 exports) train with one bidirectional mask and no window, while vLLM serves them causally inside the block with their window, so a warning is logged at load.
+Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe. z-lab DFlash checkpoints, which ship no `embed_tokens`/`lm_head`, load as published: `block_size`, `mask_token_id` and `target_layer_ids` come from `dflash_config`, else the top level. Their `sliding_attention` layers (five of six in the Qwen3.5 exports) train with one bidirectional mask and no window, while vLLM serves them causally inside the block with their window, so a warning is logged at load.
 
 ### Limitations
 
