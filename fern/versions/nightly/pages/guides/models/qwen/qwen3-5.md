@@ -48,19 +48,19 @@ The recipes below are example starting points. Recipe YAML files under `examples
 
 | Model | Modality | Algorithm | Backend | Scale | Recipe |
 |---|---|---|---|---|---|
-| Qwen3.5-9B-Base | LLM | GRPO | Megatron | 1n8g | [`grpo-qwen3.5-9b-1n8g-megatron.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-9b-1n8g-megatron.yaml) |
-| Qwen3.5-9B-Base | LLM | GRPO | Megatron | 1n8g | [`grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 6n4g | [`grpo-qwen3.5-35ba3b-6n4g-async-1off-bf16-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-6n4g-async-1off-bf16-trtllm.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | AutoModel | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml) |
-| Qwen3.5-35B-A3B-Base | LLM | GRPO | AutoModel | 4n8g | [`grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml) |
-| Qwen3.5-397B-A17B | LLM | GRPO | Megatron | 32n8g | [`grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml) |
-| Qwen3.5-35B-A3B-Base | VLM | GRPO | Megatron | 2n8g | [`vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml) |
-| Qwen3.5-35B-A3B-Base | VLM | GRPO | AutoModel | 2n8g | [`vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-automodel-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-automodel-ep16.yaml) |
+| Qwen3.5-9B-Base | LLM | GRPO | Megatron | 1n8g | [`grpo-qwen3.5-9b-1n8g-megatron.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-9b-1n8g-megatron.yaml) |
+| Qwen3.5-9B-Base | LLM | GRPO | Megatron | 1n8g | [`grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | Megatron | 6n4g | [`grpo-qwen3.5-35ba3b-6n4g-async-1off-bf16-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-6n4g-async-1off-bf16-trtllm.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | AutoModel | 2n8g | [`grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml) |
+| Qwen3.5-35B-A3B-Base | LLM | GRPO | AutoModel | 4n8g | [`grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml) |
+| Qwen3.5-397B-A17B | LLM | GRPO | Megatron | 32n8g | [`grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml) |
+| Qwen3.5-35B-A3B-Base | VLM | GRPO | Megatron | 2n8g | [`vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml) |
+| Qwen3.5-35B-A3B-Base | VLM | GRPO | AutoModel | 2n8g | [`vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-automodel-ep16.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-automodel-ep16.yaml) |
 
 > [!NOTE]
 > Qwen3.5 thinking-mode and long-reasoning runs need a large generation budget. If `policy.generation.max_new_tokens` (and the matching `policy.max_total_sequence_length` or `policy.generation.vllm_cfg.max_model_len`) are too small, the reasoning trace might be truncated before the final answer, and evaluation accuracy might appear near zero even when training metrics look normal. Use `max_new_tokens >= 8192` for reasoning tasks. See [#2725](https://github.com/NVIDIA-NeMo/RL/issues/2725).
@@ -73,7 +73,7 @@ Use the 9B Megatron recipe to validate the setup, launch mechanics, logging, and
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-9b-1n8g-megatron.yaml
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-9b-1n8g-megatron.yaml
 ```
 
 <span id="b-a3b-grpo-megatron-or-automodel"></span>
@@ -85,18 +85,18 @@ Select the backend you want to validate. Both backends support Context Parallel 
 ```sh
 # Megatron (EP16 TP2 CP2)
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml
 
 # AutoModel (EP16)
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-automodel-ep16.yaml
 ```
 
 For long-reasoning tasks, override the generation length explicitly:
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml \
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml \
   policy.max_total_sequence_length=9216 \
   policy.generation.max_new_tokens=8192 \
   policy.generation.vllm_cfg.max_model_len=9216
@@ -108,7 +108,7 @@ The 4n8g `grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32` recipe already sets `max
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml \
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-dapo-4n8g-automodel-ep32.yaml \
   grpo.use_dynamic_sampling=true \
   grpo.batch_multiplier=3 \
   grpo.max_val_samples=960 \
@@ -136,7 +136,7 @@ The 397B-A17B Megatron recipe targets 32 nodes (256 GPUs) with TP8, PP8, and EP3
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml
+  --config examples/configs/recipes/qwen3.5/grpo-qwen3.5-397ba17b-32n8g-megatron.v2.yaml
 ```
 
 ### VLM (Geo3K)
@@ -145,15 +145,15 @@ The VLM recipes target the Geo3K task. They train the vision tower according to 
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/vlm/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml
+  --config examples/configs/recipes/qwen3.5/vlm_grpo-qwen3.5-35ba3b-geo3k-2n8g-megatron-ep16.yaml
 ```
 
 ## FP8 Rollout and Training
 
-Two recipes run Qwen3.5 with FP8 on both sides — blockwise FP8 vLLM rollouts (DeepGEMM) and blockwise FP8 Megatron training (Transformer Engine): [`grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml) and [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml).
+Two recipes run Qwen3.5 with FP8 on both sides — blockwise FP8 vLLM rollouts (DeepGEMM) and blockwise FP8 Megatron training (Transformer Engine): [`grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-9b-1n8g-megatron-fp8.yaml) and [`grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2-fp8.yaml).
 General FP8 background lives in [FP8 Quantization](/development/fp8); the notes below are the Qwen3.5-specific sharp edges.
 
-For BF16 Megatron training with grouped-MoE MXFP8 rollouts and the FlashInfer TRTLLM MoE backend, use [`grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml).
+For BF16 Megatron training with grouped-MoE MXFP8 rollouts and the FlashInfer TRTLLM MoE backend, use [`grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.5/grpo-qwen3.5-35ba3b-4n4g-megatron-ep16tp2-mxfp8-trtllm.yaml).
 The recurring 20-step GB200 test checks reward, finite loss, and rollout-versus- training log-prob parity after each refit.
 
 ### Block Layout and Shape Constraints

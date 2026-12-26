@@ -44,11 +44,11 @@ See the [installation guide](../../../about/installation.md) for container and b
 ### 2. Choose a Reference Recipe
 
 - **GLM-5.1, 2K, colocated**:
-  [`grpo-glm5.1-64n8g-megatron.yaml`](../../../../examples/configs/recipes/llm/grpo-glm5.1-64n8g-megatron.yaml)
+  [`grpo-glm5.1-64n8g-megatron.yaml`](../../../../examples/configs/recipes/glm/grpo-glm5.1-64n8g-megatron.yaml)
 - **GLM-5.2, 6K, colocated**:
-  [`grpo-glm5.2-64n8g-megatron-6K-colocated.yaml`](../../../../examples/configs/recipes/llm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml)
+  [`grpo-glm5.2-64n8g-megatron-6K-colocated.yaml`](../../../../examples/configs/recipes/glm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml)
 - **GLM-5.2, non-colocated (131K capacity)**:
-  [`grpo-glm5.2-72n8g-megatron-noncolocated.yaml`](../../../../examples/configs/recipes/llm/grpo-glm5.2-72n8g-megatron-noncolocated.yaml)
+  [`grpo-glm5.2-72n8g-megatron-noncolocated.yaml`](../../../../examples/configs/recipes/glm/grpo-glm5.2-72n8g-megatron-noncolocated.yaml)
 
 > [!NOTE]
 > The 131K label describes training capacity, not current full-context GRPO validation. See [Long-Context Capacity and Validation](#long-context-capacity-and-validation) for details.
@@ -60,7 +60,7 @@ From an allocation matching the selected recipe, launch the standard GRPO entry 
 ```bash
 # Example: GLM-5.2, 6K, colocated on H100
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml
+  --config examples/configs/recipes/glm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml
 ```
 
 Replace the `--config` value with the path to any reference recipe listed above.
@@ -90,7 +90,7 @@ To run a reference recipe with TileLang, override the backend at launch:
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-glm5.2-72n8g-megatron-noncolocated.yaml \
+  --config examples/configs/recipes/glm/grpo-glm5.2-72n8g-megatron-noncolocated.yaml \
   policy.megatron_cfg.model_overrides.dsa_kernel_backend=tilelang
 ```
 
@@ -98,7 +98,7 @@ The locked NeMo RL environment includes both kernel dependencies. For bare-metal
 
 ## Reference Training Curves
 
-The following curves show a colocated GLM-5.2 training run at a 6K sequence length using [this reference recipe](../../../../examples/configs/recipes/llm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml).
+The following curves show a colocated GLM-5.2 training run at a 6K sequence length using [this reference recipe](../../../../examples/configs/recipes/glm/grpo-glm5.2-64n8g-megatron-6K-colocated.yaml).
 
 ![GLM-5.2 GRPO training curves](../../../assets/glm5.2_grpo_curve.png)
 

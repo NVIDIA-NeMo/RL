@@ -1,6 +1,6 @@
 # Unpacked 100-step control for comparing a Nemotron Omni MPO recipe with its
 # pair-atomic packed sibling.
-defaults: ../recipes/vlm/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml
+defaults: ../recipes/nemotron3-nano-omni/vlm_mpo-nemotron-omni-30ba3b-mmpr-1n8g-megatron-tp8.v1.yaml
 
 mpo:
   max_num_steps: 100

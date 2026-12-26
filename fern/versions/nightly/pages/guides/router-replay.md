@@ -49,13 +49,13 @@ For models that also train MoE-based MTP heads, Router Replay skips MTP routers 
 An example recipe is available at:
 
 ```text
-examples/configs/recipes/llm/grpo-qwen3-30ba3b-8n8g-megatron-cp2-r3.yaml
+examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-8n8g-megatron-cp2-r3.yaml
 ```
 
 The native async TransferQueue path uses the SingleController entrypoint with:
 
 ```text
-examples/configs/recipes/llm/grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async-single-controller.yaml
+examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async-single-controller.yaml
 ```
 
 ### Automodel Policy Backend
@@ -68,7 +68,7 @@ Reference-policy logprobs never replay rollout routes. Current requirements:
 - vLLM may emit one route slot per MoE layer or one per decoder layer (hybrid models such as NemotronH); both layouts are mapped to the gates automatically.
 - Batch padding is never replayed. Rows other than all-`-1` missing routes that are partially negative, out of range, or repeat an expert are rejected as corrupt.
 
-Example: `examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-automodel-ep8-r3.yaml` (Nemotron-3.5 Lightning) keeps `train/token_mult_prob_error` near 1.010 for all steps and halves `train/gen_kl_error` (0.00037 vs 0.00086). Without Router Replay (`dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml`), 0-2 tokens per step disagreed by 10-31 nats between vLLM and training, spiking the mean to 1e6-3e9 on about 20% of steps.
+Example: `examples/configs/recipes/nemotron3.5-lightning/dapo-nanov3.5-30BA3B-4n8g-automodel-ep8-r3.yaml` (Nemotron-3.5 Lightning) keeps `train/token_mult_prob_error` near 1.010 for all steps and halves `train/gen_kl_error` (0.00037 vs 0.00086). Without Router Replay (`dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml`), 0-2 tokens per step disagreed by 10-31 nats between vLLM and training, spiking the mean to 1e6-3e9 on about 20% of steps.
 Both recipes leave vLLM prefix caching on.
 
 ## Validation

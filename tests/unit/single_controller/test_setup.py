@@ -1198,7 +1198,7 @@ def test_single_controller_mopd_recipe_builds_tropd_estimator(monkeypatch):
     register_omegaconf_resolvers()
     repo_root = Path(__file__).resolve().parents[3]
     recipe = repo_root / (
-        "examples/configs/recipes/llm/"
+        "examples/configs/recipes/qwen3/"
         "mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller.yaml"
     )
     overrides = OmegaConf.from_dotlist(
@@ -6625,7 +6625,7 @@ def _load_fullvocab_master_config(
 ) -> MasterConfig:
     register_omegaconf_resolvers()
     repo_root = Path(__file__).resolve().parents[3]
-    recipe = repo_root / "examples/configs/recipes/llm" / recipe_name
+    recipe = repo_root / "examples/configs/recipes/qwen3" / recipe_name
     resolved = OmegaConf.to_container(load_config(recipe), resolve=True)
     assert isinstance(resolved, dict)
     return MasterConfig.model_validate(resolved)

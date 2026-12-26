@@ -55,9 +55,5 @@ code_snapshots*/
 */**/.claude/
 */**/.mcp.json
 
-# Running a recipe .sh by hand writes its outputs to tests/test_suites/
-# <domain>/<exp_name>/ (common.env sets EXP_DIR=$SCRIPT_DIR/$EXP_NAME). ckpts/,
-# *logs/, wandb/ and *.log above already cover all of it but metrics.json.
-# Named rather than ignoring the directory shape: tests/test_suites/llm/
-# performance/ sits at that depth and is tracked.
+# Drivers write metrics beside their logs at varying depths under tests/test_suites/.
 /tests/test_suites/**/metrics.json

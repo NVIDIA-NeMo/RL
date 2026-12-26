@@ -44,9 +44,9 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
-| GLM-5.3-Flash | GRPO (SingleController) | AutoModel | 30n8g | [`grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml) |
+| GLM-5.3-Flash | GRPO (SingleController) | AutoModel | 30n8g | [`grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/glm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml) |
 
-The associated [`grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.sh`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/llm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.sh) test runs 10 training steps and is registered in [`release.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/release.txt).
+The associated [`grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.sh`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/glm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.sh) test runs 10 training steps and is registered in [`release.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/release.txt).
 
 ### 3. Launch
 
@@ -54,7 +54,7 @@ From the repository root in a 30-node allocation with 8 H100 GPUs per node, laun
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml
+  --config examples/configs/recipes/glm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml
 ```
 
 See the [SingleController guide](/guides/single-controller) and [Cluster Setup](/environment-start/cluster) for runtime and multi-node launch details. Before changing the node count, review `policy.automodel_cfg.expert_parallel_size`, `policy.generation.vllm_cfg.tensor_parallel_size`, and `policy.generation.colocated.resources.num_nodes` instead of changing `cluster.num_nodes` alone.

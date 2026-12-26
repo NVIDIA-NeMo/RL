@@ -63,9 +63,9 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
-| DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 16n8g | [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml) |
+| DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 16n8g | [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/deepseek/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml) |
 
-The associated [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/nightly.txt).
+The associated [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/deepseek/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/nightly.txt).
 
 <span id="launch"></span>
 
@@ -75,14 +75,14 @@ From a 16-node allocation with 8 H100 GPUs per node, launch the standard GRPO en
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml
+  --config examples/configs/recipes/deepseek/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml
 ```
 
 The recipe defaults to `DeepSeek-V4-Flash-0731`. To run Flash Base with the same configuration, override the model and tokenizer:
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml \
+  --config examples/configs/recipes/deepseek/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml \
   policy.model_name=deepseek-ai/DeepSeek-V4-Flash-Base \
   policy.tokenizer.name=deepseek-ai/DeepSeek-V4-Flash-Base
 ```

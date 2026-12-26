@@ -40,15 +40,15 @@ When adding support for a new model, add a corresponding nightly test consisting
 
 ### 1. Recipe YAML under `examples/configs/recipes/`
 
-Place in the appropriate domain subdirectory (`examples/configs/recipes/llm/` or `examples/configs/recipes/vlm/`). Name it following the recipe naming rules below.
+Use one directory per model series (e.g. `qwen2.5/`, `qwen3/`, or `minimax/`). Put benchmarks under `<series>/performance/` and reproduction runs in `reproduce/` at the root of each tree. Follow the naming rules below.
 
 ### 2. Driver script under `tests/test_suites/`
 
-Create a shell script in the matching domain (`tests/test_suites/llm/` or `tests/test_suites/vlm/`). Source any common environment (e.g., `common.env`) and invoke the training entrypoint with `uv run ... --config <path-to-yaml>`. Match the driver script filename to the YAML base name with `.sh`.
+Mirror the recipe’s relative path under `tests/test_suites/`, replacing `.yaml` with `.sh`. Source `tests/test_suites/common.env` and invoke the training entrypoint with `uv run ... --config <path-to-yaml>`.
 
 ### 3. Add to nightly list
 
-Append the driver script path (relative to `tests/test_suites/`) to @tests/test_suites/nightly.txt.
+Append the repository-relative driver path to @tests/test_suites/nightly.txt.
 
 ## Recipe Naming Rules
 
@@ -83,12 +83,16 @@ vlm_<algo>-<model>-<nodes>n<gpus>g-<strategy>[-modifiers][.vN].(yaml|sh)
 
 ```
 examples/configs/recipes/
-  llm/<name>.yaml
-  vlm/<name>.yaml
+  minimax/<name>.yaml
+  qwen3/<name>.yaml
+  qwen3/performance/<name>.yaml
+  reproduce/<name>.yaml
 
 tests/test_suites/
-  llm/<name>.sh
-  vlm/<name>.sh
+  minimax/<name>.sh
+  qwen3/<name>.sh
+  qwen3/performance/<name>.sh
+  reproduce/<name>.sh
   nightly.txt
 ```
 

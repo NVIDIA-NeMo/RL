@@ -134,7 +134,7 @@ policy:
 
 Colocated generation is not supported yet; set `colocated.enabled: false`.
 
-With `backend: NIXL`, run with `export UCX_NET_DEVICES=all` so the KV transfer uses the RDMA HCAs instead of the image's management NIC (see `tests/test_suites/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.sh`).
+With `backend: NIXL`, run with `export UCX_NET_DEVICES=all` so the KV transfer uses the RDMA HCAs instead of the image's management NIC (see `tests/test_suites/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.sh`).
 
 GPU budget:
 
@@ -158,5 +158,5 @@ Each frontend's `DisaggServerConfig.node_id` must be set explicitly, and must be
 
 ## Recipes
 
-- [`examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
-- [`examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.

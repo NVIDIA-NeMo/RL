@@ -24,7 +24,7 @@ The recipe below is an example starting point. Recipe YAML files under `examples
 
 | Model | Modality | Algorithm | Backend | Scale | Recipe |
 |---|---|---|---|---|---|
-| Qwen3.8-27B | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml`](../../../../examples/configs/recipes/llm/grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml) |
+| Qwen3.8-27B | LLM | GRPO | Megatron | 2n8g | [`grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml`](../../../../examples/configs/recipes/qwen3.8/grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml) |
 
 ## Choose a Recipe
 
@@ -34,7 +34,7 @@ Use the Megatron recipe to validate the setup, launch mechanics, logging, and ch
 
 ```sh
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml
+  --config examples/configs/recipes/qwen3.8/grpo-qwen3.8-27b-2n8g-megatron-tp4pp2cp2.yaml
 ```
 
 This is a functional validation recipe rather than a long-run convergence recipe; validate longer training separately for the target workload.

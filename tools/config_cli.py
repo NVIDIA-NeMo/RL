@@ -34,26 +34,26 @@ The `expand` and `minimize` commands support printing to stdout or in-place edit
 
 Example:
   # Expand a config with a root level "defaults" key to see the full config; print to stdout
-  tools/config_cli.py expand examples/configs/recipes/llm/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml
+  tools/config_cli.py expand examples/configs/recipes/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml
 
   # Expand a config with a root level "defaults" key to see the full config; edit the config in place
-  tools/config_cli.py expand examples/configs/recipes/llm/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --in-place
+  tools/config_cli.py expand examples/configs/recipes/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --in-place
 
   # Minimize a config (base inferred from its defaults key); print to stdout
-  tools/config_cli.py minimize examples/configs/recipes/llm/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml
+  tools/config_cli.py minimize examples/configs/recipes/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml
 
   # Minimize a config in place
-  tools/config_cli.py minimize examples/configs/recipes/llm/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --in-place
+  tools/config_cli.py minimize examples/configs/recipes/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --in-place
 
   # Minimize with explicit base (rebase to a different parent)
-  tools/config_cli.py minimize examples/configs/recipes/llm/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --base examples/configs/dpo.yaml --in-place
+  tools/config_cli.py minimize examples/configs/recipes/llama3.1/dpo-llama3.1-8b-instruct-4n8g-automodel-tp4.yaml --base examples/configs/dpo.yaml --in-place
 
-  # Minimize all configs:
-  for recipe in examples/configs/recipes/{llm,vlm}/*.yaml; do
-    if ! tools/config_cli.py minimize-check $recipe 2>/dev/null; then
-      tools/config_cli.py minimize $recipe --in-place
-    fi
-  done
+  # Preserve comments in recipes that are already minimized.
+  while IFS= read -r -d '' recipe; do
+    tools/config_cli.py minimize-check "$recipe" && continue
+    [[ $? -eq 1 ]] || break
+    tools/config_cli.py minimize "$recipe" --in-place
+  done < <(find examples/configs/recipes -type f -name '*.yaml' ! -path '*/performance/*' -print0)
 
   # Compare two configs
   tools/config_cli.py compare examples/configs/grpo_math_1B.yaml examples/configs/grpo_math_8B.yaml

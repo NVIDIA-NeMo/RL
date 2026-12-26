@@ -165,6 +165,6 @@ Each frontend's `DisaggServerConfig.node_id` must be set explicitly, and must be
 
 ## Recipes
 
-- [`examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
-- [`examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
 

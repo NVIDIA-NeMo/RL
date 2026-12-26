@@ -46,7 +46,7 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
-| MiniMax-M3 | GRPO | AutoModel | 32n8g | [`grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml`](../../../../examples/configs/recipes/llm/grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml) |
+| MiniMax-M3 | GRPO | AutoModel | 32n8g | [`grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml`](../../../../examples/configs/recipes/minimax/grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml) |
 
 ### 3. Launch
 
@@ -54,7 +54,7 @@ From the repository root in a 32-node allocation with 8 GPUs per node, launch th
 
 ```bash
 uv run examples/run_grpo.py \
-  --config examples/configs/recipes/llm/grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml
+  --config examples/configs/recipes/minimax/grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml
 ```
 
 See the [GRPO guide](../../grpo.md) for algorithm and common configuration details and [Cluster Setup](../../../cluster.md) for multi-node launch setup.

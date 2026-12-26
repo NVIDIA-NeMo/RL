@@ -52,7 +52,7 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth.
 
 | Validated seq | Train pool | Inference pool | `max_new_tokens` | Recipe |
 | --- | --- | --- | --- | --- |
-| 4096 | 8n4g (EP32) | 1n4g (TEP4) | 3072 | [`grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml) |
+| 4096 | 8n4g (EP32) | 1n4g (TEP4) | 3072 | [`grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml) |
 
 > [!IMPORTANT]
 > Keep `policy.generation.max_new_tokens == policy.max_total_sequence_length - data.max_input_seq_length` (4096 - 1024 = 3072).
@@ -62,14 +62,14 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth.
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml
+  --config examples/configs/recipes/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml
 ```
 
 To point at a pre-downloaded local checkpoint directory instead of downloading from Hugging Face:
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
+  --config examples/configs/recipes/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
   policy.model_name=/path/to/Qwen3.8-Flash-Next \
   policy.tokenizer.name=/path/to/Qwen3.8-Flash-Next
 ```
@@ -84,7 +84,7 @@ To overlap rollout generation with policy training on the same recipe without ad
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
+  --config examples/configs/recipes/qwen3.8/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
   async_rl.sampler.max_lookahead_versions=1 \
   async_rl.max_inflight_prompts=64 \
   async_rl.max_buffered_rollouts=64 \

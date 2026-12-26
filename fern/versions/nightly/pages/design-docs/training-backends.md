@@ -121,7 +121,7 @@ For multi-node runs, set `policy.automodel_cfg.dp_replicate_size > 1` to enable 
 
 ## Configuration Examples
 
-For comprehensive examples of each algorithm and backend, see the [examples/configs/recipes/llm](https://github.com/NVIDIA-NeMo/RL/tree/main/examples/configs/recipes/llm) folder. This directory contains ready-to-use configurations for various supported combinations.
+For comprehensive examples of each algorithm and backend, see the [examples/configs/recipes](https://github.com/NVIDIA-NeMo/RL/tree/main/examples/configs/recipes) folder. This directory contains ready-to-use configurations for various supported combinations.
 
 ## Megatron Configuration
 
