@@ -43,6 +43,8 @@ policy:
     sglang_cfg:
       tp_size: 2
       sglang_server_config:
+        needs_offload: false
+        cpu_weight_backup: false
         num_gpus: 8
       sglang_router_config:
         use_distributed_post: true

@@ -45,3 +45,8 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Applies to:** Enabled legacy async GRPO configs with effective `grpo.async_grpo.max_generation_failures > 0`.
 - **Trap:** Nulling `grpo.async_grpo` removes the legacy batch-worker failure allowance; SC defaults `async_rl.rollout_failure.max_consecutive_dropped_prompts` to `0` (after per-prompt retries `max_infra_attempts_per_prompt: 5`), and nonzero drop budgets or `on_dropped_prompt: replace` are rejected by several SC modes/samplers.
 - **Fix:** Do not silently drop or numerically copy `N`. Disclose the semantic difference and ask the user whether to keep SC's fail-fast default or configure a compatible `async_rl.rollout_failure` policy.
+
+### 8. Inherited `needs_offload: true` Crashes Non-Colocated SGLang on Step 2 Refit
+- **Applies to:** Non-colocated SGLang configs (`policy.generation.backend: sglang`, `colocated.enabled: false`) inheriting from `examples/configs/grpo_math_1B_sglang.yaml` (which defaults `needs_offload: true`, `cpu_weight_backup: true`).
+- **Trap:** Static CPU validation passes and step 1 succeeds, but SC calls `resume_memory_occupation(tags=['weights'])` during refit without prior offload, crashing SGLang with `KeyError: 'weights'`.
+- **Fix:** Explicitly set `policy.generation.sglang_cfg.sglang_server_config.needs_offload: false` and `cpu_weight_backup: false` (matching `examples/configs/grpo_math_1B_sglang_single_controller.yaml`).
