@@ -213,6 +213,22 @@ def _check_automodel(
 
     # logits storage reuse
     if automodel.get("reuse_logits_storage"):
+        # training loss: only log-prob losses run the chunked kernel
+        if path == "value" or (
+            path == "policy"
+            and entrypoint
+            in (
+                EntryPoint.RM,
+                EntryPoint.DISTILLATION,
+                EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION,
+            )
+        ):
+            raise ValueError(
+                f"{path}.automodel_cfg.reuse_logits_storage=true needs a log-prob "
+                f"training loss, which the {path} loss of {entrypoint.value} is not. "
+                f"Set {path}.automodel_cfg.reuse_logits_storage=false."
+            )
+
         if chunk_size is None or chunk_size <= 0:
             raise ValueError(
                 f"{path}.automodel_cfg.reuse_logits_storage=true requires a positive "
