@@ -306,6 +306,8 @@ def test_eagle3_body_names_lose_the_model_prefix(tmp_path, layer_prefix):
 @pytest.mark.parametrize("umask", [0o022, 0o002, 0o077])
 def test_the_export_gets_the_modes_os_makedirs_and_open_give(tmp_path, umask):
     run = _save_run(tmp_path)
+    # A private starting config.json must not make the exported one private.
+    os.chmod(run.original_dir / "config.json", 0o600)
     old_umask = os.umask(umask)
     try:
         _convert(run.weights_path, str(tmp_path / "hf"))
@@ -319,6 +321,7 @@ def test_the_export_gets_the_modes_os_makedirs_and_open_give(tmp_path, umask):
 
     assert mode(tmp_path / "hf") == mode(tmp_path / "plain_dir")
     assert mode(tmp_path / "hf" / "model.safetensors") == mode(tmp_path / "plain_file")
+    assert mode(tmp_path / "hf" / "config.json") == mode(tmp_path / "plain_file")
 
 
 def test_cli_passes_draft_model_name_and_omit_embed_and_head(tmp_path, monkeypatch):
