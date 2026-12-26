@@ -23,7 +23,7 @@ from typing import Optional
 import torch
 from huggingface_hub import snapshot_download
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import _getdtype, load_file, save_file
 from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from nemo_rl.models.automodel.draft.checkpoint import (
@@ -150,8 +150,12 @@ def _tensor_layout(checkpoint_dir: str) -> dict[str, tuple[torch.dtype, torch.Si
                     raise ValueError(
                         f"Tensor {name} appears twice in {checkpoint_dir}."
                     )
-                tensor = f.get_tensor(name)
-                layout[name] = (tensor.dtype, tensor.shape)
+                # Read from the header, so no tensor data is loaded.
+                header = f.get_slice(name)
+                layout[name] = (
+                    _getdtype(header.get_dtype()),
+                    torch.Size(header.get_shape()),
+                )
     return layout
 
 
