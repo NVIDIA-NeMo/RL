@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import stat
+import struct
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -194,6 +195,22 @@ def test_a_layout_that_differs_from_the_original_is_refused(
     save_file(edit_original(load_file(str(original_file))), str(original_file))
 
     with pytest.raises(ValueError, match=message):
+        _convert(run.weights_path, str(tmp_path / "hf"))
+    _assert_nothing_written(tmp_path)
+
+
+def test_a_starting_checkpoint_dtype_without_a_torch_dtype_is_refused(tmp_path):
+    run = _save_run(tmp_path)
+    # A hand-written shard holding a dtype safetensors' torch loader does not support.
+    header = json.dumps(
+        {"scale": {"dtype": "F8_E8M0", "shape": [4], "data_offsets": [0, 4]}}
+    ).encode()
+    header += b" " * (-len(header) % 8)
+    (run.original_dir / "scales.safetensors").write_bytes(
+        struct.pack("<Q", len(header)) + header + bytes(4)
+    )
+
+    with pytest.raises(ValueError, match="F8_E8M0"):
         _convert(run.weights_path, str(tmp_path / "hf"))
     _assert_nothing_written(tmp_path)
 
