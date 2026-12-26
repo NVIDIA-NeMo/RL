@@ -46,6 +46,7 @@ policy:
       reasoning_parser_plugin: null
       http_server_serving_chat_kwargs:
         reasoning_parser: deepseek_r1
+        tool_parser: hermes
 
 data:
   train:
