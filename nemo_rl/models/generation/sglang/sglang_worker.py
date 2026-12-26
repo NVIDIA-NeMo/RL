@@ -472,6 +472,7 @@ class SGLangGenerationWorker:
     ):
         sglang_cfg_inner = self.sglang_cfg["sglang_cfg"]
         sglang_server_cfg = sglang_cfg_inner["sglang_server_config"]
+        quantization_scheme = sglang_cfg_inner["quantization"]["scheme"]
         _gpus_per_engine = (
             self.num_gpus_per_engine or sglang_server_cfg["num_gpus_per_engine"]
         )
@@ -521,6 +522,12 @@ class SGLangGenerationWorker:
             # always enable draft weights cpu backup so that we run training without mtp weights.
             "enable_draft_weights_cpu_backup": True,
         }
+        if quantization_scheme == "mxfp8":
+            # SGLang discovers checkpoint quantization after resolving its GEMM
+            # backend. Pass it explicitly so MXFP8 selects the Blackwell
+            # FlashInfer path instead of the ragged-shape-incompatible Triton
+            # fallback.
+            kwargs["quantization"] = quantization_scheme
 
         for key in [
             "dtype",

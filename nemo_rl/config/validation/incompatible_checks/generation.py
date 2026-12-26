@@ -40,6 +40,7 @@ from nemo_rl.models.generation.disagg_layout import (
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.interfaces import DisaggConfig
+from nemo_rl.models.generation.sglang.config import SglangQuantizationScheme
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
     resolve_role_overrides,
@@ -588,9 +589,11 @@ def _check_sglang(generation: GenerationConfig) -> None:
     quantization_scheme = quantization.get("scheme") if quantization else None
 
     # weight synchronization
-    if quantization_scheme != "bf16":
+    supported_schemes = get_args(SglangQuantizationScheme)
+    if quantization_scheme not in supported_schemes:
         raise ValueError(
-            f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
+            "generation.sglang_cfg.quantization.scheme must be one of "
+            f"{supported_schemes}, got {quantization_scheme!r}."
         )
 
     # managed router retry budgets

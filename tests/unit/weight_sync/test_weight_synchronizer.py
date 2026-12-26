@@ -515,6 +515,15 @@ class TestSGLangColocatedWeightSynchronizer:
         call_kwargs = policy.update_weights_to_sglang_colocated.call_args.kwargs
         assert call_kwargs["buffer_size_bytes"] == 2 * (1024**3)
 
+    def test_target_precision_comes_from_quantization_cfg(self, mock_ray):
+        policy = _megatron_policy()
+        gen = _mock_sglang_generation(quantization={"scheme": "mxfp8"})
+        SGLangColocatedWeightSynchronizer(policy, gen).sync_weights()
+
+        call_kwargs = policy.update_weights_to_sglang_colocated.call_args.kwargs
+        assert call_kwargs["target_precision"] == "mxfp8"
+        assert call_kwargs["sglang_quantization_cfg"] == {"scheme": "mxfp8"}
+
     @pytest.mark.parametrize("quantization", [None, {}, {"scheme": "unknown"}])
     def test_invalid_quantization_scheme(self, mock_ray, quantization):
         sglang = {} if quantization is None else {"quantization": quantization}

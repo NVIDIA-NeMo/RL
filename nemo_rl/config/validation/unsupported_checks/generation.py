@@ -459,6 +459,21 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    quantization = sglang.get("quantization")
+    policy = get_policy_config(config)
+
+    # quantized weight refit
+    if (
+        quantization
+        and quantization["scheme"] == "mxfp8"
+        and policy is not None
+        and not is_megatron_enabled(policy.get("megatron_cfg"))
+    ):
+        raise_unsupported_feature(
+            feature="SGLang MXFP8 weight refit",
+            condition="training without a Megatron policy",
+            suggestion="use Megatron or set policy.generation.sglang_cfg.quantization.scheme=bf16 for Automodel.",
+        )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor
