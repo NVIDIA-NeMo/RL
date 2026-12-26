@@ -78,9 +78,11 @@ def merge_with_override(
 ) -> DictConfig:
     """Merge configs with support for _override_ marker to completely override sections."""
     for key in list(override_config.keys()):
-        # Keep mandatory values (``???``) unresolved while composing configs.
-        # A child config or a CLI override may provide them after inheritance.
-        if OmegaConf.is_missing(override_config, key):
+        # Leave mandatory values (``???``) and interpolations unresolved when composing;
+        # they are set or resolved against the composed config, not this file alone.
+        if OmegaConf.is_missing(override_config, key) or OmegaConf.is_interpolation(
+            override_config, key
+        ):
             continue
         if isinstance(override_config[key], DictConfig):
             if override_config[key].get("_override_", False):
