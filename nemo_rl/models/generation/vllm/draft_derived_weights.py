@@ -14,18 +14,7 @@
 
 """Keep vLLM drafter weights derived from the target's in step with a refit.
 
-vLLM can serve a drafter that shares the target's lm_head with a quantized copy
-of that head (``speculative_config.draft_lm_head_quantization``), and some
-drafters precompute weights from the target's (``refresh_derived_weights``).
-Both are derived state. vLLM re-derives them when its own reload or weight
-transfer replaces the target's weights (``on_target_weights_replaced``), and
-swaps the copies out for their source heads while weights load
-(``share_source_lm_heads`` / ``restore_quantized_lm_heads``), so that a
-post-load pass never re-quantizes an already quantized copy.
-
-A NeMo RL refit loads weights through the worker extension instead of vLLM's
-weight-transfer API, so ``_weight_update_lifecycle`` does the same with these
-helpers. With a vLLM that has neither, they do nothing. Imports vLLM lazily.
+A NeMo RL refit bypasses vLLM's reload and weight-transfer paths, which do this.
 """
 
 from __future__ import annotations
@@ -54,12 +43,7 @@ def _lm_head_copy_swap_fns() -> SwapFns | None:
 class QuantizedLmHeadSwap:
     """Give a drafter its quantized lm_head copies' source heads for one refit.
 
-    While swapped out, the drafter loads and post-processes weights like a
-    drafter that shares the unquantized target head: no refit weight loads into
-    a copy, and ``process_weights_after_loading`` never re-runs on one.
-    ``restore`` puts the copies back without re-deriving them, since the source
-    heads may still be mid-update; ``refresh_target_derived_draft_weights``
-    re-derives them once the target's weights are final.
+    Keeps refit weight loads and ``process_weights_after_loading`` off the copies.
     """
 
     def __init__(self) -> None:

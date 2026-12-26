@@ -1,16 +1,9 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A refit keeps vLLM drafter weights derived from the target's in step.
+"""A refit swaps vLLM's quantized draft lm_head copies out, then re-derives them.
 
-vLLM can give a drafter that shares the target's lm_head a quantized copy of it
-(``speculative_config.draft_lm_head_quantization``). vLLM swaps the copies out
-for their source heads while weights load and re-derives them once the target's
-weights are replaced (``on_target_weights_replaced``); a NeMo RL refit must do
-the same, or the drafter keeps drafting with the step-0 head.
-
-The helper tests need neither vLLM nor torch. The lifecycle tests import
-``vllm_backend``, which imports vLLM eagerly, so they are marked ``vllm``.
+Only the ``vllm``-marked tests import vLLM; the others run without it.
 """
 
 import builtins
