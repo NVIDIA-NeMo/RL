@@ -120,25 +120,22 @@ def _adapt_zlab_dflash_config(
     Values pass through unchanged: z-lab ``target_layer_ids`` already mean
     "output of decoder layer i" (vLLM adds 1 for its aux capture indexing).
     """
-    missing = [
-        field
-        for field in DSPARK_REQUIRED_CONFIG_FIELDS
-        if dflash_config.get(field) is None
-    ]
-    if missing:
-        raise ValueError(
-            f"z-lab DFlash checkpoint {model_name}: dflash_config is missing "
-            f"required fields {missing}."
-        )
+    # z-lab's loader reads each field from dflash_config, else the top level; older
+    # exports (e.g. z-lab/Qwen3-8B-DFlash-b16) keep block_size at the top level.
     for field in DSPARK_REQUIRED_CONFIG_FIELDS:
+        nested = dflash_config.get(field)
         top_level = getattr(flat_config, field, None)
-        if top_level is not None and top_level != dflash_config[field]:
+        if nested is not None and top_level is not None and top_level != nested:
             raise ValueError(
                 f"z-lab DFlash checkpoint {model_name}: top-level {field}="
-                f"{top_level!r} conflicts with dflash_config.{field}="
-                f"{dflash_config[field]!r}."
+                f"{top_level!r} conflicts with dflash_config.{field}={nested!r}."
             )
-        setattr(flat_config, field, dflash_config[field])
+        if nested is None and top_level is None:
+            raise ValueError(
+                f"z-lab DFlash checkpoint {model_name}: {field} is missing from "
+                "both dflash_config and the top level."
+            )
+        setattr(flat_config, field, nested if nested is not None else top_level)
     # vLLM's DFlash proposer serves only the bonus-anchor layout: the anchor slot
     # is unsupervised and each mask slot predicts the token at its own position.
     if dflash_config.get("sample_from_anchor") or getattr(
