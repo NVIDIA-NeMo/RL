@@ -24,6 +24,13 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section as check_cross_section_support,
+)
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
 from nemo_rl.models.generation.sglang.utils.nccl_reshard import (
@@ -34,20 +41,13 @@ from nemo_rl.models.generation.sglang.utils.nccl_reshard import (
 )
 from nemo_rl.models.generation.sglang.utils.train_utils import MultiprocessingSerializer
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
-from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks.cross_section import (
-    check_cross_section,
-)
-from nemo_rl.config.validation.unsupported_checks.cross_section import (
-    check_cross_section as check_cross_section_support,
-)
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     sglang_nccl_reshard_model_violations,
 )
-from tests.unit.models.generation.config_validation import GenerationTestConfig
 from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangNcclReshardWeightSynchronizer,
 )
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def _model(*, tp_size: int, dtype: torch.dtype = torch.bfloat16) -> torch.nn.Module:
