@@ -273,6 +273,16 @@ def test_zlab_dflash_missing_nested_field_rejected(tmp_path, field):
         load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
 
 
+def test_zlab_dflash_top_level_block_size_accepted(tmp_path):
+    """Older z-lab exports (e.g. z-lab/Qwen3-8B-DFlash-b16) keep block_size at the top level."""
+    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"])
+    block_size = nested.pop("block_size")
+    config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=nested, block_size=block_size)
+    adapted = load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+    assert adapted.block_size == 16
+    validate_dspark_draft_config(adapted, _DSPARK_OPTIONS, algo="dflash")
+
+
 def test_zlab_dflash_conflicting_top_level_field_rejected(tmp_path):
     config = dict(_ZLAB_DFLASH_CONFIG, block_size=8)
     with pytest.raises(ValueError, match="block_size"):
