@@ -210,7 +210,8 @@ def _check_automodel(
 
     # logits storage reuse
     if automodel.get("reuse_logits_storage"):
-        # Only the unpacked loss on full-vocabulary local logits runs the chunked kernel.
+        # TP>1 never selects the local chunked kernel; the CP branch does not pass the flag yet;
+        # packed sequences share one logits tensor, so one sequence's grad write breaks the next's.
         unsupported_reuse_options = [
             name
             for name, enabled in (
