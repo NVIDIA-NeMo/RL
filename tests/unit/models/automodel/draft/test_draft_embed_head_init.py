@@ -24,7 +24,7 @@ except ImportError:
 import torch
 from safetensors.torch import save_file
 from torch import nn
-from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
@@ -156,7 +156,10 @@ def test_fsdp2_sharded_policy_weights_are_gathered(tmp_path):
         )
     try:
         # Real runs reach the loader with an FSDP2-sharded policy (DTensor weights).
-        fully_shard(policy, mesh=init_device_mesh("cpu", (1,)))
+        # A fresh gloo group keeps the CPU all-gather working even if an earlier
+        # test left an NCCL default group alive.
+        gloo = torch.distributed.new_group(backend="gloo")
+        fully_shard(policy, mesh=DeviceMesh.from_group(gloo, "cpu"))
         assert isinstance(policy.lm_head.weight, DTensor)
         draft = _load(path, config, policy)
     finally:
