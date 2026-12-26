@@ -108,6 +108,22 @@ def test_rejects_single_controller_score_centering():
         )
 
 
+@pytest.mark.parametrize(
+    "entrypoint",
+    [EntryPoint.RM, EntryPoint.DISTILLATION, EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION],
+)
+def test_rejects_losses_without_logprobs(entrypoint):
+    with pytest.raises(ValueError, match="needs a log-prob training loss"):
+        _validate(_config(), entrypoint)
+
+
+def test_rejects_the_value_loss():
+    value = _config()
+    value["reward_model_cfg"] = {"enabled": True, "reward_model_type": "regression"}
+    with pytest.raises(ValueError, match="value.automodel_cfg.reuse_logits_storage"):
+        _validate(_config(reuse=False), EntryPoint.PPO, value=value)
+
+
 def test_reuse_off_skips_its_checks():
     config = _config(reuse=False)
     config["logprob_chunk_size"] = None
