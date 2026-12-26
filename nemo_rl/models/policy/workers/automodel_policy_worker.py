@@ -59,7 +59,6 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
-from nemo_rl.models.automodel.draft.embed_share import SHARED_EMBED_AND_HEAD_NAMES
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -2165,6 +2164,11 @@ class AutomodelPolicyWorkerImpl(
     def _draft_refit_skip(self) -> frozenset[str]:
         """Draft ``state_dict`` names the refit omits because vLLM shares them."""
         if draft_shares_embed_and_head(self.cfg.get("draft")):
+            # Load the draft package only in workers that co-train a draft.
+            from nemo_rl.models.automodel.draft.embed_share import (
+                SHARED_EMBED_AND_HEAD_NAMES,
+            )
+
             return SHARED_EMBED_AND_HEAD_NAMES
         return frozenset()
 
