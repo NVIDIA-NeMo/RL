@@ -1028,6 +1028,7 @@ def setup_model_and_optimizer(
                 torch_dtype=draft_dtype,
                 mesh=device_mesh["dp_cp"],
                 algo=draft_algo,
+                policy_model=model,
             )
         composite_model = PolicyWithDraft(policy=model, draft=draft_model)
         draft_runtime = build_draft_runtime(

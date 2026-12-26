@@ -11,12 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Speculators-format draft config adapters.
+"""Speculators-format and z-lab DFlash draft config adapters.
 
 Fixtures are trimmed copies of the real published checkpoint configs:
 - RedHatAI/Qwen3-8B-speculator.dflash @ 0ac7575
 - RedHatAI/Qwen3-8B-speculator.eagle3 @ 08610ff
+- z-lab/Qwen3.5-35B-A3B-DFlash @ 52cb554b
 """
+
+import json
+import warnings
 
 import pytest
 
@@ -26,13 +30,17 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+import torch
+
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.models.automodel.draft.draft_qwen3 import Qwen3DSparkModel
 from nemo_rl.models.automodel.draft.setup import (
     _adapt_speculators_dspark_config,
     _adapt_speculators_eagle3_config,
     default_eagle3_aux_layer_ids_vllm,
+    load_draft_hf_config,
     validate_dspark_draft_config,
 )
 
@@ -76,6 +84,29 @@ _REDHAT_EAGLE3_CONFIG = {
         "num_hidden_layers": 1,
         **_QWEN3_8B_LAYER_FIELDS,
     },
+}
+
+# z-lab nests the drafter fields under dflash_config; the rest is a flat qwen3 config.
+_ZLAB_DFLASH_CONFIG = {
+    "architectures": ["DFlashDraftModel"],
+    "dflash_config": {
+        "block_size": 16,
+        "mask_token_id": 248077,
+        "target_layer_ids": [1, 6, 11, 16, 22, 27, 32, 37],
+    },
+    "head_dim": 128,
+    "hidden_size": 2048,
+    "intermediate_size": 6144,
+    "layer_types": ["sliding_attention"] * 5 + ["full_attention"],
+    "model_type": "qwen3",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 6,
+    "num_key_value_heads": 8,
+    "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+    "sliding_window": 4096,
+    "tie_word_embeddings": False,
+    "use_sliding_window": True,
+    "vocab_size": 248320,
 }
 
 _DSPARK_OPTIONS = {
@@ -202,3 +233,104 @@ def test_eagle3_missing_draft_vocab_size_rejected():
     del config["draft_vocab_size"]
     with pytest.raises(ValueError, match="draft_vocab_size"):
         _adapt_speculators_eagle3_config(config, "no-vocab", 36)
+
+
+def _write_config(directory, config: dict) -> str:
+    (directory / "config.json").write_text(json.dumps(config))
+    return str(directory)
+
+
+def test_zlab_dflash_nested_fields_map_unchanged(tmp_path):
+    """z-lab target_layer_ids already mean "output of decoder layer i": vLLM adds 1
+    to reach its aux-capture indexing, the shift the speculators adapter undoes."""
+    adapted = load_draft_hf_config(
+        _write_config(tmp_path, _ZLAB_DFLASH_CONFIG), algo="dflash"
+    )
+    assert adapted.block_size == 16
+    assert adapted.mask_token_id == 248077
+    assert adapted.target_layer_ids == [1, 6, 11, 16, 22, 27, 32, 37]
+    assert adapted.sample_from_anchor is False
+    validate_dspark_draft_config(adapted, _DSPARK_OPTIONS, algo="dflash")
+
+
+def test_zlab_dflash_config_builds_the_draft_model(tmp_path):
+    adapted = load_draft_hf_config(
+        _write_config(tmp_path, _ZLAB_DFLASH_CONFIG), algo="dflash"
+    )
+    adapted.num_anchors = 32
+    with torch.device("meta"):
+        draft = Qwen3DSparkModel(adapted)
+    # Eight captured target layers feed six draft layers.
+    assert tuple(draft.fc.weight.shape) == (2048, 8 * 2048)
+    assert len(draft.layers) == 6
+
+
+@pytest.mark.parametrize("field", ["block_size", "mask_token_id", "target_layer_ids"])
+def test_zlab_dflash_missing_nested_field_rejected(tmp_path, field):
+    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"])
+    del nested[field]
+    config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=nested)
+    with pytest.raises(ValueError, match=field):
+        load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+
+
+def test_zlab_dflash_top_level_block_size_accepted(tmp_path):
+    """Older z-lab exports (e.g. z-lab/Qwen3-8B-DFlash-b16) keep block_size at the top level."""
+    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"])
+    block_size = nested.pop("block_size")
+    config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=nested, block_size=block_size)
+    adapted = load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+    assert adapted.block_size == 16
+    validate_dspark_draft_config(adapted, _DSPARK_OPTIONS, algo="dflash")
+
+
+def test_zlab_dflash_conflicting_top_level_field_rejected(tmp_path):
+    config = dict(_ZLAB_DFLASH_CONFIG, block_size=8)
+    with pytest.raises(ValueError, match="block_size"):
+        load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+
+
+@pytest.mark.parametrize("nested", [True, False], ids=["nested", "top_level"])
+def test_zlab_dflash_sample_from_anchor_rejected(tmp_path, nested):
+    if nested:
+        inner = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], sample_from_anchor=True)
+        config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=inner)
+    else:
+        config = dict(_ZLAB_DFLASH_CONFIG, sample_from_anchor=True)
+    with pytest.raises(ValueError, match="sample_from_anchor"):
+        load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+
+
+@pytest.mark.parametrize(
+    "layer_types, extra, top_level, warns",
+    [
+        (_ZLAB_DFLASH_CONFIG["layer_types"], {}, {}, True),  # the real 35B-A3B layers
+        (["full_attention"] * 6, {}, {}, False),
+        (["full_attention"] * 6, {"causal": True}, {}, True),
+        (["full_attention"] * 6, {"causal": False}, {}, False),
+        (["full_attention"] * 6, {"use_swa": True}, {}, True),
+        (["full_attention"] * 6, {}, {"is_causal": True}, True),
+        (["full_attention"] * 6, {"causal": True}, {"is_causal": False}, False),
+    ],
+    ids=[
+        "sliding_layers",
+        "all_full",
+        "causal_true",
+        "causal_false",
+        "use_swa",
+        "is_causal_true",
+        "is_causal_false_overrides_causal",
+    ],
+)
+def test_zlab_dflash_warns_when_vllm_serves_other_attention(
+    tmp_path, layer_types, extra, top_level, warns
+):
+    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], **extra)
+    config = dict(
+        _ZLAB_DFLASH_CONFIG, layer_types=layer_types, dflash_config=nested, **top_level
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        adapted = load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+    assert adapted.block_size == 16
+    assert any("bidirectional mask" in str(w.message) for w in caught) is warns
