@@ -18,8 +18,8 @@ policy:
       max_num_seqs: 16
       compilation_config:
         cudagraph_mode: FULL_AND_PIECEWISE
-        cudagraph_capture_sizes: null
-        decode_cudagraph_capture_request_sizes: [1, 2, 3, 4, 6, 8, 12, 16]
+        # Cover one target token or six verification tokens per request at K=5.
+        cudagraph_capture_sizes: [1, 2, 3, 4, 6, 8, 12, 16, 18, 24, 36, 48, 72, 96]
 
 logger:
   log_dir: logs/grpo-qwen3-8b-2n4g-megatron-swe1
