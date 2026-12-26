@@ -17,6 +17,7 @@ import os
 import sys
 import types
 import weakref
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
@@ -784,6 +785,57 @@ def test_real_quant_worker_loads_model_outside_inference_mode(monkeypatch):
         weight.copy_(torch.ones_like(weight))
 
 
+@pytest.mark.vllm
+def test_kv_graph_recapture_waits_for_cache_wakeup(monkeypatch) -> None:
+    from nemo_rl.modelopt.models.generation import vllm_quant_kv, vllm_quant_patch
+    from nemo_rl.models.generation.vllm.vllm_backend import NixlVllmWorker
+
+    worker = object.__new__(vllm_quant_patch.RealQuantWorker)
+    worker.model_runner = object()
+    worker._nrl_kv_cache_awake = True
+    worker._nrl_kv_graphs_need_recapture = False
+    captures = []
+    monkeypatch.setattr(NixlVllmWorker, "sleep", lambda self, level: None)
+    monkeypatch.setattr(NixlVllmWorker, "wake_up", lambda self, tags: None)
+    monkeypatch.setattr(
+        vllm_quant_kv, "recapture_kv_graphs", lambda runner: captures.append(runner)
+    )
+
+    worker.sleep()
+    worker.wake_up(tags=["weights"])
+    worker._on_kv_scales_changed()
+    assert worker._nrl_kv_graphs_need_recapture and not captures
+
+    worker.wake_up(tags=["kv_cache"])
+    assert captures == [worker.model_runner]
+    assert not worker._nrl_kv_graphs_need_recapture
+    worker.wake_up()
+    assert captures == [worker.model_runner]
+
+
+@pytest.mark.vllm
+def test_failed_kv_graph_recapture_keeps_the_worker_unusable(monkeypatch) -> None:
+    from nemo_rl.modelopt.models.generation import vllm_quant_kv, vllm_quant_patch
+    from nemo_rl.models.generation.vllm.vllm_backend import NixlVllmWorker
+
+    worker = object.__new__(vllm_quant_patch.RealQuantWorker)
+    worker.model_runner = object()
+    worker._nrl_kv_cache_awake = False
+    worker._nrl_kv_graphs_need_recapture = True
+    failure = RuntimeError("capture failed")
+
+    def recapture_kv_graphs(runner: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(NixlVllmWorker, "wake_up", lambda self, tags: None)
+    monkeypatch.setattr(vllm_quant_kv, "recapture_kv_graphs", recapture_kv_graphs)
+
+    with pytest.raises(RuntimeError, match="capture failed"):
+        worker.wake_up(tags=["kv_cache"])
+    assert worker._nrl_kv_graphs_need_recapture
+    assert worker._nrl_layerwise_reload_failure is failure
+
+
 def test_configure_quant_engine_kwargs_for_real_quant(monkeypatch):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
@@ -820,16 +872,72 @@ def test_configure_quant_engine_kwargs_for_real_quant(monkeypatch):
     )
 
 
-def test_configure_real_quant_requires_policy_config():
+@pytest.mark.parametrize(
+    ("quantization_config", "error_type", "error"),
+    [
+        (None, ValueError, "policy-produced"),
+        (
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "FP8",
+                "kv_cache_scheme": "FP8_K_NVFP4_V",
+            },
+            ValueError,
+            "symmetric per-tensor",
+        ),
+        (
+            {
+                "quant_method": "modelopt",
+                "quant_algo": "FP8",
+                "kv_cache_quant_algo": "MIXED_PRECISION",
+            },
+            NotImplementedError,
+            "per-layer KV-cache formats",
+        ),
+    ],
+)
+def test_configure_real_quant_requires_valid_policy_config(
+    quantization_config, error_type, error
+):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"
     )
 
-    with pytest.raises(ValueError, match="policy-produced"):
+    with pytest.raises(error_type, match=error):
         worker_mod._configure_quant_engine_kwargs(
             {"quant_cfg": None, "real_quant": True},
-            {},
+            {"hf_overrides": {"quantization_config": quantization_config}},
         )
+
+
+@pytest.mark.parametrize("kv_cache_dtype", [None, "auto", "fp8_per_token_head"])
+def test_configure_real_quant_kv_rejects_explicit_cache_dtype(
+    monkeypatch, kv_cache_dtype
+):
+    worker_mod = pytest.importorskip(
+        "nemo_rl.modelopt.models.generation.vllm_quant_worker"
+    )
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.register_modelopt_kv_configs = lambda: None
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    llm_kwargs = {
+        "hf_overrides": {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False},
+            }
+        }
+    }
+    if kv_cache_dtype is not None:
+        llm_kwargs["kv_cache_dtype"] = kv_cache_dtype
+    configure = lambda: worker_mod._configure_quant_engine_kwargs(  # noqa: E731
+        {"quant_cfg": None, "real_quant": True}, llm_kwargs
+    )
+    if kv_cache_dtype == "fp8_per_token_head":
+        with pytest.raises(ValueError, match="auto or omitted"):
+            configure()
+    else:
+        configure()
 
 
 def _real_quant_policy_cfg(**overrides):
@@ -1102,6 +1210,7 @@ def test_modelopt_refit_info_routes_legacy_fp8_config(
     base_backend = _base_vllm_backend()
     extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
     extension._is_real_quant_model = lambda: real_quant
+    extension._modelopt_kv_cache_format = lambda: None
     state_dict_info: dict[str, object] = {"decoder.weight": ([1], torch.float32)}
     serialized_fp8_config: dict[str, object] = {"is_mx": True}
     expected_names = ["decoder.weight"]
@@ -1125,6 +1234,39 @@ def test_modelopt_refit_info_routes_legacy_fp8_config(
 
     assert calls == [(state_dict_info, None if real_quant else serialized_fp8_config)]
     assert result is (None if real_quant else expected_names)
+
+
+def test_kv_refit_plan_is_validated_before_refit_state_is_stored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    base_backend = _base_vllm_backend()
+    failure = ValueError("ModelOpt KV refit is missing attention scales")
+    validated = []
+
+    def validate_kv_refit_plan(
+        model_runner: object, state_dict_info: dict[str, object], kv_format: str
+    ) -> None:
+        validated.append((model_runner, state_dict_info, kv_format))
+        raise failure
+
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.validate_kv_refit_plan = validate_kv_refit_plan
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    monkeypatch.setattr(
+        base_backend.VllmInternalWorkerExtension,
+        "prepare_refit_info",
+        lambda *_args: pytest.fail("an invalid plan must not store refit state"),
+    )
+    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    extension._is_real_quant_model = lambda: True
+    extension._modelopt_kv_cache_format = lambda: "NVFP4"
+    extension.model_runner = object()
+    info: dict[str, object] = {"model.layers.0.self_attn.k_scale": ((), torch.float32)}
+
+    with pytest.raises(ValueError, match="missing attention scales"):
+        extension.prepare_refit_info(info)
+    assert validated == [(extension.model_runner, info, "NVFP4")]
 
 
 @pytest.mark.parametrize("quantization", ["modelopt_mxfp8", "modelopt_fp4", None])
@@ -1375,6 +1517,55 @@ def test_non_real_quant_reload_delegates(monkeypatch, method):
     )
 
     assert getattr(extension, method)() == "delegated"
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [("update_weights_via_ipc_zmq", ()), ("_update_weights_from_collective", (False,))],
+)
+def test_real_quant_kv_refit_wraps_transport_and_marks_failure(
+    monkeypatch: pytest.MonkeyPatch, method: str, args: tuple[bool, ...]
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    failure = RuntimeError("kv scale validation failed")
+    entered: list[bool] = []
+
+    @contextmanager
+    def refit_kv_scales(
+        model_runner: object, *, on_scales_changed: Callable[[], None]
+    ) -> Iterator[None]:
+        assert model_runner is extension.model_runner
+        assert on_scales_changed is extension._on_kv_scales_changed
+        entered.append(True)
+        assert not transfers
+        yield
+        assert transfers == [args]
+        raise failure
+
+    transfers: list[tuple[bool, ...]] = []
+
+    def transfer(worker: object, *values: bool) -> bool:
+        assert worker is extension
+        transfers.append(values)
+        return True
+
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.refit_kv_scales = refit_kv_scales
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    monkeypatch.setattr(backend.VllmInternalWorkerExtension, method, transfer)
+    monkeypatch.setattr(
+        backend.VllmQuantInternalWorkerExtension,
+        "_modelopt_kv_cache_format",
+        lambda self: "FP8",
+    )
+    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    extension.model_runner = object()
+    extension._on_kv_scales_changed = lambda: None
+
+    with pytest.raises(RuntimeError, match="kv scale validation failed"):
+        getattr(extension, method)(*args)
+    assert entered == [True]
+    assert extension._nrl_layerwise_reload_failure is failure
 
 
 @pytest.mark.parametrize(

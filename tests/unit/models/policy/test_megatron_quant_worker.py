@@ -506,16 +506,32 @@ def test_real_quant_config_rejects_quantizers_the_export_drops():
 
 
 @requires_weight_folding
-def test_real_quant_config_rejects_kv_cache_quantizers():
-    """Bridge exports KV-cache scales, but real-quant refit cannot sync them to vLLM."""
+def test_real_quant_config_exports_kv_cache_quantizers():
+    """Bridge exports KV-cache scales; the vLLM worker checks the native KV plan."""
     from modelopt.torch.quantization.nn import TensorQuantizer
 
     worker = _make_real_quant_worker()
     worker.model.k_bmm_quantizer = TensorQuantizer()
 
-    with pytest.raises(RuntimeError, match="k_bmm_quantizer"):
-        worker.get_real_quantization_config()
-    assert worker.megatron_bridge.calls == []
+    worker.get_real_quantization_config()
+    assert [call[0] for call in worker.megatron_bridge.calls] == ["plan"]
+
+
+@requires_weight_folding
+def test_quant_checkpoint_cache_is_keyed_by_modelopt_version(monkeypatch):
+    """A cached calibration from another ModelOpt version must not be reused."""
+    import modelopt
+
+    from nemo_rl.modelopt.models.policy.workers.megatron_quant_policy_worker import (
+        _quant_checkpoint_cache_suffix,
+    )
+
+    config = {"quant_cfg": "NVFP4_DEFAULT_CFG", "quant_calib_size": 8}
+    monkeypatch.setattr(modelopt, "__version__", "0.1.0")
+    old = _quant_checkpoint_cache_suffix(config)
+    assert _quant_checkpoint_cache_suffix(config) == old
+    monkeypatch.setattr(modelopt, "__version__", "0.2.0")
+    assert _quant_checkpoint_cache_suffix(config) != old
 
 
 @requires_weight_folding

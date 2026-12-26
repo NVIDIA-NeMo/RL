@@ -19,6 +19,7 @@ from typing import Any
 import ray
 
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
+from nemo_rl.modelopt.utils import modelopt_kv_cache_format
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.vllm_worker import (
     VllmGenerationWorkerImpl,
@@ -67,6 +68,21 @@ def _configure_quant_engine_kwargs(
                 "Real quantization requires a policy-produced "
                 "hf_overrides.quantization_config before vLLM initialization"
             )
+        # Reject unsupported KV metadata before vLLM starts.
+        if modelopt_kv_cache_format(quantization_config) is not None:
+            # An explicit dtype, such as fp8_per_token_head, would replace the
+            # policy's static scales with vLLM's dynamic ones.
+            if (dtype := llm_kwargs.get("kv_cache_dtype", "auto")) != "auto":
+                raise ValueError(
+                    "ModelOpt KV refit requires generation.vllm_kwargs.kv_cache_dtype "
+                    f"to be auto or omitted, got {dtype!r}"
+                )
+            # Register before vLLM builds ModelConfig, not after loading weights.
+            from nemo_rl.modelopt.models.generation.vllm_quant_kv import (
+                register_modelopt_kv_configs,
+            )
+
+            register_modelopt_kv_configs()
     else:
         llm_kwargs["worker_cls"] = (
             "nemo_rl.modelopt.models.generation.vllm_quant_patch.FakeQuantWorker"

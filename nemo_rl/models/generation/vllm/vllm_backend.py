@@ -1165,6 +1165,14 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         kv_cache_dtype = str(kv_cache_dtype).lower()
         return kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
 
+    def _refits_kv_scales_natively(self, transport: WeightUpdateTransport) -> bool:
+        """Return whether KV scales are refitted through vLLM's native reload.
+
+        The base worker never does, so native layerwise refit rejects static
+        FP8 KV scales; the ModelOpt real-quant worker overrides this.
+        """
+        return False
+
     @staticmethod
     def _split_policy_and_draft_weights(
         weights: list[tuple[str, torch.Tensor]],
@@ -1722,8 +1730,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if not (uses_unquantized_trtllm or uses_native_mxfp8_linear):
             return
 
-        if transport in ("ipc", "collective", "nccl_reshard") and (
-            self._uses_fp8_kv_cache()
+        if (
+            transport in ("ipc", "collective", "nccl_reshard")
+            and self._uses_fp8_kv_cache()
+            and not self._refits_kv_scales_natively(transport)
         ):
             raise RuntimeError(
                 "Native layerwise refit does not support an FP8 KV cache "
