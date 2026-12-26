@@ -48,7 +48,7 @@ With long generations, for example 16k to 32k tokens with thinking on, the train
 
 | Key | Default | Effect |
 |-----|---------|--------|
-| `policy.automodel_cfg.offload_optimizer_in_train` | `false` | `train()` moves the optimizer state to CPU before each global batch's forward/backward and back to the GPU for the optimizer step. The copies are exact, so training results do not change. Each global batch pays one device-to-host and one host-to-device copy of the state. |
+| `policy.automodel_cfg.offload_optimizer_in_train` | `false` | `train()` moves the optimizer state to CPU before each global batch's forward/backward and back to the GPU for the optimizer step. The copies are exact, so training results do not change. Each global batch pays one device-to-host and one host-to-device copy of the state. PyTorch `Adam` and `AdamW` without `fused` or `capturable` keep each parameter's step count on CPU, and the copy back moves it to the GPU as well, so each later optimizer step syncs with the GPU once per parameter tensor. |
 | `policy.automodel_cfg.env_vars.PYTORCH_CUDA_ALLOC_CONF` | unset | `per_process_memory_fraction:<f>` caps PyTorch's caching allocator at that fraction of device memory, so NCCL buffers and the CUDA context, which allocate outside it, keep the rest. An allocation past the cap raises a PyTorch out-of-memory error. |
 | `policy.logprob_chunk_size` | unset | Computes log probabilities in sequence chunks; without it the loss holds the full-sequence logits in float32. |
 
