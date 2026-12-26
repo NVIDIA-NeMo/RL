@@ -13,6 +13,8 @@
 # limitations under the License.
 """Export of a co-trained draft checkpoint (DCP) to Hugging Face safetensors."""
 
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -255,3 +257,21 @@ def test_eagle3_body_names_lose_the_model_prefix(tmp_path, layer_prefix):
     assert torch.equal(
         exported["fc.weight"], draft_model.model.fc.weight.detach().to(torch.bfloat16)
     )
+
+
+@pytest.mark.parametrize("umask", [0o022, 0o002, 0o077])
+def test_the_export_gets_the_modes_os_makedirs_and_open_give(tmp_path, umask):
+    run = _save_run(tmp_path)
+    old_umask = os.umask(umask)
+    try:
+        _convert(run.weights_path, str(tmp_path / "hf"))
+        os.makedirs(tmp_path / "plain_dir")
+        (tmp_path / "plain_file").write_text("x")
+    finally:
+        os.umask(old_umask)
+
+    def mode(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    assert mode(tmp_path / "hf") == mode(tmp_path / "plain_dir")
+    assert mode(tmp_path / "hf" / "model.safetensors") == mode(tmp_path / "plain_file")
