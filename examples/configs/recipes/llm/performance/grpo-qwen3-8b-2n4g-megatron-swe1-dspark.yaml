@@ -1,0 +1,20 @@
+defaults: grpo-qwen3-8b-2n4g-megatron-swe1.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-8b-2n4g-megatron-swe1-dspark
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dspark
+        model: deepseek-ai/dspark_qwen3_8b_block7
+        revision: 03326e5043815da1f81b109078b2889737c26017  # pragma: allowlist secret
+        num_speculative_tokens: 5
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-qwen3-8b-2n4g-megatron-swe1-dspark
+  wandb:
+    name: grpo-qwen3-8b-2n4g-megatron-swe1-dspark

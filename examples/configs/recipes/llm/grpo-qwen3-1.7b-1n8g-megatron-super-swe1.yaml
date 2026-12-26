@@ -46,6 +46,7 @@ policy:
       reasoning_parser_plugin: null
       http_server_serving_chat_kwargs:
         reasoning_parser: deepseek_r1
+        tool_parser: hermes
 
 data:
   train:
@@ -56,10 +57,12 @@ data:
 env:
   nemo_gym:
     uv_venv_dir: "${oc.env:HF_HOME}/gym_venvs"
-    # The SWE1 training data references agent_ref.name =
-    # "single_step_tool_use_with_argument_comparison_swe", but the base
-    # stage2_swe1.yaml config_paths only register "swe_pivot_*" keys.
-    # Register the expected key here as an alias pointing to the same server.
+    # Current and legacy SWE1 rows must both use the single-turn /run agent.
+    # The Gym default with execute_tools=false requires an agent session.
+    swe_pivot_single_step_tool_use_with_argument_comparison_agent:
+      responses_api_agents:
+        _delete_key: simple_agent
+        tool_simulation_agent: ${env.nemo_gym.single_step_tool_use_with_argument_comparison_swe.responses_api_agents.tool_simulation_agent}
     single_step_tool_use_with_argument_comparison_swe:
       responses_api_agents:
         tool_simulation_agent:
