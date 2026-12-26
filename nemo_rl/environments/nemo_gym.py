@@ -1230,6 +1230,106 @@ def _publish_gym_resource_identity() -> None:
     )
 
 
+def _is_execute_tools_disabled(simple_cfg: Mapping[Any, Any]) -> bool:
+    """Return True when ``execute_tools`` coerces to False under Pydantic bool rules."""
+    if "execute_tools" not in simple_cfg:
+        return False
+    raw_value = simple_cfg.get("execute_tools")
+    if raw_value is None:
+        return False
+    if isinstance(raw_value, bool):
+        return not raw_value
+    from pydantic import TypeAdapter, ValidationError
+
+    try:
+        return TypeAdapter(bool).validate_python(raw_value) is False
+    except ValidationError:
+        return False
+
+
+def find_legacy_agent_incompatibilities(
+    merged_config: Mapping[Any, Any],
+) -> list[str]:
+    """Return violations where a legacy_agent server targets an incompatible simple_agent.
+
+    Gym's ``simple_agent`` rejects legacy ``/run`` requests with HTTP 500 whenever
+    ``execute_tools: false`` or ``resources_server`` is unset/null; such agents must
+    be served through ``single_agent_turn_legacy`` instead of ``legacy_agent``.
+    """
+    violations: list[str] = []
+    for env_server_name, env_entry in merged_config.items():
+        if not isinstance(env_entry, Mapping):
+            continue
+        env_servers = env_entry.get("environment_servers")
+        if not isinstance(env_servers, Mapping):
+            continue
+        legacy_cfg = env_servers.get("legacy_agent")
+        if not isinstance(legacy_cfg, Mapping):
+            continue
+        agent_ref = legacy_cfg.get("agent_server")
+        if not isinstance(agent_ref, Mapping):
+            continue
+        agent_name = agent_ref.get("name")
+        agent_entry = (
+            merged_config.get(agent_name) if isinstance(agent_name, str) else None
+        )
+        if not isinstance(agent_entry, Mapping):
+            continue
+        agents = agent_entry.get("responses_api_agents")
+        if not isinstance(agents, Mapping) or "simple_agent" not in agents:
+            continue
+        simple_cfg = agents["simple_agent"]
+        if not isinstance(simple_cfg, Mapping):
+            continue
+        reasons: list[str] = []
+        if _is_execute_tools_disabled(simple_cfg):
+            reasons.append("execute_tools=False")
+        if simple_cfg.get("resources_server") is None:
+            reasons.append("resources_server=None")
+        if reasons:
+            violations.append(
+                f"environment server '{env_server_name}' uses legacy_agent for "
+                f"simple_agent '{agent_name}' ({', '.join(reasons)})"
+            )
+    return violations
+
+
+def validate_nemo_gym_legacy_agent_compatibility(
+    nemo_gym_config: Mapping[str, Any],
+    *,
+    dotenv_path: Optional[Path] = None,
+    skip_load_from_dotenv: bool = True,
+) -> list[str]:
+    """Compose ``nemo_gym_config`` with Gym's parser and flag broken legacy_agent relays."""
+    import nemo_gym.config.global_config as gym_global_config
+    from omegaconf import OmegaConf
+    from omegaconf.errors import InterpolationResolutionError
+
+    parser_kwargs: dict[str, Any] = {
+        "initial_global_config_dict": OmegaConf.create(
+            copy.deepcopy(dict(nemo_gym_config))
+        ),
+        "skip_load_from_cli": True,
+        "skip_load_from_dotenv": skip_load_from_dotenv,
+        "offline": True,
+    }
+    if dotenv_path is not None:
+        parser_kwargs["dotenv_path"] = dotenv_path
+
+    try:
+        merged = gym_global_config.GlobalConfigDictParser().parse(
+            gym_global_config.GlobalConfigDictParserConfig(**parser_kwargs)
+        )
+    except InterpolationResolutionError as e:
+        translate = getattr(gym_global_config, "translate_interpolation_error", None)
+        if translate is not None:
+            raise translate(e) from e
+        raise
+    if not isinstance(merged, Mapping):
+        return []
+    return find_legacy_agent_incompatibilities(merged)
+
+
 # Fail fast rather than restart. The servers this actor owns are started in
 # _spinup, which Ray does not re-run after a restart, so a restarted actor is
 # permanently broken: _require_spinup() rejects every later rollout call, and
@@ -1552,11 +1652,35 @@ Depending on your data shape, you may want to change these values."""
                 token_capture.get("control_timeout_s") or 60.0
             )
 
+        dotenv_path = (
+            Path(__file__.removesuffix(RELATIVE_PATH)).absolute() / "nemo_gym_env.yaml"
+        )
+        if (
+            initial_global_config_dict.get("config_paths")
+            or dotenv_path.is_file()
+            or any(
+                isinstance(v, Mapping)
+                and ("environment_servers" in v or "responses_api_agents" in v)
+                for v in initial_global_config_dict.values()
+            )
+        ):
+            legacy_agent_violations = validate_nemo_gym_legacy_agent_compatibility(
+                initial_global_config_dict,
+                dotenv_path=dotenv_path,
+                skip_load_from_dotenv=False,
+            )
+            if legacy_agent_violations:
+                raise ValueError(
+                    "Incompatible NeMo-Gym legacy_agent configuration detected before "
+                    "startup (configure or restore a single_agent_turn_legacy "
+                    "environment server instead of legacy_agent):\n"
+                    + "\n".join(legacy_agent_violations)
+                )
+
         self.rh = RunHelper()
         self.rh.start(
             global_config_dict_parser_config=GlobalConfigDictParserConfig(
-                dotenv_path=Path(__file__.removesuffix(RELATIVE_PATH)).absolute()
-                / "nemo_gym_env.yaml",
+                dotenv_path=dotenv_path,
                 initial_global_config_dict=DictConfig(initial_global_config_dict),
                 skip_load_from_cli=True,
             )
