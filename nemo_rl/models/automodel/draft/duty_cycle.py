@@ -13,11 +13,8 @@
 # limitations under the License.
 """Duty-cycled draft training (``policy.draft.train_interval`` and ``train_burst``).
 
-A duty-cycled draft trains on the last ``train_burst`` GRPO updates of every
-``train_interval``-update window. On the other updates the worker skips the
-draft's capture, forward, loss and clip, and steps the shared optimizer with
-the draft group held, so the policy trains as usual and the draft's weights and
-optimizer state stay exactly as they were.
+On updates outside the duty cycle the worker skips the draft's training work and
+steps the shared optimizer with the draft group held.
 """
 
 from collections.abc import Mapping
@@ -71,12 +68,9 @@ def draft_trains_at_update(
 def step_without_draft_group(optimizer: torch.optim.Optimizer) -> None:
     """Step every param group but the draft group, which stays exactly as it was.
 
-    The draft params get no grad, so no update, moment or weight decay. TE
-    FusedAdam keeps one ``step`` per group and advances it even for a group
-    without grads, so the draft group's step is restored: Adam's bias
-    correction then counts draft training steps only. A draft group that has
-    never stepped gets step 0 of the kind the other groups hold, so a
-    checkpoint saved before its first training update still carries the key.
+    TE FusedAdam advances every group's ``step`` even without grads, so the draft
+    step is restored and bias correction counts draft training steps only. A
+    never-stepped draft group gets step 0 so a checkpoint still carries the key.
 
     Args:
         optimizer: The shared policy and draft optimizer, with one param group
