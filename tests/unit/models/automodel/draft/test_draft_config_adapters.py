@@ -20,6 +20,7 @@ Fixtures are trimmed copies of the real published checkpoint configs:
 """
 
 import json
+import warnings
 
 import pytest
 
@@ -294,3 +295,25 @@ def test_zlab_dflash_sample_from_anchor_rejected(tmp_path):
     config = dict(_ZLAB_DFLASH_CONFIG, dflash_config=nested)
     with pytest.raises(ValueError, match="sample_from_anchor"):
         load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+
+
+@pytest.mark.parametrize(
+    "layer_types, extra, warns",
+    [
+        (_ZLAB_DFLASH_CONFIG["layer_types"], {}, True),  # the real 35B-A3B layers
+        (["full_attention"] * 6, {}, False),
+        (["full_attention"] * 6, {"causal": True}, True),
+        (["full_attention"] * 6, {"causal": False}, False),
+    ],
+    ids=["sliding_layers", "all_full", "causal_true", "causal_false"],
+)
+def test_zlab_dflash_warns_when_vllm_serves_other_attention(
+    tmp_path, layer_types, extra, warns
+):
+    nested = dict(_ZLAB_DFLASH_CONFIG["dflash_config"], **extra)
+    config = dict(_ZLAB_DFLASH_CONFIG, layer_types=layer_types, dflash_config=nested)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        adapted = load_draft_hf_config(_write_config(tmp_path, config), algo="dflash")
+    assert adapted.block_size == 16
+    assert any("bidirectional mask" in str(w.message) for w in caught) is warns
