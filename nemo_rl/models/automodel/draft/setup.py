@@ -409,10 +409,11 @@ def load_dspark_draft_model(
         _copy_policy_values_into_draft(
             draft_model, policy_model, keys=missing, model_name=model_name
         )
-        print(
-            f"Draft checkpoint {model_name} ships no {missing}; copied the "
-            "policy's values into the draft."
-        )
+        if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+            print(
+                f"Draft checkpoint {model_name} ships no {missing}; copied the "
+                "policy's values into the draft."
+            )
     return draft_model
 
 
