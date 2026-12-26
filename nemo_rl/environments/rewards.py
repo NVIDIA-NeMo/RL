@@ -230,7 +230,7 @@ def combine_reward_functions(
         is_correct = [
             x[1] for x in reward_env_score if x[1] is not None
         ]  # skip None values, because they do not contribute to the "correctness" of the response (e.g. format_reward, because the answer can still be correct without <think> tags)
-        is_correct = all(is_correct)
+        is_correct = all(is_correct) if is_correct else False
         return np.sum(np.array(rewards) * weights), is_correct
 
     return combined_reward_func
