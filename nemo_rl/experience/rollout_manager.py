@@ -290,9 +290,8 @@ class RolloutRetryPolicy:
     # enforced across every generate_and_push and generate_for_finalization call.
     # 0 means none may be: the first exhaustion propagates the original failure.
     max_skipped_prompts: int = 0
-    # Cap on CONSECUTIVE prompts that may exhaust their infra budget and be dropped;
-    # any commit resets the run of failures. 0 means none may be, so the first
-    # exhaustion raises RolloutRedispatchExhausted as it did before this budget existed.
+    # Check the streak on infra exhaustion, including unreplaced low-validity drops
+    # under token capture. A commit or healthy dynamic-sampling filter resets it.
     max_consecutive_dropped_prompts: int = 0
 
     @classmethod
@@ -2710,9 +2709,8 @@ class RolloutManager:
         # generate_for_finalization calls. Safe as a plain int: every caller runs on
         # the SingleController's single event loop.
         self._skipped_prompts: int = 0
-        # Infra drops since the last commit. Shared for the same reason, and shared
-        # deliberately: the question it answers -- "is the fleet still answering
-        # anyone?" -- is about the fleet, not about one prompt's history.
+        # The streak is fleet-wide because a healthy rollout for any prompt
+        # shows the fleet is answering again.
         self._consecutive_infra_drops: int = 0
 
     @property
@@ -2742,6 +2740,10 @@ class RolloutManager:
     def recovery_ledger(self) -> RolloutRecoveryLedger:
         """Return the prompt-group ownership ledger shared with the controller."""
         return self._recovery_ledger
+
+    def reset_consecutive_infra_drops(self) -> None:
+        """A commit or a healthy group filtered by dynamic sampling ends an outage."""
+        self._consecutive_infra_drops = 0
 
     def record_finalizer_dropped_prompt(self) -> None:
         """Count a controller-side drop after generation and finalization succeeded.
@@ -2806,6 +2808,8 @@ class RolloutManager:
         """Count one prompt group after its canonical TQ commit succeeds."""
         self._canonical_groups_finalized += 1
         self._canonical_output_tokens += max(0, int(output_tokens))
+        # A commit proves the fleet recovered even if the prompt needed a retry.
+        self.reset_consecutive_infra_drops()
 
     def record_recovery_siblings(self, *, reused: int, redispatched: int) -> None:
         """Count sibling work avoided and repeated after a process restart."""
@@ -3133,8 +3137,7 @@ class RolloutManager:
                 if self._filter_zero_variance_groups and is_zero_variance:
                     # Filtering happens before commit, so removing the reservation writes no rows.
                     await self._tq_buffer.remove_group(tq_group_id)
-                    # A filtered group is a healthy rollout and breaks a consecutive infrastructure-failure run.
-                    self._consecutive_infra_drops = 0
+                    self.reset_consecutive_infra_drops()
                     self._stats.zero_variance_groups += 1
                     rewards = [c.reward for c in record.completions]
                     self.record_group_rewards(
@@ -3254,11 +3257,6 @@ class RolloutManager:
                 if math.isfinite(total_output_tokens):
                     output_tokens = max(0, round(total_output_tokens))
             self.record_canonical_publication(output_tokens)
-            # A commit proves the fleet is answering, which is exactly the claim the
-            # consecutive budget is testing, so it clears the run of drops. Placed on
-            # the success path rather than in the infra handler so that a prompt which
-            # succeeded on a retry also counts -- the fleet recovered either way.
-            self._consecutive_infra_drops = 0
             if lineage_group_id is not None:
                 async with self._tq_buffer.data_plane_checkpoint_barrier.mutation(
                     "group_removals"
@@ -3446,18 +3444,19 @@ class RolloutManager:
                 self._stats.record_data_retry(reason)
                 continue
 
-            self._consecutive_infra_drops = 0
+            # The controller can still drop this group during finalization.
             return captured
 
         assert last_infra_error is not None
         reason = type(last_infra_error).__name__
-        self._consecutive_infra_drops += 1
         if owns_recovery_group:
             # Without controller-owned recovery lineage, nobody above this method
             # knows the temporary group ID. Clean its known staging ownership before
             # dropping the only record that names those rows.
             async with self._recovery_mutation() as cut:
                 await self.discard_recovery_group(cut, recovery_group_id)
+        # Another prompt can commit during cleanup. Count and check without yielding.
+        self._consecutive_infra_drops += 1
         if self._consecutive_infra_drops > policy.max_consecutive_dropped_prompts:
             raise RolloutRedispatchExhausted(
                 f"prompt idx={input_sample['idx']} exhausted its infrastructure "

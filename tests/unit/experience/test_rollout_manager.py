@@ -57,6 +57,7 @@ from nemo_rl.experience.failures import (
     GymTerminalEpisodeFailure,
     RestoredHarnessChanged,
     RolloutDataFailure,
+    RolloutRedispatchExhausted,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
@@ -3802,6 +3803,76 @@ class TestGenerateForFinalizationFlow:
         with pytest.raises(RuntimeError, match="ledger exploded"):
             _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
         assert len(buf.abort_calls) == 1
+
+    def test_finalizer_drops_accumulate_until_publication(self) -> None:
+        mgr = _make_capture_manager(_FakeCaptureBuffer())
+
+        for idx in range(2):
+            assert _run(mgr.generate_for_finalization({"idx": idx})) is not None
+            mgr.record_finalizer_dropped_prompt()
+
+        assert mgr.stats.skipped == 2
+        assert mgr.stats.infra_drops_by_reason == {"finalizer_min_valid_fraction": 2}
+        assert mgr.stats.max_consecutive_infra_drops == 2
+
+        assert _run(mgr.generate_for_finalization({"idx": 2})) is not None
+        assert mgr._consecutive_infra_drops == 2
+        mgr.record_canonical_publication(42)
+        assert mgr._consecutive_infra_drops == 0
+        assert mgr.stats.max_consecutive_infra_drops == 2
+
+    @pytest.mark.parametrize("below_valid_fraction", [False, True])
+    def test_uncommitted_capture_does_not_break_a_run_of_infra_drops(
+        self, below_valid_fraction: bool
+    ) -> None:
+        async def fail_first_and_last(sample: DatumSpec) -> None:
+            if sample["idx"] != 1:
+                raise GenerationUnavailable("worker disappeared")
+
+        budget = 2 if below_valid_fraction else 1
+        mgr = _make_capture_manager(
+            _FakeCaptureBuffer(),
+            on_run=fail_first_and_last,
+            retry_policy=RolloutRetryPolicy.single_attempt(
+                max_consecutive_dropped_prompts=budget
+            ),
+        )
+
+        assert _run(mgr.generate_for_finalization({"idx": 0})) is None
+        assert _run(mgr.generate_for_finalization({"idx": 1})) is not None
+        # A structural drop leaves the run intact. A below-threshold drop adds to it.
+        if below_valid_fraction:
+            mgr.record_finalizer_dropped_prompt()
+
+        with pytest.raises(
+            RolloutRedispatchExhausted,
+            match=f"drop {budget + 1}, exceeding max_consecutive_dropped_prompts={budget}",
+        ):
+            _run(mgr.generate_for_finalization({"idx": 2}))
+
+    def test_commit_during_cleanup_cannot_hide_infra_exhaustion(self) -> None:
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(buf)
+        run_rollout = mgr._impl.run_rollout
+
+        async def fail_after_one(sample: DatumSpec, **kwargs: object) -> None:
+            # Cleanup only has work to await if a sibling already staged a row.
+            kwargs["generation_indices"] = [0]
+            await run_rollout(sample, **kwargs)
+            raise GenerationUnavailable("worker disappeared")
+
+        def commit_during_clear(_cut: object, staging_keys: list[str]) -> None:
+            rollout_ids = buf.reserve_rollout_ids[0]
+            assert rollout_ids is not None
+            assert staging_keys == [f"{rollout_ids[0]}/call"]
+            mgr.record_canonical_publication(42)
+
+        mgr._impl.run_rollout = fail_after_one
+        buf.clear_staging_keys = AsyncMock(side_effect=commit_during_clear)
+        with pytest.raises(RolloutRedispatchExhausted, match="drop 1, exceeding"):
+            _run(mgr.generate_for_finalization({"idx": 0}))
+        assert mgr.telemetry_snapshot()["committed_groups"] == 1
+        assert len(mgr.recovery_ledger) == 0
 
     def test_exhausted_capture_cleans_internally_owned_recovery_group(self, capsys):
         buf = _FakeCaptureBuffer()
