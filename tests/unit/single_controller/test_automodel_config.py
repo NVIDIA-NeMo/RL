@@ -124,10 +124,34 @@ def test_full_batch_sampler_selection(
 def test_streaming_requires_in_order(config: dict[str, Any], name: str) -> None:
     config["async_rl"]["sampler"]["name"] = name
     config["async_rl"]["min_groups_for_streaming_train"] = 1
-    with pytest.raises(ValueError, match=r"async_rl\.sampler\.name.*in_order"):
+    with pytest.raises(
+        ValueError,
+        match=rf"async_rl\.sampler\.name='{name}'.*streaming.*in_order.*min_groups_for_streaming_train.*num_prompts_per_step",
+    ):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
+
+
+@pytest.mark.parametrize("max_num_epochs", [1, None])
+def test_windowed_pipeline_parallelism_requires_cycling_data(
+    config: dict[str, Any], max_num_epochs: int | None
+) -> None:
+    config["async_rl"]["sampler"]["name"] = "windowed"
+    config["grpo"]["max_num_epochs"] = max_num_epochs
+    config["policy"]["automodel_cfg"].update(
+        pipeline_parallel_size=2,
+        defer_fsdp_grad_sync=False,
+        pipeline={"microbatches_per_step": 2},
+    )
+    master = MasterConfig(**config)
+    if max_num_epochs is None:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        with pytest.raises(
+            ValueError, match=r"pipeline_parallel_size.*max_num_epochs=null"
+        ):
+            check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
