@@ -28,6 +28,7 @@ from nemo_rl.models.automodel.draft.eagle3_llama import Eagle3DraftModel
 from nemo_rl.models.automodel.draft.hidden_capture import DSparkHiddenCapture
 from nemo_rl.models.automodel.draft.loss import compute_dspark_loss
 from nemo_rl.models.policy import Eagle3DraftConfig
+from nemo_rl.utils.timer import CudaEventTimer
 
 
 def anchor_sampling_seed(
@@ -52,7 +53,7 @@ def anchor_sampling_seed(
 class _DraftRuntimeBase:
     """Shared per-worker draft co-training state and distributed plumbing.
 
-    Subclasses supply the loss (``compute_loss``) and the layer-id source for
+    Subclasses supply the loss (``_compute_loss``) and the layer-id source for
     the hidden capture (``_capture_layer_ids``); everything here is common to
     every drafter family: the option/group state, the microbatch-slot
     normalization, and the teacher-logits stash.
@@ -87,6 +88,8 @@ class _DraftRuntimeBase:
         self._dp_rank: int = dist.get_rank(dp_group) if dp_group is not None else 0
         self._global_batch_index: int = 0
         self._microbatch_index: int = 0
+        # The drafter's own training work, reported per update as draft_train_seconds.
+        self.train_timer = CudaEventTimer()
 
     @property
     def _cp_size(self) -> int:
@@ -108,6 +111,14 @@ class _DraftRuntimeBase:
         self._microbatch_index = 0
 
     def _capture_layer_ids(self) -> list[int]:
+        raise NotImplementedError
+
+    def compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
+        """Draft forward and loss on the captured hiddens, timed on ``train_timer``."""
+        with self.train_timer.time():
+            return self._compute_loss(data_dict)
+
+    def _compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
         raise NotImplementedError
 
     def attach_capture(self, policy_model: nn.Module) -> None:
@@ -177,7 +188,7 @@ class DSparkRuntime(_DraftRuntimeBase):
     def _capture_layer_ids(self) -> list[int]:
         return list(self.draft_model.config.target_layer_ids)
 
-    def compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
+    def _compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
         """Run the draft forward on the captured hiddens and compute the DSpark loss."""
         teacher_logits = self._require_capture_and_teacher()
         if isinstance(teacher_logits, DTensor):
@@ -376,7 +387,7 @@ class Eagle3Runtime(_DraftRuntimeBase):
     def _capture_layer_ids(self) -> list[int]:
         return list(self.draft_model.target_layer_ids)
 
-    def compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
+    def _compute_loss(self, data_dict: Any) -> tuple[torch.Tensor, dict[str, float]]:
         """Run the TTT draft forward on captured hiddens and compute the loss."""
         teacher_logits = self._require_capture_and_teacher()
         if isinstance(teacher_logits, DTensor):

@@ -1165,24 +1165,25 @@ class AutomodelPolicyWorkerImpl(
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
                     if draft_runtime is not None:
-                        synchronize_tp_replica_gradients(
-                            [self.draft_model], self.device_mesh
-                        )
-                        draft_grad_norm = float(
-                            scale_grads_and_clip_grad_norm(
-                                self.max_grad_norm,
-                                [self.draft_model],
-                                norm_type=2.0,
-                                pp_enabled=False,
-                                device_mesh=self.device_mesh,
-                                moe_mesh=None,
-                                ep_axis_name=None,
-                                pp_axis_name=None,
-                                foreach=True,
-                                num_label_tokens=1,
-                                dp_group_size=self.dp_size * self.cp_size,
+                        with draft_runtime.train_timer.time():
+                            synchronize_tp_replica_gradients(
+                                [self.draft_model], self.device_mesh
                             )
-                        )
+                            draft_grad_norm = float(
+                                scale_grads_and_clip_grad_norm(
+                                    self.max_grad_norm,
+                                    [self.draft_model],
+                                    norm_type=2.0,
+                                    pp_enabled=False,
+                                    device_mesh=self.device_mesh,
+                                    moe_mesh=None,
+                                    ep_axis_name=None,
+                                    pp_axis_name=None,
+                                    foreach=True,
+                                    num_label_tokens=1,
+                                    dp_group_size=self.dp_size * self.cp_size,
+                                )
+                            )
 
                     # Update parameters and the non-gradient MoE routing bias.
                     self.optimizer.step()
@@ -1219,6 +1220,8 @@ class AutomodelPolicyWorkerImpl(
                 metrics["draft_grad_norm"] = torch.tensor(
                     draft_grad_norm, device="cpu", dtype=torch.float32
                 )
+                # Read after aggregate_training_statistics' host sync, so it waits on nothing.
+                metrics["draft_train_seconds"] = draft_runtime.train_timer.drain()
 
             self.timer.stop("train")
             return metrics

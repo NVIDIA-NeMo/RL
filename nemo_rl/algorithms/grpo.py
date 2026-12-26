@@ -3992,6 +3992,11 @@ def _grpo_train_impl(
                         loss_fn,
                         timer=timer,
                     )
+                    if "draft_train_seconds" in train_results:
+                        timer.record(
+                            "policy_training/draft_train",
+                            train_results["draft_train_seconds"],
+                        )
 
                 # Recompute KV scales after policy training if needed
                 if sync_kv_scales:
@@ -5835,6 +5840,11 @@ def async_grpo_train(
                         loss_fn,
                         timer=timer,
                     )
+                    if "draft_train_seconds" in train_results:
+                        timer.record(
+                            "policy_training/draft_train",
+                            train_results["draft_train_seconds"],
+                        )
 
                 is_last_step = step + 1 == max_num_steps
                 should_save_by_step = (
