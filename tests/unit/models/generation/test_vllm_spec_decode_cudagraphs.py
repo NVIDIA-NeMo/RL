@@ -211,6 +211,24 @@ async def test_async_post_init_reports_graph_modes_of_a_speculative_engine(caplo
     assert "target=FULL_AND_PIECEWISE" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_async_post_init_skips_the_report_without_speculative_decoding():
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.cfg = {
+        "vllm_cfg": {"enforce_eager": True, "expose_http_server": False},
+        "vllm_kwargs": {},
+    }
+    worker._sparse_refit_receiver = None
+    worker._mtp_load_from_disk = False
+    worker._mtp_speculative_enabled = False
+    worker._mtp_weights_from_refit = False
+    worker.report_device_id_async = AsyncMock(return_value=["0"])
+    worker.llm = MagicMock()
+    worker.llm.collective_rpc = AsyncMock(return_value=[{"target": "NONE"}])
+    await worker.post_init_async()
+    assert worker.llm.collective_rpc.await_args_list == [call("bind_numa", args=())]
+
+
 @pytest.mark.vllm
 def test_vllm_eager_mode_is_reported_as_none():
     from vllm.config import CUDAGraphMode
