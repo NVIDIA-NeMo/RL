@@ -490,6 +490,27 @@ def test_automodel_accepts_draft_embed_and_head_sharing_with_frozen_copies(
     )
 
 
+@pytest.mark.parametrize("discard", [False, True])
+def test_automodel_rejects_draft_embed_and_head_sharing_with_weight_discard(discard):
+    config = create_automodel_config("test-model", tp=1)
+    _set_draft(config, "dflash", train_embed_and_head=False)
+    config["generation"]["backend"] = "vllm"
+    config["generation"]["vllm_cfg"] = {"discard_weights_on_sleep": discard}
+
+    with (
+        pytest.raises(
+            ValueError,
+            match=r"share_embed_and_head_with_policy=true requires "
+            r"policy\.generation\.vllm_cfg\.discard_weights_on_sleep=false",
+        )
+        if discard
+        else nullcontext()
+    ):
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+        )
+
+
 def test_nvfp4_pertoken_rejects_automodel_training_backend():
     config = create_automodel_config("test-model", tp=1)
     config["generation"]["backend"] = "vllm"
