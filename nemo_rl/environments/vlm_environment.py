@@ -38,7 +38,7 @@ from nemo_rl.environments.rewards import (
     geo3k_reward,
     math_expression_reward,
 )
-from nemo_rl.environments.utils import chunk_list_to_workers
+from nemo_rl.environments.utils import ENV_ACTOR_MAX_RESTARTS, chunk_list_to_workers
 
 
 class VLMEnvConfig(BaseModel, extra="allow"):
@@ -126,7 +126,9 @@ class VLMEnvironmentMetadata(TypedDict):
     ground_truth: str
 
 
-@ray.remote(max_restarts=-1, max_task_retries=-1)
+@ray.remote(
+    max_restarts=ENV_ACTOR_MAX_RESTARTS, max_task_retries=ENV_ACTOR_MAX_RESTARTS
+)  # pragma: no cover
 class VLMEnvironment(EnvironmentInterface):
     def __init__(self, cfg: VLMEnvConfig | dict[str, Any]):
         # MasterConfig.env is a plain dict, so validate where it is consumed.
