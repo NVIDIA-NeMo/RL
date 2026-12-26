@@ -54,6 +54,9 @@ def _sample(caplog, rank, tag):
 
 def test_sample_reports_interval_peaks_and_allocator_failures(cuda, caplog):
     caplog.set_level(logging.DEBUG, logger=LOGGER)
+    calls = Mock()
+    for name, mock in cuda.items():
+        calls.attach_mock(mock, name)
 
     lines = _sample(caplog, rank=3, tag="chunk_enter")
 
@@ -61,8 +64,9 @@ def test_sample_reports_interval_peaks_and_allocator_failures(cuda, caplog):
         "[gpumem] tag=chunk_enter rank=3 alloc=1.00 max_alloc=2.00 reserved=3.00 "
         "max_reserved=4.00 driver_used=5.00 total=8.00 retries=2 ooms=1"
     ]
-    # Peaks restart at every sample, so the next line covers only the next interval.
+    # Peaks restart after they are read, so the next line covers only the next interval.
     cuda["reset_peak_memory_stats"].assert_called_once_with(0)
+    assert calls.mock_calls[-1] == ("reset_peak_memory_stats", (0,), {})
 
 
 def test_sample_reads_nothing_below_debug(cuda, caplog):
