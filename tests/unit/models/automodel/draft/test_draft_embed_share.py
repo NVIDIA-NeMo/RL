@@ -199,3 +199,28 @@ def test_runtime_rejects_a_vocabulary_mismatch_at_setup():
     )
     with pytest.raises(ValueError, match="shape"):
         runtime.share_embed_and_head_with(_Policy(vocab=11))
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_build_draft_runtime_shares_only_when_configured(share):
+    from types import SimpleNamespace
+
+    from nemo_rl.models.automodel.draft.runtime import build_draft_runtime
+    from nemo_rl.models.policy import DFlashDraftConfig
+
+    torch.manual_seed(4)
+    policy, draft = _Policy(), _Draft()
+    draft.config = SimpleNamespace(
+        target_layer_ids=[0], block_size=4, sample_from_anchor=False
+    )
+    draft_config = DFlashDraftConfig(
+        enabled=True,
+        model_name="draft",
+        train_embed_and_head=False,
+        share_embed_and_head_with_policy=share,
+    )
+    runtime = build_draft_runtime(draft, draft_config, policy, {}, dp_group=None)
+
+    runtime.begin_global_batch(num_microbatch_slots=1)
+
+    assert torch.equal(draft.lm_head.weight, policy.lm_head.weight) is share
