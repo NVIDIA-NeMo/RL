@@ -258,3 +258,28 @@ def test_worker_reports_the_draft_loss_and_clip_time(host_clock, monkeypatch):
     metrics = worker.train(data, loss_fn=Mock())
 
     assert metrics["draft_train_seconds"] == 2.75
+
+
+def test_policy_returns_the_first_workers_draft_train_seconds():
+    """Policy.train forwards the first worker's draft_train_seconds to GRPO."""
+    from nemo_rl.models.policy.lm_policy import Policy
+
+    policy = object.__new__(Policy)
+    policy.cfg = {"train_global_batch_size": 2, "train_micro_batch_size": 1}
+    policy.flops_tracker = None
+    policy._shard_for_train = lambda data, batch_size: [data]
+    policy._report_sharded_payload = lambda sharded_data, boundary: None
+    policy.worker_group = Mock()
+    policy.worker_group.get_all_worker_results.return_value = [
+        {
+            "global_loss": torch.tensor(0.5),
+            "grad_norm": torch.tensor(1.0),
+            "all_mb_metrics": {},
+            "draft_train_seconds": seconds,
+        }
+        for seconds in (2.75, 9.0)
+    ]
+
+    results = policy.train({}, loss_fn=Mock())
+
+    assert results["draft_train_seconds"] == 2.75
