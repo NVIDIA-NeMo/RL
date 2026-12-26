@@ -29,7 +29,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, cast
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -1661,6 +1661,21 @@ class TestSetup:
         ] == {"rank": 16, "alpha": 64}
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
+
+    @pytest.mark.parametrize("max_num_epochs", [1, None])
+    def test_automodel_windowed_checks_moe_gates_for_short_batches(
+        self, patched_factories: dict[str, MagicMock], max_num_epochs: int | None
+    ) -> None:
+        mc = _make_master_config(
+            sampler_cfg=WindowedSamplerConfig(), max_num_epochs=max_num_epochs
+        )
+        mc.policy["dynamic_batching"]["enabled"] = False
+        mc.policy["train_micro_batch_size"] = 1
+        mc.policy["automodel_cfg"] = {"enabled": True, "pipeline_parallel_size": 1}
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        policy = patched_factories["fake_policy"]
+        calls = policy.run_all_workers_single_data.call_args_list
+        assert (call("validate_sc_moe_gates") in calls) == (max_num_epochs is not None)
 
     def test_automodel_merged_lora_setup(
         self, patched_factories: dict[str, MagicMock]

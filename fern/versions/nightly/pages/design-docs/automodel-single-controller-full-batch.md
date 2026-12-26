@@ -54,6 +54,7 @@ GBS % DP size = 0
 
 Fixed microbatches additionally require `GBS % (DP size × MBS) = 0`.
 With [dynamic sampling](/guides/single-controller#dynamic-sampling), full-batch dispatch can include fewer groups if the dataloader runs out of replacement prompts.
+The `windowed` sampler can also leave a short final batch after evictions. With finite epochs it requires `PP=1` and zero MoE auxiliary loss.
 The worker then accumulates gradients over its local microbatches.
 For example, GBS=32, DP=16, and MBS=1 gives two forward/backward microbatches per rank and one optimizer update.
 The full-batch restriction describes the dispatch boundary, not the number of model forward/backward calls.
