@@ -61,6 +61,8 @@ def _check_automodel(
     draft = get_draft_config(policy)
     reward_model = policy.get("reward_model_cfg")
     dynamic_batching = policy.get("dynamic_batching")
+    generation = policy.get("generation")
+    vllm = generation.get("vllm_cfg") if generation else None
 
     # value head
     if path == "value" and (
@@ -224,6 +226,16 @@ def _check_automodel(
                     f"{path}.draft.share_embed_and_head_with_policy=true requires "
                     f"{path}.draft.train_embed_and_head=false: the draft serves and "
                     "trains with the policy's embed_tokens/lm_head."
+                )
+
+            # discard_weights_on_sleep
+            if vllm and vllm.get("discard_weights_on_sleep") is True:
+                raise ValueError(
+                    f"{path}.draft.share_embed_and_head_with_policy=true requires "
+                    f"{path}.generation.vllm_cfg.discard_weights_on_sleep=false: "
+                    "discarding weights on sleep needs a refit of every draft "
+                    "weight, and this refit leaves out the draft's "
+                    "embed_tokens/lm_head. Set one of the two to false."
                 )
 
 
