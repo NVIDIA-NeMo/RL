@@ -57,11 +57,45 @@ from nemo_rl.models.generation.sglang.utils.ray_utils import (
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.venvs import make_actor_runtime_env
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
+from nemo_rl.weight_sync.membership import RefitMembership
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+# How long ``shutdown`` waits for engine actors before killing them. A refit
+# RPC stalled past its deadline would otherwise block shutdown forever, because
+# the shutdown call queues behind it on the actor.
+ENGINE_SHUTDOWN_GRACE_S = 60.0
+
+
+def _shutdown_engines(engines: list[Any], grace_s: float) -> bool:
+    """Shut engines down, killing any that do not finish within ``grace_s``."""
+    try:
+        refs = [e.shutdown.remote() for e in engines]
+    except Exception as e:
+        logger.warning(f"Engine shutdown failed: {e}")
+        return False
+    engine_by_ref = dict(zip(refs, engines))
+    done, pending = ray.wait(refs, num_returns=len(refs), timeout=grace_s)
+    ok = True
+    for ref in done:
+        try:
+            ray.get(ref)
+        except Exception as e:
+            logger.warning(f"Engine shutdown failed: {e}")
+            ok = False
+    for ref in pending:
+        logger.warning(
+            f"Engine shutdown did not finish within {grace_s}s; killing the actor."
+        )
+        ok = False
+        try:
+            ray.kill(engine_by_ref[ref], no_restart=True)
+        except Exception as e:
+            logger.warning(f"Engine kill failed: {e}")
+    return ok
 
 
 class SGLangGeneration(GenerationInterface):
@@ -95,6 +129,7 @@ class SGLangGeneration(GenerationInterface):
         self.all_engines: list = []
         self._router_actor: ray.actor.ActorHandle | None = None
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
+        self._refit_membership: RefitMembership | None = None
 
         fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
             sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
@@ -252,9 +287,10 @@ class SGLangGeneration(GenerationInterface):
                 }.items()
             }
 
-            # Trainer and engine must agree on the NCCL transport; sglang's
-            # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
-            env_vars["NCCL_CUMEM_ENABLE"] = "0"
+            # Native M2N requires symmetric memory before NCCL initializes.
+            env_vars["NCCL_CUMEM_ENABLE"] = (
+                "1" if self.sglang_cfg.get("refit_transport") == "nccl_reshard" else "0"
+            )
 
             # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
             # all engines see the same global value (Ray would otherwise remap it
@@ -443,7 +479,7 @@ class SGLangGeneration(GenerationInterface):
     ) -> bool:
         """Acknowledge the pause owned by the SGLang weight synchronizer.
 
-        Both SGLang transports pause and flush KV inside ``sync_weights`` before
+        SGLang transports pause and flush KV inside ``sync_weights`` before
         transferring weights. This hook issues no RPC; returning True prevents
         callers from flushing again after the synchronizer resumes generation.
         The synchronizer always clears KV, including when ``clear_cache=False``.
@@ -502,11 +538,7 @@ class SGLangGeneration(GenerationInterface):
 
         engines = [e for e in self.all_engines if e is not None]
         if engines:
-            try:
-                ray.get([e.shutdown.remote() for e in engines])
-            except Exception as e:
-                logger.warning(f"Engine shutdown failed: {e}")
-                ok = False
+            ok = _shutdown_engines(engines, ENGINE_SHUTDOWN_GRACE_S) and ok
             self.all_engines = [None] * len(self.all_engines)
 
         if self._router_actor is not None:
@@ -1006,6 +1038,75 @@ class SGLangGeneration(GenerationInterface):
         self, state_dict_info: Optional[dict[str, Any]]
     ) -> Optional[list[str]]:
         return None
+
+    def set_refit_membership(self, membership: RefitMembership) -> None:
+        """Record the single-engine membership used by NCCL reshard refit."""
+        if membership.surviving_shards != [0]:
+            raise ValueError("SGLang NCCL reshard requires one complete engine.")
+        self._refit_membership = membership
+
+    def _dispatch_nccl_reshard(
+        self, operation: str, payload: dict[str, Any]
+    ) -> list[ray.ObjectRef]:
+        engines, _, _, _ = self.get_updatable_engines()
+        if len(engines) != 1:
+            raise ValueError("SGLang NCCL reshard requires exactly one engine.")
+        return [engines[0].nccl_reshard_command.remote(operation, payload)]
+
+    def rebuild_collective(
+        self, membership: RefitMembership, ip: str, port: int
+    ) -> list[ray.ObjectRef]:
+        """Initialize the miscellaneous-weight communicator inside SGLang."""
+        return self._dispatch_nccl_reshard(
+            "init_collective",
+            {
+                "ip": ip,
+                "port": port,
+                "world_size": membership.world_size,
+                "train_world_size": membership.train_world_size,
+            },
+        )
+
+    def rebuild_nccl_reshard_comm_group(
+        self,
+        membership: RefitMembership,
+        *,
+        pp_ips: list[str],
+        pp_ports: list[int],
+        pp_size: int,
+        train_ranks_per_stage: int,
+        sub_world_size: int,
+        layout_index: int = 0,
+    ) -> list[ray.ObjectRef]:
+        """Initialize the GPU-side bulk reshard communicators."""
+        if layout_index != 0:
+            raise ValueError("SGLang generation has a single reshard layout.")
+        if membership != self._refit_membership:
+            raise ValueError("SGLang reshard membership changed during setup.")
+        return self._dispatch_nccl_reshard(
+            "init_bulk",
+            {
+                "pp_ips": pp_ips,
+                "pp_ports": pp_ports,
+                "pp_size": pp_size,
+                "train_ranks_per_stage": train_ranks_per_stage,
+                "sub_world_size": sub_world_size,
+            },
+        )
+
+    def prepare_nccl_reshard_refit_info(self, refit_infos: list[dict]) -> None:
+        """Validate every destination view before the first weight transfer."""
+        if len(refit_infos) != 1:
+            raise ValueError("SGLang generation requires exactly one reshard plan.")
+        ray.get(self._dispatch_nccl_reshard("prepare", {"refit_info": refit_infos[0]}))
+
+    def nccl_reshard_refit(
+        self, refit_timeout_s: Optional[float] = None
+    ) -> list[ray.ObjectRef]:
+        """Receive canonical BF16 shards and the packed miscellaneous weights."""
+        return self._dispatch_nccl_reshard(
+            "refit", {"refit_timeout_s": refit_timeout_s}
+        )
 
     def update_weights_via_ipc_zmq(self) -> list[ray.ObjectRef]:
         return []

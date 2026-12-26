@@ -326,15 +326,15 @@ def test_check_nccl_reshard_refit_support_accepts_non_draft_speculators(
     check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_nccl_reshard_rejects_sglang_without_vllm_cfg() -> None:
+def test_nccl_reshard_rejects_unsupported_backend_without_vllm_cfg() -> None:
     config = _valid_nccl_reshard_config()
-    config.policy["generation"]["backend"] = "sglang"
+    config.policy["generation"]["backend"] = "unsupported"
     config.policy["generation"].pop("vllm_cfg")
 
     with pytest.raises(ValueError) as exc_info:
         check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    assert "policy.generation.backend=sglang" in str(exc_info.value)
+    assert "policy.generation.backend=unsupported" in str(exc_info.value)
 
 
 @pytest.mark.parametrize("trainer_precision", ["float16", "float32", "bfloat16"])
@@ -414,8 +414,8 @@ def test_blockwise_compute_without_fp8_storage_keeps_logical_misc(gen_precision,
             "policy.generation.colocated.enabled=false",
         ),
         (
-            {"backend": "sglang"},
-            "policy.generation.backend=sglang",
+            {"backend": "unsupported"},
+            "policy.generation.backend=unsupported",
         ),
     ],
 )
