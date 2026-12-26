@@ -109,8 +109,20 @@ detect_cpus_per_node() {
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}
 CONTAINER=$CONTAINER
 MOUNTS=$MOUNTS
-COMMAND=${COMMAND:-}  # This is a script relative to the SLURM_SUBMIT_DIR. If left empty, it will leave the cluster idle after it's brought up.
+COMMAND=${COMMAND:-}  # Relative paths use CONTAINER_WORKDIR or SLURM_SUBMIT_DIR. Leave empty for an idle cluster.
 SETUP_COMMAND=${SETUP_COMMAND:-}  # Setup commands to run on all nodes before starting Ray.
+RAY_STRICT_SETUP=${RAY_STRICT_SETUP:-0}  # Set to 1 when Ray must not start if SETUP_COMMAND fails.
+case "$RAY_STRICT_SETUP" in
+  0|1) ;;
+  *)
+    echo "Error: RAY_STRICT_SETUP must be 0 or 1, got '$RAY_STRICT_SETUP'." >&2
+    exit 1
+    ;;
+esac
+# Use one in-container executable for cleanup, startup and readiness. The nested
+# start heredocs defer expansion through both shells so the path stays one argument.
+export CC_RAY_BIN="${CC_RAY_BIN:-ray}"
+CONTAINER_WORKDIR=${CONTAINER_WORKDIR:-}  # Override the working directory for both launch and attach.
 NRL_MOUNT_HOST_ENROOT=${NRL_MOUNT_HOST_ENROOT:-}  # Set to 1 to bind-mount the compute node's enroot into the training container (see the block after GRES detection).
 case "$NRL_MOUNT_HOST_ENROOT" in
   ""|0|1) ;;
@@ -343,10 +355,11 @@ COMMON_SRUN_ARGS+=" --no-container-mount-home"
 COMMON_SRUN_ARGS+=" --mpi=pmix"
 COMMON_SRUN_ARGS+=" --container-mounts=$MOUNTS"
 COMMON_SRUN_ARGS+=" --container-image=$CONTAINER"
-COMMON_SRUN_ARGS+=" --container-workdir=$SLURM_SUBMIT_DIR"
 # Pass partition/account explicitly for overlapping srun calls.
 COMMON_SRUN_ARGS+=" -p $SLURM_JOB_PARTITION"
 COMMON_SRUN_ARGS+=" -A $SLURM_JOB_ACCOUNT"
+# Pass the workdir separately so spaces in a mounted path stay within one argument.
+LAUNCH_CWD=${CONTAINER_WORKDIR:-$SLURM_SUBMIT_DIR}
 # Number of CPUs per worker node. If the user did not set CPUS_PER_WORKER
 # explicitly, auto-detect it from SLURM so we claim every CPU the node actually
 # has (instead of the old GPUS_PER_NODE * 16 heuristic, which under-claims on
@@ -802,6 +815,41 @@ trap alloy_stop EXIT
 trap 'exit 143' TERM
 EOF
 
+# Run before each head and worker attempt. A failed attempt can leave a raylet
+# or a persisted session name that prevents the next one from starting.
+prepare_ray_cmd=$(cat <<EOF
+  "\$CC_RAY_BIN" stop || true
+  rm -rf /tmp/ray/session_* || true
+
+  if [[ -n "$SETUP_COMMAND_FILE" ]]; then
+    echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
+    if ! bash "$SETUP_COMMAND_FILE" && [[ "$RAY_STRICT_SETUP" == "1" ]]; then
+      echo "[ERROR] Setup command failed on \$(hostname); RAY_STRICT_SETUP=1." >&2
+      touch "$LOG_DIR/ENDED"
+      exit 1
+    fi
+  fi
+
+  # Setup may install Ray. Patch its Nsight plugin before Ray imports it so
+  # profiling preserves the worker's interpreter. Wrappers without a sibling
+  # Python use the image installation, as before.
+  ray_cli=\$(command -v -- "\$CC_RAY_BIN")
+  ray_python="\${ray_cli%/*}/python"
+  nsight_files=(/opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py)
+  if [[ -n "\$ray_cli" && -x "\$ray_python" ]]; then
+    plugin=\$("\$ray_python" -I -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("ray").origin).parent / "_private/runtime_env/nsight.py")')
+    if [[ -f "\$plugin" ]]; then
+      nsight_files=("\$plugin")
+    fi
+  fi
+  for plugin in "\${nsight_files[@]}"; do
+    if [[ -f "\$plugin" ]] && grep -qF 'context.py_executable = " ".join(self.nsight_cmd) + " python"' "\$plugin"; then
+      sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' "\$plugin"
+    fi
+  done
+EOF
+)
+
 # First we start the head of the ray cluster on one of the physical nodes
 # Give the head node actual resources to make it schedulable
 
@@ -892,7 +940,7 @@ ray-status-sidecar() {
   set +x
   while true; do
     sleep 10
-    units=\$(ray status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
+    units=\$("\$CC_RAY_BIN" status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
     # Write to a temp file, then rename. A plain '>' truncates before writing, so the
     # submit host (reading this over the shared FS from another node) could catch it
     # empty or half-written. rename is atomic: the reader always gets either the old
@@ -903,9 +951,6 @@ ray-status-sidecar() {
   done
 }
 ray-status-sidecar &
-
-# Patch nsight.py before starting Ray head
-sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
 
 # Keeps model, generation, teacher, and Gym GPU actors off the Ray head. The
 # resource JSON itself is built by topology_probe.sh so head and workers keep a
@@ -927,18 +972,9 @@ fi
 log_phase "head: starting Ray head"
 count=0
 while [[ \$count -lt $num_retries ]]; do
-  # Clean up stale Ray state before every attempt. A timed-out attempt leaves a
-  # session directory behind, and the next 'ray start --head' would otherwise hit:
-  #   AssertionError: Session name ... does not match persisted value ...
-  ray stop || true
-  rm -rf /tmp/ray/session_* || true
-
-  if [[ -n "$SETUP_COMMAND_FILE" ]] && [[ -f "$SETUP_COMMAND_FILE" ]]; then
-    echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
-    bash "$SETUP_COMMAND_FILE"
-  fi
+$prepare_ray_cmd
   if cat <<EOFINNER | bash; then
-ray start --head \
+"\\\$CC_RAY_BIN" start --head \
     --disable-usage-stats \
     --resources="\$RAY_RESOURCES" \
     \$HEAD_RAY_RESOURCE_ARGS \
@@ -989,7 +1025,7 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
   if [[ -n "$SANDBOX_PORTS_DIR" ]]; then sandbox_ready=0; else sandbox_ready=1; fi
   while true; do
     if [[ "\$workers_ready" -eq 0 ]]; then
-      worker_units=\$(ray status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
+      worker_units=\$("\$CC_RAY_BIN" status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
       echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Number of actors online: \$worker_units/$NUM_ACTORS"
       if [[ "\$worker_units" -eq "$NUM_ACTORS" ]]; then
         workers_ready=1
@@ -1113,9 +1149,6 @@ log-sync-sidecar() {
 }
 log-sync-sidecar &
 
-# Patch nsight.py before starting Ray worker
-sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
-
 source $LOG_DIR/topology_probe.sh
 
 # Wait for the head to signal that its GCS is listening before connecting.
@@ -1138,18 +1171,10 @@ done
 # 'ray start --head' a few times.
 count=0
 while [[ \$count -lt $WORKER_NUM_RETRIES ]]; do
-  # Clean up stale Ray state before every attempt so a half-started raylet from a
-  # previous attempt doesn't block the next one.
-  ray stop || true
-  rm -rf /tmp/ray/session_* || true
-
-  if [[ -n "$SETUP_COMMAND_FILE" ]] && [[ -f "$SETUP_COMMAND_FILE" ]]; then
-    echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
-    bash "$SETUP_COMMAND_FILE"
-  fi
+$prepare_ray_cmd
   echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Worker \$SLURM_PROCID: starting Ray worker (attempt \$((count+1))/$WORKER_NUM_RETRIES)..."
   cat <<EOFINNER | bash
-ray start --address "$ip_head" \
+"\\\$CC_RAY_BIN" start --address "$ip_head" \
           --disable-usage-stats \
           --resources="\$RAY_RESOURCES" \
           --min-worker-port=${MIN_WORKER_PORT} \
@@ -1173,6 +1198,11 @@ touch $LOG_DIR/ENDED
 exit 1
 EOF
 )
+
+# Slurm can filter the step environment, and Pyxis can prefer image values.
+# Pin the submitter's choice before the sidecar, retry loop and nested shells.
+printf -v head_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$head_cmd"
+printf -v worker_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$worker_cmd"
 
 # Validate the generated head/worker scripts before submitting them to the cluster.
 bash -n <(printf '%s' "$head_cmd") || { echo "[FATAL] Head script has syntax errors" >&2; exit 1; }
@@ -1241,7 +1271,7 @@ fi
 
 # Start the Ray head.
 log_phase "launching Ray head + worker sruns"
-srun $COMMON_SRUN_ARGS --container-name=ray-head --nodes=1 --ntasks=1 --cpus-per-task=$CPUS_PER_WORKER -w "$head_node" -o $LOG_DIR/ray-head.log bash -x -c "$head_cmd" &
+srun $COMMON_SRUN_ARGS --container-workdir="$LAUNCH_CWD" --container-name=ray-head --nodes=1 --ntasks=1 --cpus-per-task=$CPUS_PER_WORKER -w "$head_node" -o $LOG_DIR/ray-head.log bash -x -c "$head_cmd" &
 SRUN_PIDS["ray-head"]=$!
 
 # Start the Ray workers (all nodes except the head) with a single batched srun, so
@@ -1249,7 +1279,7 @@ SRUN_PIDS["ray-head"]=$!
 # single-node mode there are no workers: the head already registers its GPUs as Ray
 # resources.
 if [[ $_num_workers -gt 0 ]]; then
-  srun $COMMON_SRUN_ARGS --container-name=ray-worker --exact \
+  srun $COMMON_SRUN_ARGS --container-workdir="$LAUNCH_CWD" --container-name=ray-worker --exact \
     --nodes=$_num_workers \
     --ntasks=$_num_workers \
     --ntasks-per-node=1 \
@@ -1317,8 +1347,10 @@ else
 
   echo "[INFO][$(date '+%Y-%m-%dT%H:%M:%S%z')] All workers connected!"
 
-  log_phase "generating attach helper (scontrol show job)"
-  CONTAINER_CWD=$(scontrol show job $SLURM_JOB_ID | grep -oP 'WorkDir=\K[^ ]+' | head -1)
+  log_phase "generating attach helper"
+  # With sbatch --chdir the job's WorkDir can differ from SLURM_SUBMIT_DIR.
+  CONTAINER_CWD=${CONTAINER_WORKDIR:-$(scontrol show job "$SLURM_JOB_ID" | grep -oP 'WorkDir=\K[^ ]+' | head -1)}
+  printf -v CONTAINER_CWD '%q' "$CONTAINER_CWD"
   echo "[INFO]: Ray Cluster is idled, run this on the slurm head node to get a shell to the head node:"
   cat <<EOF >$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh
 # No args launches on the head node (node 0)
