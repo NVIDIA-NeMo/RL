@@ -571,12 +571,15 @@ class RolloutReassembler:
         loss_excluded_call_ids: frozenset[str] = frozenset(),
         reward_checks: RewardChecks | None = None,
         reward_call_id: str | None = None,
+        prefetched: dict[str, FetchedStagedCall] | None = None,
     ) -> FinalizedRollout:
         """Verify one receipt against its staged rows and linearize the main chain.
 
         Never raises for rollout-level problems: every rejection returns an
         invalid row whose reason feeds the metrics; the group publisher
-        substitutes a placeholder.
+        substitutes a placeholder. ``prefetched`` maps staging keys to calls
+        the group already read; the rollout reads its own rows unless it
+        finds every one of its keys there.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.records import (
@@ -629,16 +632,20 @@ class RolloutReassembler:
         fetch_fragments = (
             self._router_replay_enabled and not self._defer_routed_experts_to_policy
         ) or (self._capture_media and forest_training)
-        try:
-            fetched = self._source.fetch_for_finalization(
-                staging_keys,
-                include_route_fragments=fetch_fragments,
-                include_sampler_topk=self._top_logprobs > 0,
-            )
-        except KeyError as error:
-            return rejected(f"missing_staging_row:{error}", staging_keys)
-        except (TypeError, ValueError) as error:
-            return rejected(f"invalid_staging_row:{error}", staging_keys)
+        prefetched = prefetched or {}
+        if not fetch_fragments and all(key in prefetched for key in staging_keys):
+            fetched = [prefetched[key] for key in staging_keys]
+        else:
+            try:
+                fetched = self._source.fetch_for_finalization(
+                    staging_keys,
+                    include_route_fragments=fetch_fragments,
+                    include_sampler_topk=self._top_logprobs > 0,
+                )
+            except KeyError as error:
+                return rejected(f"missing_staging_row:{error}", staging_keys)
+            except (TypeError, ValueError) as error:
+                return rejected(f"invalid_staging_row:{error}", staging_keys)
         fetched_by_call = {}
         for record, item in zip(parsed.manifest, fetched):
             if item.staging_key != record.staging_key:
@@ -987,6 +994,36 @@ class RolloutReassembler:
 
     # ── per group ───────────────────────────────────────────────────────────
 
+    def _prefetch_staged_calls(
+        self,
+        rollout_ids: list[str],
+        receipts: list[Optional[dict[str, Any]]],
+    ) -> dict[str, FetchedStagedCall]:
+        """Read the staged calls of every sealed text rollout in one TQ read.
+
+        Returns an empty map when route fragments are needed or the combined
+        read fails; ``finalize_rollout`` then reads and rejects per rollout.
+        """
+        if self._router_replay_enabled and not self._defer_routed_experts_to_policy:
+            return {}
+        staging_keys = [
+            entry["staging_key"]
+            for rollout_id, receipt in zip(rollout_ids, receipts)
+            if receipt is not None
+            and receipt.get("capture_key") == rollout_id
+            and receipt.get("failure_reason") is None
+            and not receipt.get("capture_poisoned")
+            for entry in receipt.get("manifest") or []
+            if isinstance(entry, dict) and isinstance(entry.get("staging_key"), str)
+        ]
+        try:
+            fetched = self._source.fetch_for_finalization(
+                staging_keys, include_sampler_topk=self._top_logprobs > 0
+            )
+        except (KeyError, TypeError, ValueError):
+            return {}
+        return {item.staging_key: item for item in fetched}
+
     def finalize_group(
         self,
         group_id: str,
@@ -1081,9 +1118,14 @@ class RolloutReassembler:
         _group_t0 = time.perf_counter()
         logical = None
         if logical_selections is None:
+            prefetched = self._prefetch_staged_calls(rollout_ids, receipts)
             rows = [
                 self.finalize_rollout(
-                    rollout_id, receipt, reward=reward, reward_checks=checks
+                    rollout_id,
+                    receipt,
+                    reward=reward,
+                    reward_checks=checks,
+                    prefetched=prefetched,
                 )
                 for rollout_id, receipt, reward, checks in zip(
                     rollout_ids, receipts, rewards, checks_by_rollout
