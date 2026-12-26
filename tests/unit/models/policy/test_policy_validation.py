@@ -40,7 +40,12 @@ from nemo_rl.config.validation.unsupported_checks.cross_section import (
 from nemo_rl.config.validation.unsupported_checks.policy import (
     check_policy as check_policy_support,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import (
+    DFlashDraftConfig,
+    DSparkDraftConfig,
+    Eagle3DraftConfig,
+    PolicyConfig,
+)
 from nemo_rl.models.policy.lm_policy import Policy
 
 
@@ -446,6 +451,30 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
 
     mock_get_hf_config.assert_called_once_with("test/model", **overrides)
     mock_from_config.assert_called_once_with("test/model", model_config)
+
+
+def test_draft_lr_warmup_requires_a_block_drafter():
+    config = create_automodel_config("test-model", tp=1)
+    config["draft"] = Eagle3DraftConfig(
+        enabled=True, model_name="draft", lr_warmup_steps=0
+    )
+
+    with pytest.raises(ValueError, match="draft.lr_warmup_steps requires"):
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+        )
+
+
+@pytest.mark.parametrize("draft_config_cls", [DSparkDraftConfig, DFlashDraftConfig])
+def test_draft_lr_warmup_accepts_block_drafters(draft_config_cls):
+    config = create_automodel_config("test-model", tp=1)
+    config["draft"] = draft_config_cls(
+        enabled=True, model_name="draft", lr_warmup_steps=0
+    )
+
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
 
 
 def test_nvfp4_pertoken_rejects_automodel_training_backend():

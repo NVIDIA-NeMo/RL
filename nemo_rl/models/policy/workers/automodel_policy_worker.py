@@ -59,6 +59,7 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.draft.lr_warmup import apply_draft_lr_warmup
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -1085,6 +1086,9 @@ class AutomodelPolicyWorkerImpl(
                 global_valid_toks = gb_result["global_valid_toks"]
 
                 self.optimizer.zero_grad()
+                if draft_runtime is not None and self.optimizer is not None:
+                    # The draft group's own warm-up, set before the step and draft_lr read it.
+                    apply_draft_lr_warmup(self.optimizer, self.cfg["draft"])
 
                 if self.pipeline is not None:
                     execution_batches = self._plan_execution_batches(batch, mbs)
