@@ -12,12 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""NeMo RL's vLLM plugin. vLLM calls register() in every process it starts."""
+"""Names of the env vars that turn the plugin's features on.
 
+vLLM calls ``register()`` before any engine config exists, so env vars are the only
+switches it can read. NeMo RL sets them from its config and forwards them to vLLM's Ray
+workers; an external vLLM server sets them in its environment.
+"""
 
-def register() -> None:
-    """Entry point ``nemo_rl`` of vLLM's ``vllm.general_plugins`` group."""
-    # Each installer does nothing unless its feature is on, and is safe to call twice.
-    from nemo_rl.utils.vllm_nsight_plugin import register_nsight_inner_worker_profiling
-
-    register_nsight_inner_worker_profiling()
+# Opt-in feature: deferred-capture nsight profiling of vLLM's inner workers.
+NSYS_WORKER_PATTERNS = "NRL_NSYS_WORKER_PATTERNS"

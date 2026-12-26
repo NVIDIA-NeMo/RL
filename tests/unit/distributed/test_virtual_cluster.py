@@ -25,6 +25,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import ray
+from nemo_rl_vllm_plugin.nsight import get_bundle_gpu_id
 from ray._common.utils import load_class
 
 from nemo_rl.distributed import virtual_cluster
@@ -58,7 +59,6 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_and_free_port,
     _init_ray,
     _reserve_data_plane_ports,
-    get_bundle_gpu_id,
     get_reordered_bundle,
 )
 from nemo_rl.utils.venvs import create_local_venv

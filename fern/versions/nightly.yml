@@ -353,6 +353,9 @@ navigation:
     - page: Experiment with Custom vLLM
       path: ./nightly/pages/guides/use-custom-vllm.md
       slug: use-custom-vllm
+    - page: vLLM Patches and Plugins
+      path: ./nightly/pages/vllm-patches-and-plugins.md
+      slug: vllm-patches-and-plugins
     slug: development
   - section: Observability
     contents:
