@@ -14,6 +14,7 @@
 """The draft param group's own lr warm-up (policy.draft.lr_warmup_steps)."""
 
 from typing import Any, Optional
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -32,6 +33,8 @@ from nemo_automodel.components.checkpoint.stateful_wrappers import OptimizerStat
 from nemo_rl.models.automodel.draft.lr_warmup import apply_draft_lr_warmup
 from nemo_rl.models.automodel.draft.setup import build_policy_and_draft_optimizer
 from nemo_rl.models.policy import DFlashDraftConfig
+from nemo_rl.models.policy.workers import automodel_policy_worker as worker_module
+from nemo_rl.utils.timer import Timer
 
 pytestmark = pytest.mark.automodel
 
@@ -163,3 +166,76 @@ def test_draft_warmup_rejects_optimizer_without_step_count():
 
     with pytest.raises(RuntimeError, match="lr_warmup_steps"):
         apply_draft_lr_warmup(optimizer, _draft_config(2))
+
+
+def test_worker_train_steps_and_logs_the_warmed_up_draft_lr(monkeypatch):
+    model, optimizer, scheduler = _build()
+    worker = object.__new__(worker_module.AutomodelPolicyWorkerImpl)
+    worker.cfg = {
+        "train_global_batch_size": 1,
+        "train_micro_batch_size": 1,
+        "draft": _draft_config(3),
+    }
+    worker.model, worker.draft_model = model["policy"], model["draft"]
+    worker.optimizer, worker.scheduler = optimizer, scheduler
+    worker.draft_runtime = Mock()
+    worker.dp_size = worker.cp_size = 1
+    worker.pipeline = worker.device_mesh = worker.moe_mesh = None
+    worker.dp_mesh, worker.max_grad_norm, worker.timer = Mock(), 1.0, Timer()
+    worker.dtype, worker.tokenizer = torch.float32, None
+    worker._make_loss_post_processor = Mock()
+    applied_draft_lrs = []
+
+    def forward_backward(*args, **kwargs):
+        sum(module(torch.ones(1, 4)).sum() for module in model.values()).backward()
+        return [(torch.tensor(0.0), {"num_valid_samples": 1, "loss": 0.0})]
+
+    def optimizer_step(step=optimizer.step):
+        applied_draft_lrs.append(optimizer.param_groups[1]["lr"])
+        step()
+
+    worker._forward_backward = forward_backward
+    monkeypatch.setattr(optimizer, "step", optimizer_step)
+    # CPU stand-ins for the CUDA, collective and data plumbing around the step.
+    tensor = torch.tensor
+    monkeypatch.setattr(
+        torch, "tensor", lambda *a, **kw: tensor(*a, **{**kw, "device": "cpu"})
+    )
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(worker_module, "check_sequence_dim", lambda *a, **kw: (1, 0))
+    monkeypatch.setattr(
+        worker_module,
+        "process_global_batch",
+        lambda data, *a, **kw: {
+            "batch": data,
+            "global_valid_seqs": tensor(1),
+            "global_valid_toks": tensor(1),
+        },
+    )
+    monkeypatch.setattr(
+        worker_module, "get_microbatch_iterator", lambda *a, **kw: (None, 1)
+    )
+    monkeypatch.setattr(
+        worker_module, "synchronize_tp_replica_gradients", lambda *a: None
+    )
+    monkeypatch.setattr(
+        worker_module, "scale_grads_and_clip_grad_norm", lambda *a, **kw: 0.0
+    )
+    logged = []
+    monkeypatch.setattr(
+        worker_module,
+        "aggregate_training_statistics",
+        lambda **kw: logged.extend(kw["all_mb_metrics"]) or {},
+    )
+    data = Mock(size=2)
+    data.to.return_value = data
+
+    for _ in range(2):  # two updates of two global batches each
+        worker.train(data, Mock())
+
+    expected = pytest.approx([_DRAFT_LR * f for f in (0.25, 0.5, 0.75, 1.0)], rel=1e-12)
+    assert applied_draft_lrs == expected
+    assert [metrics["draft_lr"] for metrics in logged] == expected
