@@ -32,7 +32,11 @@ from nemo_automodel.components.checkpoint.stateful_wrappers import OptimizerStat
 
 from nemo_rl.models.automodel.draft.lr_warmup import apply_draft_lr_warmup
 from nemo_rl.models.automodel.draft.setup import build_policy_and_draft_optimizer
-from nemo_rl.models.policy import DFlashDraftConfig
+from nemo_rl.models.policy import (
+    DFlashDraftConfig,
+    DSparkDraftConfig,
+    Eagle3DraftConfig,
+)
 from nemo_rl.models.policy.workers import automodel_policy_worker as worker_module
 from nemo_rl.utils.timer import Timer
 
@@ -239,3 +243,29 @@ def test_worker_train_steps_and_logs_the_warmed_up_draft_lr(monkeypatch):
     expected = pytest.approx([_DRAFT_LR * f for f in (0.25, 0.5, 0.75, 1.0)], rel=1e-12)
     assert applied_draft_lrs == expected
     assert [metrics["draft_lr"] for metrics in logged] == expected
+
+
+@pytest.mark.parametrize(
+    ("draft_config", "draft_lr"),
+    [
+        (
+            DSparkDraftConfig(
+                enabled=True,
+                model_name="draft",
+                learning_rate=_DRAFT_LR,
+                lr_warmup_steps=1,
+            ),
+            _DRAFT_LR / 2,
+        ),
+        (_draft_config(1), _DRAFT_LR / 2),
+        # eagle3 has no lr_warmup_steps; the draft keeps policy.scheduler's lr.
+        (Eagle3DraftConfig(enabled=True, model_name="draft"), _DRAFT_LR * 1.0e-8),
+    ],
+    ids=["dspark", "dflash", "eagle3"],
+)
+def test_draft_warmup_applies_to_block_drafters_only(draft_config, draft_lr):
+    _, optimizer, _ = _build()
+
+    apply_draft_lr_warmup(optimizer, draft_config)
+
+    assert optimizer.param_groups[1]["lr"] == pytest.approx(draft_lr, rel=1e-6)
