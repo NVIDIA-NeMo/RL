@@ -111,7 +111,7 @@ def convert_draft_dcp_to_hf(
     # gets the modes os.makedirs and open() give instead, so other accounts can read it.
     umask = os.umask(0)
     os.umask(umask)
-    # Staged beside the output and renamed into place, so a failed run leaves nothing behind.
+    # Staged beside the output and renamed into place, so a failed run leaves no partial output.
     staging_dir = tempfile.mkdtemp(prefix=".draft_export_", dir=parent_dir)
     try:
         os.chmod(staging_dir, 0o777 & ~umask)
