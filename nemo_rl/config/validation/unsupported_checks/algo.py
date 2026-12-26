@@ -147,15 +147,15 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     suggestion="use the Megatron backend.",
                 )
 
+            # MTP is supported: the worker masks the MTP gradient of rejected rows.
             # auxiliary losses
             if (
-                megatron.get("mtp_num_layers")
-                or (draft is not None and draft.enabled)
+                (draft is not None and draft.enabled)
                 or loss_fn.positive_example_nll_weight != 0
                 or opd_enabled
             ):
                 raise_unsupported_feature(
-                    feature="MTP, draft, positive-example NLL or distillation losses",
+                    feature="draft, positive-example NLL or distillation losses",
                     condition="using loss_fn.seq_logprob_error_in_loss",
                     suggestion="set loss_fn.seq_logprob_error_in_loss=false.",
                 )
