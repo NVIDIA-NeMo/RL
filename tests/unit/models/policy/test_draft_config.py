@@ -59,6 +59,13 @@ def test_eagle3_draft_config_accepts_legacy_mapping_without_speculator_type() ->
     assert config.speculator_type == "eagle3"
 
 
+def test_implicit_eagle3_rejects_block_draft_taps() -> None:
+    from nemo_rl.models.policy.draft_config import coerce_draft_config
+
+    with pytest.raises(ValidationError, match="aux_layer_indices"):
+        coerce_draft_config({"enabled": True, "target_hidden_state_layer_ids": [1, 4]})
+
+
 def test_eagle3_draft_config_preserves_extra_legacy_keys() -> None:
     from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 
@@ -208,6 +215,15 @@ _BLOCK_DRAFT_BASE = {
             MegatronDSparkDraftConfig,
             {
                 "block_size": 7,
+                "confidence_enabled": False,
+                "confidence_with_markov": False,
+            },
+            "confidence_loss_weight=0",
+        ),
+        (
+            MegatronDSparkDraftConfig,
+            {
+                "block_size": 7,
                 "ce_loss_weight": 0.0,
                 "tv_loss_weight": 0.0,
                 "confidence_loss_weight": 0.0,
@@ -220,6 +236,7 @@ _BLOCK_DRAFT_BASE = {
         "dspark-negative-tap",
         "dspark-duplicate-tap",
         "dspark-markov-without-confidence",
+        "dspark-loss-without-confidence",
         "dspark-all-zero-loss-weights",
     ],
 )

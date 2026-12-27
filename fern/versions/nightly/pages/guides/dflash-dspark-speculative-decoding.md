@@ -1,17 +1,15 @@
-# Train DFlash and DSpark Online
-
+---
+title: "Train DFlash and DSpark Online"
+---
 DFlash and DSpark are block-parallel speculative decoders. NeMo RL trains either
 draft model with a Megatron policy. It then refits both models into vLLM for
 rollout generation.
 
-This guide covers the supported online co-training path. For GRPO setup, see
-the [GRPO guide](grpo.md). For the Eagle3 workflow, which has different packing
-constraints, see [Train with Eagle3 Speculative Decoding](eagle3-speculative-decoding.md).
+This guide covers the supported online co-training path. For GRPO setup, see the [GRPO guide](/guides/grpo). For the Eagle3 workflow, which has different packing constraints, see [Train with Eagle3 Speculative Decoding](/guides/eagle3-speculative-decoding).
 
 ## Supported Topologies
 
-Use one of the layouts below. NeMo RL rejects unsupported layouts before
-training.
+Use one of the layouts below. NeMo RL rejects unsupported layouts before training.
 
 | Component | Supported configuration |
 | --- | --- |
@@ -19,7 +17,7 @@ training.
 | Target tensor parallelism | TP2 is the tested layout. Other TP sizes must divide the draft dimensions. |
 | Target pipeline parallelism | PP1 with no virtual pipeline parallelism |
 | Target context parallelism | CP1, CP2, or CP4 |
-| Sequence packing | Optional at CP1; required at CP2 and CP4 |
+| Sequence packing | Optional at CP1 and required at CP2 and CP4 |
 | Target sequence parallelism | Supported only with sequence packing |
 | DFlash/DSpark body sequence parallelism | Disabled |
 | Generation topology | CP1 and PP1 |
@@ -28,13 +26,9 @@ Set `use_fused_linear_logprobs: false`. CP2 and CP4 require the SingleController
 
 ## Configure DFlash
 
-The `target_hidden_state_layer_ids` key selects the Megatron draft provider.
-Without this key, `speculator_type: dflash` or `dspark` selects the Automodel
-provider. Refer to [Automodel Speculative Decoding](automodel-speculative-decoding.md).
+The `target_hidden_state_layer_ids` key selects the Megatron draft provider. Without this key, `speculator_type: dflash` or `dspark` selects the Automodel provider. Refer to [Automodel Speculative Decoding](/guides/automodel-speculative-decoding).
 
-The repository includes a two-node Qwen3-8B recipe at
-`examples/configs/recipes/llm/grpo-qwen3-8b-2n4g-megatron-single-controller-dflash.yaml`.
-The core DFlash configuration is:
+The repository includes a two-node Qwen3-8B recipe at `examples/configs/recipes/llm/grpo-qwen3-8b-2n4g-megatron-single-controller-dflash.yaml`. The core DFlash configuration is:
 
 ```yaml
 policy:
@@ -74,15 +68,11 @@ policy:
         draft_tensor_parallel_size: 1
 ```
 
-`gamma` is the number of masked speculative positions after the anchor, so a
-training block contains `gamma + 1` positions. `anchors_per_sample` controls how
-many training blocks are sampled from each logical sequence. Blocks never cross
-packed sample boundaries.
+`gamma` is the number of masked speculative positions after the anchor, so a training block contains `gamma + 1` positions. `anchors_per_sample` controls how many training blocks are sampled from each logical sequence. Blocks never cross packed sample boundaries.
 
 ## Configure DSpark
 
-DSpark uses the same block-parallel body and adds a Markov head plus an optional
-confidence head. Use `block_size`, not the DFlash-only `gamma` field:
+DSpark uses the same block-parallel body and adds a Markov head plus an optional confidence head. Use `block_size`, not the DFlash-only `gamma` field:
 
 ```yaml
 policy:
@@ -128,10 +118,7 @@ policy:
         draft_tensor_parallel_size: 1
 ```
 
-DSpark online training uses the live target vocabulary and target-owned
-embedding/output weights. Omit `draft_vocab_size`, or set it to exactly the
-target vocabulary size. A different draft vocabulary is rejected because the
-online remapping path is not supported.
+DSpark online training uses the live target vocabulary and target-owned embedding/output weights. Omit `draft_vocab_size`, or set it to exactly the target vocabulary size. A different draft vocabulary is rejected because the online remapping path is not supported.
 
 ## Enable Packed Context Parallel Training
 
@@ -144,27 +131,15 @@ uv run examples/run_single_controller.py \
 
 Use `grpo-qwen3-8b-2n4g-megatron-single-controller-dspark.yaml` for DSpark. TP2 × CP4 needs eight training GPUs plus separate generation GPUs. Set `make_sequence_length_divisible_by` to a multiple of `2 * TP * CP`. Target sequence parallelism requires packing.
 
-Packed sequences carry sample IDs and sequence boundaries. NeMo RL uses them
-to reconstruct target sequence-parallel captures, gather projected key/value
-tensors across CP, and assign each draft window to one CP rank. Do not add
-layout fields to the input data.
+Packed sequences carry sample IDs and sequence boundaries. NeMo RL uses them to reconstruct target sequence-parallel captures, gather projected key/value tensors across CP, and assign each draft window to one CP rank. Do not add layout fields to the input data.
 
 ## Loss, Diagnostics, and Optimizer Settings
 
-The total objective is the policy loss plus `policy.draft.loss_weight` times the
-provider-specific draft loss. NeMo RL logs the normalized value as
-`train/draft_loss`.
+The total objective is the policy loss plus `policy.draft.loss_weight` times the provider-specific draft loss. NeMo RL logs the normalized value as `train/draft_loss`.
 
-Set `policy.draft.update_probe_enabled=true` for a short diagnostic run. Before
-the optimizer step, NeMo RL records the draft gradient norm and a checksum of
-the draft parameters. After the step, NeMo RL calculates the checksum again. If
-the draft has a gradient and the parameters do not change, NeMo RL raises an
-error. A step with a zero draft gradient passes. This occurs when the step has
-no eligible draft windows. On that step, optimizer momentum and weight decay can
-still change the parameters. NeMo RL does not do the check on a step that the
-optimizer skips. The probe does not detect a draft that never trains. For that
-check, make sure that `train/draft_loss` stays above zero. The DFlash and
-DSpark nightly tests check this value. Disable the probe for ordinary training.
+Set `policy.draft.update_probe_enabled=true` for a short diagnostic run. Before the optimizer step, NeMo RL records the draft gradient norm and a checksum of the draft parameters. After the step, NeMo RL calculates the checksum again. If the draft has a gradient and the parameters do not change, NeMo RL raises an error. A step with a zero draft gradient passes. This occurs when the step has no eligible draft windows. On that step, optimizer momentum and weight decay can still change the parameters. NeMo RL does not do the check on a step that the optimizer skips. Disable the probe for ordinary training.
+
+A positive loss alone does not establish that gradients reach the drafter. The two-step nightly tests require finite, positive `train/draft_loss` on both steps and finite `train/draft_grad_norm` with at least one positive value. These checks verify gradient flow. Assess convergence over a longer run.
 
 To use a separate learning-rate schedule for draft parameters, set:
 
@@ -182,12 +157,13 @@ If `optimizer` is `null`, draft parameters use the policy optimizer settings.
 ## Checkpoint and Refit Behavior
 
 - `policy.draft.model_name` initializes the trainer-owned draft model.
-- Training checkpoints include the draft model and its optimizer state when
-  draft training is enabled.
+- Training checkpoints include the draft model when draft training is enabled.
+  To save optimizer state on GRPO training steps, set `checkpointing.save_optimizer=true`.
+  The DSpark nightly test disables optimizer saving.
 - `policy.generation.vllm_kwargs.speculative_config.model` initializes the vLLM
   drafter before the first refit.
 - Each successful refit updates both target and draft weights. The generation
-  `method` must match `policy.draft.speculator_type`.
+  `method` must match `policy.draft.speculator_type`, and `num_speculative_tokens` must be positive.
 - DFlash and DSpark generation requires PP1. Keep generation CP at 1 even when
   policy training uses CP2 or CP4.
 

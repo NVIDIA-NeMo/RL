@@ -2742,12 +2742,7 @@ class TestMakeProcessedMicrobatchIterator:
         mock_build_layout,
         draft_cfg,
     ):
-        """TQ presharded batches always carry draft_sample_ids.
-
-        ``train_presharded`` attaches them unconditionally, so a model-owned
-        packing run with draft training off must not be mistaken for draft
-        training and must not raise.
-        """
+        """Ignore sample IDs when draft training is disabled."""
         from nemo_rl.models.megatron.data import (
             ProcessedInputs,
             make_processed_microbatch_iterator,

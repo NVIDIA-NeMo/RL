@@ -22,7 +22,10 @@ from nemo_rl.models.policy.draft_config import (
     MegatronDFlashDraftConfig,
     MegatronDSparkDraftConfig,
 )
-from tests.unit.models.generation.config_validation import GenerationTestConfig
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+)
 
 
 def _draft_config(
@@ -50,9 +53,7 @@ def _check_draft_policy(policy):
 
 
 def test_draft_with_packing_and_pipeline_parallelism_is_rejected():
-    """Packed draft training must reject PP>1: the re-embed of the shifted
-    token ids needs the model embedding, which MCore constructs only on the
-    first pipeline stage while the draft runs on the last."""
+    """Packed draft training requires the target captures and draft on one stage."""
     with pytest.raises(ValueError, match="pipeline parallelism"):
         _check_draft_policy(_draft_config(pipeline_model_parallel_size=2))
 
@@ -112,6 +113,68 @@ def block_draft(
         mask_token_id=151669,
         target_hidden_state_layer_ids=[1, 9],
     )
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.SFT, EntryPoint.PPO])
+def test_block_draft_requires_sample_ids_even_at_cp1(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+    entrypoint: EntryPoint,
+) -> None:
+    policy = _draft_config()
+    policy["draft"] = block_draft
+    with pytest.raises(ValueError, match="sample IDs"):
+        check_policy(GenerationTestConfig(policy=policy), entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize(
+    ("method", "tokens"),
+    [
+        (None, None),
+        ("eagle3", 3),
+        ("matching", 0),
+        ("matching", -1),
+        ("matching", None),
+    ],
+)
+def test_block_draft_requires_active_matching_vllm_speculation(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+    method: str | None,
+    tokens: int | None,
+) -> None:
+    generation = {"backend": "vllm", "vllm_cfg": {}, "vllm_kwargs": {}}
+    if method is not None:
+        generation["vllm_kwargs"]["speculative_config"] = {
+            "method": block_draft.speculator_type if method == "matching" else method,
+            "num_speculative_tokens": tokens,
+        }
+    with pytest.raises(ValueError, match="speculative_config"):
+        check_generation(generation, draft=block_draft, megatron_cfg={"enabled": True})
+
+
+@pytest.mark.parametrize(
+    "key", ["decode_context_parallel_size", "prefill_context_parallel_size"]
+)
+def test_block_draft_keeps_vllm_at_cp1_during_packed_cp_training(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+    key: str,
+) -> None:
+    policy = _draft_config(context_parallel_size=2)
+    policy["draft"] = block_draft
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {},
+        "vllm_kwargs": {
+            "speculative_config": {
+                "method": block_draft.speculator_type,
+                "num_speculative_tokens": 3,
+            },
+            key: 1,
+        },
+    }
+    check_generation(generation, **policy)
+    generation["vllm_kwargs"][key] = 2
+    with pytest.raises(ValueError, match=key):
+        check_generation(generation, **policy)
 
 
 def test_packed_block_draft_requires_split_training(

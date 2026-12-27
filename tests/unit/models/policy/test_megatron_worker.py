@@ -774,8 +774,9 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
             local_hf_param_specs=lambda: (object(),) if safe else (),
         )
 
+    agreement = MagicMock()
     monkeypatch.setattr(
-        worker_module, "assert_refit_weight_manifest_rank_agreement", MagicMock()
+        worker_module, "assert_refit_weight_manifest_rank_agreement", agreement
     )
     bulk_task = task(bulk_name, safe=True)
     export_tasks = [task(name) for name in values]
@@ -824,6 +825,16 @@ def test_nccl_reshard_bulk_metadata_and_misc_scales_are_separate(
         for name, tensor in values.items()
         if name not in {bulk_name, bulk_name + "_scale_inv", bulk_name + "_scale"}
     }
+    expected_manifest = [
+        ("bulk", bulk_name, tuple(logical_bulk.shape), str(wire_dtype))
+    ]
+    expected_manifest.extend(
+        ("misc", name, tuple(tensor.shape), str(tensor.dtype))
+        for name, tensor in expected_misc.items()
+    )
+    agreement.assert_called_once_with(
+        expected_manifest, group=torch.distributed.group.WORLD
+    )
     assert list(info["misc_meta"]) == list(expected_misc)
     assert all(
         info["misc_meta"][name]["dtype"] == str(tensor.dtype)

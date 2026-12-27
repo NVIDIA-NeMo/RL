@@ -353,6 +353,7 @@ class HiddenStateCapture:
         self,
         sequence_layout: DraftSequenceLayout | None = None,
     ) -> CapturedStates:
+        """Reconstruct target sequence shards when a packed layout is supplied."""
         if self.pp_size == 1:
             captured_states = self._assemble_local_states()
         else:

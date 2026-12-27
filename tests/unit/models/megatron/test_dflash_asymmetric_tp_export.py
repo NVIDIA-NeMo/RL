@@ -218,6 +218,7 @@ def test_dspark_tp2_asymmetric_qwen_body_export_and_refit(
             num_layers=5,
             markov_rank=8,
             confidence_enabled=False,
+            confidence_loss_weight=0,
             confidence_with_markov=False,
         )
     )

@@ -398,6 +398,17 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion="set target_hidden_state_layer_ids for Megatron or use Automodel.",
             )
 
+        if isinstance(draft, MegatronBlockDraftConfig) and entrypoint not in (
+            EntryPoint.NONE,
+            EntryPoint.GRPO,
+            EntryPoint.SINGLE_CONTROLLER,
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.draft.speculator_type={draft.speculator_type}",
+                condition=f"using {entrypoint.value} without draft sample IDs",
+                suggestion=f"disable {path}.draft.enabled or use GRPO or SingleController.",
+            )
+
         cp = megatron["context_parallel_size"]
         if cp > 1 and not draft.supports_context_parallel:
             raise_unsupported_feature(

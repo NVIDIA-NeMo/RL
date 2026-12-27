@@ -36,7 +36,6 @@ class DraftSequenceLayout:
     logical_lengths: Tensor
     cu_seqlens_q: Tensor
     cu_seqlens_q_padded: Tensor
-    packed_to_logical_sample: Tensor
     packed_logical_positions: Tensor
     packed_valid_mask: Tensor
     cp_global_positions: Tensor
@@ -156,27 +155,23 @@ def build_draft_sequence_layout(
         raise ValueError("each padded sequence length must be divisible by 2 * cp_size")
 
     total_padded = int(cu_seqlens_q_padded[-1])
-    packed_to_logical_sample = torch.full(
+    packed_logical_positions = torch.full(
         (total_padded,),
         -1,
         dtype=torch.int64,
         device=device,
     )
-    packed_logical_positions = torch.full_like(packed_to_logical_sample, -1)
     packed_valid_mask = torch.zeros(total_padded, dtype=torch.bool, device=device)
 
     unpadded_lengths_list = logical_lengths.tolist()
     padded_boundaries_list = cu_seqlens_q_padded.tolist()
-    sample_ids_list = logical_sample_ids.tolist()
-    for sample_id, logical_length, start, end in zip(
-        sample_ids_list,
+    for logical_length, start, end in zip(
         unpadded_lengths_list,
         padded_boundaries_list[:-1],
         padded_boundaries_list[1:],
         strict=True,
     ):
         valid_end = start + logical_length
-        packed_to_logical_sample[start:valid_end] = sample_id
         packed_logical_positions[start:valid_end] = torch.arange(
             logical_length,
             dtype=torch.int64,
@@ -271,7 +266,6 @@ def build_draft_sequence_layout(
         logical_lengths=logical_lengths,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_q_padded=cu_seqlens_q_padded,
-        packed_to_logical_sample=packed_to_logical_sample,
         packed_logical_positions=packed_logical_positions,
         packed_valid_mask=packed_valid_mask,
         cp_global_positions=cp_global_positions,

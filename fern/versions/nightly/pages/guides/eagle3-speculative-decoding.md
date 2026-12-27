@@ -67,7 +67,7 @@ policy:
 ```
 
 > [!NOTE]
-> This config enables online draft training on the Megatron backend; it does not support context parallelism yet. Set `policy.megatron_cfg.enabled=true`, `policy.automodel_cfg.enabled=false`, and `policy.megatron_cfg.context_parallel_size=1`. Sequence packing (`policy.sequence_packing.enabled=true`) is supported. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
+Set `policy.megatron_cfg.enabled=true`, `policy.automodel_cfg.enabled=false`, `policy.megatron_cfg.context_parallel_size=1` and `policy.megatron_cfg.sequence_parallel=false`. These settings apply with and without sequence packing. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
 
 ## How It Works
 
@@ -159,7 +159,9 @@ where `lambda` is `policy.draft.loss_weight`.
 ## Important Knobs
 
 - `policy.draft.enabled`: attach and train the Eagle draft model
-- `policy.draft.speculator_type`: which speculator implementation to build. Currently pinned to `eagle3`, which is also the default, so configs that predate this key keep working unchanged; it exists as the extension point for future speculators (DFlash/DSpark)
+- `policy.draft.speculator_type` defaults to `eagle3`. For [DFlash and DSpark](/guides/dflash-dspark-speculative-decoding), set `target_hidden_state_layer_ids` to select the Megatron implementation.
+- `policy.draft.token_chunk_size` controls the number of tokens per FP32 vocabulary tile. Lower the default of 4096 to reduce peak memory.
+- `policy.draft.optimizer` overrides the Megatron draft optimizer schedule with `lr` and optional `min_lr` and `weight_decay`.
 - `policy.draft.model_name`: checkpoint used to initialize the draft model
 - `policy.draft.loss_weight`: weight on the auxiliary draft loss
 - `policy.generation.vllm_kwargs.speculative_config.model`: draft checkpoint used by the vLLM drafter
@@ -172,4 +174,4 @@ where `lambda` is `policy.draft.loss_weight`.
   `total_loss` is only emitted when the draft loss wrapper is active.
 - Resume checkpoints include the nested draft model state when `policy.draft.enabled=true`.
 - If speculative decoding is enabled without trainer-owned draft weights, vLLM must load real draft weights at startup. When the trainer owns the draft model, the first refit pushes both policy and draft parameters.
-- Online draft training supports `policy.sequence_packing.enabled=true`; it does not currently support `policy.megatron_cfg.context_parallel_size > 1`, and the packed path additionally requires `policy.megatron_cfg.pipeline_model_parallel_size = 1`.
+- Megatron Eagle3 requires `policy.megatron_cfg.context_parallel_size=1` and `policy.megatron_cfg.sequence_parallel=false`. With `policy.sequence_packing.enabled=true`, also set `policy.megatron_cfg.pipeline_model_parallel_size=1`.

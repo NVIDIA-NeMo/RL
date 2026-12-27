@@ -49,6 +49,15 @@ class TrainingSamplingParams:
     sampler_replay: bool = False
 
 
+def apply_temperature_scaling(
+    logits: torch.Tensor, sampling_params: TrainingSamplingParams | None
+) -> torch.Tensor:
+    """Scale policy logits and packed draft targets in place before scoring."""
+    if sampling_params is not None and sampling_params.temperature != 1.0:
+        logits.div_(sampling_params.temperature)
+    return logits
+
+
 def _need_top_k_filtering(top_k: int | None) -> bool:
     """Check if top-k filtering is needed."""
     return top_k is not None and top_k > 0

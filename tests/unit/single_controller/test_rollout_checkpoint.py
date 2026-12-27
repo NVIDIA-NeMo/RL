@@ -52,6 +52,7 @@ from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import DataConfig
 from nemo_rl.models.generation.vllm.config import VllmConfig, VllmSpecificArgs
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 
@@ -320,6 +321,26 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     assert fingerprint == bootstrap_fingerprint(
         cast(Any, _DumpedConfig(operationally_changed))
     )
+
+
+@pytest.mark.parametrize("size", [None, 4096, 2048])
+def test_bootstrap_preserves_eagle3_chunk_size_identity(size: int | None) -> None:
+    draft = (
+        Eagle3DraftConfig()
+        if size is None
+        else Eagle3DraftConfig(token_chunk_size=size)
+    )
+    config = MasterConfig.model_construct(policy={"draft": draft})
+    legacy = config.model_dump(mode="json")
+    if size is None:
+        legacy["policy"]["draft"].pop("token_chunk_size", None)
+
+    identity = bootstrap_compatibility_identity(config)
+    assert identity == bootstrap_compatibility_identity(
+        cast(Any, _DumpedConfig(legacy))
+    )
+    if size is not None:
+        assert identity.config["policy"]["draft"]["token_chunk_size"] == size
 
 
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:

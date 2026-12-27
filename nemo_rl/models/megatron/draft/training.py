@@ -26,6 +26,10 @@ from megatron.core.utils import unwrap_model
 from torch import Tensor
 from torch.distributed._functional_collectives import all_gather_tensor_autograd
 
+from nemo_rl.algorithms.logits_sampling_utils import (
+    TrainingSamplingParams,
+    apply_temperature_scaling,
+)
 from nemo_rl.algorithms.loss.draft import (
     DraftLossStats,
     dflash_projected_vocab_parallel_soft_ce,
@@ -160,6 +164,7 @@ def _check_cp_boundary_exclusion(
     if exceeds_limit:
         raise ValueError(
             f"{label} CP boundary exclusion exceeds max_cp_boundary_exclusion_fraction"
+            f"={max_fraction} (observed {exclusion_fraction.item():.6g})"
         )
     if no_windows:
         warnings.warn(
@@ -228,7 +233,8 @@ class DraftTrainingProvider(Protocol):
     supports_context_parallel: bool
     supports_sequence_packing: bool
     supports_target_sequence_parallel: bool
-    requires_full_cp_local_capture: bool
+    packed_output_key: ClassVar[str]
+    uses_position_counts: ClassVar[bool]
 
     def build_model(
         self,
@@ -278,6 +284,7 @@ class DraftTrainingProvider(Protocol):
         packed_seq_params: PackedSeqParams | None,
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
+        sampling_params: TrainingSamplingParams | None = None,
     ) -> None:
         """Run method-specific draft forward and attach its transient output."""
         ...
@@ -316,7 +323,8 @@ class Eagle3Speculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         Eagle3DraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = False
+    packed_output_key: ClassVar[str] = "eagle3_output"
+    uses_position_counts: ClassVar[bool] = False
     config: Eagle3DraftConfig
 
     def build_model(
@@ -375,8 +383,9 @@ class Eagle3Speculator:
         packed_seq_params: PackedSeqParams | None,
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
+        sampling_params: TrainingSamplingParams | None = None,
     ) -> None:
-        del policy_model
+        del policy_model, sampling_params
         del input_ids_cp_local
         del optimizer_step
         del sequence_layout
@@ -414,7 +423,7 @@ class Eagle3Speculator:
         )
         # Packed logits stay out of the policy-loss data because the
         # per-sequence packing slicers cannot index them.
-        data["eagle3_output"] = Eagle3PackedForwardOutput(
+        data[self.packed_output_key] = Eagle3PackedForwardOutput(
             student_logits=draft_model(
                 hidden_states=captured_states.hidden_states,
                 input_embeds=shifted_input_embeds,
@@ -442,7 +451,7 @@ class Eagle3Speculator:
             vocab_parallel_group=vocab_parallel_group,
             token_chunk_size=self.config.token_chunk_size,
         )
-        packed_output = data.get("eagle3_output")
+        packed_output = data.get(self.packed_output_key)
         if packed_output is not None:
             teacher_logits = map_teacher_logits_to_draft_vocab(
                 roll_packed_seq_dim(
@@ -492,7 +501,8 @@ class DFlashSpeculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         MegatronDFlashDraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = True
+    packed_output_key: ClassVar[str] = "dflash_output"
+    uses_position_counts: ClassVar[bool] = True
     config: MegatronDFlashDraftConfig
 
     def build_model(
@@ -613,6 +623,7 @@ class DFlashSpeculator:
         packed_seq_params: PackedSeqParams | None,
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
+        sampling_params: TrainingSamplingParams | None = None,
     ) -> None:
         # The sequence layout already carries the packed segment boundaries.
         del attention_mask, packed_seq_params
@@ -669,8 +680,10 @@ class DFlashSpeculator:
                 0,
                 plan.local_query_positions[:, :-1],
             ]
-            selected_teacher_logits = selected_teacher_hidden @ output_weight.T
-        data["dflash_output"] = DFlashForwardOutput(
+            selected_teacher_logits = apply_temperature_scaling(
+                selected_teacher_hidden @ output_weight.T, sampling_params
+            )
+        data[self.packed_output_key] = DFlashForwardOutput(
             hidden=draft_model(
                 target_taps=target_taps,
                 block_embeddings=block_embeddings,
@@ -740,7 +753,7 @@ class DFlashSpeculator:
         context_parallel_group: torch.distributed.ProcessGroup | None,
     ) -> DraftLossStats:
         del prepare_fn, vocab_parallel_rank, context_parallel_group
-        output = data.get("dflash_output")
+        output = data.get(self.packed_output_key)
         if not isinstance(output, DFlashForwardOutput):
             raise RuntimeError("DFlash forward output is unavailable")
         plan = output.plan
@@ -792,7 +805,8 @@ class DSparkSpeculator:
     supports_target_sequence_parallel: ClassVar[bool] = (
         MegatronDSparkDraftConfig.supports_target_sequence_parallel
     )
-    requires_full_cp_local_capture: ClassVar[bool] = True
+    packed_output_key: ClassVar[str] = "dspark_output"
+    uses_position_counts: ClassVar[bool] = True
     config: MegatronDSparkDraftConfig
 
     def build_model(
@@ -972,6 +986,7 @@ class DSparkSpeculator:
         packed_seq_params: PackedSeqParams | None,
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
+        sampling_params: TrainingSamplingParams | None = None,
     ) -> None:
         # The sequence layout already carries the packed segment boundaries.
         del attention_mask, packed_seq_params
@@ -1030,8 +1045,10 @@ class DSparkSpeculator:
                 0,
                 plan.local_query_positions,
             ]
-            selected_teacher_logits = selected_teacher_hidden @ output_weight.T
-        data["dspark_output"] = DSparkForwardOutput(
+            selected_teacher_logits = apply_temperature_scaling(
+                selected_teacher_hidden @ output_weight.T, sampling_params
+            )
+        data[self.packed_output_key] = DSparkForwardOutput(
             hidden=adapter.body(
                 target_taps=target_taps,
                 block_embeddings=block_embeddings,
@@ -1065,7 +1082,7 @@ class DSparkSpeculator:
         context_parallel_group: torch.distributed.ProcessGroup | None,
     ) -> DraftLossStats:
         del prepare_fn, vocab_parallel_rank, context_parallel_group
-        output = data.get("dspark_output")
+        output = data.get(self.packed_output_key)
         if not isinstance(output, DSparkForwardOutput):
             raise RuntimeError("DSpark forward output is unavailable")
         plan = output.plan

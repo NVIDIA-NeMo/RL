@@ -26,6 +26,7 @@ from nemo_rl.config.constants import (
 )
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_draft_config,
     get_env_config,
     get_generation_config,
     get_policy_config,
@@ -33,6 +34,8 @@ from nemo_rl.config.utils import (
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_vllm_checkpoint_engine_transport,
+    unsupported_vllm_reshard_cp_sizes,
     uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -41,6 +44,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.models.policy.draft_config import MegatronBlockDraftConfig
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -75,13 +79,39 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     colocated = generation.get("colocated")
     colocated_enabled = bool(colocated and colocated["enabled"])
-    checkpoint_engine = refit_transport == "nixl" or (
-        refit_transport is not None and ":" in refit_transport
-    )
+    checkpoint_engine = is_vllm_checkpoint_engine_transport(refit_transport)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
+
+    # Online block drafts refit their weights into the active vLLM drafter.
+    draft = get_draft_config(policy) if policy and megatron_enabled else None
+    if isinstance(draft, MegatronBlockDraftConfig) and draft.enabled:
+        speculative = vllm_kwargs.get("speculative_config")
+        tokens = (
+            speculative.get("num_speculative_tokens")
+            if isinstance(speculative, Mapping)
+            else None
+        )
+        if (
+            not isinstance(speculative, Mapping)
+            or speculative.get("method") != draft.speculator_type
+            or not isinstance(tokens, int)
+            or isinstance(tokens, bool)
+            or tokens <= 0
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_kwargs.speculative_config",
+                condition=f"training a {draft.speculator_type} draft with Megatron",
+                suggestion=f"set method={draft.speculator_type} and num_speculative_tokens to a positive integer.",
+            )
+        for key, size in unsupported_vllm_reshard_cp_sizes(generation):
+            raise_unsupported_feature(
+                feature=f"{key}={size}",
+                condition=f"refitting a {draft.speculator_type} draft",
+                suggestion=f"set {key}=1.",
+            )
 
     # per-token nvfp4 rollout
     if rollout is not None:

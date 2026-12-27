@@ -1439,12 +1439,16 @@ def test_manifest_rank_agreement_in_pytest_process(
 
     expected_group = group
     monkeypatch.setattr(dist, "get_backend", lambda _group: "gloo")
+    monkeypatch.setattr(dist, "get_rank", lambda _group: 3)
     monkeypatch.setattr(dist, "all_reduce", all_reduce)
 
     if ranks_agree:
         assert_refit_weight_manifest_rank_agreement(_manifest((2,)), group=group)
     else:
-        with pytest.raises(ValueError, match="differs across ranks"):
+        with pytest.raises(
+            ValueError,
+            match=r"differs across ranks: rank=3, entries=1, digest=[0-9a-f]{16}",
+        ):
             assert_refit_weight_manifest_rank_agreement(_manifest((2,)), group=group)
     assert ops == [dist.ReduceOp.MIN, dist.ReduceOp.MAX]
 

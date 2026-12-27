@@ -974,7 +974,9 @@ class TestNcclReshardWeightSynchronizer:
             sync.init_communicator()
 
         policy.init_collective.assert_not_called()
-        generation.init_collective.assert_not_called()
+        policy.init_nccl_reshard_comm_group.assert_not_called()
+        generation.rebuild_collective.assert_not_called()
+        generation.rebuild_nccl_reshard_comm_group.assert_not_called()
 
     def test_init_communicator_rejects_train_world_not_divisible_by_pp_before_collectives(
         self,
@@ -1005,9 +1007,9 @@ class TestNcclReshardWeightSynchronizer:
             sync.init_communicator()
 
         policy.init_collective.assert_not_called()
-        generation.init_collective.assert_not_called()
         policy.init_nccl_reshard_comm_group.assert_not_called()
-        generation.init_nccl_reshard_comm_group.assert_not_called()
+        generation.rebuild_collective.assert_not_called()
+        generation.rebuild_nccl_reshard_comm_group.assert_not_called()
 
     @patch("nemo_rl.weight_sync.nccl_reshard_weight_synchronizer.ray")
     def test_sync_weights_leaves_policy_param_sync_to_caller(self, mock_ray):
@@ -1048,6 +1050,7 @@ class TestNcclReshardWeightSynchronizer:
         policy = _mock_policy(
             cfg={
                 "megatron_cfg": {
+                    "context_parallel_size": 1,
                     "tensor_model_parallel_size": 2,
                     "expert_model_parallel_size": 1,
                     "pipeline_model_parallel_size": 1,
@@ -1490,6 +1493,7 @@ class TestFactory:
         policy.cfg = {
             "offload_policy_before_refit": False,
             "megatron_cfg": {
+                "context_parallel_size": 1,
                 "tensor_model_parallel_size": 2,
                 "expert_model_parallel_size": 4,
                 "pipeline_model_parallel_size": 1,

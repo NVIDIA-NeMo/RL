@@ -110,7 +110,7 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
         "supports_context_parallel",
         "supports_sequence_packing",
         "supports_target_sequence_parallel",
-        "requires_full_cp_local_capture",
+        "uses_position_counts",
     }
 
     protocol = next(
@@ -158,7 +158,7 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
                 "supports_context_parallel": False,
                 "supports_sequence_packing": True,
                 "supports_target_sequence_parallel": False,
-                "requires_full_cp_local_capture": False,
+                "uses_position_counts": False,
             },
         ),
         ("DFlashSpeculator", dict.fromkeys(capability_names, True)),

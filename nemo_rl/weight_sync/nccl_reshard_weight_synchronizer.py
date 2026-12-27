@@ -45,7 +45,7 @@ from typing import Any, Optional
 
 import ray
 
-from nemo_rl.config.utils import vllm_context_parallel_sizes
+from nemo_rl.config.utils import unsupported_vllm_reshard_cp_sizes
 from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
@@ -152,7 +152,7 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
         return {
             "tp_size": tp_size,
             "ep_size": megatron_cfg.get("expert_model_parallel_size", 1),
-            "cp_size": megatron_cfg.get("context_parallel_size", 1),
+            "cp_size": megatron_cfg["context_parallel_size"],
             # MCore accepts None and resolves it to TP in ModelParallelConfig;
             # normalize at this boundary so the plan builder receives only ints.
             "etp_size": tp_size if etp_size is None else etp_size,
@@ -290,11 +290,10 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
         generation_cfg = self._policy.cfg["generation"]
         if generation_cfg["backend"] == "vllm":
             # Reject before any collective, also for callers that skip the setup check.
-            for key, size in vllm_context_parallel_sizes(generation_cfg):
-                if size != 1:
-                    raise ValueError(
-                        f"{key} must be 1 for nccl_reshard refit (got {size})."
-                    )
+            for key, size in unsupported_vllm_reshard_cp_sizes(generation_cfg):
+                raise ValueError(
+                    f"{key} must be 1 for nccl_reshard refit (got {size})."
+                )
 
         self._build(
             desired_membership(

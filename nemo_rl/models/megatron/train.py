@@ -41,6 +41,7 @@ from megatron.core.utils import (
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
+    apply_temperature_scaling,
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
 )
@@ -281,23 +282,6 @@ def model_forward(
     return output_tensor
 
 
-def apply_temperature_scaling(
-    logits: torch.Tensor, sampling_params: Optional[TrainingSamplingParams]
-) -> torch.Tensor:
-    """Apply temperature scaling to logits.
-
-    Args:
-        logits: Logits tensor to scale
-        sampling_params: Sampling parameters
-
-    Returns:
-        torch.Tensor: Temperature-scaled logits
-    """
-    if sampling_params is not None and sampling_params.temperature != 1.0:
-        logits.div_(sampling_params.temperature)
-    return logits
-
-
 def forward_with_post_processing_fn(
     data_iterator: Iterator[ProcessedMicrobatch],
     model: GPTModel,
@@ -377,7 +361,7 @@ def forward_with_post_processing_fn(
     # test_train.py into an unrelated feature's review.
     capture_context, capture = get_capture_context(
         model,
-        enable_hidden_capture,
+        bool(enable_hidden_capture),
         aux_layer_indices=(
             draft_provider.capture_layer_ids() if draft_provider is not None else None
         ),
@@ -436,6 +420,7 @@ def forward_with_post_processing_fn(
             attention_mask=attention_mask,
             data=data_dict,
             optimizer_step=draft_optimizer_step,
+            sampling_params=sampling_params,
             sequence_layout=processed_mb.draft_sequence_layout,
             packed_seq_params=packed_seq_params,
             context_parallel_group=get_context_parallel_group(),

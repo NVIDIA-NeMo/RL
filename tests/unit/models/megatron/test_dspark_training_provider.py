@@ -20,6 +20,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss.draft import DraftLossStats
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.megatron.draft.hidden_capture import CapturedStates
@@ -119,7 +120,7 @@ def test_dspark_registry_resolves_public_training_provider() -> None:
     assert provider.supports_context_parallel
     assert provider.supports_sequence_packing
     assert provider.supports_target_sequence_parallel
-    assert provider.requires_full_cp_local_capture
+    assert provider.uses_position_counts
 
 
 def test_dspark_build_rejects_split_vocab_before_body_creation() -> None:
@@ -307,6 +308,7 @@ def test_dspark_export_uses_runtime_names_without_target_owned_weights(
             markov_w2=SimpleNamespace(weight=markov_w2),
             target_vocab_size=3,
             draft_vocab_size=3,
+            markov_rank=2,
         ),
         confidence_head=SimpleNamespace(
             proj=SimpleNamespace(weight=confidence_weight, bias=confidence_bias)
@@ -315,15 +317,6 @@ def test_dspark_export_uses_runtime_names_without_target_owned_weights(
     monkeypatch.setattr(
         "nemo_rl.models.megatron.draft.training.export_dflash_weights_to_hf",
         lambda body: [("fc.weight", body_weight)],
-    )
-    monkeypatch.setattr(
-        "nemo_rl.models.megatron.draft.training.export_dspark_heads_to_hf",
-        lambda adapter: [
-            ("markov_head.markov_w1.weight", markov_w1),
-            ("markov_head.markov_w2.weight", markov_w2),
-            ("confidence_head.proj.weight", confidence_weight),
-            ("confidence_head.proj.bias", confidence_bias),
-        ],
     )
 
     exported = provider.export_weights(model)  # type: ignore[arg-type]
@@ -340,8 +333,9 @@ def test_dspark_export_uses_runtime_names_without_target_owned_weights(
     )
 
 
+@pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
 def test_dspark_provider_maps_packed_cp_inputs_to_local_objective_slots(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, temperature: float
 ) -> None:
     hidden_size, vocab_size = 4, 32
     config = _config().model_copy(
@@ -478,6 +472,7 @@ def test_dspark_provider_maps_packed_cp_inputs_to_local_objective_slots(
         attention_mask=None,
         data=data,
         optimizer_step=9,
+        sampling_params=TrainingSamplingParams(temperature=temperature),
         sequence_layout=layout,
         packed_seq_params=None,
         context_parallel_group=cp_group,
@@ -501,6 +496,12 @@ def test_dspark_provider_maps_packed_cp_inputs_to_local_objective_slots(
     )
     plan = output.plan
     assert output.selected_teacher_logits is not None
+    assert captured.output_hidden is not None
+    all_logits = captured.output_hidden[:, 0] @ output.output_weight.T
+    torch.testing.assert_close(
+        output.selected_teacher_logits,
+        (all_logits / temperature)[output.plan.local_query_positions],
+    )
     torch.testing.assert_close(
         captured_objective["target_logits"],
         output.selected_teacher_logits,

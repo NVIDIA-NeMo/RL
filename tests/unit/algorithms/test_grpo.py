@@ -9588,6 +9588,22 @@ def test_grpo_dflash_sample_ids_are_stable_across_prompt_group_order() -> None:
     assert torch.unique(forward_ids).numel() == 4
 
 
+def test_grpo_draft_sample_ids_disambiguate_repeated_prompt_groups() -> None:
+    first = BatchedDataDict({"idx": [8, 8, 9, 9], "task_name": ["math"] * 4})
+    repeated = BatchedDataDict({"idx": [8, 8, 9, 9, 8, 8], "task_name": ["math"] * 6})
+    reordered = BatchedDataDict(
+        {"idx": torch.tensor([9, 9, 8, 8, 8, 8]), "task_name": ["math"] * 6}
+    )
+
+    for batch in (first, repeated, reordered):
+        _attach_grpo_draft_sample_ids(batch, num_generations_per_prompt=2)
+
+    ids = repeated["draft_sample_ids"]
+    assert torch.unique(ids).numel() == 6
+    assert torch.equal(ids[:4], first["draft_sample_ids"])
+    assert torch.equal(ids[[2, 3, 0, 1, 4, 5]], reordered["draft_sample_ids"])
+
+
 def test_grpo_draft_sample_ids_match_for_list_and_tensor_idx() -> None:
     as_list = BatchedDataDict({"idx": [17, 17, 23, 23], "task_name": ["math"] * 4})
     as_tensor = BatchedDataDict(

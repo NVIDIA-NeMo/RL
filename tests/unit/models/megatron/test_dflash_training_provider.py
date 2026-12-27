@@ -21,6 +21,7 @@ import pytest
 import torch
 from torch import Tensor
 
+from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss.draft import dflash_projected_vocab_parallel_soft_ce
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.megatron.draft.hidden_capture import CapturedStates
@@ -252,7 +253,10 @@ def test_dflash_anchor_identity_is_stable_across_split_order() -> None:
         torch.testing.assert_close(forward_by_id[sample_id], reverse_by_id[sample_id])
 
 
-def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner() -> None:
+@pytest.mark.parametrize("temperature", [0.5, 1.0, 2.0])
+def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner(
+    temperature: float,
+) -> None:
     torch.manual_seed(5)
     hidden_size, vocab_size = 4, 8
     provider = _provider()
@@ -295,6 +299,7 @@ def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner() -> Non
         attention_mask=None,
         data=data,
         optimizer_step=9,
+        sampling_params=TrainingSamplingParams(temperature=temperature),
         sequence_layout=layout,
         packed_seq_params=None,
         context_parallel_group=cp_group,
@@ -344,6 +349,12 @@ def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner() -> Non
     )
     assert stats.counts.sum() > 0
     assert output.selected_teacher_logits is not None
+    assert captured.output_hidden is not None
+    all_logits = captured.output_hidden[:, 0] @ output.output_weight.T
+    torch.testing.assert_close(
+        output.selected_teacher_logits,
+        (all_logits / temperature)[output.plan.local_query_positions[:, :-1]],
+    )
     assert output.selected_teacher_logits.shape == (
         output.plan.sample_rows.numel(),
         provider.config.gamma,

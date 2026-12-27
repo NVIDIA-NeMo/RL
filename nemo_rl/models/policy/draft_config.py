@@ -27,7 +27,7 @@ from typing import Annotated, Any, ClassVar, Literal, Self, Union
 
 from pydantic import BaseModel, Discriminator, Field, Tag, TypeAdapter, model_validator
 
-from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS, DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
 
 
 class DraftOptimizerConfig(BaseModel, extra="forbid"):
@@ -77,10 +77,7 @@ class Eagle3DraftConfig(_DraftConfigBase):
     num_layers: int | None = None
     aux_layer_indices: list[int] | None = None
     # Tokens per FP32 vocab tile in the streaming soft-CE (Megatron path).
-    # Mirrors DEFAULT_DRAFT_TOKEN_CHUNK_SIZE in nemo_rl/algorithms/loss/draft.py,
-    # which is not imported here: the loss package pulls in nemo_rl.models.* and
-    # would make this module circular.
-    token_chunk_size: Annotated[int, Field(gt=0)] = 4096
+    token_chunk_size: Annotated[int, Field(gt=0)] = DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
     # Megatron-path-only override of the draft optimizer's lr/min_lr/
     # weight_decay schedule (NVIDIA-NeMo/RL#3707); unused by the Automodel
     # TTT path below, which always uses learning_rate.
@@ -98,6 +95,20 @@ class Eagle3DraftConfig(_DraftConfigBase):
     # Train the draft's embed_tokens/lm_head (streamed on every refit)
     # instead of keeping the checkpoint copies frozen.
     train_embed_and_head: bool = True
+
+    @model_validator(mode="after")
+    def validate_layer_selection(self) -> Self:
+        """Reject block-draft taps that Eagle3 would silently ignore."""
+        if (
+            self.enabled
+            and (self.model_extra or {}).get("target_hidden_state_layer_ids")
+            is not None
+        ):
+            raise ValueError(
+                "Eagle3 uses aux_layer_indices. Set speculator_type to dflash or dspark "
+                "to use target_hidden_state_layer_ids."
+            )
+        return self
 
 
 class _BlockDraftConfig(_DraftConfigBase):
@@ -270,6 +281,10 @@ class MegatronDSparkDraftConfig(_MegatronBlockDraftConfigBase):
             raise ValueError("target hidden-state layer IDs must be unique")
         if self.confidence_with_markov and not self.confidence_enabled:
             raise ValueError("confidence_with_markov requires confidence_enabled")
+        if not self.confidence_enabled and self.confidence_loss_weight != 0:
+            raise ValueError(
+                "Set confidence_loss_weight=0 when confidence_enabled=false"
+            )
         if not any(
             weight > 0
             for weight in (
@@ -290,7 +305,8 @@ class MegatronDSparkDraftConfig(_MegatronBlockDraftConfigBase):
             and self.draft_vocab_size != target_vocab_size
         ):
             raise ValueError(
-                "DSpark draft vocabulary must match the live target vocabulary"
+                "DSpark draft vocabulary must match the live target vocabulary "
+                f"(draft={self.draft_vocab_size}, target={target_vocab_size})"
             )
         return target_vocab_size
 

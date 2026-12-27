@@ -420,49 +420,18 @@ def test_block_draft_setup_ignores_missing_capabilities_for_unused_features(
     )
 
 
-@pytest.mark.parametrize(
-    ("model_overrides", "mcore_generation_config", "expected"),
-    [
-        (
-            {"context_parallel_size": 2},
-            None,
-            "generation context_parallel_size must be 1",
-        ),
-        (
-            {"context_parallel_size": 4},
-            None,
-            "generation context_parallel_size must be 1",
-        ),
-        (
-            {"pipeline_model_parallel_size": 2},
-            None,
-            "generation pipeline_model_parallel_size must be 1",
-        ),
-        (
-            {"context_parallel_size": 2},
-            {"pipeline_model_parallel_size": 1},
-            "generation context_parallel_size must be 1",
-        ),
-    ],
-    ids=["cp2", "cp4", "pp2", "cp2_with_only_pp_overridden"],
-)
-def test_megatron_generation_inherits_training_parallelism_when_not_overridden(
-    model_overrides: dict[str, Any],
-    mcore_generation_config: dict[str, int] | None,
-    expected: str,
-) -> None:
-    generation: dict[str, Any] = {"backend": "megatron"}
-    if mcore_generation_config is not None:
-        generation["mcore_generation_config"] = mcore_generation_config
-
-    with pytest.raises(ValueError) as error:
+def test_megatron_generation_inherits_training_pipeline_size() -> None:
+    with pytest.raises(
+        ValueError, match="generation pipeline_model_parallel_size must be 1"
+    ):
         _validate_draft_training_setup(
             draft_provider=_provider(),
-            config={"sequence_packing": {"enabled": True}, "generation": generation},
-            model_cfg=_model_cfg(**model_overrides),
+            config={
+                "sequence_packing": {"enabled": True},
+                "generation": {"backend": "megatron"},
+            },
+            model_cfg=_model_cfg(pipeline_model_parallel_size=2),
         )
-
-    assert expected in str(error.value)
 
 
 @pytest.mark.parametrize(
@@ -476,12 +445,18 @@ def test_megatron_generation_inherits_training_parallelism_when_not_overridden(
             2,
         ),
         ("megatron", None, 1),
+        ("megatron", None, 2),
+        ("megatron", None, 4),
+        ("megatron", {"pipeline_model_parallel_size": 1}, 2),
     ],
     ids=[
         "vllm_cp2",
         "vllm_cp4",
         "megatron_explicit_override_cp2",
         "megatron_cp1",
+        "megatron_cp2",
+        "megatron_cp4",
+        "megatron_cp2_with_pp_override",
     ],
 )
 def test_block_draft_setup_allows_generation_that_does_not_inherit_training_cp(

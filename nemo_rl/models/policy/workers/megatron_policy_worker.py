@@ -394,23 +394,16 @@ def _validate_draft_training_setup(
         if generation_config is not None
         else None
     )
-    # The runtime merges the training megatron config into the inference
-    # config, so an OMITTED override inherits the training PP/CP value when
-    # the Megatron generation backend is in use. Apply the same default here;
-    # otherwise CP>1 training with Megatron generation and no explicit
-    # override would silently run generation at CP>1 instead of failing this
-    # check. vLLM generation does not inherit megatron parallelism, so the
-    # default only applies to the megatron backend.
+    # Megatron inference inherits pipeline parallelism but always resets CP to 1.
     generation_backend = (
         generation_config.get("backend") if generation_config is not None else None
     )
-    inherits_megatron_parallelism = generation_backend == "megatron"
     generation_pipeline_size = (
         mcore_generation_config.get("pipeline_model_parallel_size")
         if mcore_generation_config is not None
         else None
     )
-    if generation_pipeline_size is None and inherits_megatron_parallelism:
+    if generation_pipeline_size is None and generation_backend == "megatron":
         generation_pipeline_size = pipeline_parallel_size
     if generation_pipeline_size is not None and int(generation_pipeline_size) != 1:
         unsupported.append("generation pipeline_model_parallel_size must be 1")
@@ -419,8 +412,6 @@ def _validate_draft_training_setup(
         if mcore_generation_config is not None
         else None
     )
-    if generation_context_size is None and inherits_megatron_parallelism:
-        generation_context_size = context_parallel_size
     if generation_context_size is not None and int(generation_context_size) != 1:
         unsupported.append("generation context_parallel_size must be 1")
     if unsupported:
@@ -1570,6 +1561,18 @@ class MegatronPolicyWorkerImpl(
             return None
         return start_draft_update_probe(self.draft_model)
 
+    def _finish_draft_update_probe(
+        self, probe: DraftUpdateProbe | None, *, update_successful: bool
+    ) -> None:
+        if probe is None:
+            return
+        assert self.draft_model is not None
+        result = finalize_draft_update_probe(self.draft_model, probe)
+        # A skipped optimizer step leaves the parameters unchanged.
+        if update_successful:
+            require_draft_update(result)
+        log.info(format_draft_update_probe(result))
+
     @wrap_with_nvtx_name("megatron_policy_worker/train")
     def train(
         self,
@@ -1818,15 +1821,9 @@ class MegatronPolicyWorkerImpl(
                     update_successful, grad_norm, num_zeros_in_grad = (
                         self.optimizer.step()
                     )
-                    if draft_update_probe is not None:
-                        draft_update_result = finalize_draft_update_probe(
-                            self.draft_model, draft_update_probe
-                        )
-                        # A skipped step (non-finite gradients) changes no
-                        # parameters by design.
-                        if update_successful:
-                            require_draft_update(draft_update_result)
-                        log.info(format_draft_update_probe(draft_update_result))
+                    self._finish_draft_update_probe(
+                        draft_update_probe, update_successful=update_successful
+                    )
                     # Megatron-LM PR #4116 replaced the optimizer.mtp_grad_norm attribute
                     # with a per-group dict populated during gradient clipping. Value is
                     # None when clip_grad == 0 or this rank owns no MTP-tagged params
@@ -2711,15 +2708,9 @@ class MegatronPolicyWorkerImpl(
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
         draft_update_probe = self._maybe_start_draft_update_probe()
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
-        if draft_update_probe is not None:
-            draft_update_result = finalize_draft_update_probe(
-                self.draft_model, draft_update_probe
-            )
-            # A skipped step (non-finite gradients) changes no parameters by
-            # design.
-            if update_successful:
-                require_draft_update(draft_update_result)
-            log.info(format_draft_update_probe(draft_update_result))
+        self._finish_draft_update_probe(
+            draft_update_probe, update_successful=update_successful
+        )
 
         draft_grad_norm = None
         if draft_step_state.active:

@@ -347,17 +347,11 @@ class DraftLossWrapper:
             raise ValueError("global_valid_toks is required for DraftLossWrapper.")
         policy_data = data
         if self.draft_provider is not None:
-            transient_output_keys = {
-                "dflash_output",
-                "dspark_output",
-                "eagle3_output",
-            } & data.keys()
-            if transient_output_keys:
+            output_key = self.draft_provider.packed_output_key
+            if output_key in data:
                 policy_data = copy(data)
                 policy_data.data = {
-                    key: value
-                    for key, value in data.items()
-                    if key not in transient_output_keys
+                    key: value for key, value in data.items() if key != output_key
                 }
         policy_loss, metrics = self.loss_fn(
             next_token_logits,
@@ -383,11 +377,15 @@ class DraftLossWrapper:
                 vocab_parallel_group=self.vocab_parallel_group,
                 context_parallel_group=self.context_parallel_group,
             )
-            stats = (
-                self.draft_loss_fn.loss_stats(data=data, **loss_input)
-                if self.defer_normalization
-                else None
-            )
+            if not self.defer_normalization:
+                draft_loss = self.draft_loss_fn(
+                    data=data,
+                    global_valid_seqs=global_valid_seqs,
+                    global_valid_toks=global_valid_toks,
+                    **loss_input,
+                )
+                return self._combine(policy_loss, draft_loss, metrics)
+            stats = self.draft_loss_fn.loss_stats(data=data, **loss_input)
         else:
             stats = self.draft_provider.loss_stats(
                 target_logits=next_token_logits,
@@ -398,31 +396,22 @@ class DraftLossWrapper:
                 context_parallel_group=self.context_parallel_group,
             )
         if self.defer_normalization:
-            assert stats is not None
             draft_loss = (stats.numerators * stats.weights).sum()
             # Deferred payloads are only consumed by the Megatron split API.
             metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
         else:
-            if self.draft_provider is None:
-                draft_loss = self.draft_loss_fn(
-                    data=data,
-                    global_valid_seqs=global_valid_seqs,
-                    global_valid_toks=global_valid_toks,
-                    **loss_input,
-                )
+            assert self.draft_provider is not None
+            if self.draft_provider.uses_position_counts:
+                if self.draft_normalization_counts is None:
+                    raise RuntimeError(
+                        "block-draft synchronous loss requires full-batch global counts"
+                    )
+                normalization_counts = self.draft_normalization_counts
             else:
-                assert stats is not None
-                if self.draft_provider.config.speculator_type in ("dflash", "dspark"):
-                    if self.draft_normalization_counts is None:
-                        raise RuntimeError(
-                            "block-draft synchronous loss requires full-batch global counts"
-                        )
-                    normalization_counts = self.draft_normalization_counts
-                else:
-                    normalization_counts = global_valid_toks.reshape(1)
-                draft_loss = stats.normalized(
-                    normalization_counts=normalization_counts,
-                )
+                normalization_counts = global_valid_toks.reshape(1)
+            draft_loss = stats.normalized(
+                normalization_counts=normalization_counts,
+            )
         return self._combine(policy_loss, draft_loss, metrics)
 
     def _combine(

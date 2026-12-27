@@ -1082,10 +1082,8 @@ class TestFinish:
     ):
         """CP0 must report the full replica numerator before TQ drops CP twins.
 
-        The all_reduce here is mocked to inject the global counts, so this
-        pins the normalization WIRING (global counts reach the metric before
-        leader filtering), not true CP invariance. Real multi-process CP
-        invariance of ``_finish_train_step_body`` is follow-up coverage.
+        Mock the reduction to verify that global counts reach the metric
+        before leader filtering.
         """
         from nemo_rl.algorithms.loss.draft import DraftLossStats
         from nemo_rl.algorithms.loss.interfaces import LossType

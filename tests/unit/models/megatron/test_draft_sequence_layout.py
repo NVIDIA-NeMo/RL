@@ -88,10 +88,7 @@ def test_dense_layout_resets_logical_positions_and_marks_padding() -> None:
     )
 
     assert torch.equal(layout.logical_lengths, torch.tensor([3, 2]))
-    assert torch.equal(
-        layout.packed_to_logical_sample,
-        torch.tensor([101, 101, 101, -1, 303, 303, -1, -1]),
-    )
+    assert torch.equal(layout.logical_sample_ids, torch.tensor([101, 303]))
     assert torch.equal(
         layout.packed_logical_positions,
         torch.tensor([0, 1, 2, -1, 0, 1, -1, -1]),

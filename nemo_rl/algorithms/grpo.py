@@ -2308,6 +2308,13 @@ def _attach_grpo_draft_sample_ids(
         )
         for row in range(repeated_batch.size)
     ]
+    # A cycling sampler can draw a prompt group more than once per batch.
+    occurrences: dict[str, int] = {}
+    for row, key in enumerate(row_keys):
+        occurrence = occurrences.get(key, 0)
+        occurrences[key] = occurrence + 1
+        if occurrence:
+            row_keys[row] = f"{key}:{occurrence}"
     repeated_batch["draft_sample_ids"] = torch.tensor(
         stable_draft_sample_ids(row_keys), dtype=torch.int64
     )

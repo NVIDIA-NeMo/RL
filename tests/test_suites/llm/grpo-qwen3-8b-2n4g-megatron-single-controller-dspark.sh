@@ -1,4 +1,18 @@
 #!/bin/bash
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source "$SCRIPT_DIR/common.env"
 
@@ -42,8 +56,11 @@ test -d "$CKPT_DIR/step_2/policy/weights"
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 uv run tests/check_metrics.py "$JSON_METRICS" \
-    'set(data["train/draft_loss"]) == set(data["timing/train/weight_sync"]) == set(data["train/weight_version_lag_max"]) == {"1", "2"}' \
+    'set(data["train/draft_loss"]) == set(data["train/draft_grad_norm"]) == set(data["timing/train/weight_sync"]) == set(data["train/weight_version_lag_max"]) == {"1", "2"}' \
+    'all_finite(data["train/draft_loss"])' \
     'min(data["train/draft_loss"]) > 0' \
+    'all_finite(data["train/draft_grad_norm"])' \
+    'max(data["train/draft_grad_norm"]) > 0' \
     'min(data["timing/train/weight_sync"]) > 0' \
     'max(data["train/weight_version_lag_max"]) == 0'
 

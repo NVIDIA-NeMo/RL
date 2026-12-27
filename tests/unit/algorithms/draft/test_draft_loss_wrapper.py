@@ -148,7 +148,8 @@ def test_draft_loss_wrapper_hides_transient_provider_output_from_policy_loss(
         return torch.tensor(3.0), {"loss": 3.0}
 
     provider = MagicMock()
-    provider.config.speculator_type = output_key.removesuffix("_output")
+    provider.packed_output_key = output_key
+    provider.uses_position_counts = output_key != "eagle3_output"
     provider.loss_stats.return_value = DraftLossStats(
         numerators=torch.tensor([2.0]),
         counts=torch.tensor([1.0]),

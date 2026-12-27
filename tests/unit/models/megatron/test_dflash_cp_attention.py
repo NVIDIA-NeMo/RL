@@ -22,26 +22,27 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
-def _load_module(name: str) -> ModuleType:
+def _load_module(name: str, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     module_name = f"nemo_rl.models.megatron.draft.{name}"
     path = _REPO_ROOT / f"nemo_rl/models/megatron/draft/{name}.py"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Unable to load {path}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
+    monkeypatch.setitem(sys.modules, module_name, module)
     spec.loader.exec_module(module)
     return module
 
 
-def _make_cp2_plan() -> tuple[object, object]:
-    layout_module = _load_module("sequence_layout")
-    plan_module = _load_module("block_plan")
+def _make_cp2_plan(monkeypatch: pytest.MonkeyPatch) -> tuple[object, object]:
+    layout_module = _load_module("sequence_layout", monkeypatch)
+    plan_module = _load_module("block_plan", monkeypatch)
     sample_ids = torch.tensor([101, 303], dtype=torch.int64)
     layout = layout_module.build_draft_sequence_layout(
         logical_sample_ids=sample_ids,
@@ -65,12 +66,12 @@ def _make_cp2_plan() -> tuple[object, object]:
     return layout, plan
 
 
-def test_cp_attention_gathers_projected_width_without_cross_segment_visibility() -> (
-    None
-):
-    layout, plan = _make_cp2_plan()
-    _load_module("context_parallel")
-    attention = _load_module("block_attention")
+def test_cp_attention_gathers_projected_width_without_cross_segment_visibility(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout, plan = _make_cp2_plan(monkeypatch)
+    _load_module("context_parallel", monkeypatch)
+    attention = _load_module("block_attention", monkeypatch)
     full_key = torch.arange(16, dtype=torch.float32).reshape(1, 8, 1, 2) / 10
     full_value = torch.arange(16, dtype=torch.float32).reshape(1, 8, 1, 2)
     local_key = full_key[:, layout.cp_global_positions].clone()
@@ -91,7 +92,7 @@ def test_cp_attention_gathers_projected_width_without_cross_segment_visibility()
             assert kwargs["sequence_dim"] == 1
             return next(outputs)
 
-        attention.gather_projected_kv = record_gather
+        monkeypatch.setattr(attention, "gather_projected_kv", record_gather)
         return attention.dflash_block_only_attention(
             plan=plan,
             trunk_k=local_key,
