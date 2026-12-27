@@ -1,0 +1,94 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+defaults: ../../grpo_math_1B_megatron_single_controller.yaml
+# Calibrate decoder and MTP attention on hybrid Nano. Only routed experts use MXFP8.
+# Router replay limits MoE routing noise in the FP8 KV mismatch metrics.
+grpo:
+  max_num_steps: 10
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+async_rl:
+  max_inflight_prompts: ${mul:${grpo.num_prompts_per_step}, 2}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
+checkpointing:
+  checkpoint_dir: results/grpo-nanov3.5-30BA3B-2n4g-megatron-ep4tp2-fp8-kvcache-single-controller-lag1
+loss_fn:
+  use_importance_sampling_correction: true
+policy:
+  model_name: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+  train_global_batch_size: 64
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 8192
+  router_replay:
+    enabled: true
+  optimizer: null
+  scheduler: null
+  megatron_cfg:
+    tensor_model_parallel_size: 2
+    expert_model_parallel_size: 4
+    sequence_parallel: true
+    activation_checkpointing: true
+    bias_activation_fusion: false
+    mtp_num_layers: 5
+    mtp_use_repeated_layer: true
+    mtp_detach_heads: true
+    mtp_loss_scaling_factor: 0.3
+    optimizer:
+      lr: 1.0e-06
+      min_lr: 1.0e-06
+      weight_decay: 0.1
+    scheduler:
+      lr_decay_iters: null
+      lr_warmup_iters: 10
+      lr_warmup_init: 1.0e-07
+  make_sequence_length_divisible_by: ${mul:${policy.megatron_cfg.tensor_model_parallel_size},
+    2}
+  generation:
+    colocated:
+      resources:
+        gpus_per_node: 4
+    vllm_kwargs:
+      # Triton reads the refitted scale tensors on every CUDA graph replay.
+      attention_backend: TRITON_ATTN
+      moe_backend: flashinfer_trtllm
+      compilation_config:
+        cudagraph_mode: FULL_AND_PIECEWISE
+      # Drain routed-expert outputs before refit resets the prefix cache.
+      async_scheduling: false
+    vllm_cfg:
+      enable_prefix_caching: true
+      precision: fp8
+      is_mx: true
+      kv_cache_dtype: fp8
+      gpu_memory_utilization: 0.85
+      quantization_ignore_patterns:
+      - model.layers.*.mixer.in_proj
+      - model.layers.*.mixer.out_proj
+      - model.layers.*.mixer.qkv_proj
+      - model.layers.*.mixer.o_proj
+      - model.layers.*.mixer.up_proj
+      - model.layers.*.mixer.down_proj
+      - model.layers.*.mixer.gate
+      - model.layers.*.mixer.shared_experts.*
+data:
+  max_input_seq_length: 2048
+  train:
+    dataset_name: DAPOMath17K
+  validation:
+    dataset_name: DAPOMathAIME2024
+  default:
+    prompt_file: null
+env:
+  dapo:
+    num_workers: 16
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  wandb:
+    name: grpo-nanov3.5-30BA3B-2n4g-megatron-ep4tp2-fp8-kvcache-single-controller-lag1
+cluster:
+  gpus_per_node: 4
+  num_nodes: 2

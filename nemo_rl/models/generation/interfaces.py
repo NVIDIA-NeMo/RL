@@ -14,17 +14,24 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from functools import cache
-from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, Union
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    NotRequired,
+    Optional,
+    TypedDict,
+    Union,
+)
 
 import ray
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
 
@@ -259,9 +266,8 @@ class GenerationConfig(TypedDict):
     top_k: int | None
     # Sampler replay (see SamplerReplayConfig); absent means disabled.
     sampler_replay: NotRequired[SamplerReplayConfig]
-    top_logprobs: NotRequired[
-        int
-    ]  # Sampler candidates per token; 0 disables collection.
+    # Number of sampler candidates per token. Zero disables collection.
+    top_logprobs: NotRequired[Annotated[int, Field(strict=True, ge=0)]]
     # Validation sampling defaults to training via YAML interpolation. Native SC
     # vLLM and SGLang pass overrides per request. Gym vLLM/TRT-LLM servers use
     # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
@@ -501,14 +507,6 @@ def reject_unenforceable_refit_deadline(
 
 class GenerationInterface(ABC):
     """Abstract base class defining the interface for RL policies."""
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Backend-specific pure-config validation, run before any build.
-
-        Args:
-            master_config: The single-controller MasterConfig.
-        """
 
     @abstractmethod
     def init_collective(

@@ -1173,7 +1173,6 @@ class AsyncNemoGymRolloutImpl:
         self._task_to_env = task_to_env
         self._num_generations_per_prompt = num_generations_per_prompt
         self._max_seq_len = max_seq_len
-        self._max_rollout_turns = max_rollout_turns
         self._generation_config = generation_config
         self._mask_env_flagged_samples = mask_env_flagged_samples
         self._mask_sample_rules = tuple(mask_sample_rules)
@@ -1409,19 +1408,6 @@ class AsyncNemoGymRolloutImpl:
             assert not self._generation_config[key], (  # type: ignore
                 f"{key} is not supported in the generation config in NeMo-Gym path!"
             )
-        # NeMo-Gym requests leave top_k unset (it is not OpenAI-compatible); only
-        # NeMo-RL's vLLM and TRT-LLM servers pin it to the configured profile.
-        assert not self._generation_config["top_k"] or self._generation_config[
-            "backend"
-        ] in ("vllm", "trtllm"), (
-            "top_k in the NeMo-Gym path needs the vLLM or TRT-LLM generation backend!"
-        )
-
-        # Validate max_rollout_turns.
-        assert self._max_rollout_turns == 1, (
-            "`max_rollout_turns` is not supported in NeMo-Gym path! "
-            "Please set `max_rollout_turns` to 1."
-        )
 
     def _build_inputs(
         self,

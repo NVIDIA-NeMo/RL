@@ -40,12 +40,9 @@ from pydantic import BaseModel, NonNegativeFloat, PositiveInt
 from transformers import AutoConfig
 
 from nemo_rl.algorithms import opd as opd_module
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    algo_config,
-    is_ppo_run,
-)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import get_algo_config, is_ppo_run
 from nemo_rl.data_plane import is_metrics_client
 from nemo_rl.data_plane.factory import build_data_plane_client
 from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
@@ -234,16 +231,15 @@ def validate_simulator_config(
 ) -> None:
     """Refuse the recipes a rollout-only run cannot serve faithfully.
 
-    Runs after ``validate_single_controller_config``, so the SC-wide rules
-    (such as one optimizer step per RL step) are
-    already enforced and only the trainer-less gaps are named here.
+    validate_config enforces the shared SingleController rules at startup.
+    This function checks additional restrictions for runs without a trainer.
     """
     if is_ppo_run(master_config):
         raise NotImplementedError(
             "rollout_only does not support PPO: the critic is a second trainer, "
             "and the no_op train backend stands in for neither."
         )
-    algo = algo_config(master_config)
+    algo = get_algo_config(master_config)
     if algo.val_at_start or algo.val_period > 0 or algo.val_at_end:
         raise ValueError("rollout_only does not support training-time validation")
     generation_config = cast(dict[str, Any], master_config.policy["generation"])

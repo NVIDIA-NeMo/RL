@@ -14,18 +14,22 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import GYM_RETRY_STATUSES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_env_config,
     get_generation_config,
     get_policy_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    is_megatron_enabled,
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
@@ -148,7 +152,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # real quantization
     if (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
+        entrypoint
+        in (EntryPoint.GRPO, EntryPoint.DISTILLATION, EntryPoint.SINGLE_CONTROLLER)
         and generation.get("real_quant")
         and policy is not None
     ):
@@ -452,6 +457,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
     megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
     layout: dict[str, Any] = {**(megatron or {}), **mcore}
     refit_transport = generation.get("refit_transport")
     refit_backend = mcore.get("refit_backend")
@@ -459,15 +465,48 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     colocated = generation.get("colocated")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
-    # kv cache recomputation
-    if async_grpo_enabled:
-        recompute_kv_cache = (
-            config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+    # megatron trainer
+    if policy is not None and not megatron_enabled:
+        raise ValueError(
+            "policy.generation.backend='megatron' requires the Megatron trainer "
+            "(policy.megatron_cfg.enabled=true)."
         )
+
+    # engine role
+    if "_disaggregation_role" in generation:
+        raise ValueError(
+            "policy.generation._disaggregation_role is set per engine by "
+            "MegatronDynamoGeneration. Remove it from the config."
+        )
+
+    # colocated single controller training
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and colocated
+        and colocated["enabled"]
+    ):
+        min_groups = config.async_rl.min_groups_for_streaming_train
+        prompts = get_algo_config(config).num_prompts_per_step
+        if min_groups != prompts:
+            raise ValueError(
+                "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
+                f"({min_groups}) == num_prompts_per_step ({prompts})."
+            )
+
+    # kv cache recomputation
+    if async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            path = "async_rl"
+            recompute_kv_cache = config.async_rl.recompute_kv_cache_after_weight_updates
+        else:
+            path = "grpo.async_grpo"
+            recompute_kv_cache = (
+                config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+            )
         kv_cache_mode = mcore["kv_cache_management_mode"]
         if recompute_kv_cache != (kv_cache_mode == "recompute"):
             raise ValueError(
-                "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
+                f"{path}.recompute_kv_cache_after_weight_updates="
                 f"{recompute_kv_cache} conflicts with policy.generation."
                 f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
                 "with policy.generation.backend='megatron' the two must agree. "
@@ -524,9 +563,16 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # megatron engine layouts
-    if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
-        "dynamo"
-    ):
+    if entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ) and not generation.get("dynamo"):
+        if resolve_disagg_layout(generation).enabled:
+            raise ValueError(
+                "policy.generation.disaggregation.enabled=true with Megatron generation "
+                "requires policy.generation.dynamo=true."
+            )
         reject_role_layouts_without_dynamo(generation)
 
 
@@ -556,7 +602,7 @@ def _check_sglang(generation: GenerationConfig) -> None:
                     raise ValueError(f"{key} must be a positive integer, got {value!r}")
 
 
-def _check_trtllm(config: BaseModel) -> None:
+def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check TRT-LLM generation prerequisites."""
     generation = cast("TrtllmConfig", get_generation_config(config))
     if generation.get("trtllm_cfg") is None:
@@ -564,6 +610,8 @@ def _check_trtllm(config: BaseModel) -> None:
 
     # resolve config
     trtllm = generation["trtllm_cfg"]
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    in_flight_weight_updates = bool(trtllm.get("in_flight_weight_updates"))
     logprobs_mode = trtllm.get("logprobs_mode")
     disagg_server = as_dict(trtllm.get("disagg_server"))
     resolved = resolve_role_overrides(generation)
@@ -588,6 +636,37 @@ def _check_trtllm(config: BaseModel) -> None:
     # async engine
     if not async_engine:
         raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
+
+    # in-flight weight updates
+    if async_grpo_enabled:
+        grpo_in_flight = config.grpo.async_grpo.in_flight_weight_updates
+        if grpo_in_flight != in_flight_weight_updates:
+            raise ValueError(
+                f"grpo.async_grpo.in_flight_weight_updates={grpo_in_flight} conflicts "
+                f"with policy.generation.trtllm_cfg.in_flight_weight_updates={in_flight_weight_updates}. "
+                "Set both to the same value."
+            )
+
+    # kv cache recomputation
+    if in_flight_weight_updates and (
+        async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER
+    ):
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            path = "async_rl"
+            async_recompute = config.async_rl.recompute_kv_cache_after_weight_updates
+        else:
+            path = "grpo.async_grpo"
+            async_recompute = (
+                config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+            )
+        trtllm_recompute = bool(trtllm.get("recompute_kv_cache_after_weight_updates"))
+        if trtllm_recompute != async_recompute:
+            raise ValueError(
+                f"{path}.recompute_kv_cache_after_weight_updates={async_recompute} "
+                "conflicts with policy.generation.trtllm_cfg."
+                f"recompute_kv_cache_after_weight_updates={trtllm_recompute}. "
+                "Set both to the same value when trtllm_cfg.in_flight_weight_updates=true."
+            )
 
     # disaggregation layout
     misplaced = sorted(disagg_server.keys() & DisaggConfig.model_fields.keys())
@@ -696,21 +775,44 @@ def _check_trtllm(config: BaseModel) -> None:
                         )
 
 
-def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check Dynamo settings for each generation backend."""
     # resolve config
+    generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
+    extra_cli_args = dynamo_cfg(generation).frontend_args.extra_cli_args
 
-    # vllm backend
-    if backend == "vllm":
+    # frontend chat processing
+    for flag in (
+        "--dyn-chat-processor",
+        "--dyn-chat-processor-config",
+        "--custom-jinja-template",
+    ):
+        if any(arg.split("=", 1)[0] == flag for arg in extra_cli_args):
+            raise ValueError(
+                f"dynamo_cfg.frontend_args.extra_cli_args may not set {flag}: "
+                "NeMo RL's chat engine renders and parses chat calls with "
+                "vllm_cfg.http_server_serving_chat_kwargs, as the native server "
+                "does."
+            )
+
+    if backend == "megatron" and entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # megatron generation imports PolicyConfig while policy imports config
+        from nemo_rl.models.generation.megatron.dynamo_config import (
+            validate_megatron_dynamo_generation,
+        )
+
+        if generation.get("mcore_generation_config") is not None:
+            validate_megatron_dynamo_generation(generation)
+
+    elif backend == "vllm":
         # dynamo frontend
         vllm = cast("VllmConfig", generation).get("vllm_cfg")
         if vllm is not None:
-            dynamo_cfg(generation)
             api_server_count = vllm.get("http_api_server_count", 1)
             colocated = generation.get("colocated")
 
@@ -742,6 +844,14 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
                     "keep routing requests to it."
                 )
 
+            if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+                # generation router
+                if config.async_rl.generation_router.enabled:
+                    raise ValueError(
+                        "Disable async_rl.generation_router.enabled with policy.generation.dynamo=true. "
+                        "NeMo-Gym calls the Dynamo frontends, each of which routes to the whole fleet."
+                    )
+
 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check generation settings and backend prerequisites."""
@@ -766,6 +876,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     disaggregation = generation.get("disaggregation")
     replay = generation.get("sampler_replay")
+    replay_enabled = replay is not None and replay.enabled
     top_k = generation.get("top_k")
     top_p = generation.get("top_p")
     top_k_enabled = top_k is not None and top_k > 0
@@ -784,15 +895,133 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     if dynamo:
-        _check_dynamo(generation, entrypoint=entrypoint)
+        _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":
         _check_sglang(generation)
     elif backend == "trtllm":
-        _check_trtllm(config)
+        _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
+
+    # single controller generation
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # resolve config
+        async_rl = config.async_rl
+        top_logprobs = generation.get("top_logprobs", 0)
+        score_centering = config.loss_fn.score_centering
+        fleet_health = async_rl.generation_fleet_health
+        router = async_rl.generation_router
+        rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
+
+        # refit actor placement
+        if async_rl.refit_actor.enabled and generation["colocated"]["enabled"]:
+            raise ValueError(
+                "async_rl.refit_actor.enabled requires non-colocated generation. "
+                "Set policy.generation.colocated.enabled=false or disable the refit actor."
+            )
+
+        # captured sampler head
+        if top_logprobs > 0 and not (score_centering or replay_enabled):
+            raise ValueError(
+                "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
+                "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
+            )
+        if top_logprobs > 0 and not config.token_capture.enabled:
+            raise ValueError(
+                "policy.generation.top_logprobs requires token_capture.enabled=true"
+            )
+
+        # score centering
+        if score_centering and top_logprobs == 0:
+            raise ValueError(
+                "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
+            )
+
+        # vllm sampler distribution
+        if score_centering and backend == "vllm":
+            temperature = generation["temperature"]
+            logprobs_mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
+            if temperature <= 0 or not math.isfinite(temperature):
+                raise ValueError(
+                    "loss_fn.score_centering requires a finite positive sampling temperature"
+                )
+            if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
+                raise ValueError(
+                    "loss_fn.score_centering requires log probabilities, not raw/processed logits"
+                )
+            if logprobs_mode != "processed_logprobs" and temperature != 1.0:
+                raise ValueError(
+                    "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
+                    "processed_logprobs when policy.generation.temperature != 1.0"
+                )
+
+        # sampler head size
+        if (
+            (score_centering or replay_enabled)
+            and top_k is not None
+            and top_logprobs < top_k
+        ):
+            raise ValueError(
+                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "with top-k sampling require policy.generation.top_logprobs >= "
+                "policy.generation.top_k, so the captured head holds the kept set. "
+                "See docs/guides/sampler-replay.md#head-size-and-top-p"
+            )
+
+        # score centering with filtered sampling
+        if score_centering and filtered and not replay_enabled:
+            raise ValueError(
+                "loss_fn.score_centering with top-k/top-p sampling requires "
+                "policy.generation.sampler_replay.enabled=true: the estimator is "
+                "exact only over the support the sampler drew from"
+            )
+
+        # fleet health probes
+        if fleet_health.probe_timeout_s >= fleet_health.probe_interval_s:
+            raise ValueError(
+                f"async_rl.generation_fleet_health.probe_timeout_s ({fleet_health.probe_timeout_s}) "
+                f"must be < probe_interval_s ({fleet_health.probe_interval_s}) to avoid overlapping probes."
+            )
+
+        # router rollout path
+        if router.enabled and not enable_nemo_gym:
+            raise ValueError(
+                "async_rl.generation_router.enabled=true has no effect on the native rollout path. "
+                "Set env.should_use_nemo_gym=true or disable the router."
+            )
+
+        # router port range
+        if router.port_range_low >= router.port_range_high:
+            raise ValueError(
+                f"async_rl.generation_router.port_range_low ({router.port_range_low}) must be "
+                f"< port_range_high ({router.port_range_high})."
+            )
+
+        # router timeouts
+        if router.connect_timeout_s > router.backend_timeout_s:
+            raise ValueError(
+                f"async_rl.generation_router.connect_timeout_s ({router.connect_timeout_s}) "
+                f"exceeds backend_timeout_s ({router.backend_timeout_s})."
+            )
+        if (
+            router.enabled
+            and rollout_timeout_s is not None
+            and router.backend_timeout_s > rollout_timeout_s
+        ):
+            raise ValueError(
+                f"async_rl.generation_router.backend_timeout_s ({router.backend_timeout_s}) exceeds "
+                f"async_rl.rollout_failure.nemo_gym.rollout_timeout_s ({rollout_timeout_s})."
+            )
+
+        # router retry status
+        if router.no_healthy_backend_status in GYM_RETRY_STATUSES:
+            raise ValueError(
+                f"async_rl.generation_router.no_healthy_backend_status={router.no_healthy_backend_status} "
+                f"is a status NeMo-Gym retries internally ({GYM_RETRY_STATUSES}). "
+                "Use a 4xx outside that set, e.g. 409."
+            )
 
     # async grpo generation
     if (
@@ -813,12 +1042,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # sampler replay
-    if (
-        entrypoint != EntryPoint.EVAL
-        and backend == "vllm"
-        and replay is not None
-        and replay.enabled
-    ):
+    if entrypoint != EntryPoint.EVAL and backend == "vllm" and replay_enabled:
         # top-p replay
         if top_p_enabled and not top_k_enabled:
             raise ValueError(

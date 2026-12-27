@@ -44,6 +44,9 @@ from nemo_rl.config.validation.incompatible_checks import (
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_other as check_other_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -1027,13 +1030,19 @@ def test_distillation_rejects_mask_sample_rules():
     config = MasterConfig.model_construct(
         env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
     )
+    with pytest.raises(ValueError, match="mask_sample_rules.*NeMo-Gym"):
+        check_other_compatibility(config, entrypoint=EntryPoint.DISTILLATION)
+
+    config.env["should_use_nemo_gym"] = True
     with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
         check_other(config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_distillation_rejects_sglang_generation(mock_components):
     master_config = mock_components["master_config"]
-    master_config.policy["generation"]["backend"] = "sglang"
+    master_config.policy["generation"].update(
+        backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}}
+    )
     with pytest.raises(ValueError, match="sglang generation.*distillation"):
         check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
 
@@ -1042,7 +1051,11 @@ def test_distillation_rejects_sglang_generation(mock_components):
 def test_gym_distillation_recommends_only_vllm(mock_components, backend):
     config = mock_components["master_config"]
     config.env["should_use_nemo_gym"] = True
-    config.policy["generation"].update(backend=backend, mcore_generation_config={})
+    config.policy["generation"].update(
+        backend=backend,
+        mcore_generation_config={},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
+    )
 
     with pytest.raises(ValueError, match=r"distillation\. Please use vLLM\."):
         check_generation(config, entrypoint=EntryPoint.DISTILLATION)
@@ -1077,7 +1090,7 @@ def test_distillation_rejects_megatron_dynamo(mock_components):
         "dynamo": True,
         "mcore_generation_config": {},
     }
-    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+    with pytest.raises(ValueError, match="dynamo=true.*legacy distillation"):
         check_generation(config, entrypoint=EntryPoint.DISTILLATION)
 
 

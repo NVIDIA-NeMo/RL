@@ -11,12 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import math
-import warnings
-from typing import TypeVar
+from typing import Optional, TypeVar, cast
 
 import torch
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, PositiveInt
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -35,18 +33,20 @@ class RewardShapingConfig(BaseModel, extra="allow"):
     # The length of the buffer to penalize responses that exceed the maximum response length threshold.
     # Responses of length greater than overlong_buffer_length + max_response_length will
     # receive the maximum penalty.
-    overlong_buffer_length: int | None = None
+    overlong_buffer_length: Optional[PositiveInt] = None
 
     # The penalty for responses that exceed the maximum response length threshold.
-    overlong_buffer_penalty: float | None = None
+    overlong_buffer_penalty: Optional[float] = Field(
+        default=None, ge=0, allow_inf_nan=False
+    )
 
     # The maximum response length threshold. Responses exceeding this length will be penalized.
-    max_response_length: int | None = None
+    max_response_length: Optional[int] = None
 
     # Stop properly penalty: scale factor for rewards of truncated responses (0-1).
     # When set to 0, truncated responses get zero reward.
     # When set to 1, no penalty is applied (default behavior).
-    stop_properly_penalty_coef: float | None = None
+    stop_properly_penalty_coef: Optional[float] = Field(default=None, ge=0, le=1)
 
     # Floor the DAPO overlong penalty at -overlong_buffer_penalty when the total
     # number of generated assistant tokens exceeds max_response_length. A single
@@ -56,90 +56,6 @@ class RewardShapingConfig(BaseModel, extra="allow"):
     # Apply the DAPO overlong shaping after the stop properly penalty instead of
     # ignoring the overlong settings when stop_properly_penalty_coef is set.
     combine_stop_properly_and_overlong: bool = False
-
-    @model_validator(mode="after")
-    def validate_settings(self) -> "RewardShapingConfig":
-        """Validate active shaping parameters before any backend consumes them."""
-        if not self.enabled:
-            return self
-
-        coef = self.stop_properly_penalty_coef
-        if coef is not None:
-            if not 0 <= coef <= 1:
-                raise ValueError(
-                    f"reward_shaping.stop_properly_penalty_coef={coef} must be in "
-                    "[0, 1]. It scales a truncated row's reward."
-                )
-            if not self.combine_stop_properly_and_overlong:
-                if self.clamp_overlong_penalty:
-                    raise ValueError(
-                        "reward_shaping.clamp_overlong_penalty=true has no effect "
-                        "while stop_properly_penalty_coef is set and "
-                        "combine_stop_properly_and_overlong is false, because the "
-                        "overlong penalty is skipped. Set "
-                        "combine_stop_properly_and_overlong=true or "
-                        "clamp_overlong_penalty=false."
-                    )
-                return self
-        elif self.combine_stop_properly_and_overlong:
-            raise ValueError(
-                "reward_shaping.combine_stop_properly_and_overlong=true needs "
-                "stop_properly_penalty_coef to be set; there is no truncation "
-                "penalty to combine with the overlong penalty."
-            )
-
-        buffer_length = self.overlong_buffer_length
-        buffer_penalty = self.overlong_buffer_penalty
-        max_response_length = self.max_response_length
-        if (
-            buffer_length is None
-            or buffer_penalty is None
-            or max_response_length is None
-        ):
-            missing = [
-                name
-                for name, value in (
-                    ("overlong_buffer_length", buffer_length),
-                    ("overlong_buffer_penalty", buffer_penalty),
-                    ("max_response_length", max_response_length),
-                )
-                if value is None
-            ]
-            raise ValueError(
-                f"reward_shaping is enabled but {', '.join(missing)} "
-                f"{'is' if len(missing) == 1 else 'are'} unset. DAPO overlong "
-                "shaping needs all three"
-                + (
-                    "."
-                    if self.combine_stop_properly_and_overlong
-                    else ", or set stop_properly_penalty_coef to use the truncation "
-                    "penalty instead."
-                )
-            )
-
-        # The buffer is the divisor; non-positive values crash or invert the penalty.
-        if buffer_length <= 0:
-            raise ValueError(
-                f"reward_shaping.overlong_buffer_length={buffer_length} must be "
-                "positive. The overlong penalty divides by it."
-            )
-        # NaN fails only at consumption, while infinity produces non-finite rewards.
-        if not math.isfinite(buffer_penalty) or buffer_penalty < 0:
-            raise ValueError(
-                f"reward_shaping.overlong_buffer_penalty={buffer_penalty} must be "
-                "finite and >= 0. It is subtracted from the reward, so a negative "
-                "one rewards overlong responses and a non-finite one makes every "
-                "overlong row's reward non-finite."
-            )
-        if max_response_length <= buffer_length:
-            warnings.warn(
-                f"reward_shaping.max_response_length={max_response_length} is not "
-                f"greater than reward_shaping.overlong_buffer_length={buffer_length}. "
-                "The overlong penalty starts at a non-positive response length; "
-                "check whether these values were swapped.",
-                stacklevel=2,
-            )
-        return self
 
 
 def apply_reward_shaping(
@@ -161,9 +77,6 @@ def apply_reward_shaping(
     # Apply stop properly penalty if configured
     if cfg.stop_properly_penalty_coef is not None:
         stop_properly_penalty_coef = cfg.stop_properly_penalty_coef
-        assert 0 <= stop_properly_penalty_coef <= 1, (
-            f"stop_properly_penalty_coef must be in [0, 1], got {stop_properly_penalty_coef}"
-        )
         combine = cfg.combine_stop_properly_and_overlong
         # Warn user that DAPO overlong parameters are ignored when stop_properly_penalty_coef is set
         ignored_params = []
@@ -212,20 +125,11 @@ def apply_reward_shaping(
         if not combine:
             return batch
 
-    # DAPO reward shaping requires overlong_buffer_length, overlong_buffer_penalty, and max_response_length to be set.
-    overlong_buffer_length = cfg.overlong_buffer_length
-    overlong_buffer_penalty = cfg.overlong_buffer_penalty
-    max_response_length = cfg.max_response_length
-    if (
-        overlong_buffer_length is None
-        or overlong_buffer_penalty is None
-        or max_response_length is None
-    ):
-        raise ValueError(
-            "Reward function is enabled but only DAPO reward shaping is currently supported. Please ensure overlong_buffer_length, overlong_buffer_penalty, and max_response_length are properly configured."
-        )
+    # Startup validation requires all three settings for the overlong penalty.
+    overlong_buffer_length = cast(int, cfg.overlong_buffer_length)
+    overlong_buffer_penalty = cast(float, cfg.overlong_buffer_penalty)
+    max_response_length = cast(int, cfg.max_response_length)
 
-    assert overlong_buffer_penalty >= 0, f"{overlong_buffer_penalty=} must be >=0"
     # Calculate the expected response length
     expected_response_length = max_response_length - overlong_buffer_length
 

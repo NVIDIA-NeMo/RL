@@ -376,7 +376,7 @@ def setup(
         train_nodes = cluster_config.num_nodes
 
         inference_nodes, inference_gpus_per_node = get_inference_resources(
-            generation_config, train_nodes
+            generation_config
         )
         if train_nodes == 1:
             train_gpus_per_node -= inference_gpus_per_node
