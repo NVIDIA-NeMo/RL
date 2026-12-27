@@ -190,7 +190,7 @@ def _run_pp2_stream(rank: int, world_size: int) -> None:
     for module in (draft_refit.parallel_state, pipeline_parallel):
         module.get_pipeline_model_parallel_world_size = lambda: 2
         module.get_pipeline_model_parallel_group = lambda: pp_group
-    draft_refit.draft_refit_enabled = lambda _cfg: True
+    draft_cfg = {"enabled": True, "model_name": "draft"}
 
     owner_rank = 1
     draft_model = torch.nn.Linear(1, 1) if rank == owner_rank else None
@@ -199,7 +199,7 @@ def _run_pp2_stream(rank: int, world_size: int) -> None:
     for metadata_only in (True, False):
         result = list(
             draft_refit.stream_draft_weights_for_refit(
-                draft_model, None, metadata_only=metadata_only
+                draft_model, draft_cfg, metadata_only=metadata_only
             )
         )
         assert [name for name, _ in result] == [f"draft.{n}" for n, _ in _WEIGHTS]
@@ -212,7 +212,7 @@ def _run_pp2_stream(rank: int, world_size: int) -> None:
 
     draft_pkg.export_eagle_weights_to_hf = _raise_export
     with pytest.raises(ValueError, match="EXPORTER_ERROR"):
-        list(draft_refit.stream_draft_weights_for_refit(draft_model, None))
+        list(draft_refit.stream_draft_weights_for_refit(draft_model, draft_cfg))
 
 
 def test_pp2_streams_owner_weights_to_every_lane_rank(

@@ -30,6 +30,7 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_megatron_enabled,
+    is_vllm_checkpoint_engine_transport,
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
@@ -883,9 +884,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     top_p_enabled = top_p is not None and top_p != 1.0
     filtered = top_k_enabled or top_p_enabled
     transport = generation.get("refit_transport")
-    checkpoint_engine = transport == "nixl" or (
-        isinstance(transport, str) and ":" in transport
-    )
+    checkpoint_engine = is_vllm_checkpoint_engine_transport(transport)
     buffer_size = policy.get("refit_buffer_size_gb") if policy else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:

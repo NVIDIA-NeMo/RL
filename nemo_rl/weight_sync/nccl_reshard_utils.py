@@ -644,7 +644,10 @@ def assert_refit_weight_manifest_rank_agreement(
     ]
     minimum, maximum = all_reduce_min_max(descriptor, group=group)
     if minimum != maximum:
-        raise ValueError("refit weight manifest differs across ranks")
+        raise ValueError(
+            f"refit weight manifest differs across ranks: rank={torch.distributed.get_rank(group)}, "
+            f"entries={len(manifest)}, digest={digest.hex()[:16]}"
+        )
 
 
 def build_nccl_reshard_refit_info(
@@ -660,8 +663,8 @@ def build_nccl_reshard_refit_info(
     Args:
         state_dict_metadata: ``{hf_param_name: {"shape": list, "dtype": str}}``
             The input ``state_dict_metadata`` has a global view of the parameters
-        train_parallelism / gen_parallelism:
-            ``{"tp_size", "ep_size", "etp_size", "cp_size", "pp_size"}``
+        train_parallelism: Training TP, EP, ETP, CP, and PP sizes.
+        gen_parallelism: Generation TP, EP, ETP, and PP sizes. Generation uses CP1.
         train_world_size / gen_world_size: number of GPUs per side
         layer_to_pp_stage: optional mapping from layer name to PP stage index.
             When provided (PP>1), per-stage meshes are built so each PP stage's

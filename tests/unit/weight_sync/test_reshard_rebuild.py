@@ -110,6 +110,7 @@ def _reshard(dp_size=4, workers_per_shard=1, dead_shards=(), train_world_size=8)
     policy = SimpleNamespace(
         cfg={
             "megatron_cfg": {
+                "context_parallel_size": 1,
                 "tensor_model_parallel_size": 1,
                 "expert_model_parallel_size": 1,
                 "pipeline_model_parallel_size": 1,

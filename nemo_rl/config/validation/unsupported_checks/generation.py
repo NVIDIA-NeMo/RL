@@ -33,6 +33,7 @@ from nemo_rl.config.utils import (
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_vllm_checkpoint_engine_transport,
     uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -75,9 +76,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     colocated = generation.get("colocated")
     colocated_enabled = bool(colocated and colocated["enabled"])
-    checkpoint_engine = refit_transport == "nixl" or (
-        refit_transport is not None and ":" in refit_transport
-    )
+    checkpoint_engine = is_vllm_checkpoint_engine_transport(refit_transport)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:

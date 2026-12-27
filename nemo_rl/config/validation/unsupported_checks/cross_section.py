@@ -33,9 +33,10 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_lora_enabled,
     is_megatron_enabled,
+    is_vllm_checkpoint_engine_transport,
     is_validation_sampling_overridden,
     uses_async_rollouts,
-    vllm_context_parallel_sizes,
+    unsupported_vllm_reshard_cp_sizes,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -111,10 +112,7 @@ def _check_draft_refit(config: BaseModel) -> None:
         checkpoint_engine = (
             generation is not None
             and generation.get("backend") == "vllm"
-            and (
-                refit_transport == "nixl"
-                or (refit_transport is not None and ":" in refit_transport)
-            )
+            and is_vllm_checkpoint_engine_transport(refit_transport)
         )
         if (
             refit_transport == "nccl_reshard"
@@ -437,13 +435,12 @@ def _check_nccl_reshard_refit(
         vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
         precision = vllm.get("precision")
 
-        for key, size in vllm_context_parallel_sizes(generation):
-            if size != 1:
-                raise_unsupported_feature(
-                    feature=f"{key}={size}",
-                    condition="using nccl_reshard refit",
-                    suggestion=f"set {key}=1.",
-                )
+        for key, size in unsupported_vllm_reshard_cp_sizes(generation):
+            raise_unsupported_feature(
+                feature=f"{key}={size}",
+                condition="using nccl_reshard refit",
+                suggestion=f"set {key}=1.",
+            )
 
         # weight precision
         if precision not in (
