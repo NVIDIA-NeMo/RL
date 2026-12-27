@@ -8,7 +8,6 @@ grpo:
   num_generations_per_prompt: 4
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-8b-2n4g-megatron-single-controller-dspark
-  save_period: 1
   save_optimizer: false
 policy:
   model_name: Qwen/Qwen3-8B
@@ -25,8 +24,6 @@ policy:
   train_global_batch_size: 8
   train_micro_batch_size: 1
   logprob_batch_size: 1
-  sequence_packing:
-    enabled: true
   draft:
     speculator_type: dspark
     enabled: true
