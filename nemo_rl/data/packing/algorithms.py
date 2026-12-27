@@ -15,11 +15,142 @@
 """Sequence packing algorithms for efficient batching of variable-length sequences."""
 
 import enum
+import heapq
 import math
 import random
 from abc import ABC, abstractmethod
-from bisect import bisect, bisect_right
+from bisect import bisect_right
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
+
+
+def _validate_positive_int(value: int, name: str) -> None:
+    """Validate that a value is a positive integer (rejecting booleans)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+
+def _sum_bin_tokens_and_quad(
+    bin_indices: List[int],
+    sequence_lengths: List[int],
+    seen: Optional[set[int]] = None,
+) -> Tuple[int, int]:
+    """Validate bin indices and lengths, returning ``(sum(L_i), sum(L_i**2))``."""
+    num_sequences = len(sequence_lengths)
+    token_sum = 0
+    quad_sum = 0
+    for idx in bin_indices:
+        is_bad_idx = isinstance(idx, bool) or not isinstance(idx, int)
+        if is_bad_idx or idx < 0 or idx >= num_sequences:
+            raise ValueError(
+                f"Sequence index {idx!r} out of range for {num_sequences} sequences"
+            )
+        if seen is not None:
+            if idx in seen:
+                raise ValueError(f"Duplicate sequence index {idx} in bins")
+            seen.add(idx)
+        length = sequence_lengths[idx]
+        if isinstance(length, bool) or not isinstance(length, int) or length < 0:
+            raise ValueError(
+                f"Sequence length at index {idx} must be a non-negative integer, "
+                f"got {length!r}"
+            )
+        token_sum += length
+        quad_sum += length * length
+    return token_sum, quad_sum
+
+
+def compute_bin_work_cost(
+    bin_indices: List[int],
+    sequence_lengths: List[int],
+    bin_capacity: int,
+) -> float:
+    """Compute hybrid linear + quadratic attention work cost for a packed bin.
+
+    Models MLP/projection FLOPs as linear in token count and varlen FlashAttention
+    FLOPs as quadratic in per-sequence length normalized by ``bin_capacity``:
+    ``sum(L_i) + sum(L_i**2) / bin_capacity``.
+
+    Args:
+        bin_indices: Sequence indices assigned to this bin.
+        sequence_lengths: List of sequence lengths indexed by sequence ID.
+        bin_capacity: Maximum token capacity per bin.
+
+    Returns:
+        Hybrid work cost for the bin.
+
+    Raises:
+        ValueError: If ``bin_capacity`` is not a positive integer, if any index
+            is invalid/duplicated, or if any referenced length is negative.
+    """
+    _validate_positive_int(bin_capacity, "bin_capacity")
+    token_sum, quad_sum = _sum_bin_tokens_and_quad(
+        bin_indices, sequence_lengths, seen=set()
+    )
+    return token_sum + quad_sum / bin_capacity
+
+
+def assign_bins_balanced_lpt(
+    bins: List[List[int]],
+    sequence_lengths: List[int],
+    num_shards: int,
+    bin_capacity: int,
+) -> List[List[List[int]]]:
+    """Assign packed bins to DP shards via cardinality-constrained LPT.
+
+    Each shard receives exactly ``len(bins) // num_shards`` bins so DP/PP
+    collectives stay lockstep, while greedily balancing hybrid linear + quadratic
+    bin work costs across shards in ``O(m log m)`` time.
+
+    Args:
+        bins: Packed bins, where each bin is a list of sequence indices.
+        sequence_lengths: List of sequence lengths indexed by sequence ID.
+        num_shards: Number of data-parallel shards.
+        bin_capacity: Maximum token capacity per bin.
+
+    Returns:
+        A list of length ``num_shards``, where entry ``r`` holds the bins
+        assigned to shard ``r``.
+
+    Raises:
+        ValueError: If ``num_shards`` or ``bin_capacity`` is not a positive
+            integer, if ``len(bins)`` is not divisible by ``num_shards``, or if
+            ``bins`` contains invalid/duplicate indices or negative lengths.
+    """
+    _validate_positive_int(num_shards, "num_shards")
+    _validate_positive_int(bin_capacity, "bin_capacity")
+    if len(bins) % num_shards != 0:
+        raise ValueError(
+            f"Number of bins ({len(bins)}) must be divisible by num_shards ({num_shards})"
+        )
+    if not bins:
+        return [[] for _ in range(num_shards)]
+
+    seen: set[int] = set()
+    weighted_bins: List[Tuple[float, int, List[int]]] = []
+    for idx, bin_indices in enumerate(bins):
+        token_sum, quad_sum = _sum_bin_tokens_and_quad(
+            bin_indices, sequence_lengths, seen=seen
+        )
+        weighted_bins.append((token_sum + quad_sum / bin_capacity, idx, bin_indices))
+
+    if num_shards == 1:
+        return [list(bins)]
+
+    bins_per_shard = len(bins) // num_shards
+    weighted_bins.sort(key=lambda item: (-item[0], item[1]))
+
+    sharded_bins: List[List[List[int]]] = [[] for _ in range(num_shards)]
+    shard_heap: List[Tuple[float, int, int]] = [
+        (0.0, 0, shard_idx) for shard_idx in range(num_shards)
+    ]
+    for cost, _, bin_indices in weighted_bins:
+        current_load, assigned_count, shard_idx = heapq.heappop(shard_heap)
+        sharded_bins[shard_idx].append(bin_indices)
+        new_count = assigned_count + 1
+        if new_count < bins_per_shard:
+            heapq.heappush(shard_heap, (current_load + cost, new_count, shard_idx))
+
+    return sharded_bins
 
 
 class PackingAlgorithm(enum.Enum):
@@ -98,75 +229,149 @@ class SequencePacker(ABC):
         """
         pass
 
-    def _adjust_bin_count(self, bins: List[List[int]]) -> List[List[int]]:
-        """Adjust the number of bins to meet minimum and multiple constraints.
-
-        This method preserves the existing bin packing as much as possible and only
-        moves sequences one at a time to create additional bins when needed.
-
-        Args:
-            bins: The original bins from the packing algorithm.
-
-        Returns:
-            Adjusted bins with minimal changes to meet constraints.
-
-        Raises:
-            ValueError: If there aren't enough sequences to fill the required number of bins.
-        """
-        current_bin_count = len(bins)
-        target_bin_count = current_bin_count
-
+    def _compute_target_bin_count(self, base_bin_count: int) -> int:
+        """Apply min_bin_count and bin_count_multiple constraints to a bin count."""
+        target_bin_count = base_bin_count
         if self.min_bin_count is not None:
             target_bin_count = max(target_bin_count, self.min_bin_count)
-
         if self.bin_count_multiple is not None:
             remainder = target_bin_count % self.bin_count_multiple
             if remainder != 0:
                 target_bin_count += self.bin_count_multiple - remainder
+        return target_bin_count
 
-        if target_bin_count == current_bin_count:
-            return bins
+    def _rebalance_to_target_bins(
+        self,
+        bins: List[List[int]],
+        target_bin_count: int,
+        sequence_lengths: List[int],
+    ) -> Optional[List[List[int]]]:
+        """Rebalance sequences across target_bin_count bins using capacity-aware LPT.
 
-        # Count total sequences
-        total_sequences = sum(len(bin_contents) for bin_contents in bins)
-        if total_sequences < target_bin_count:
-            raise ValueError(
-                f"Cannot create {target_bin_count} bins with only {total_sequences} sequences. "
-                f"Each bin must contain at least one sequence. "
-                f"Either reduce min_bin_count/bin_count_multiple or provide more sequences."
-            )
+        Returns None if LPT cannot fit every sequence within bin_capacity and
+        max_sequences_per_bin, allowing the caller to fall back cleanly.
+        """
+        all_indices = [idx for bin_contents in bins for idx in bin_contents]
+        all_indices.sort(key=lambda idx: (-sequence_lengths[idx], idx))
 
-        adjusted_bins = [bin_contents.copy() for bin_contents in bins]
+        rebalanced: List[List[int]] = [[] for _ in range(target_bin_count)]
+        heap: List[Tuple[int, int, int]] = [(0, 0, i) for i in range(target_bin_count)]
+
+        for idx in all_indices:
+            if not heap:
+                return None
+            load, count, bin_idx = heap[0]
+            seq_len = sequence_lengths[idx]
+            if load + seq_len > self.bin_capacity:
+                return None
+            rebalanced[bin_idx].append(idx)
+            new_load = load + seq_len
+            new_count = count + 1
+            if (
+                self.max_sequences_per_bin is None
+                or new_count < self.max_sequences_per_bin
+            ):
+                heapq.heapreplace(heap, (new_load, new_count, bin_idx))
+            else:
+                heapq.heappop(heap)
+
+        return rebalanced if all(rebalanced) else None
+
+    def _split_heaviest_bins(
+        self,
+        bins: List[List[int]],
+        target_bin_count: int,
+        sequence_lengths: List[int],
+    ) -> Optional[List[List[int]]]:
+        """Split the heaviest multi-sequence bins at balanced interior boundaries."""
+        additional_bins_needed = target_bin_count - len(bins)
+        nodes: List[List[int]] = [bin_contents.copy() for bin_contents in bins]
+        node_loads: List[int] = [
+            sum(sequence_lengths[idx] for idx in bin_contents) for bin_contents in nodes
+        ]
+        children: Dict[int, Tuple[int, int]] = {}
+
+        splittable: List[Tuple[int, int, int]] = [
+            (-node_loads[node_id], -len(bin_contents), node_id)
+            for node_id, bin_contents in enumerate(nodes)
+            if len(bin_contents) > 1
+        ]
+        heapq.heapify(splittable)
+
+        for _ in range(additional_bins_needed):
+            if not splittable:
+                return None
+            _, _, node_id = heapq.heappop(splittable)
+            items = nodes[node_id]
+            total_load = node_loads[node_id]
+
+            best_split = 1
+            best_left_load = sequence_lengths[items[0]]
+            best_peak = max(best_left_load, total_load - best_left_load)
+            prefix_load = best_left_load
+            for split_idx in range(2, len(items)):
+                prefix_load += sequence_lengths[items[split_idx - 1]]
+                peak = max(prefix_load, total_load - prefix_load)
+                if peak < best_peak:
+                    best_peak = peak
+                    best_split = split_idx
+                    best_left_load = prefix_load
+
+            left_items = items[:best_split]
+            right_items = items[best_split:]
+            right_load = total_load - best_left_load
+
+            left_id = len(nodes)
+            nodes.append(left_items)
+            node_loads.append(best_left_load)
+            right_id = len(nodes)
+            nodes.append(right_items)
+            node_loads.append(right_load)
+            children[node_id] = (left_id, right_id)
+
+            if len(left_items) > 1:
+                heapq.heappush(splittable, (-best_left_load, -len(left_items), left_id))
+            if len(right_items) > 1:
+                heapq.heappush(splittable, (-right_load, -len(right_items), right_id))
+
+        result: List[List[int]] = []
+        stack = list(range(len(bins) - 1, -1, -1))
+        while stack:
+            node_id = stack.pop()
+            if node_id in children:
+                left_id, right_id = children[node_id]
+                stack.append(right_id)
+                stack.append(left_id)
+            else:
+                result.append(nodes[node_id])
+        return result
+
+    def _adjust_bin_count_by_pop(
+        self, bins: List[List[int]], target_bin_count: int
+    ) -> List[List[int]]:
+        """Fallback bin expansion that pops single items from multi-item bins."""
+        current_bin_count = len(bins)
         additional_bins_needed = target_bin_count - current_bin_count
+        adjusted_bins = [bin_contents.copy() for bin_contents in bins]
         for _ in range(additional_bins_needed):
             adjusted_bins.append([])
 
-        # Move sequences from existing bins to new bins
         bin_sizes = [
             (len(bin_contents), i)
             for i, bin_contents in enumerate(adjusted_bins[:current_bin_count])
         ]
-        bin_sizes.sort(reverse=True)  # Sort by size, largest first
+        bin_sizes.sort(reverse=True)
 
         source_bin_idx = 0
-
         for new_bin_idx in range(current_bin_count, target_bin_count):
-            # Find a bin with at least 2 sequences (so we can move one and leave at least one)
             while source_bin_idx < len(bin_sizes):
-                bin_size, original_bin_idx = bin_sizes[source_bin_idx]
-                current_size = len(adjusted_bins[original_bin_idx])
-
-                if current_size > 1:
-                    # Move one sequence from this bin to the new bin
+                _, original_bin_idx = bin_sizes[source_bin_idx]
+                if len(adjusted_bins[original_bin_idx]) > 1:
                     sequence_to_move = adjusted_bins[original_bin_idx].pop()
                     adjusted_bins[new_bin_idx].append(sequence_to_move)
                     break
-                else:
-                    # This bin only has one sequence, try the next one
-                    source_bin_idx += 1
+                source_bin_idx += 1
             else:
-                # If we get here, we couldn't find any bin with more than 1 sequence
-                # This should not happen given our earlier validation, but let's handle it
                 raise ValueError(
                     f"Cannot create additional bins: insufficient sequences to redistribute. "
                     f"Need {additional_bins_needed} additional bins but cannot find enough "
@@ -175,6 +380,52 @@ class SequencePacker(ABC):
                 )
 
         return adjusted_bins
+
+    def _adjust_bin_count(
+        self,
+        bins: List[List[int]],
+        sequence_lengths: Optional[List[int]] = None,
+    ) -> List[List[int]]:
+        """Adjust the number of bins to meet minimum and multiple constraints.
+
+        When ``sequence_lengths`` is provided, balances loads across the target
+        bin count via ``_rebalance_to_target_bins`` (falling back to single-item
+        redistribution only if rebalancing cannot satisfy bin constraints or when
+        ``sequence_lengths`` is omitted).
+
+        Args:
+            bins: The original bins from the packing algorithm.
+            sequence_lengths: Optional list of sequence lengths indexed by
+                sequence ID for load-balanced redistribution.
+
+        Returns:
+            Adjusted bins meeting ``min_bin_count`` and ``bin_count_multiple``.
+
+        Raises:
+            ValueError: If there aren't enough sequences to fill the required number of bins.
+        """
+        current_bin_count = len(bins)
+        target_bin_count = self._compute_target_bin_count(current_bin_count)
+
+        if target_bin_count == current_bin_count:
+            return bins
+
+        total_sequences = sum(len(bin_contents) for bin_contents in bins)
+        if total_sequences < target_bin_count:
+            raise ValueError(
+                f"Cannot create {target_bin_count} bins with only {total_sequences} sequences. "
+                f"Each bin must contain at least one sequence. "
+                f"Either reduce min_bin_count/bin_count_multiple or provide more sequences."
+            )
+
+        if sequence_lengths is not None:
+            rebalanced = self._rebalance_to_target_bins(
+                bins, target_bin_count, sequence_lengths
+            )
+            if rebalanced is not None:
+                return rebalanced
+
+        return self._adjust_bin_count_by_pop(bins, target_bin_count)
 
     def pack(self, sequence_lengths: List[int]) -> List[List[int]]:
         """Pack sequences into bins and update metrics if enabled.
@@ -191,7 +442,7 @@ class SequencePacker(ABC):
         bins = self._pack_implementation(sequence_lengths)
 
         # Adjust bin count to meet constraints
-        bins = self._adjust_bin_count(bins)
+        bins = self._adjust_bin_count(bins, sequence_lengths=sequence_lengths)
 
         # Update metrics if collection is enabled
         if self.collect_metrics and self.metrics:
@@ -352,10 +603,15 @@ class BalancedGreedyKnapsackPacker(SequencePacker):
         self._validate_sequence_lengths(sequence_lengths)
         if not sequence_lengths:
             return []
-        count = math.ceil(sum(sequence_lengths) / self.bin_capacity)
-        bins: List[List[int]] = [
-            [] for _ in range(count + self.balanced_knapsack_delta)
-        ]
+        base_bins = (
+            math.ceil(sum(sequence_lengths) / self.bin_capacity)
+            + self.balanced_knapsack_delta
+        )
+        initial_bins = min(
+            self._compute_target_bin_count(base_bins),
+            len(sequence_lengths),
+        )
+        bins: List[List[int]] = [[] for _ in range(initial_bins)]
         loads = [0] * len(bins)
         for index in sorted(
             range(len(sequence_lengths)),
@@ -441,6 +697,15 @@ class ConcatenativePacker(SequencePacker):
             bins.append(current_bin)
 
         return bins
+
+    def _rebalance_to_target_bins(
+        self,
+        bins: List[List[int]],
+        target_bin_count: int,
+        sequence_lengths: List[int],
+    ) -> Optional[List[List[int]]]:
+        """Split the heaviest multi-sequence bins at balanced contiguous boundaries."""
+        return self._split_heaviest_bins(bins, target_bin_count, sequence_lengths)
 
 
 class FirstFitPacker(SequencePacker):
@@ -567,6 +832,15 @@ class FirstFitShufflePacker(FirstFitPacker):
         random.shuffle(indexed_lengths)
 
         return indexed_lengths
+
+    def _rebalance_to_target_bins(
+        self,
+        bins: List[List[int]],
+        target_bin_count: int,
+        sequence_lengths: List[int],
+    ) -> Optional[List[List[int]]]:
+        """Split heaviest bins in place to preserve randomized bin grouping."""
+        return self._split_heaviest_bins(bins, target_bin_count, sequence_lengths)
 
 
 class ModifiedFirstFitDecreasingPacker(SequencePacker):
@@ -714,43 +988,21 @@ class ModifiedFirstFitDecreasingPacker(SequencePacker):
                     break
                 b.append(remaining_items.pop(chosen_idx))
 
-        # Phase-5: FFD on leftovers
-        leftovers = remaining_items  # renamed for clarity
-
-        # Original O(n * m) implementation
-        """
-        ffd_bins: List[List[Tuple[int, int]]] = []
-        for idx, size in sorted(leftovers, key=lambda x: x[1], reverse=True):
-            placed = False
-            for bin_ffd in ffd_bins:
-                if size <= self.bin_capacity - sum(s for _, s in bin_ffd):
-                    bin_ffd.append((idx, size))
-                    placed = True
-                    break
-            if not placed:
-                ffd_bins.append([(idx, size)])
-        """
-
-        # New O(n * logn) implementation
-        ffd_bins: List[List[Tuple[int, int]]] = [[]]
-        ffd_bin_sizes: List[int] = [0]
-        for idx, size in sorted(leftovers, key=lambda x: x[1], reverse=True):
-            # We only need to check the first bin since we guarantee the order of ffd_bin_sizes to be sorted from smallest to largest.
-            if size <= (self.bin_capacity - ffd_bin_sizes[0]):
-                new_bin = ffd_bins.pop(0)
-                new_bin_size = ffd_bin_sizes.pop(0)
-            else:
-                new_bin = []
-                new_bin_size = 0
-
-            new_bin.append((idx, size))
-            new_bin_size += size
-
-            new_idx = bisect(ffd_bin_sizes, new_bin_size)
-            ffd_bins.insert(new_idx, new_bin)
-            ffd_bin_sizes.insert(new_idx, new_bin_size)
-
-        bins.extend(ffd_bins)
+        # Phase-5: O(n log m) min-heap fit on leftovers
+        leftovers = remaining_items
+        if leftovers:
+            ffd_heap: List[Tuple[int, int, List[Tuple[int, int]]]] = []
+            next_bin_id = 0
+            for idx, size in sorted(leftovers, key=lambda x: x[1], reverse=True):
+                if ffd_heap and size <= self.bin_capacity - ffd_heap[0][0]:
+                    bin_size, bin_id, bin_items = ffd_heap[0]
+                    bin_items.append((idx, size))
+                    heapq.heapreplace(ffd_heap, (bin_size + size, bin_id, bin_items))
+                else:
+                    heapq.heappush(ffd_heap, (size, next_bin_id, [(idx, size)]))
+                    next_bin_id += 1
+            ffd_heap.sort(key=lambda entry: (entry[0], entry[1]))
+            bins.extend(bin_items for _, _, bin_items in ffd_heap)
 
         # Convert to list of index lists (discard sizes)
         return [[idx for idx, _ in b] for b in bins if b]

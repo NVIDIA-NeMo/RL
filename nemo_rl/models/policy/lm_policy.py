@@ -44,7 +44,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     GenerationOutputSpec,
 )
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy import AutomodelConfig, PolicyConfig, SequencePackingConfig
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
@@ -363,6 +363,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             microbatch_order = config["sequence_packing"].get("microbatch_order")
             if microbatch_order is not None:
                 self.sequence_packing_args["microbatch_order"] = microbatch_order
+            shard_assignment = cast(
+                SequencePackingConfig, config["sequence_packing"]
+            ).get("shard_assignment")
+            if shard_assignment is not None:
+                self.sequence_packing_args["shard_assignment"] = shard_assignment
             if pair_grouping_key := config["sequence_packing"].get("pair_grouping_key"):
                 self.sequence_packing_args["pair_grouping_key"] = pair_grouping_key
             if (

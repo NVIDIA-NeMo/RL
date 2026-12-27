@@ -54,7 +54,7 @@ from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 
 if TYPE_CHECKING:
-    from nemo_rl.models.policy import PolicyConfig
+    from nemo_rl.models.policy import PolicyConfig, SequencePackingConfig
 
 
 @dataclass
@@ -328,6 +328,11 @@ class TeacherWorkerGroup:
             microbatch_order = cfg["sequence_packing"].get("microbatch_order")
             if microbatch_order is not None:
                 self.sequence_packing_args["microbatch_order"] = microbatch_order
+            shard_assignment = cast(
+                "SequencePackingConfig", cfg["sequence_packing"]
+            ).get("shard_assignment")
+            if shard_assignment is not None:
+                self.sequence_packing_args["shard_assignment"] = shard_assignment
         if self.use_dynamic_batches:
             self.dynamic_batching_args: DynamicBatchingArgs = {
                 "input_key": "input_ids",

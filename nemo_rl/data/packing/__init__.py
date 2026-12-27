@@ -21,9 +21,14 @@ from nemo_rl.data.packing.algorithms import (
     ModifiedFirstFitDecreasingPacker,
     PackingAlgorithm,
     SequencePacker,
+    assign_bins_balanced_lpt,
+    compute_bin_work_cost,
     get_packer,
 )
-from nemo_rl.data.packing.metrics import PackingMetrics
+from nemo_rl.data.packing.metrics import (
+    PackingMetrics,
+    calculate_shard_balance_stats,
+)
 
 __all__ = [
     "BalancedGreedyKnapsackPacker",
@@ -34,6 +39,9 @@ __all__ = [
     "FirstFitShufflePacker",
     "GreedyKnapsackPacker",
     "ModifiedFirstFitDecreasingPacker",
+    "assign_bins_balanced_lpt",
+    "compute_bin_work_cost",
     "get_packer",
     "PackingMetrics",
+    "calculate_shard_balance_stats",
 ]

@@ -262,6 +262,9 @@ class SequencePackingConfig(TypedDict):
     # Preserve the packer's order (or omit for backward compatibility), or
     # execute each DP rank's assigned bins largest-first for allocator reuse.
     microbatch_order: NotRequired[Literal["packer", "largest_first"]]
+    # Omit to preserve round-robin bin-to-shard assignment, or use
+    # "balanced_lpt" to balance hybrid linear + quadratic cost across DP ranks.
+    shard_assignment: NotRequired[Literal["round_robin", "balanced_lpt"]]
     fuse_loss: NotRequired[bool]
     pair_grouping_key: NotRequired[Literal["pair_index"]]
     max_sequences_per_bin: NotRequired[int]

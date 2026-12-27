@@ -13,7 +13,7 @@
 # limitations under the License.
 import os
 from contextlib import nullcontext
-from typing import Any, Optional, Union
+from typing import Any, Optional, Union, cast
 
 import numpy as np
 import ray
@@ -30,6 +30,7 @@ from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
+from nemo_rl.models.policy import SequencePackingConfig
 from nemo_rl.models.value.config import ValueConfig
 from nemo_rl.models.value.interfaces import ValueInterface, ValueOutputSpec
 from nemo_rl.utils.path_utils import checkpoint_abspath
@@ -206,6 +207,11 @@ class Value(ValueInterface):
             microbatch_order = config["sequence_packing"].get("microbatch_order")
             if microbatch_order is not None:
                 self.sequence_packing_args["microbatch_order"] = microbatch_order
+            shard_assignment = cast(
+                SequencePackingConfig, config["sequence_packing"]
+            ).get("shard_assignment")
+            if shard_assignment is not None:
+                self.sequence_packing_args["shard_assignment"] = shard_assignment
         else:
             self.use_sequence_packing = False
 

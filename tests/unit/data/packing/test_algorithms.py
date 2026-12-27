@@ -14,16 +14,24 @@
 
 """Tests for sequence packing algorithms."""
 
+import math
 import random
 from typing import Dict, List
 
 import pytest
 
 from nemo_rl.data.packing.algorithms import (
+    BalancedGreedyKnapsackPacker,
+    ConcatenativePacker,
+    FirstFitShufflePacker,
+    ModifiedFirstFitDecreasingPacker,
     PackingAlgorithm,
     SequencePacker,
+    assign_bins_balanced_lpt,
+    compute_bin_work_cost,
     get_packer,
 )
+from nemo_rl.data.packing.metrics import PackingMetrics, calculate_shard_balance_stats
 
 ALL_ALGORITHMS = list(PackingAlgorithm)
 DETERMINISTIC_ALGORITHMS = [
@@ -510,3 +518,316 @@ class TestSequencePacker:
 
         # Results should be identical
         assert bins1 == bins2
+
+    def test_adjust_bin_count_backward_compatible_one_arg(self):
+        """Calling _adjust_bin_count(bins) without sequence_lengths still works."""
+        packer = get_packer(
+            PackingAlgorithm.FIRST_FIT_DECREASING,
+            bin_capacity=100,
+            min_bin_count=4,
+        )
+        bins = [[0, 1, 2], [3, 4]]
+        adjusted = packer._adjust_bin_count(bins)
+        assert len(adjusted) == 4
+        assert all(len(b) > 0 for b in adjusted)
+        assert sorted(i for b in adjusted for i in b) == [0, 1, 2, 3, 4]
+
+    @pytest.mark.parametrize(
+        "algorithm",
+        [
+            PackingAlgorithm.MODIFIED_FIRST_FIT_DECREASING,
+            PackingAlgorithm.FIRST_FIT_DECREASING,
+            PackingAlgorithm.GREEDY_KNAPSACK,
+            PackingAlgorithm.BALANCED_GREEDY_KNAPSACK,
+        ],
+    )
+    def test_adjust_bin_count_eliminates_stub_bins(self, algorithm: PackingAlgorithm):
+        """Load-aware bin adjustment eliminates single-short-sequence stub bins."""
+        rng = random.Random(1)
+        cot_lengths = [
+            (
+                (
+                    rng.randint(6144, 8192)
+                    if rng.random() < 0.12
+                    else (
+                        rng.randint(2048, 6143)
+                        if rng.random() < 0.30
+                        else rng.randint(256, 1024)
+                    )
+                )
+                // 16
+            )
+            * 16
+            for _ in range(128)
+        ]
+        cap = 8192
+        dp_size = 8
+        packer = get_packer(
+            algorithm,
+            bin_capacity=cap,
+            min_bin_count=dp_size,
+            bin_count_multiple=dp_size,
+        )
+        bins = packer.pack(cot_lengths)
+        assert len(bins) % dp_size == 0
+        assert validate_solution(cot_lengths, bins, cap)
+        assert all(len(b) > 0 for b in bins)
+
+        loads = [sum(cot_lengths[i] for i in b) for b in bins]
+        stub_bins = [ld for b, ld in zip(bins, loads) if len(b) == 1 and ld < cap // 4]
+        assert stub_bins == []
+        stats = PackingMetrics().calculate_stats_only(cot_lengths, bins, cap)
+        assert stats["bin_balance"] > 0.85
+
+    def test_adjust_bin_count_respects_max_sequences_per_bin_and_fallback(self):
+        """LPT rebalancing enforces max_sequences_per_bin and falls back cleanly."""
+        seq_lengths = [60, 60, 40, 40, 30, 30, 20, 20]
+        packer = get_packer(
+            PackingAlgorithm.FIRST_FIT_DECREASING,
+            bin_capacity=100,
+            min_bin_count=5,
+            max_sequences_per_bin=2,
+        )
+        bins = packer.pack(seq_lengths)
+        assert len(bins) == 5
+        assert validate_solution(seq_lengths, bins, 100)
+        assert all(1 <= len(b) <= 2 for b in bins)
+
+        # Verify explicit fallback when LPT cannot satisfy max_sequences_per_bin.
+        infeasible = get_packer(
+            PackingAlgorithm.FIRST_FIT_DECREASING,
+            bin_capacity=100,
+            min_bin_count=4,
+            max_sequences_per_bin=1,
+        )
+        assert (
+            infeasible._rebalance_to_target_bins([[0, 1], [2, 3], [4]], 4, [10] * 5)
+            is None
+        )
+        fallback_bins = infeasible._adjust_bin_count([[0, 1], [2, 3], [4]], [10] * 5)
+        assert len(fallback_bins) == 4
+        assert sorted(i for b in fallback_bins for i in b) == [0, 1, 2, 3, 4]
+
+    def test_concatenative_adjust_bin_count_preserves_order_and_balances_splits(self):
+        """ConcatenativePacker splits heaviest bins internally while preserving order."""
+        seq_lengths = [50, 45, 5, 40, 35, 25, 48, 42, 10]
+        packer = ConcatenativePacker(
+            bin_capacity=100,
+            min_bin_count=6,
+            max_sequences_per_bin=3,
+        )
+        bins = packer.pack(seq_lengths)
+        assert len(bins) == 6
+        assert validate_solution(seq_lengths, bins, 100)
+        assert [idx for b in bins for idx in b] == list(range(len(seq_lengths)))
+        assert all(1 <= len(b) <= 3 for b in bins)
+        loads = [sum(seq_lengths[i] for i in b) for b in bins]
+        # Balanced interior splits avoid tiny tail-pop stubs (5 or 10).
+        assert min(loads) >= 40
+
+    def test_balanced_greedy_knapsack_opens_target_bin_count(self):
+        """BalancedGreedyKnapsackPacker opens target bins upfront for balanced loads."""
+        seq_lengths = [7000, 6500, 6000, 5000, 3000, 2500, 2000, 1500, 1000, 500]
+        packer = BalancedGreedyKnapsackPacker(
+            bin_capacity=8192,
+            min_bin_count=8,
+            bin_count_multiple=8,
+        )
+        bins = packer.pack(seq_lengths)
+        assert len(bins) == 8
+        assert validate_solution(seq_lengths, bins, 8192)
+        loads = [sum(seq_lengths[i] for i in b) for b in bins]
+        assert min(loads) >= 2000
+
+        with pytest.raises(
+            ValueError, match="Cannot create 4 bins with only 2 sequences"
+        ):
+            BalancedGreedyKnapsackPacker(
+                bin_capacity=100,
+                bin_count_multiple=4,
+            ).pack([50, 50])
+
+    def test_balanced_greedy_knapsack_delta_with_bin_count_constraints(self):
+        """balanced_knapsack_delta is applied before bin_count_multiple rounding."""
+        # Regression: n=5, cap=100, mult=4, delta=1 must round up to 4 (not 5 -> 8).
+        bins_small = BalancedGreedyKnapsackPacker(
+            bin_capacity=100,
+            min_bin_count=4,
+            bin_count_multiple=4,
+            balanced_knapsack_delta=1,
+        ).pack([10] * 5)
+        assert len(bins_small) == 4
+        assert validate_solution([10] * 5, bins_small, 100)
+
+        # Regression: n=12, cap=100, mult=8, delta=1 must stay at 8 bins (not 16).
+        bins_med = BalancedGreedyKnapsackPacker(
+            bin_capacity=100,
+            min_bin_count=8,
+            bin_count_multiple=8,
+            balanced_knapsack_delta=1,
+        ).pack([10] * 12)
+        assert len(bins_med) == 8
+        assert validate_solution([10] * 12, bins_med, 100)
+
+        # Standalone delta behavior without multiple constraints is preserved.
+        assert BalancedGreedyKnapsackPacker(
+            bin_capacity=8,
+            balanced_knapsack_delta=1,
+        ).pack([4, 4, 4, 4]) == [[0, 3], [1], [2]]
+
+    def test_first_fit_shuffle_preserves_seed_randomness_under_bin_count_multiple(self):
+        """FirstFitShufflePacker preserves randomized grouping when expanding bins."""
+        seq_lengths = [
+            60,
+            55,
+            50,
+            45,
+            40,
+            35,
+            30,
+            25,
+            20,
+            20,
+            18,
+            16,
+            14,
+            12,
+            10,
+            10,
+        ]
+        packer = FirstFitShufflePacker(bin_capacity=100, bin_count_multiple=8)
+
+        random.seed(42)
+        bins_seed_a = packer.pack(seq_lengths)
+        random.seed(999)
+        bins_seed_b = packer.pack(seq_lengths)
+
+        assert len(bins_seed_a) == 8
+        assert len(bins_seed_b) == 8
+        assert validate_solution(seq_lengths, bins_seed_a, 100)
+        assert validate_solution(seq_lengths, bins_seed_b, 100)
+        assert bins_seed_a != bins_seed_b
+
+    def test_mffd_phase5_heap_leftovers_correctness(self):
+        """MFFD Phase 5 min-heap packs all-leftover inputs deterministically and validly."""
+        rng = random.Random(99)
+        leftover_lengths = [rng.randint(128, 2500) for _ in range(400)]
+        packer = ModifiedFirstFitDecreasingPacker(bin_capacity=8192)
+        bins1 = packer.pack(leftover_lengths)
+        bins2 = packer.pack(leftover_lengths)
+        assert bins1 == bins2
+        assert validate_solution(leftover_lengths, bins1, 8192)
+        assert all(len(b) > 0 for b in bins1)
+
+
+class TestBalancedShardAssignment:
+    """Tests for quadratic-aware bin cost, balanced LPT sharding, and shard metrics."""
+
+    def test_compute_bin_work_cost_and_validation(self):
+        """Hybrid cost captures quadratic attention disparity at equal token load."""
+        seq_lengths = [8192] + [512] * 16
+        long_bin_cost = compute_bin_work_cost([0], seq_lengths, bin_capacity=8192)
+        short_bin_cost = compute_bin_work_cost(
+            list(range(1, 17)), seq_lengths, bin_capacity=8192
+        )
+        assert long_bin_cost == pytest.approx(16384.0)
+        assert short_bin_cost == pytest.approx(8704.0)
+        assert compute_bin_work_cost([], seq_lengths, bin_capacity=8192) == 0.0
+
+        for bad_cap in (0, -100, True, False):
+            with pytest.raises(ValueError, match="bin_capacity"):
+                compute_bin_work_cost([0], seq_lengths, bin_capacity=bad_cap)  # type: ignore[arg-type]
+
+        for bad_idx in (-1, len(seq_lengths), True, False):
+            with pytest.raises(ValueError, match="out of range"):
+                compute_bin_work_cost([bad_idx], seq_lengths, bin_capacity=8192)  # type: ignore[list-item]
+
+        with pytest.raises(ValueError, match="Duplicate"):
+            compute_bin_work_cost([0, 0], seq_lengths, bin_capacity=8192)
+
+        for bad_len in (-10, True):
+            with pytest.raises(ValueError, match="non-negative"):
+                compute_bin_work_cost([0], [bad_len], bin_capacity=8192)  # type: ignore[list-item]
+
+    def test_assign_bins_balanced_lpt_balances_quadratic_cost_with_exact_cardinality(
+        self,
+    ):
+        """Cardinality-constrained LPT eliminates round-robin quadratic attention skew."""
+        # 4 equal-token (8192) bins: bins 0 and 2 are single 8192-token sequences,
+        # bins 1 and 3 are sixteen 512-token sequences. Round-robin puts both heavy
+        # 8192 bins on shard 0; balanced LPT gives each shard one heavy + one light bin.
+        seq_lengths = [8192] + [512] * 16 + [8192] + [512] * 16
+        bins = [
+            [0],
+            list(range(1, 17)),
+            [17],
+            list(range(18, 34)),
+        ]
+        rr_shards = [bins[0::2], bins[1::2]]
+        lpt_shards = assign_bins_balanced_lpt(
+            bins, seq_lengths, num_shards=2, bin_capacity=8192
+        )
+
+        assert len(lpt_shards) == 2
+        assert [len(sb) for sb in lpt_shards] == [2, 2]
+        assert sorted(b for sb in lpt_shards for b in sb) == sorted(bins)
+
+        rr_stats = calculate_shard_balance_stats(seq_lengths, rr_shards, 8192)
+        lpt_stats = calculate_shard_balance_stats(seq_lengths, lpt_shards, 8192)
+        assert rr_stats["quadratic_max_to_min"] == pytest.approx(16.0)
+        assert lpt_stats["quadratic_max_to_mean"] == pytest.approx(1.0)
+        assert lpt_stats["quadratic_max_to_min"] == pytest.approx(1.0)
+        assert lpt_stats["work_max_to_mean"] == pytest.approx(1.0)
+
+    def test_assign_bins_balanced_lpt_edge_cases_and_validation(self):
+        """Validate single shard, empty bins, and fail-closed parameter checks."""
+        seq_lengths = [10, 20, 30, 40]
+        bins = [[0, 1], [2, 3]]
+        assert assign_bins_balanced_lpt(bins, seq_lengths, 1, 100) == [bins]
+        assert assign_bins_balanced_lpt([], seq_lengths, 2, 100) == [[], []]
+
+        for bad_shards in (0, -2, True, False):
+            with pytest.raises(ValueError, match="num_shards"):
+                assign_bins_balanced_lpt(bins, seq_lengths, bad_shards, 100)  # type: ignore[arg-type]
+
+        for bad_cap in (0, -1, True, False):
+            with pytest.raises(ValueError, match="bin_capacity"):
+                assign_bins_balanced_lpt(bins, seq_lengths, 2, bad_cap)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="divisible"):
+            assign_bins_balanced_lpt([[0], [1], [2]], seq_lengths, 2, 100)
+
+        # Validate indices and lengths even on the num_shards == 1 fast path.
+        for bad_bins in ([[-1], [0]], [[999], [0]], [[True], [0]]):
+            with pytest.raises(ValueError, match="out of range"):
+                assign_bins_balanced_lpt(bad_bins, seq_lengths, 2, 100)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="out of range"):
+            assign_bins_balanced_lpt([[999]], seq_lengths, 1, 100)
+        with pytest.raises(ValueError, match="non-negative"):
+            assign_bins_balanced_lpt([[0]], [-5], 1, 100)
+        for dup_bins in ([[0, 0], [1]], [[0], [0]]):
+            with pytest.raises(ValueError, match="Duplicate"):
+                assign_bins_balanced_lpt(dup_bins, seq_lengths, 2, 100)
+
+    def test_calculate_shard_balance_stats_edge_cases(self):
+        """Shard balance stats handle empty/zero inputs and validate inputs."""
+        empty_stats = calculate_shard_balance_stats([], [], bin_capacity=100)
+        assert empty_stats["token_max_to_mean"] == 1.0
+        assert empty_stats["quadratic_max_to_min"] == 1.0
+
+        mixed_stats = calculate_shard_balance_stats([10], [[[0]], []], bin_capacity=100)
+        assert mixed_stats["token_max_to_min"] == math.inf
+        assert mixed_stats["work_max_to_min"] == math.inf
+
+        for bad_cap in (0, -5, True):
+            with pytest.raises(ValueError, match="bin_capacity"):
+                calculate_shard_balance_stats([10], [[[0]]], bin_capacity=bad_cap)  # type: ignore[arg-type]
+
+        with pytest.raises(ValueError, match="non-negative"):
+            calculate_shard_balance_stats([-10, 10], [[[0]], [[1]]], bin_capacity=100)
+
+        with pytest.raises(ValueError, match="out of range"):
+            calculate_shard_balance_stats([10], [[[-1]]], bin_capacity=100)
+
+        with pytest.raises(ValueError, match="Duplicate"):
+            calculate_shard_balance_stats([10], [[[0]], [[0]]], bin_capacity=100)

@@ -38,7 +38,7 @@ from nemo_rl.data.multimodal_utils import (
     VLLM_PROMPT_KEYS,
     PackedTensor,
 )
-from nemo_rl.data.packing import get_packer
+from nemo_rl.data.packing import assign_bins_balanced_lpt, get_packer
 from nemo_rl.data_plane.schema import OPD_FULL_FIELDS
 from nemo_rl.distributed.collectives import (
     gather_jagged_object_lists,
@@ -110,6 +110,8 @@ class SequencePackingArgs(TypedDict):
     algorithm: str
     # Omit to preserve the packer's execution order.
     microbatch_order: NotRequired[Literal["packer", "largest_first"]]
+    # Omit to preserve round-robin bin-to-shard assignment.
+    shard_assignment: NotRequired[Literal["round_robin", "balanced_lpt"]]
     sequence_length_pad_multiple: (
         int  # pad each sequence to a multiple of this value (for CP/TP alignment)
     )
@@ -658,6 +660,14 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     "sequence packing microbatch_order must be 'packer' or "
                     f"'largest_first', got {microbatch_order!r}"
                 )
+            shard_assignment = sequence_packing_args.get("shard_assignment")
+            if shard_assignment is None:
+                shard_assignment = "round_robin"
+            elif shard_assignment not in ("round_robin", "balanced_lpt"):
+                raise ValueError(
+                    "sequence packing shard_assignment must be 'round_robin' or "
+                    f"'balanced_lpt', got {shard_assignment!r}"
+                )
             bin_packer = get_packer(
                 algorithm=sequence_packing_args["algorithm"],
                 bin_capacity=sequence_packing_args["max_tokens_per_microbatch"],
@@ -764,12 +774,20 @@ class BatchedDataDict(UserDict, Generic[DictT]):
 
                 chunk_start = chunk_idx * batch_size
                 chunk_padded_seqlens = all_chunk_padded_seqlens[chunk_idx]
-                for shard_idx in range(shards):
-                    # Keep the packer's round-robin bin-to-rank assignment.
-                    # Only execution order within each rank is configurable.
-                    shard_bin_assignments = all_chunk_bin_assignments[chunk_idx][
-                        shard_idx::shards
+                if shard_assignment == "balanced_lpt":
+                    chunk_sharded_bins = assign_bins_balanced_lpt(
+                        all_chunk_bin_assignments[chunk_idx],
+                        chunk_padded_seqlens,
+                        shards,
+                        sequence_packing_args["max_tokens_per_microbatch"],
+                    )
+                else:
+                    chunk_sharded_bins = [
+                        all_chunk_bin_assignments[chunk_idx][shard_idx::shards]
+                        for shard_idx in range(shards)
                     ]
+                for shard_idx in range(shards):
+                    shard_bin_assignments = chunk_sharded_bins[shard_idx]
                     if microbatch_order == "largest_first":
                         # Establish the largest token-scaled allocations first so
                         # smaller microbatches can reuse their cached segments.

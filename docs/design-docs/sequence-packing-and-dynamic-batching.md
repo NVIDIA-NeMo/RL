@@ -376,10 +376,13 @@ class SequencePackingArgs(TypedDict):
     input_lengths_key: str             # Sequence lengths key
     algorithm: str                     # Packing algorithm name
     microbatch_order: NotRequired[Literal["packer", "largest_first"]]
+    shard_assignment: NotRequired[Literal["round_robin", "balanced_lpt"]]
     sequence_length_pad_multiple: int  # CP/TP alignment factor
 ```
 
 `microbatch_order` controls only the execution order of bins already assigned to each data-parallel rank. `packer` (and an omitted value for backward compatibility) preserves the packer's order. `largest_first` executes each rank's bins by nonincreasing padded-token count, allowing smaller microbatches to reuse allocator segments established by the largest shape. It does not change bin contents, rank assignment, or total padded tokens.
+
+`shard_assignment` controls how packed bins are assigned to data-parallel ranks while keeping an identical number of bins per rank (`len(bins) // dp_size`) for lockstep collectives. `round_robin` (and an omitted value for backward compatibility) assigns bins via `bins[rank::dp_size]`. `balanced_lpt` assigns bins via cardinality-constrained Longest Processing Time (LPT) over the hybrid linear + quadratic attention work cost (`sum(L_i) + sum(L_i**2) / max_tokens_per_microbatch`), reducing DP straggler bubbles on heavy-tailed sequence-length distributions.
 
 ## Integration with Training Pipeline
 
@@ -408,6 +411,7 @@ policy:
     logprob_mb_tokens: 2048
     algorithm: "modified_first_fit_decreasing"  # Best algorithm
     microbatch_order: "packer"  # Or "largest_first" to reduce allocator shape churn
+    shard_assignment: "round_robin"  # Or "balanced_lpt" to balance attention FLOPs across DP ranks
     sequence_length_round: 64  # Hardware alignment
   
   dynamic_batching:
