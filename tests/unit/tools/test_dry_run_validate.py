@@ -21,7 +21,13 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tools.dry_run_validate import _training_verdict
+from tools.dry_run_validate import (
+    CheckResult,
+    _training_verdict,
+    _unmodeled_policy_memory_savers,
+    expand_config,
+    run_sc_compatibility_checks,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 MEGATRON = "grpo_math_1B_megatron_single_controller.yaml"
@@ -432,7 +438,7 @@ def test_quoted_false_uses_unfused_estimate(tmp_path, large_vocab_model, recipe)
     [
         ("true", "false", 1, "sequence packing"),
         ("false", "true", 1, "overlap_param_gather"),
-        ("false", "false", 2, "context_parallel_size"),
+        ("false", "false", 2, "context parallelism"),
     ],
 )
 def test_classic_fusion_requires_compatible_layout(
@@ -493,7 +499,12 @@ def test_packed_filtering_cast_depends_on_sampler_replay(
     tmp_path, large_vocab_model, replay, width, fuse_loss
 ):
     capture = (
-        ["policy.generation.top_logprobs=32", "token_capture.enabled=true"]
+        [
+            "policy.generation.top_logprobs=32",
+            "token_capture.enabled=true",
+            "+env.should_use_nemo_gym=true",
+            "+policy.generation.vllm_cfg.expose_http_server=true",
+        ]
         if replay == "true"
         else []
     )
@@ -544,3 +555,129 @@ def test_classic_sampling_overrides_use_runtime_types(
     assert check["details"]["logits_ce_gb"] == pytest.approx(
         16384 * 128256 * width / 1024**3, abs=0.01
     )
+
+
+def test_sc_production_validation_runs_without_fallback(tmp_path):
+    report = _run(tmp_path, MEGATRON, "--skip-tier2")
+    by_cat = {c["category"]: c for c in report["checks"]}
+    assert by_cat["outdated_keys"]["severity"] == "PASS"
+    assert by_cat["sc_validator"]["severity"] == "PASS"
+    assert "validate_config()" in by_cat["sc_validator"]["message"]
+    assert by_cat["tier2_vram"]["severity"] == "WARN"
+    assert report["status"] == "WARN"
+
+
+def test_import_error_fallbacks_report_warn(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def fake_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name in (
+            "nemo_rl.config",
+            "nemo_rl.config.validation.outdated_checks",
+        ):
+            raise ImportError(f"simulated missing {name}")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    cfg, _, expand_results = expand_config(
+        str(ROOT / "examples/configs" / MEGATRON), []
+    )
+    assert cfg is not None
+    assert any(
+        r.category == "outdated_keys" and r.severity == "WARN" for r in expand_results
+    )
+
+    sc_results: list[CheckResult] = []
+    master = run_sc_compatibility_checks(cfg, sc_results)
+    assert master is None
+    assert any(
+        r.category == "sc_validator" and r.severity == "WARN" for r in sc_results
+    )
+
+
+@pytest.mark.parametrize(
+    ("backend", "policy", "expected"),
+    [
+        (
+            "megatron",
+            {"megatron_cfg": {"peft": {"enabled": True}}},
+            ["policy.megatron_cfg.peft"],
+        ),
+        (
+            "megatron",
+            {"megatron_cfg": {"fp8_cfg": {"enabled": True}}},
+            ["policy.megatron_cfg.fp8_cfg"],
+        ),
+        (
+            "megatron",
+            {"megatron_cfg": {"fp4_cfg": {"enabled": True}}},
+            ["policy.megatron_cfg.fp4_cfg"],
+        ),
+        (
+            "megatron",
+            {"megatron_cfg": {"fine_grained_activation_offloading": True}},
+            ["policy.megatron_cfg.fine_grained_activation_offloading"],
+        ),
+        (
+            "megatron",
+            {
+                "megatron_cfg": {
+                    "distributed_data_parallel_config": {"use_custom_fsdp": True}
+                }
+            },
+            ["policy.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp"],
+        ),
+        (
+            "automodel",
+            {
+                "automodel_cfg": {
+                    "enabled": True,
+                    "cpu_offload": True,
+                    "lora_cfg": {"enabled": True},
+                }
+            },
+            ["policy.automodel_cfg.lora_cfg", "policy.automodel_cfg.cpu_offload"],
+        ),
+        (
+            "megatron",
+            {"quant_cfg": "FP8_DEFAULT_CFG", "megatron_cfg": {}},
+            ["policy.quant_cfg"],
+        ),
+        ("megatron", {"megatron_cfg": {"peft": {"enabled": False}}}, []),
+    ],
+)
+def test_unmodeled_policy_memory_savers_detection(backend, policy, expected):
+    assert _unmodeled_policy_memory_savers(policy, backend) == expected
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_saver"),
+    [
+        ("policy.megatron_cfg.fp8_cfg.enabled=true", "policy.megatron_cfg.fp8_cfg"),
+        ("policy.megatron_cfg.peft.enabled=true", "policy.megatron_cfg.peft"),
+    ],
+)
+def test_unmodeled_memory_saver_downgrades_policy_vram_fail_to_warn(
+    tmp_path, large_vocab_model, override, expected_saver
+):
+    report = _run(
+        tmp_path,
+        "grpo_math_1B_megatron.yaml",
+        "--model-config",
+        large_vocab_model,
+        "--gpu-type",
+        "h100",
+        "policy.logprob_chunk_size=128",
+        "policy.megatron_cfg.defer_fp32_logits=true",
+        "policy.megatron_cfg.activation_checkpointing=true",
+        "policy.max_total_sequence_length=131072",
+        "policy.sequence_packing.train_mb_tokens=524288",
+        override,
+        expected=0,
+    )
+    check = next(c for c in report["checks"] if c["category"] == "policy_vram")
+    assert check["severity"] == "WARN"
+    assert expected_saver in check["details"]["unmodeled_memory_savers"]
+    assert report["status"] == "WARN"

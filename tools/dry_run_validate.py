@@ -310,9 +310,9 @@ def _reward_model_reservation(
     if _deep_get(cfg, "env", "should_use_nemo_gym", default=False):
         return 0, 0
     data_cfg = cfg.get("data") or {}
-    from nemo_rl.data.datasets.utils import extract_necessary_env_names
+    from nemo_rl.config.utils import get_required_env_names
 
-    env_names = extract_necessary_env_names(data_cfg)
+    env_names = get_required_env_names(data_cfg)
     if "reward_model" not in env_names:
         return 0, 0
 
@@ -423,7 +423,7 @@ def expand_config(
 
     try:
         _ensure_dry_run_import_stubs()
-        from nemo_rl.utils.outdated_config_checks import check_outdated_config
+        from nemo_rl.config.validation.outdated_checks import check_outdated_config
 
         check_outdated_config(raw)
         _add(results, 1, "outdated_keys", "PASS", "No outdated config keys found")
@@ -432,8 +432,8 @@ def expand_config(
             results,
             1,
             "outdated_keys",
-            "INFO",
-            f"Skipped check_outdated_config ({exc})",
+            "WARN",
+            f"Skipped check_outdated_config ({exc}); outdated-key coverage is reduced",
         )
     except Exception as exc:
         _add(
@@ -631,17 +631,18 @@ def run_sc_compatibility_checks(
             MasterConfig,
             validate_single_controller_config,
         )
-        from nemo_rl.config import EntryPoint, check_unsupported_feature
+        from nemo_rl.config import EntryPoint, validate_config
 
-        master = MasterConfig.model_validate(cfg)
-        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        master = validate_config(
+            cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+        )
         validate_single_controller_config(master)
         _add(
             results,
             1,
             "sc_validator",
             "PASS",
-            "Passed production MasterConfig.model_validate() + check_unsupported_feature() + validate_single_controller_config()",
+            "Passed production validate_config() + validate_single_controller_config()",
         )
         if legacy_val is not None:
             _add(
@@ -657,9 +658,9 @@ def run_sc_compatibility_checks(
             results,
             1,
             "sc_validator",
-            "INFO",
-            f"Full validate_single_controller_config() skipped on CPU-only env ({exc}); "
-            "running lightweight SC compatibility checks",
+            "WARN",
+            f"Full validate_config() / validate_single_controller_config() skipped ({exc}); "
+            "running lightweight SC compatibility checks with reduced coverage",
         )
     except Exception as exc:
         _add(
@@ -757,21 +758,26 @@ def _validated_megatron_policy(cfg: dict[str, Any]) -> dict[str, Any]:
     class PolicyEnvelope(BaseModel, extra="allow"):
         policy: PolicyConfig
 
-    policy = PolicyEnvelope(policy=cfg["policy"]).policy
+    envelope = PolicyEnvelope(policy=cfg["policy"])
+    policy = envelope.policy
     if not (policy.get("megatron_cfg") or {}).get("use_fused_linear_logprobs"):
         return dict(policy)
 
     from nemo_rl.config import EntryPoint
-    from nemo_rl.config.validation.unsupported_checks.policy import _check_megatron
+    from nemo_rl.config.validation.incompatible_checks.policy import (
+        _check_megatron as check_megatron_incompatible,
+    )
+    from nemo_rl.config.validation.unsupported_checks.policy import (
+        _check_megatron as check_megatron_unsupported,
+    )
 
     entrypoint = EntryPoint.NONE
-    if _is_single_controller_config(cfg):
-        entrypoint = EntryPoint.SINGLE_CONTROLLER
-    elif _is_ppo(cfg):
+    if _is_ppo(cfg):
         entrypoint = EntryPoint.PPO
     elif cfg.get("grpo") is not None:
         entrypoint = EntryPoint.GRPO
-    _check_megatron(policy, path="policy", entrypoint=entrypoint)
+    check_megatron_incompatible(envelope, policy, path="policy", entrypoint=entrypoint)
+    check_megatron_unsupported(policy, path="policy", entrypoint=entrypoint)
     return dict(policy)
 
 
@@ -790,15 +796,6 @@ def _check_policy_parallelism(
                 "policy_parallel",
                 "FAIL",
                 "Megatron logprob chunking requires policy.megatron_cfg.defer_fp32_logits=true.",
-            )
-        if pcfg.get("use_fused_linear_logprobs"):
-            from nemo_rl.models.policy import PolicyConfig
-            from nemo_rl.models.policy.utils import validate_fp32_lm_head_config
-
-            validate_fp32_lm_head_config(
-                cast(PolicyConfig, policy),
-                megatron_enabled=True,
-                automodel_enabled=False,
             )
         if (
             pcfg.get("use_fused_linear_logprobs")
@@ -1730,6 +1727,46 @@ def _critic_peak(
     return max(critic.peak, inference_peak)
 
 
+def _unmodeled_policy_memory_savers(
+    policy: dict[str, Any], backend: str, *, prefix: str = "policy"
+) -> list[str]:
+    """Return enabled policy memory-saving features not modeled by Tier 2."""
+    savers: list[str] = []
+    if backend == "megatron":
+        mcfg = policy.get("megatron_cfg") or {}
+        if _deep_get(mcfg, "peft", "enabled", default=False):
+            savers.append(f"{prefix}.megatron_cfg.peft")
+        if _deep_get(mcfg, "fp8_cfg", "enabled", default=False):
+            savers.append(f"{prefix}.megatron_cfg.fp8_cfg")
+        if _deep_get(mcfg, "fp4_cfg", "enabled", default=False):
+            savers.append(f"{prefix}.megatron_cfg.fp4_cfg")
+        if mcfg.get("fine_grained_activation_offloading"):
+            savers.append(f"{prefix}.megatron_cfg.fine_grained_activation_offloading")
+        if _deep_get(
+            mcfg,
+            "distributed_data_parallel_config",
+            "use_custom_fsdp",
+            default=False,
+        ):
+            savers.append(
+                f"{prefix}.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp"
+            )
+    elif backend in ("automodel", "dtensor"):
+        cfg_key = (
+            "automodel_cfg"
+            if _deep_get(policy, "automodel_cfg", "enabled", default=False)
+            else "dtensor_cfg"
+        )
+        bcfg = policy.get(cfg_key) or {}
+        if _deep_get(bcfg, "lora_cfg", "enabled", default=False):
+            savers.append(f"{prefix}.{cfg_key}.lora_cfg")
+        if bcfg.get("cpu_offload"):
+            savers.append(f"{prefix}.{cfg_key}.cpu_offload")
+    if policy.get("quant_cfg"):
+        savers.append(f"{prefix}.quant_cfg")
+    return savers
+
+
 def _training_verdict(
     peak_gb: float, capacity_gb: float, budget_gb: float
 ) -> tuple[Severity, str]:
@@ -1776,6 +1813,35 @@ def estimate_policy_vram(
     total_est_gb = model_peak_gb + total_ctx_gb
     headroom_gb = budget_gb - total_est_gb
     sev, verdict = _training_verdict(total_est_gb, gpu_vram_gb, budget_gb)
+    unmodeled_savers: list[str] = []
+    if sev == "FAIL":
+        policy_exceeds = training.peak + total_ctx_gb > gpu_vram_gb
+        critic_exceeds = (
+            critic_gb is not None and critic_gb + total_ctx_gb > gpu_vram_gb
+        )
+        policy_savers = _unmodeled_policy_memory_savers(
+            policy, topo.policy_backend, prefix="policy"
+        )
+        value_cfg = cfg.get("value") or {}
+        value_savers = (
+            _unmodeled_policy_memory_savers(
+                value_cfg, _detect_policy_backend(value_cfg), prefix="value"
+            )
+            if critic_exceeds
+            else []
+        )
+        if (not policy_exceeds or policy_savers) and (
+            not critic_exceeds or value_savers
+        ):
+            unmodeled_savers = (policy_savers if policy_exceeds else []) + (
+                value_savers if critic_exceeds else []
+            )
+            if unmodeled_savers:
+                sev = "WARN"
+                verdict = (
+                    "Unverified high OOM risk (unmodeled memory-saving features enabled: "
+                    f"{', '.join(unmodeled_savers)})"
+                )
     if sev == "PASS" and topo.colocated_ppo_critic and critic_gb is None:
         sev, verdict = "WARN", "Policy only, critic capacity unverified"
 
@@ -1803,6 +1869,7 @@ def estimate_policy_vram(
         total_estimated_gb=round(total_est_gb, 2),
         gpu_vram_gb=gpu_vram_gb,
         headroom_gb=round(headroom_gb, 2),
+        unmodeled_memory_savers=unmodeled_savers or None,
     )
     return results
 
@@ -2105,10 +2172,10 @@ def main() -> int:
             all_results.extend(check_external_paths(cfg))
             if master is not None and topo is not None and topo.policy_dp:
                 from nemo_rl.algorithms.single_controller_utils.config import (
-                    is_ppo_run,
                     resolve_grpo_chunk_alignment,
                     validate_automodel_grpo_chunk_alignment,
                 )
+                from nemo_rl.config.utils import is_ppo_run
 
                 if not is_ppo_run(master):
                     try:
@@ -2125,7 +2192,17 @@ def main() -> int:
                 f"Invalid configuration value: {exc}",
             )
 
-        if (
+        if args.skip_tier2 and not any(
+            check.severity == "FAIL" for check in all_results
+        ):
+            _add(
+                all_results,
+                2,
+                "tier2_vram",
+                "WARN",
+                "Tier 2 VRAM estimation skipped (--skip-tier2); memory fit is unverified.",
+            )
+        elif (
             not args.skip_tier2
             and topo is not None
             and not any(check.severity == "FAIL" for check in all_results)
