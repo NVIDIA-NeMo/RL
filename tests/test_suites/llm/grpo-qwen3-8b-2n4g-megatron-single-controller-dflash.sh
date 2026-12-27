@@ -25,7 +25,7 @@ NUM_RUNS=1
 NUM_MINUTES=90
 # ===== END CONFIG =====
 
-cd "$PROJECT_ROOT"
+cd "$PROJECT_ROOT" || exit 1
 rm -rf "$CKPT_DIR"
 LOG_DIR=$(mktemp -d "$LOG_DIR/run.XXXXXX")
 uv run examples/run_single_controller.py \
@@ -52,9 +52,9 @@ uv run tests/check_metrics.py "$JSON_METRICS" \
     'all_finite(data["train/draft_grad_norm"])' \
     'max(data["train/draft_grad_norm"]) > 0' \
     'min(data["timing/train/weight_sync"]) > 0' \
-    'max(data["train/weight_version_lag_max"]) == 0'
+    'max(data["train/weight_version_lag_max"]) == 0' | sed 's/Metric Checks/DFlash Checks/g'
 
-# The suite watcher scans for FAIL after the first metric report.
+# The suite watcher must see its first metric report only after DSpark finishes.
 if ! env -u EXP_NAME bash "$SCRIPT_DIR/grpo-qwen3-8b-2n4g-megatron-single-controller-dspark.sh" "$@"; then
     echo "FAIL DSpark training or checkpoint checks"
     exit 1

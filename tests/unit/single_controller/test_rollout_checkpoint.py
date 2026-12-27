@@ -52,7 +52,11 @@ from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import DataConfig
 from nemo_rl.models.generation.vllm.config import VllmConfig, VllmSpecificArgs
 from nemo_rl.models.policy import PolicyConfig
-from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+from nemo_rl.models.policy.draft_config import (
+    Eagle3DraftConfig,
+    MegatronDFlashDraftConfig,
+    MegatronDSparkDraftConfig,
+)
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 
@@ -341,6 +345,38 @@ def test_bootstrap_preserves_eagle3_chunk_size_identity(size: int | None) -> Non
     )
     if size is not None:
         assert identity.config["policy"]["draft"]["token_chunk_size"] == size
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [
+        MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=3,
+            anchors_per_sample=1,
+            mask_token_id=31,
+            target_hidden_state_layer_ids=[1],
+        ),
+        MegatronDSparkDraftConfig(
+            enabled=True,
+            block_size=4,
+            anchors_per_sample=1,
+            mask_token_id=31,
+            target_hidden_state_layer_ids=[1],
+        ),
+    ],
+)
+def test_bootstrap_ignores_only_operational_draft_probe(
+    draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    def fingerprint(**changes: Any) -> str:
+        config = MasterConfig.model_construct(
+            policy={"draft": draft.model_copy(update=changes)}
+        )
+        return bootstrap_fingerprint(config)
+
+    assert fingerprint() == fingerprint(update_probe_enabled=True)
+    assert fingerprint() != fingerprint(loss_weight=0.9)
 
 
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:

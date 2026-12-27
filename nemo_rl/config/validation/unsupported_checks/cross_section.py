@@ -33,10 +33,10 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_lora_enabled,
     is_megatron_enabled,
-    is_vllm_checkpoint_engine_transport,
     is_validation_sampling_overridden,
-    uses_async_rollouts,
+    is_vllm_checkpoint_engine_transport,
     unsupported_vllm_reshard_cp_sizes,
+    uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -107,6 +107,13 @@ def _check_draft_refit(config: BaseModel) -> None:
         # resolve config
         generation = policy.get("generation")
         refit_transport = generation.get("refit_transport") if generation else None
+
+        if generation is not None and generation.get("backend") == "sglang":
+            raise_unsupported_feature(
+                feature=f"{path}.generation.backend=sglang",
+                condition="co-training a draft model",
+                suggestion=f"set {path}.generation.backend=vllm to refit draft weights.",
+            )
 
         # The vLLM checkpoint engine skips draft finalization and coverage checks.
         checkpoint_engine = (

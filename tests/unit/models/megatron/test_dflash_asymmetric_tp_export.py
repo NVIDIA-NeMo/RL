@@ -26,6 +26,7 @@ from nemo_rl.models.megatron.draft.utils import (
     _dflash_weight_layout,
     _load_normalized_hf_weights_to_dflash,
     export_dflash_weights_to_hf,
+    load_hf_weights_to_dspark,
 )
 from nemo_rl.models.policy.draft_config import MegatronDSparkDraftConfig
 
@@ -187,6 +188,46 @@ def _assert_tp2_export_and_refit(
     torch.testing.assert_close(
         rank_one_model.loaded_state[o_name], rank_one_state[o_name]
     )
+
+
+@pytest.mark.parametrize("rows", [2048, 6144])
+def test_dflash_hf_load_checks_full_shape_before_tp_sharding(
+    rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "layers.0.self_attn.q_proj.weight"
+    body = _AsymmetricTP2DFlashBody({name: torch.empty(2048, 2048, device="meta")})
+    monkeypatch.setattr("nemo_rl.models.megatron.draft.utils._get_tp_rank", lambda: 0)
+    with pytest.raises(RuntimeError, match=r"q_proj.weight.*expected .*4096, 2048"):
+        _load_normalized_hf_weights_to_dflash(
+            body, {name: torch.empty(rows, 2048, device="meta")}
+        )
+    assert body.loaded_state is None
+
+
+@pytest.mark.parametrize("rows", [4, 8, 12])
+def test_dspark_hf_load_checks_markov_vocabulary_before_tp_sharding(
+    rows: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "markov_head.markov_w2.weight"
+    adapter = torch.nn.Module()
+    adapter.body = torch.nn.Module()
+    adapter.markov_head = torch.nn.Module()
+    adapter.markov_head.markov_w2 = torch.nn.Linear(2, 4, bias=False)
+    adapter.markov_head.draft_vocab_size = 8
+    adapter.markov_head.markov_rank = 2
+    weights = torch.arange(rows * 2, dtype=torch.float32).reshape(rows, 2)
+    monkeypatch.setattr("nemo_rl.models.megatron.draft.utils._get_tp_rank", lambda: 1)
+    monkeypatch.setattr(
+        "nemo_rl.models.megatron.draft.utils._load_checkpoint_state",
+        lambda path, revision: {name: weights},
+    )
+
+    if rows == 8:
+        assert load_hf_weights_to_dspark(adapter, "test") == ([], [])
+        torch.testing.assert_close(adapter.markov_head.markov_w2.weight, weights[4:])
+    else:
+        with pytest.raises(RuntimeError, match=r"markov_w2.weight.*expected .*8, 2"):
+            load_hf_weights_to_dspark(adapter, "test")
 
 
 def test_dflash_tp2_asymmetric_qwen_export_and_refit(

@@ -477,8 +477,8 @@ def _setup_distributed(rank, world_size, port, backend="nccl"):
 
     # Initialize the process group
     dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
-    # Set the device for this process
-    torch.cuda.set_device(rank)
+    if backend == "nccl":
+        torch.cuda.set_device(rank)
 
 
 def _cleanup_distributed():

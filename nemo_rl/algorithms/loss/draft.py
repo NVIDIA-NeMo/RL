@@ -24,6 +24,8 @@ from nemo_rl.config.constants import (
     DEFAULT_DRAFT_TOKEN_CHUNK_SIZE as DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
 )
 
+DRAFT_LOSS_METRIC_KEY = "draft_loss"
+
 # Every dtype the installed torch exposes gets its own header code, sorted by
 # name so all ranks agree. A shared fallback sentinel would let two ranks pass
 # *different* unsupported dtypes through the agreement check undetected.

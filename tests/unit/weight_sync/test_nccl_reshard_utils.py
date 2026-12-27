@@ -17,8 +17,8 @@
 Covers the metadata/placement logic in ``nemo_rl/weight_sync/nccl_reshard_utils.py``
 that runs on the train side to build the shared ``nccl_reshard_refit_info``:
 mesh construction, placement rules, expert grouping, and the top-level
-``build_nccl_reshard_refit_info``.  All pure functions — no GPU, no
-torch.distributed, no model object — so this module runs on CPU with no extras.
+``build_nccl_reshard_refit_info``. The manifest agreement test uses two CPU ranks
+with the Gloo backend.
 """
 
 import pickle
@@ -140,6 +140,15 @@ def test_rejects_unsupported_cotrained_draft_transports(transport: str) -> None:
     config.policy["draft"] = {"enabled": True, "model_name": "test/draft"}
     config.policy["generation"]["refit_transport"] = transport
     with pytest.raises(ValueError, match="co-training a draft model"):
+        check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_sglang_rejects_online_draft_refit() -> None:
+    config = _valid_nccl_reshard_config()
+    config.policy["draft"] = {"enabled": True, "model_name": "test/draft"}
+    config.policy["generation"] = {"backend": "sglang", "refit_transport": None}
+
+    with pytest.raises(ValueError, match="backend=sglang.*co-training"):
         check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

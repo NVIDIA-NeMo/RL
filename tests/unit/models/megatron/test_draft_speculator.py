@@ -22,6 +22,7 @@ import pytest
 from nemo_rl.models.policy.draft_config import (
     Eagle3DraftConfig,
     MegatronDFlashDraftConfig,
+    MegatronDSparkDraftConfig,
 )
 
 pytestmark = pytest.mark.mcore
@@ -112,6 +113,40 @@ def test_eagle3_speculator_delegates_existing_model_build(
     )
 
 
+@pytest.mark.parametrize(
+    "config",
+    [
+        MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=3,
+            anchors_per_sample=1,
+            mask_token_id=32,
+            target_hidden_state_layer_ids=[1],
+        ),
+        MegatronDSparkDraftConfig(
+            enabled=True,
+            block_size=4,
+            anchors_per_sample=1,
+            mask_token_id=32,
+            target_hidden_state_layer_ids=[1],
+        ),
+    ],
+)
+def test_block_draft_mask_id_must_fit_target_vocabulary(
+    config: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
+
+    speculator = resolve_draft_speculator(config)
+    assert speculator is not None
+    with pytest.raises(ValueError, match="mask_token_id=32"):
+        speculator.build_model(
+            model_provider=SimpleNamespace(vocab_size=32, num_layers=4),
+            pg_collection=SimpleNamespace(tp=None),
+            policy_model_chunk=MagicMock(),
+        )
+
+
 def test_dflash_provider_builds_body_from_target_dimensions() -> None:
     from nemo_rl.models.megatron.draft.dflash import DFlashBody
     from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
@@ -126,6 +161,7 @@ def test_dflash_provider_builds_body_from_target_dimensions() -> None:
     )
     provider = SimpleNamespace(
         hidden_size=32,
+        vocab_size=100,
         ffn_hidden_size=64,
         num_attention_heads=4,
         num_query_groups=2,

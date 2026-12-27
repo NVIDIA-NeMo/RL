@@ -96,7 +96,10 @@ def test_prepare_refit_info_builds_common_speculator_manifest(
 
 
 @pytest.mark.vllm
-def test_prepare_nccl_reshard_refit_info_builds_draft_manifest(monkeypatch):
+@pytest.mark.parametrize("include_draft", [True, False])
+def test_prepare_nccl_reshard_refit_info_builds_manifest(
+    monkeypatch, include_draft: bool
+) -> None:
     from nemo_rl.models.generation.vllm import vllm_backend
 
     draft_model = object()
@@ -119,29 +122,32 @@ def test_prepare_nccl_reshard_refit_info_builds_draft_manifest(monkeypatch):
         lambda: SimpleNamespace(rank_in_group=0, world_size=1),
     )
 
+    meta = {"shape": [2], "dtype": "torch.float32"}
+    misc_meta = {"model.norm.weight": meta}
+    if include_draft:
+        misc_meta["draft.model.weight"] = meta
     ext.prepare_nccl_reshard_refit_info(
         {
             "layer_names": [],
             "per_layer_params": {},
             "source_uses_real_reshard_op": False,
-            "misc_meta": {
-                "model.norm.weight": {
-                    "shape": [2],
-                    "dtype": "torch.float32",
-                },
-                "draft.model.weight": {
-                    "shape": [2],
-                    "dtype": "torch.float32",
-                },
-            },
+            "misc_meta": misc_meta,
         }
     )
 
     assert ext._draft_runtime_adapter is not None
     assert ext._draft_runtime_adapter.model is draft_model
-    assert ext._model_update_manifest is not None
-    assert ext._model_update_manifest.draft is not None
-    assert ext._model_update_manifest.draft.ordered_names == ("draft.model.weight",)
+    manifest = ext._model_update_manifest
+    assert manifest is not None
+    assert manifest.target.ordered_names == ("model.norm.weight",)
+    if include_draft:
+        assert manifest.draft is not None
+        assert manifest.draft.ordered_names == ("draft.model.weight",)
+    else:
+        assert manifest.draft is None
+        process = MagicMock()
+        ext._maybe_process_draft_after_loading(process)
+        process.assert_not_called()
     ext._validate_native_layerwise_refit.assert_called_once_with("nccl_reshard")
 
 

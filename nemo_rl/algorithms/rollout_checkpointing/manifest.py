@@ -29,7 +29,10 @@ from typing import TYPE_CHECKING, Any, Mapping, Optional
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
 from nemo_rl.experience.reward_penalties import CaptureRewardSettings
 from nemo_rl.experience.rollouts import get_effort_config, get_nemo_gym_thinking_tags
-from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+from nemo_rl.models.policy.draft_config import (
+    Eagle3DraftConfig,
+    MegatronBlockDraftConfig,
+)
 
 if TYPE_CHECKING:
     # Annotations only: importing the config at runtime would import
@@ -399,6 +402,8 @@ def bootstrap_compatibility_identity(
         and "token_chunk_size" not in draft.model_fields_set
     ):
         dumped["policy"]["draft"].pop("token_chunk_size", None)
+    if isinstance(draft, MegatronBlockDraftConfig):
+        dumped["policy"]["draft"].pop("update_probe_enabled", None)
     # Preserve the fingerprint and exclusion list stored by earlier versions.
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)

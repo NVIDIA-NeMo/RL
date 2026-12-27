@@ -15,8 +15,15 @@
 import pytest
 
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import (
+    check_policy as check_policy_compatibility,
+)
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.models.policy.draft_config import (
+    DraftOptimizerConfig,
     DSparkDraftConfig,
     Eagle3DraftConfig,
     MegatronDFlashDraftConfig,
@@ -175,6 +182,50 @@ def test_block_draft_keeps_vllm_at_cp1_during_packed_cp_training(
     generation["vllm_kwargs"][key] = 2
     with pytest.raises(ValueError, match=key):
         check_generation(generation, **policy)
+
+
+def test_block_draft_rejects_vllm_pipeline_parallelism(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"pipeline_parallel_size": 2, "async_engine": True},
+        "vllm_kwargs": {
+            "speculative_config": {
+                "method": block_draft.speculator_type,
+                "num_speculative_tokens": 3,
+            }
+        },
+    }
+    with pytest.raises(ValueError, match="pipeline_parallel_size"):
+        check_generation(generation, draft=block_draft, megatron_cfg={"enabled": True})
+
+
+def test_block_draft_rejects_sglang_online_refit(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    policy = _draft_config()
+    policy["generation"] = {"backend": "sglang"}
+    policy["draft"] = block_draft
+    with pytest.raises(ValueError, match="backend=sglang"):
+        check_cross_section(
+            GenerationTestConfig(policy=policy), entrypoint=EntryPoint.GRPO
+        )
+    policy["draft"] = block_draft.model_copy(update={"enabled": False})
+    check_cross_section(GenerationTestConfig(policy=policy), entrypoint=EntryPoint.GRPO)
+
+
+def test_block_draft_rejects_min_lr_above_learning_rate(
+    block_draft: MegatronDFlashDraftConfig | MegatronDSparkDraftConfig,
+) -> None:
+    draft = block_draft.model_copy(
+        update={"optimizer": DraftOptimizerConfig(lr=1e-5, min_lr=2e-5)}
+    )
+    config = GenerationTestConfig(
+        policy={"megatron_cfg": {"enabled": True}, "draft": draft}
+    )
+    with pytest.raises(ValueError, match="draft.optimizer.min_lr must not exceed lr"):
+        check_policy_compatibility(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_packed_block_draft_requires_split_training(

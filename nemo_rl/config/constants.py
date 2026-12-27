@@ -16,6 +16,7 @@
 DEFAULT_DRAFT_TOKEN_CHUNK_SIZE = 4096
 
 # Block drafters
+BLOCK_DRAFT_CP_SIZES = (1, 2, 4)
 BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
 # vLLM draft speculators

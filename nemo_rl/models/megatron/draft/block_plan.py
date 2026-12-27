@@ -251,14 +251,11 @@ def build_dflash_batch_plan(
 ) -> DFlashBatchPlan:
     """Build a deterministic, device-resident DFlash anchor schedule.
 
-    Called by DFlashSpeculator.prepare_batch in PR #3757.
+    For fixed eligible windows, the schedule depends on the sample ID,
+    optimizer step, seed and anchor slot. Packing can change eligibility
+    because a window must fit on one context parallel rank. Reordering
+    rows preserves anchors when their eligible windows stay the same.
 
-    The schedule for a row depends only on ``sample_ids[row]``,
-    ``optimizer_step``, ``seed`` and the anchor slot. It does not depend on the
-    row position, the microbatch split or the data-parallel rank. Thus, a
-    permuted or sliced batch keeps the same anchors for each sample.
-
-    Rows with the same ``sample_id`` get the same schedule. This is intentional.
     Give each rollout row a unique ID, for example from the group ID and the
     index in the group. Do not use one ID for all rollouts of a prompt. This
     function does not check uniqueness, because a check needs a host

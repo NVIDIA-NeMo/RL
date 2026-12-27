@@ -19,7 +19,10 @@ from typing import Any, Callable, Optional, TypeVar
 import torch
 import torch.distributed
 
-from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
+from nemo_rl.algorithms.loss.draft import (
+    DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+    DRAFT_LOSS_METRIC_KEY,
+)
 from nemo_rl.algorithms.loss.interfaces import (
     ROW_OUTPUT_KEYS,
     ROW_OUTPUTS_KEY,
@@ -361,13 +364,6 @@ class DraftLossWrapper:
             **kwargs,
         )
 
-        # Function-local import: step_state lives under models.megatron.draft,
-        # whose package import pulls the modelopt chain non-megatron users avoid.
-        from nemo_rl.models.megatron.draft.step_state import (
-            DRAFT_STEP_PAYLOAD_KEY,
-            DraftStepState,
-        )
-
         if self.draft_provider is None:
             loss_input, data = self.prepare_fn(
                 logits=next_token_logits,
@@ -396,6 +392,11 @@ class DraftLossWrapper:
                 context_parallel_group=self.context_parallel_group,
             )
         if self.defer_normalization:
+            from nemo_rl.models.megatron.draft.step_state import (
+                DRAFT_STEP_PAYLOAD_KEY,
+                DraftStepState,
+            )
+
             draft_loss = (stats.numerators * stats.weights).sum()
             # Deferred payloads are only consumed by the Megatron split API.
             metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
@@ -420,8 +421,6 @@ class DraftLossWrapper:
         draft_loss: torch.Tensor,
         metrics: dict[str, Any],
     ) -> tuple[torch.Tensor, dict[str, Any]]:
-        from nemo_rl.models.megatron.draft.step_state import DRAFT_LOSS_METRIC_KEY
-
         combined_loss = policy_loss + self.loss_weight * draft_loss
         draft_loss_value = float(draft_loss.detach().item())
         if not self.defer_normalization:

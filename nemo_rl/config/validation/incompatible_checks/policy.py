@@ -31,6 +31,7 @@ from nemo_rl.config.utils import (
     skip_reference_logprob,
 )
 from nemo_rl.models import policy as policy_schema
+from nemo_rl.models.policy.draft_config import MegatronBlockDraftConfig
 
 
 def _check_automodel(
@@ -518,7 +519,14 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
         # draft optimizer
-        if draft and draft.speculator_type == "eagle3" and draft.optimizer:
+        if (
+            draft
+            and (
+                draft.speculator_type == "eagle3"
+                or (isinstance(draft, MegatronBlockDraftConfig) and draft.enabled)
+            )
+            and draft.optimizer
+        ):
             optimizer = draft.optimizer
             if optimizer.min_lr is not None and optimizer.min_lr > optimizer.lr:
                 raise ValueError(f"{path}.draft.optimizer.min_lr must not exceed lr.")

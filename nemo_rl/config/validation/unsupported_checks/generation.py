@@ -106,6 +106,12 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 condition=f"training a {draft.speculator_type} draft with Megatron",
                 suggestion=f"set method={draft.speculator_type} and num_speculative_tokens to a positive integer.",
             )
+        if vllm.get("pipeline_parallel_size", 1) != 1:
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.pipeline_parallel_size",
+                condition=f"refitting a {draft.speculator_type} draft",
+                suggestion=f"set {path}.vllm_cfg.pipeline_parallel_size=1.",
+            )
         for key, size in unsupported_vllm_reshard_cp_sizes(generation):
             raise_unsupported_feature(
                 feature=f"{key}={size}",

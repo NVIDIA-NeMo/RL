@@ -62,6 +62,7 @@ from nemo_rl.models.megatron.draft.utils import (
 from nemo_rl.models.policy.draft_config import (
     DraftConfig,
     Eagle3DraftConfig,
+    MegatronBlockDraftConfig,
     MegatronDFlashDraftConfig,
     MegatronDSparkDraftConfig,
     coerce_draft_config,
@@ -488,6 +489,56 @@ class Eagle3Speculator:
         return export_eagle_weights_to_hf(model)
 
 
+def _build_block_draft_body(
+    config: MegatronBlockDraftConfig,
+    model_provider: ModelProviderMixin,
+    pg_collection: ProcessGroupCollection,
+) -> DFlashBody:
+    """Build the shared body with dimensions from the live target."""
+    if config.mask_token_id >= int(model_provider.vocab_size):
+        raise ValueError(
+            f"Draft mask_token_id={config.mask_token_id} must be smaller than "
+            f"the target vocabulary size ({model_provider.vocab_size})."
+        )
+    invalid_taps = [
+        layer_id
+        for layer_id in config.target_hidden_state_layer_ids
+        if layer_id >= int(model_provider.num_layers)
+    ]
+    if invalid_taps:
+        raise ValueError(
+            "Draft target hidden-state layer IDs exceed the target model: "
+            + ", ".join(str(layer_id) for layer_id in invalid_taps)
+        )
+
+    from megatron.core.model_parallel_config import ModelParallelConfig
+
+    parallel_config = ModelParallelConfig(
+        tensor_model_parallel_size=model_provider.tensor_model_parallel_size,
+        use_cpu_initialization=model_provider.use_cpu_initialization,
+        fp16=model_provider.fp16,
+        bf16=model_provider.bf16,
+        params_dtype=model_provider.params_dtype,
+        sequence_parallel=False,
+    )
+    return DFlashBody(
+        DFlashBodyConfig(
+            hidden_size=model_provider.hidden_size,
+            intermediate_size=model_provider.ffn_hidden_size,
+            num_attention_heads=model_provider.num_attention_heads,
+            num_key_value_heads=model_provider.num_query_groups,
+            head_dim=model_provider.kv_channels,
+            num_hidden_layers=config.num_layers,
+            num_target_taps=len(config.target_hidden_state_layer_ids),
+            rope_theta=model_provider.rotary_base,
+            rms_norm_eps=model_provider.layernorm_epsilon,
+            initializer_range=model_provider.init_method_std,
+        ),
+        tp_group=getattr(pg_collection, "tp", None),
+        parallel_config=parallel_config,
+    )
+
+
 @dataclass(frozen=True)
 class DFlashSpeculator:
     """DFlash body provider sharing embeddings and output head with the target."""
@@ -516,43 +567,7 @@ class DFlashSpeculator:
         del policy_model_chunk
         if not self.config.enabled:
             return None
-        invalid_taps = [
-            layer_id
-            for layer_id in self.config.target_hidden_state_layer_ids
-            if layer_id >= int(model_provider.num_layers)
-        ]
-        if invalid_taps:
-            raise ValueError(
-                "DFlash target hidden-state layer IDs exceed the target model: "
-                + ", ".join(str(layer_id) for layer_id in invalid_taps)
-            )
-
-        from megatron.core.model_parallel_config import ModelParallelConfig
-
-        parallel_config = ModelParallelConfig(
-            tensor_model_parallel_size=model_provider.tensor_model_parallel_size,
-            use_cpu_initialization=model_provider.use_cpu_initialization,
-            fp16=model_provider.fp16,
-            bf16=model_provider.bf16,
-            params_dtype=model_provider.params_dtype,
-            sequence_parallel=False,
-        )
-        body = DFlashBody(
-            DFlashBodyConfig(
-                hidden_size=model_provider.hidden_size,
-                intermediate_size=model_provider.ffn_hidden_size,
-                num_attention_heads=model_provider.num_attention_heads,
-                num_key_value_heads=model_provider.num_query_groups,
-                head_dim=model_provider.kv_channels,
-                num_hidden_layers=self.config.num_layers,
-                num_target_taps=len(self.config.target_hidden_state_layer_ids),
-                rope_theta=model_provider.rotary_base,
-                rms_norm_eps=model_provider.layernorm_epsilon,
-                initializer_range=model_provider.init_method_std,
-            ),
-            tp_group=getattr(pg_collection, "tp", None),
-            parallel_config=parallel_config,
-        )
+        body = _build_block_draft_body(self.config, model_provider, pg_collection)
         if self.config.model_name is not None:
             missing_keys, unexpected_keys = load_hf_weights_to_dflash(
                 body,
@@ -822,29 +837,7 @@ class DSparkSpeculator:
         draft_vocab_size = self.config.resolve_draft_vocab_size(
             target_vocab_size=target_vocab_size
         )
-        body_config = MegatronDFlashDraftConfig(
-            enabled=True,
-            model_name=None,
-            loss_weight=self.config.loss_weight,
-            gamma=self.config.block_size - 1,
-            anchors_per_sample=self.config.anchors_per_sample,
-            mask_token_id=self.config.mask_token_id,
-            target_hidden_state_layer_ids=self.config.target_hidden_state_layer_ids,
-            num_layers=self.config.num_layers,
-            seed=self.config.seed,
-            vocab_tile_size=self.config.vocab_tile_size,
-            max_cp_boundary_exclusion_fraction=(
-                self.config.max_cp_boundary_exclusion_fraction
-            ),
-            optimizer=self.config.optimizer,
-        )
-        body = DFlashSpeculator(body_config).build_model(
-            model_provider=model_provider,
-            pg_collection=pg_collection,
-            policy_model_chunk=policy_model_chunk,
-        )
-        if body is None:
-            raise RuntimeError("enabled DSpark provider did not build its body")
+        body = _build_block_draft_body(self.config, model_provider, pg_collection)
 
         from nemo_rl.models.megatron.draft.dspark_provider import (
             build_dspark_provider,

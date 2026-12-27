@@ -31,7 +31,6 @@ DRAFT_STEP_PAYLOAD_KEY = "_draft_step_payload"
 def _mock_step_state_without_megatron() -> tuple[types.ModuleType, types.ModuleType]:
     module = types.ModuleType("nemo_rl.models.megatron.draft.step_state")
     module.DRAFT_STEP_PAYLOAD_KEY = DRAFT_STEP_PAYLOAD_KEY
-    module.DRAFT_LOSS_METRIC_KEY = "draft_loss"
     module.DraftStepState = MagicMock()
     package = types.ModuleType("nemo_rl.models.megatron.draft")
     package.step_state = module
@@ -161,18 +160,20 @@ def test_draft_loss_wrapper_hides_transient_provider_output_from_policy_loss(
         data_dict=data,
         loss_weight=0.5,
         draft_provider=provider,
-        draft_normalization_counts=torch.tensor([1.0]),
+        draft_normalization_counts=torch.tensor([2.0]),
     )
 
     combined_loss, metrics = wrapper(
         next_token_logits=torch.randn(1, 2, 3),
         data=data,
         global_valid_seqs=torch.tensor(1.0),
-        global_valid_toks=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(4.0),
     )
 
-    assert combined_loss.item() == pytest.approx(4.0)
-    assert metrics["total_loss"] == pytest.approx(4.0)
+    # The weighted numerator is 1. Only Eagle3 normalizes by policy tokens.
+    expected = 3.25 if output_key == "eagle3_output" else 3.5
+    assert combined_loss.item() == pytest.approx(expected)
+    assert metrics["total_loss"] == pytest.approx(expected)
     assert data[output_key] is provider_output
     assert provider.loss_stats.call_args.kwargs["data"] is data
 

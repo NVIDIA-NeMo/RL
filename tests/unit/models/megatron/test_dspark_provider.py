@@ -28,6 +28,7 @@ def _load_provider_without_poisoning_packages() -> ModuleType:
     repository_root = Path(__file__).parents[4]
     package_names = (
         "nemo_rl",
+        "nemo_rl.config",
         "nemo_rl.algorithms",
         "nemo_rl.algorithms.loss",
         "nemo_rl.models",
@@ -35,6 +36,7 @@ def _load_provider_without_poisoning_packages() -> ModuleType:
         "nemo_rl.models.megatron.draft",
     )
     module_paths = (
+        ("nemo_rl.config.constants", "nemo_rl/config/constants.py"),
         ("nemo_rl.algorithms.loss.draft", "nemo_rl/algorithms/loss/draft.py"),
         ("nemo_rl.algorithms.loss.dspark", "nemo_rl/algorithms/loss/dspark.py"),
         (

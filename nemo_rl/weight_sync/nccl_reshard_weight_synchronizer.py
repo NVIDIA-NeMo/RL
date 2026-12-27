@@ -45,7 +45,6 @@ from typing import Any, Optional
 
 import ray
 
-from nemo_rl.config.utils import unsupported_vllm_reshard_cp_sizes
 from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
@@ -287,14 +286,6 @@ class NcclReshardWeightSynchronizer(WeightSynchronizer):
 
     def init_communicator(self) -> None:
         """Build both communicator families and the refit plan, over the whole fleet."""
-        generation_cfg = self._policy.cfg["generation"]
-        if generation_cfg["backend"] == "vllm":
-            # Reject before any collective, also for callers that skip the setup check.
-            for key, size in unsupported_vllm_reshard_cp_sizes(generation_cfg):
-                raise ValueError(
-                    f"{key} must be 1 for nccl_reshard refit (got {size})."
-                )
-
         self._build(
             desired_membership(
                 absent_shards=[],

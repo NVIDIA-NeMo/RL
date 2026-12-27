@@ -54,9 +54,13 @@ if TYPE_CHECKING:
     from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
-def sum_metric_values(values: np.ndarray | list[Any]) -> float:
-    """Sum metric payloads without asking NumPy to materialize CUDA tensors."""
-    if isinstance(values, np.ndarray):
+def sum_metric_values(
+    values: np.ndarray | list[Any] | torch.Tensor | int | float,
+) -> float:
+    """Sum scalar or batched metrics without materializing CUDA tensors in NumPy."""
+    if isinstance(values, torch.Tensor):
+        return float(values.detach().sum().item())
+    if not isinstance(values, list):
         return float(np.sum(values).item())
 
     total = 0.0

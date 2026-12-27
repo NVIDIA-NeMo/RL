@@ -1278,6 +1278,16 @@ def _normalize_draft_state_dict(state: Mapping[str, Tensor]) -> dict[str, Tensor
     return normalized
 
 
+def _check_checkpoint_shape(
+    name: str, tensor: Tensor, expected: tuple[int, ...]
+) -> None:
+    """Validate the full HF tensor before selecting any local TP shard."""
+    if tuple(tensor.shape) != expected:
+        raise RuntimeError(
+            f"[draft] {name} has checkpoint shape {tuple(tensor.shape)}, expected {expected}."
+        )
+
+
 def _load_normalized_hf_weights_to_dflash(
     model: torch.nn.Module,
     normalized_state: Mapping[str, Tensor],
@@ -1291,9 +1301,12 @@ def _load_normalized_hf_weights_to_dflash(
     for parameter_name in model_state:
         if parameter_name not in normalized_state:
             continue
-        _, split_axis = _dflash_weight_layout(
+        logical_shape, split_axis = _dflash_weight_layout(
             parameter_name,
             config=unwrapped_model.config,
+        )
+        _check_checkpoint_shape(
+            parameter_name, normalized_state[parameter_name], logical_shape
         )
         mapped_state[parameter_name] = _shard_to_local_tp(
             parameter_name=parameter_name,
@@ -1346,6 +1359,11 @@ def load_hf_weights_to_dspark(
         if tensor is None:
             missing.append(name)
             continue
+        if name == "markov_head.markov_w2.weight":
+            head = adapter.markov_head
+            _check_checkpoint_shape(
+                name, tensor, (head.draft_vocab_size, head.markov_rank)
+            )
         mapped_heads[name] = _shard_to_local_tp(
             parameter_name=name,
             tensor=tensor,

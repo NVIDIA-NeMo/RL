@@ -165,14 +165,12 @@ def test_block_draft_config_drops_only_default_inherited_eagle3_keys() -> None:
 
 def test_dflash_config_rejects_duplicate_target_taps() -> None:
     with pytest.raises(ValidationError, match="unique"):
-        MegatronDFlashDraftConfig.model_validate(
-            {
-                "enabled": True,
-                "gamma": 5,
-                "anchors_per_sample": 4,
-                "mask_token_id": 151665,
-                "target_hidden_state_layer_ids": [1, 1],
-            }
+        MegatronDFlashDraftConfig(
+            enabled=True,
+            gamma=5,
+            anchors_per_sample=4,
+            mask_token_id=151665,
+            target_hidden_state_layer_ids=[1, 1],
         )
 
 

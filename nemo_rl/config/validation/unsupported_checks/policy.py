@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import BLOCK_DRAFT_CP_SIZES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
@@ -417,7 +418,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
             )
         if cp > 1 and (
-            cp not in (2, 4)
+            cp not in BLOCK_DRAFT_CP_SIZES
             or not packing_enabled
             or entrypoint != EntryPoint.SINGLE_CONTROLLER
         ):

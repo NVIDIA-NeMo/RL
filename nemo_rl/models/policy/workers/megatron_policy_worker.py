@@ -77,7 +77,10 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
-from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.constants import (
+    BLOCK_DRAFT_CP_SIZES,
+    REFITTABLE_FP8_KV_CACHE_DTYPES,
+)
 from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
@@ -342,7 +345,7 @@ def _validate_draft_training_setup(
         unsupported.append("pipeline_model_parallel_size must be 1")
     if virtual_pipeline_size not in (None, 1):
         unsupported.append("virtual_pipeline_model_parallel_size must be 1")
-    if context_parallel_size not in (1, 2, 4):
+    if context_parallel_size not in BLOCK_DRAFT_CP_SIZES:
         unsupported.append("context_parallel_size must be one of 1, 2, or 4")
     if context_parallel_size > 1:
         if not draft_provider.supports_context_parallel:

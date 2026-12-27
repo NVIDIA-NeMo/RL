@@ -51,7 +51,7 @@ Non-colocated SGLang generation is supported with Automodel or Megatron policies
 
 The last pipeline stage owns the Megatron draft model. During refit, it broadcasts the tensor names, shapes, and dtypes to its pipeline group and streams the draft tensors after the policy weights. If export fails, each rank in the group reports the error.
 
-For online draft training, use colocated CUDA IPC or collective broadcast. The vLLM checkpoint engine, sparse transports, `nccl_reshard`, ModelOpt real-quant refit, and the vLLM reload API do not support co-trained draft weights. A fixed drafter can use `nccl_reshard` because only the target changes. For this transport, set both vLLM `decode_context_parallel_size` and `prefill_context_parallel_size` to 1 or leave them unset.
+For online draft training with vLLM, use colocated CUDA IPC or collective broadcast. SGLang transfers only the target weights. The vLLM checkpoint engine, sparse transports, `nccl_reshard`, ModelOpt real-quant refit, and the vLLM reload API do not support co-trained draft weights. A fixed drafter can use `nccl_reshard` because only the target changes. For this transport, under `policy.generation.vllm_kwargs`, set both `decode_context_parallel_size` and `prefill_context_parallel_size` to 1 or leave them unset.
 
 ## Refit Performance Options
 

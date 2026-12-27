@@ -76,7 +76,7 @@ def test_dspark_builds_an_asymmetric_qwen_attention_body() -> None:
             model_name=None,
             block_size=8,
             anchors_per_sample=2,
-            mask_token_id=151669,
+            mask_token_id=31,
             target_hidden_state_layer_ids=[1, 12, 23, 34, 45],
             num_layers=5,
             markov_rank=8,

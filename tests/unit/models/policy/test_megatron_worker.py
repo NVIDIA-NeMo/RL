@@ -382,6 +382,29 @@ def test_hybrid_fp8_kv_calibration_and_refit(include_q: bool) -> None:
     assert emitted == pytest.approx(expected)
 
 
+def test_refit_stream_matches_target_fp8_scales_and_draft_metadata() -> None:
+    worker = _fp8_kv_worker()
+    worker._refit_prequant_names = set()
+    worker._calculate_refit_param_info = MagicMock(return_value=[])
+    worker.megatron_bridge.export_hf_weights.return_value = [
+        ("model.weight", torch.ones(2))
+    ]
+    worker._draft_weights_for_refit = MagicMock(
+        return_value=[("draft.fc.weight", torch.ones(3))]
+    )
+
+    metadata = worker._prepare_source_refit_info()
+    worker._draft_weights_for_refit.assert_called_once_with(metadata_only=True)
+    stream = list(worker._iter_params_with_optional_kv_scales())
+
+    assert stream[0][0] == "model.weight"
+    assert any(name.endswith(".k_scale") for name, _ in stream[1:-1])
+    assert stream[-1][0] == "draft.fc.weight"
+    assert list(metadata.items()) == [
+        (name, (tensor.shape, tensor.dtype)) for name, tensor in stream
+    ]
+
+
 def test_fp8_kv_attention_prefixes_match_bridge_registries() -> None:
     from megatron.bridge.models.conversion.model_bridge import (
         MegatronModelBridge,
