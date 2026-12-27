@@ -182,6 +182,7 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # Async GRPO requires importance sampling correction enabled
     # Set to true when async_grpo.enabled is true
     use_importance_sampling_correction: bool = False
+    sequence_is_log_ratio_reduction: Literal["sum", "mean"] = "sum"
     # --- Truncated importance sampling ---
     # Type of truncated importance sampling:
     #   "tis"          – clamp IS weights to [min, max], where min defaults to 0
@@ -383,6 +384,7 @@ class ClippedPGLossFn(LossFunction):
         self.kl_input_clamp_value = cfg.kl_input_clamp_value
         self.kl_output_clamp_value = cfg.kl_output_clamp_value
         self.use_importance_sampling_correction = cfg.use_importance_sampling_correction
+        self.sequence_is_log_ratio_reduction = cfg.sequence_is_log_ratio_reduction
         # Type of truncated importance sampling:
         # "tis" | "icepop" | "adaptive-ppo-clip" | "seq-mask-tis"
         self.truncated_importance_sampling_type = cfg.truncated_importance_sampling_type
@@ -835,12 +837,26 @@ class ClippedPGLossFn(LossFunction):
             # importance weights in this mode.
             actor_importance_weights_expanded = None
         elif self.sequence_level_importance_ratios:
-            # importance weight w_i = exp(Σ_t (log π_actor − log π_behaviour))
-            seq_lp_diff = ((prev_logprobs - generation_logprobs) * mask).sum(dim=-1)
+            log_ratio = prev_logprobs - generation_logprobs
+            if self.sequence_is_log_ratio_reduction == "mean":
+                seq_lp_diff = masked_mean(log_ratio.float(), mask, dim=-1)
+            else:
+                seq_lp_diff = (log_ratio * mask).sum(dim=-1)
             actor_importance_weights = torch.exp(seq_lp_diff).detach()
-            actor_importance_weights = torch.nan_to_num(
-                actor_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
-            )
+            if (
+                self.truncated_importance_sampling_type == "tis"
+                and self.truncated_importance_sampling_ratio is not None
+            ):
+                # Keep finite log ratios that overflow exp above the TIS cap for clipping and diagnostics.
+                actor_importance_weights = torch.where(
+                    torch.isfinite(seq_lp_diff),
+                    actor_importance_weights,
+                    0.0,
+                )
+            else:
+                actor_importance_weights = torch.nan_to_num(
+                    actor_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
+                )
             # Broadcast to token dimension so we can reuse existing reduction
             actor_importance_weights_expanded = actor_importance_weights.unsqueeze(-1)
         else:
