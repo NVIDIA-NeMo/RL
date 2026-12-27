@@ -200,6 +200,11 @@ def test_reshard_refreshes_derived_weights_only_on_static_draft_owner(
 
     for version in (1, 2):
         assert ext._nccl_reshard_refit_impl(lambda: published.append(version))
+    # A failed finalization must never publish a partial target to the drafter.
+    with pytest.raises(RuntimeError, match="finalize failed"):
+        ext._nccl_reshard_refit_impl(
+            MagicMock(side_effect=RuntimeError("finalize failed"))
+        )
     assert refreshed == ([1, 2] if owns_draft and not refits_draft else [])
 
 
