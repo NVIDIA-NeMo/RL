@@ -174,18 +174,14 @@ def test_draft_loss_wrapper_hides_transient_provider_output_from_policy_loss(
     expected = 3.25 if output_key == "eagle3_output" else 3.5
     assert combined_loss.item() == pytest.approx(expected)
     assert metrics["total_loss"] == pytest.approx(expected)
+    assert wrapper.draft_loss_fn is None
     assert data[output_key] is provider_output
     assert provider.loss_stats.call_args.kwargs["data"] is data
 
 
 @patch("nemo_rl.algorithms.loss.wrapper.DraftCrossEntropyLossFn")
 def test_draft_loss_wrapper_forwards_token_chunk_size(mock_draft_loss_cls):
-    """The configured tile size must reach the loss fn, not just the wrapper.
-
-    ``policy.draft.token_chunk_size`` only bounds peak activation memory if it
-    survives the wrapper hand-off; a default swallowed here would look like a
-    silent OOM regression at the tile boundary.
-    """
+    """The fallback loss uses the requested chunk size when no provider is set."""
     from nemo_rl.algorithms.loss.wrapper import DraftLossWrapper
 
     data = BatchedDataDict({})
@@ -393,7 +389,9 @@ def _build_draft_batch(draft_vocab_size, d2t):
     }
 
 
-def _eagle3_draft_wrapper(d2t, *, defer_normalization=False):
+def _eagle3_draft_wrapper(
+    d2t, *, defer_normalization=False, token_chunk_size=DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
+):
     from nemo_rl.algorithms.loss import prepare_loss_input
     from nemo_rl.algorithms.loss.wrapper import DraftLossWrapper
     from nemo_rl.models.megatron.draft.training import Eagle3Speculator
@@ -408,7 +406,7 @@ def _eagle3_draft_wrapper(d2t, *, defer_normalization=False):
         draft_provider=Eagle3Speculator(
             config=SimpleNamespace(
                 speculator_type="eagle3",
-                token_chunk_size=DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+                token_chunk_size=token_chunk_size,
             )
         ),
     )
@@ -429,6 +427,28 @@ def _packed_eagle3_data(batch):
             ),
         }
     )
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("packed", [False, True])
+def test_eagle3_provider_uses_configured_tile_size(packed: bool) -> None:
+    pytest.importorskip("megatron.core")
+    from nemo_rl.algorithms.loss import loss_functions
+
+    batch = _build_draft_batch(11, None)
+    wrapper = _eagle3_draft_wrapper(None, token_chunk_size=2)
+    with patch.object(
+        loss_functions,
+        "streaming_vocab_parallel_soft_ce",
+        wraps=loss_functions.streaming_vocab_parallel_soft_ce,
+    ) as soft_ce:
+        wrapper(
+            next_token_logits=batch["packed_logits" if packed else "logits"],
+            data=_packed_eagle3_data(batch) if packed else batch["data"],
+            global_valid_seqs=None,
+            global_valid_toks=batch["global_valid_toks"],
+        )
+    assert soft_ce.call_args.kwargs["token_chunk_size"] == 2
 
 
 @pytest.mark.mcore

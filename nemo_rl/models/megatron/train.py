@@ -54,7 +54,6 @@ from nemo_rl.algorithms.loss import (
     prepare_packed_loss_input,
     wrap_loss_fn_with_input_preparation,
 )
-from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
@@ -413,6 +412,7 @@ def forward_with_post_processing_fn(
                 "draft hidden capture requires a draft provider and model"
             )
         draft_provider.forward(
+            policy_logits=output_tensor,
             policy_model=model,
             draft_model=draft_model,
             captured_states=captured_states,
@@ -801,13 +801,6 @@ class LossPostProcessor:
                 defer_normalization=self.defer_draft_normalization,
                 draft_provider=self.draft_provider,
                 draft_normalization_counts=self.draft_normalization_counts,
-                token_chunk_size=int(
-                    getattr(
-                        self.cfg["draft"],
-                        "token_chunk_size",
-                        DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-                    )
-                ),
             )
 
         loss_fn_wrapped = partial(

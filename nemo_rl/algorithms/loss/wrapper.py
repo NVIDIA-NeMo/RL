@@ -333,9 +333,13 @@ class DraftLossWrapper:
         self.draft_normalization_counts = draft_normalization_counts
         if prepare_fn is None and draft_provider is None:
             raise ValueError("prepare_fn is required without a draft provider.")
-        self.draft_loss_fn = DraftCrossEntropyLossFn(
-            vocab_parallel_group=vocab_parallel_group,
-            token_chunk_size=token_chunk_size,
+        self.draft_loss_fn = (
+            DraftCrossEntropyLossFn(
+                vocab_parallel_group=vocab_parallel_group,
+                token_chunk_size=token_chunk_size,
+            )
+            if draft_provider is None
+            else None
         )
 
     def __call__(
@@ -365,6 +369,7 @@ class DraftLossWrapper:
         )
 
         if self.draft_provider is None:
+            assert self.draft_loss_fn is not None
             loss_input, data = self.prepare_fn(
                 logits=next_token_logits,
                 data=data,

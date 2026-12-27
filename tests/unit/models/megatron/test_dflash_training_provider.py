@@ -285,13 +285,17 @@ def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner(
     captured = CapturedStates(
         hidden_states=torch.randn(cp_local_length, 1, 2 * hidden_size),
         inputs_embeds=torch.randn(cp_local_length, 1, hidden_size),
-        output_hidden=torch.randn(cp_local_length, 1, hidden_size),
         sequence_layout=layout,
         sequence_is_reconstructed=True,
     )
     cp_group = object()
 
+    policy_logits = torch.randn(
+        1, cp_local_length, vocab_size, dtype=torch.float32, requires_grad=True
+    )
+    original_logits = policy_logits.detach().clone()
     provider.forward(
+        policy_logits=policy_logits,
         policy_model=target,
         draft_model=draft,
         captured_states=captured,
@@ -349,8 +353,10 @@ def test_dflash_provider_consumes_reconstructed_sp_captures_on_cp_owner(
     )
     assert stats.counts.sum() > 0
     assert output.selected_teacher_logits is not None
-    assert captured.output_hidden is not None
-    all_logits = captured.output_hidden[:, 0] @ output.output_weight.T
+    assert not output.selected_teacher_logits.requires_grad
+    assert output.selected_teacher_logits.dtype == policy_logits.dtype
+    torch.testing.assert_close(policy_logits, original_logits)
+    all_logits = original_logits[0]
     torch.testing.assert_close(
         output.selected_teacher_logits,
         (all_logits / temperature)[output.plan.local_query_positions[:, :-1]],
@@ -439,20 +445,12 @@ def test_captured_layout_validation_rejects_mismatches_with_provider_label(
         (
             CapturedStates(hidden_states=hidden, inputs_embeds=embeds),
             layout,
-            "packed target output hidden states were not captured",
-        ),
-        (
-            CapturedStates(
-                hidden_states=hidden, inputs_embeds=embeds, output_hidden=embeds
-            ),
-            layout,
             "different sequence layouts",
         ),
         (
             CapturedStates(
                 hidden_states=hidden,
                 inputs_embeds=embeds,
-                output_hidden=embeds,
                 sequence_layout=build_layout(11),
             ),
             layout,
@@ -469,7 +467,6 @@ def test_captured_layout_validation_rejects_mismatches_with_provider_label(
             CapturedStates(
                 hidden_states=hidden,
                 inputs_embeds=embeds,
-                output_hidden=embeds,
                 sequence_layout=layout,
             ),
             layout,
@@ -489,7 +486,6 @@ def test_captured_layout_validation_rejects_mismatches_with_provider_label(
             captured_states=CapturedStates(
                 hidden_states=hidden,
                 inputs_embeds=embeds,
-                output_hidden=embeds,
                 sequence_layout=layout,
                 sequence_is_reconstructed=True,
             ),
@@ -501,7 +497,6 @@ def test_captured_layout_validation_rejects_mismatches_with_provider_label(
         captured_states=CapturedStates(
             hidden_states=hidden,
             inputs_embeds=embeds,
-            output_hidden=embeds,
             sequence_layout=build_layout(12),
             sequence_is_reconstructed=True,
         ),

@@ -175,6 +175,20 @@ def _check_cp_boundary_exclusion(
         )
 
 
+def _packed_teacher_logits(
+    policy_logits: Tensor | None,
+    positions: Tensor,
+    sampling_params: TrainingSamplingParams | None,
+) -> Tensor:
+    """Select the policy's local vocabulary shard before policy temperature scaling."""
+    if policy_logits is None:
+        raise RuntimeError("Packed draft training requires policy logits")
+    # Advanced indexing copies the rows, so in-place scaling leaves the policy intact.
+    return apply_temperature_scaling(
+        policy_logits.detach()[0, positions], sampling_params
+    )
+
+
 def _validate_captured_sequence_layout(
     *,
     captured_states: CapturedStates,
@@ -193,10 +207,6 @@ def _validate_captured_sequence_layout(
         raise RuntimeError(f"{label} training did not capture target hidden states")
     if inputs_embeds is None:
         raise RuntimeError(f"{label} training did not capture target embeddings")
-    if sequence_layout is not None and captured_states.output_hidden is None:
-        raise RuntimeError(
-            f"{label} packed target output hidden states were not captured"
-        )
     if captured_states.sequence_layout is not sequence_layout:
         captured_layout = captured_states.sequence_layout
         layouts_match = (
@@ -286,6 +296,7 @@ class DraftTrainingProvider(Protocol):
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
         sampling_params: TrainingSamplingParams | None = None,
+        policy_logits: Tensor | None = None,
     ) -> None:
         """Run method-specific draft forward and attach its transient output."""
         ...
@@ -382,8 +393,9 @@ class Eagle3Speculator:
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
         sampling_params: TrainingSamplingParams | None = None,
+        policy_logits: Tensor | None = None,
     ) -> None:
-        del policy_model, sampling_params
+        del policy_model, sampling_params, policy_logits
         del input_ids_cp_local
         del optimizer_step
         del sequence_layout
@@ -636,6 +648,7 @@ class DFlashSpeculator:
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
         sampling_params: TrainingSamplingParams | None = None,
+        policy_logits: Tensor | None = None,
     ) -> None:
         # The sequence layout already carries the packed segment boundaries.
         del attention_mask, packed_seq_params
@@ -686,14 +699,8 @@ class DFlashSpeculator:
         output_weight = get_policy_lm_head_weight(policy_model).detach()
         selected_teacher_logits = None
         if sequence_layout is not None:
-            assert captured_states.output_hidden is not None
-            output_hidden = captured_states.output_hidden.detach().transpose(0, 1)
-            selected_teacher_hidden = output_hidden[
-                0,
-                plan.local_query_positions[:, :-1],
-            ]
-            selected_teacher_logits = apply_temperature_scaling(
-                selected_teacher_hidden @ output_weight.T, sampling_params
+            selected_teacher_logits = _packed_teacher_logits(
+                policy_logits, plan.local_query_positions[:, :-1], sampling_params
             )
         data[self.packed_output_key] = DFlashForwardOutput(
             hidden=draft_model(
@@ -989,6 +996,7 @@ class DSparkSpeculator:
         context_parallel_group: torch.distributed.ProcessGroup | None,
         tensor_parallel_group: torch.distributed.ProcessGroup | None,
         sampling_params: TrainingSamplingParams | None = None,
+        policy_logits: Tensor | None = None,
     ) -> None:
         # The sequence layout already carries the packed segment boundaries.
         del attention_mask, packed_seq_params
@@ -1041,14 +1049,8 @@ class DSparkSpeculator:
         output_weight = get_policy_lm_head_weight(policy_model).detach()
         selected_teacher_logits = None
         if sequence_layout is not None:
-            assert captured_states.output_hidden is not None
-            output_hidden = captured_states.output_hidden.detach().transpose(0, 1)
-            selected_teacher_hidden = output_hidden[
-                0,
-                plan.local_query_positions,
-            ]
-            selected_teacher_logits = apply_temperature_scaling(
-                selected_teacher_hidden @ output_weight.T, sampling_params
+            selected_teacher_logits = _packed_teacher_logits(
+                policy_logits, plan.local_query_positions, sampling_params
             )
         data[self.packed_output_key] = DSparkForwardOutput(
             hidden=adapter.body(

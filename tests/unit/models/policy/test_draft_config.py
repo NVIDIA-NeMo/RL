@@ -187,6 +187,16 @@ _BLOCK_DRAFT_BASE = {
     [
         (
             MegatronDFlashDraftConfig,
+            {"gamma": 5, "target_hidden_state_layer_ids": [17, 1]},
+            "increasing order",
+        ),
+        (
+            MegatronDSparkDraftConfig,
+            {"block_size": 7, "target_hidden_state_layer_ids": [17, 1]},
+            "increasing order",
+        ),
+        (
+            MegatronDFlashDraftConfig,
             {"gamma": 5, "target_hidden_state_layer_ids": [-1, 17]},
             "non-negative",
         ),
@@ -230,6 +240,8 @@ _BLOCK_DRAFT_BASE = {
         ),
     ],
     ids=[
+        "dflash-reversed-taps",
+        "dspark-reversed-taps",
         "dflash-negative-tap",
         "dspark-negative-tap",
         "dspark-duplicate-tap",

@@ -1713,7 +1713,10 @@ class TestLossPostProcessor:
     def test_packed_draft_gradient_correction_is_cp_invariant(
         self, cp_size: int
     ) -> None:
-        from nemo_rl.models.megatron.draft.step_state import DraftStepState
+        from nemo_rl.models.megatron.draft.step_state import (
+            DRAFT_STEP_PAYLOAD_KEY,
+            DraftStepState,
+        )
         from nemo_rl.models.megatron.train import LossPostProcessor
 
         raw_numerator = 12.0
@@ -1723,13 +1726,17 @@ class TestLossPostProcessor:
         owner_parameter = torch.nn.Parameter(torch.tensor(2.0))
         mock_loss_fn = MagicMock()
         mock_loss_fn.input_type = LossInputType.LOGIT
-        packed_wrapper = MagicMock(
-            side_effect=lambda *_args, **_kwargs: (
-                owner_parameter * raw_numerator,
-                {},
-            )
+        packed_wrapper = MagicMock(return_value=(torch.tensor(0.0), {"loss": 0.0}))
+        cfg = {
+            "sequence_packing": {"enabled": True, "fuse_loss": False},
+            "draft": SimpleNamespace(loss_weight=1.0),
+        }
+        provider = MagicMock(packed_output_key="dflash_output")
+        provider.loss_stats.return_value = DraftLossStats(
+            numerators=owner_parameter.reshape(1) * raw_numerator,
+            counts=torch.tensor([draft_count]),
+            weights=torch.ones(1),
         )
-        cfg = {"sequence_packing": {"enabled": True, "fuse_loss": False}}
 
         with (
             patch(
@@ -1752,11 +1759,15 @@ class TestLossPostProcessor:
                 cfg=cfg,
                 num_microbatches=num_microbatches,
                 cp_normalize=True,
+                draft_provider=provider,
+                defer_draft_normalization=True,
             )
             wrapped_loss = post_processor(
-                data_dict=MagicMock(), packed_seq_params=MagicMock()
+                data_dict=MagicMock(),
+                packed_seq_params=MagicMock(),
+                global_valid_toks=torch.tensor(1.0),
             )
-            local_loss, _ = wrapped_loss(torch.tensor(0.0))
+            local_loss, metrics = wrapped_loss(torch.tensor(0.0))
             mcore_scaled_loss = local_loss * cp_size / num_microbatches
             mcore_scaled_loss.backward()
 
@@ -1777,12 +1788,7 @@ class TestLossPostProcessor:
         draft_parameter.grad_norm_group = "draft"
         draft_parameter.main_grad = reduced_main_grad.clone()
         state = DraftStepState()
-        stats = DraftLossStats(
-            numerators=torch.tensor([raw_numerator]),
-            counts=torch.tensor([draft_count]),
-            weights=torch.ones(1),
-        )
-        state.accumulate(state.metric_payload(stats))
+        state.accumulate(metrics[DRAFT_STEP_PAYLOAD_KEY])
         state.set_global_counts(torch.tensor([draft_count]))
 
         state.correct_main_grads(

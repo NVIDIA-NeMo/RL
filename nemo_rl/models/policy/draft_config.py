@@ -199,6 +199,12 @@ class _MegatronBlockDraftConfigBase(BaseModel, extra="forbid"):
             self.target_hidden_state_layer_ids
         ):
             raise ValueError("target hidden-state layer IDs must be unique")
+        if self.target_hidden_state_layer_ids != sorted(
+            self.target_hidden_state_layer_ids
+        ):
+            raise ValueError(
+                "target hidden-state layer IDs must be in increasing order"
+            )
         return self
 
     @model_validator(mode="before")
@@ -297,7 +303,7 @@ def _speculator_type(v: Any) -> str:
     fails with ``union_tag_not_found``). Mirrors the pre-union implicit-
     eagle3-only default.
     """
-    if isinstance(v, (MegatronDFlashDraftConfig, MegatronDSparkDraftConfig)):
+    if isinstance(v, MegatronBlockDraftConfig):
         return f"megatron_{v.speculator_type}"
     if isinstance(v, Mapping):
         tag = v.get("speculator_type", "eagle3")
@@ -342,16 +348,7 @@ def coerce_draft_config(
     ``MasterConfig`` validation normally produces the model, but ``PolicyConfig``
     is a TypedDict, so callers that assemble one by hand still pass a plain dict.
     """
-    if config is None or isinstance(
-        config,
-        (
-            Eagle3DraftConfig,
-            DSparkDraftConfig,
-            DFlashDraftConfig,
-            MegatronDFlashDraftConfig,
-            MegatronDSparkDraftConfig,
-        ),
-    ):
+    if config is None or isinstance(config, AnyDraftConfig):
         return config
     return _DRAFT_CONFIG_ADAPTER.validate_python(config)
 
