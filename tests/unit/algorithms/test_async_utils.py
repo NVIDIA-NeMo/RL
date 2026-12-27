@@ -531,6 +531,44 @@ class TestReplayBufferImplCheckpointing:
             torch.tensor([[1.0, 2.0], [1.0, 2.0]]),
         )
 
+    def test_local_actor_side_checkpoint_filters_consumed_task_indices(self, tmp_path):
+        checkpoint_path = tmp_path / "replay_buffer.pt"
+        source = ReplayBufferImpl(max_size=10, drop_incomplete_targets_on_restore=False)
+        for task_index in (100, 101):
+            assert (
+                source.add(
+                    {
+                        "batch": {"data": f"task_{task_index}"},
+                        "rollout_metrics": {},
+                        "_ng_task_index": task_index,
+                    },
+                    weight_version=4,
+                    target_weight_version=5,
+                )
+                == "success"
+            )
+
+        assert source.save_to_path(str(checkpoint_path)) == 2
+
+        restored = ReplayBufferImpl(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        metadata = restored.load_from_path(
+            str(checkpoint_path),
+            num_prompts_per_step=2,
+            current_training_step=5,
+            max_age_steps=1,
+            consumed_task_indices=[100],
+        )
+
+        assert metadata == {
+            "num_trajectories": 2,
+            "next_ng_task_index": 102,
+            RETAINED_TASK_INDICES_KEY: [101],
+        }
+        assert restored.size() == 1
+        assert restored.get_trajectories_needed(5, 2) == 1
+
     def test_local_restore_merges_pre_taskset_batches_with_new_batches(self, tmp_path):
         def flat_group(agent_name: str, *, with_attribution_key: bool) -> dict:
             batch = BatchedDataDict(
@@ -1143,6 +1181,79 @@ class TestReplayBuffer:
         debug_info = ray.get(buffer.get_debug_info.remote())
         assert debug_info["trajectory_versions"] == [4]
         assert debug_info["target_weight_versions"] == [5]
+        assert not ray.get(buffer.has_complete_batch.remote(5, 2))
+        assert ray.get(buffer.get_trajectories_needed.remote(5, 2)) == 1
+
+        ray.kill(buffer)
+
+    def test_replay_buffer_restore_reages_against_current_training_step(self):
+        """Restored trajectories stale against current_training_step are dropped and watermark resets."""
+        buffer = ReplayBuffer.remote(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        # t1 (v=0, target=2) was fresh at save step 2 (age 2 <= max_age_steps=2),
+        # but is stale when resuming at current_training_step=3 (age 3 > 2).
+        # t2 (v=1, target=3) remains fresh at step 3 (age 2 <= 2).
+        state = {
+            "trajectories": [
+                {"batch": {"data": "t1_stale_at_step3"}},
+                {"batch": {"data": "t2_fresh_at_step3"}},
+            ],
+            "trajectory_versions": [0, 1],
+            "target_weight_versions": [2, 3],
+            "last_target_weight_already_generated": 3,
+            "max_size": 10,
+        }
+
+        ray.get(
+            buffer.load_state_dict.remote(
+                state,
+                current_training_step=3,
+                max_age_steps=2,
+            )
+        )
+
+        debug_info = ray.get(buffer.get_debug_info.remote())
+        assert debug_info["trajectory_versions"] == [1]
+        assert debug_info["target_weight_versions"] == [3]
+        assert ray.get(buffer.get_last_target_weight_already_generated.remote()) == 2
+
+        ray.kill(buffer)
+
+    def test_replay_buffer_restore_reconciles_consumed_task_indices_and_resets_watermark(
+        self,
+    ):
+        """Age-valid current-target rows in consumed_task_indices are dropped and watermark resets."""
+        from nemo_rl.experience.interfaces import NEMO_GYM_TASK_INDEX_KEY
+
+        buffer = ReplayBuffer.remote(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        # Both rows are age-valid (v=4 at step 5, max_age_steps=2) and target step 5,
+        # so task_index=100 can only be dropped by consumed_task_indices reconciliation.
+        state = {
+            "trajectories": [
+                {"batch": {"data": "already_trained"}, NEMO_GYM_TASK_INDEX_KEY: 100},
+                {"batch": {"data": "still_pending"}, NEMO_GYM_TASK_INDEX_KEY: 101},
+            ],
+            "trajectory_versions": [4, 4],
+            "target_weight_versions": [5, 5],
+            "last_target_weight_already_generated": 5,
+            "max_size": 10,
+        }
+
+        ray.get(
+            buffer.load_state_dict.remote(
+                state,
+                current_training_step=5,
+                max_age_steps=2,
+                consumed_task_indices=[100],
+            )
+        )
+
+        assert ray.get(buffer.size.remote()) == 1
+        assert ray.get(buffer.get_held_task_indices.remote()) == [101]
+        assert ray.get(buffer.get_last_target_weight_already_generated.remote()) == 4
         assert not ray.get(buffer.has_complete_batch.remote(5, 2))
         assert ray.get(buffer.get_trajectories_needed.remote(5, 2)) == 1
 
