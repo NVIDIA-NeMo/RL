@@ -700,7 +700,7 @@ def build_nccl_reshard_refit_info(
             "layer_to_pp_stage must be provided when pp_size > 1"
         )
 
-    # Non-expert params partition ranks by (tp, dp); expert params partition
+    # Non-expert params partition ranks by (tp, cp, dp). Expert params partition
     # them by (etp, ep, edp), matching MCore's separate expert rank grid.
     def _build_train_src_meshes(num_gpus: int, rank_offset: int, stage_pp: int):
         non_expert_mesh, non_expert_dim_map = build_mesh_info(
@@ -711,13 +711,8 @@ def build_nccl_reshard_refit_info(
             cp_size=cp_size,
             pp_size=stage_pp,
         )
-        # cp_size=1 on purpose: Megatron-Core lays experts out with a separate
-        # rank generator whose CP size is 1, folding the CP ranks into the
-        # expert data-parallel dim.  Emitting a CP axis here would make CP -
-        # not EP - the innermost dim, so `global_rank % ep_size` would recover
-        # the wrong EP coord (e.g. TP1/PP1/EP2/CP2 would yield EP [0,0,1,1]
-        # instead of MCore's [0,1,0,1]).  Training CP is unchanged; only the
-        # expert mesh drops the axis.
+        # Megatron builds a separate expert mesh with CP=1 and derives expert
+        # DP from the remaining ranks. Dense CP peers can own different experts.
         expert_mesh, expert_dim_map = build_mesh_info(
             num_gpus,
             rank_offset=rank_offset,

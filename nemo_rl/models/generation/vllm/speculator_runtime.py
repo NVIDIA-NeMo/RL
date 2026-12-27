@@ -16,9 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Iterable, Literal, Mapping, Sequence
-
-import torch
+from typing import Any, Collection, Iterable, Literal, Sequence
 
 from nemo_rl.config.utils import is_speculator_type
 
@@ -85,19 +83,15 @@ class ModelUpdateManifest:
     draft: WeightComponentManifest | None
 
     @classmethod
-    def from_state_dict_info(
+    def from_names(
         cls,
-        state_dict_info: Mapping[str, tuple[Sequence[int], torch.dtype]],
+        names: Collection[str],
         *,
         target_owner_ranks: tuple[int, ...],
         draft_owner_ranks: tuple[int, ...],
     ) -> ModelUpdateManifest:
-        target_names = tuple(
-            name for name in state_dict_info if not name.startswith("draft.")
-        )
-        draft_names = tuple(
-            name for name in state_dict_info if name.startswith("draft.")
-        )
+        target_names = tuple(name for name in names if not name.startswith("draft."))
+        draft_names = tuple(name for name in names if name.startswith("draft."))
 
         target = WeightComponentManifest(
             ordered_names=target_names,

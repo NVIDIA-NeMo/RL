@@ -113,7 +113,7 @@ The derived metadata (`nccl_reshard_refit_info`) contains, per parameter:
 
 * `name` — the HF parameter name (per-expert MoE weights are grouped into a single `...experts.{gate,up,down}_proj.weight` entry of shape `[num_experts, ...]`, tagged with `grouped_expert_proj`);
 * `global_shape` in canonical HF layout and the transfer `dtype`: BF16 for quantized sources, otherwise the original source dtype;
-* `src_mesh_info` / `src_placements` — the training-side rank mesh (`MeshInfo`) and DTensor-style `Shard`/`Replicate` placements, derived from training TP, EP, PP and CP. Dense weights replicate across CP ranks. The expert mesh includes these ranks in its data parallel dimension;
+* `src_mesh_info` / `src_placements` — the training-side rank mesh (`MeshInfo`) and DTensor-style `Shard`/`Replicate` placements, derived from training TP, EP, PP and CP. Dense weights replicate across CP ranks. Megatron builds a separate expert mesh with CP set to one. Dense CP peers can own different experts.
 * `dst_mesh_info` / `dst_placements` — the same for the generation side (TP mesh, or an EP mesh for experts when vLLM expert parallelism is enabled);
 * `pp_stage` — which training PP stage owns the parameter (present when `pp_size > 1`), used to route it to the right per-stage communicator.
 

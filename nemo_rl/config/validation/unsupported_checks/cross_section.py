@@ -446,7 +446,10 @@ def _check_nccl_reshard_refit(
             raise_unsupported_feature(
                 feature=f"{key}={size}",
                 condition="using nccl_reshard refit",
-                suggestion=f"set {key}=1.",
+                suggestion=(
+                    f"remove {key} and leave the context parallel sizes unset "
+                    "or set them to 1 under policy.generation.vllm_kwargs."
+                ),
             )
 
         # weight precision

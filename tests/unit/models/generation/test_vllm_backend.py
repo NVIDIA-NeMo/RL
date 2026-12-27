@@ -122,14 +122,23 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
         lambda: SimpleNamespace(rank_in_group=0, world_size=1),
     )
 
+    monkeypatch.setattr(
+        "nemo_rl.weight_sync.xferdtensor.follow_source_reshard_path",
+        lambda source_uses_real_op: None,
+    )
+    bulk = {
+        "name": "model.layers.0.weight",
+        "src_placements": [],
+        "dst_placements": [],
+    }
     meta = {"shape": [2], "dtype": "torch.float32"}
     misc_meta = {"model.norm.weight": meta}
     if include_draft:
         misc_meta["draft.model.weight"] = meta
     ext.prepare_nccl_reshard_refit_info(
         {
-            "layer_names": [],
-            "per_layer_params": {},
+            "layer_names": ["model.layers.0"],
+            "per_layer_params": {"model.layers.0": [bulk]},
             "source_uses_real_reshard_op": False,
             "misc_meta": misc_meta,
         }
@@ -139,7 +148,7 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
     assert ext._draft_runtime_adapter.model is draft_model
     manifest = ext._model_update_manifest
     assert manifest is not None
-    assert manifest.target.ordered_names == ("model.norm.weight",)
+    assert manifest.target.ordered_names == (bulk["name"], "model.norm.weight")
     if include_draft:
         assert manifest.draft is not None
         assert manifest.draft.ordered_names == ("draft.model.weight",)
@@ -149,6 +158,49 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
         ext._maybe_process_draft_after_loading(process)
         process.assert_not_called()
     ext._validate_native_layerwise_refit.assert_called_once_with("nccl_reshard")
+
+
+@pytest.mark.vllm
+def test_reshard_context_parallel_defaults() -> None:
+    from dataclasses import fields
+
+    from vllm.engine.arg_utils import EngineArgs
+
+    from nemo_rl.config.utils import VLLM_RESHARD_CP_KEYS
+
+    defaults = {field.name: field.default for field in fields(EngineArgs)}
+    assert [defaults[key] for key in VLLM_RESHARD_CP_KEYS] == [1, 1]
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "owns_draft,refits_draft", [(True, False), (False, False), (True, True)]
+)
+def test_reshard_refreshes_derived_weights_only_on_static_draft_owner(
+    monkeypatch: pytest.MonkeyPatch, owns_draft: bool, refits_draft: bool
+) -> None:
+    from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
+
+    ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
+    ext.pp_comm_groups = {}
+    ext.nccl_reshard_refit_info = {"layer_names": []}
+    ext._receive_and_load_misc_params = MagicMock()
+    ext._draft_runtime_adapter = SimpleNamespace(is_owner=owns_draft)
+    ext._model_update_manifest = SimpleNamespace(
+        draft=object() if refits_draft else None
+    )
+    published = []
+    refreshed = []
+    ext.model_runner = SimpleNamespace(
+        on_target_weights_replaced=lambda: refreshed.append(published[-1])
+    )
+    for name in ("Stream", "synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, MagicMock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+
+    for version in (1, 2):
+        assert ext._nccl_reshard_refit_impl(lambda: published.append(version))
+    assert refreshed == ([1, 2] if owns_draft and not refits_draft else [])
 
 
 @pytest.mark.vllm
@@ -209,7 +261,7 @@ def test_native_refit_validation_accepts_dense_draft(monkeypatch, transport):
 def _draft_manifest(*, draft_owner_ranks=(0,)):
     from nemo_rl.models.generation.vllm.speculator_runtime import ModelUpdateManifest
 
-    return ModelUpdateManifest.from_state_dict_info(
+    return ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "draft.model.weight": ((2,), torch.float32),
@@ -469,7 +521,7 @@ def test_maybe_process_draft_after_loading(
         ext._model_update_manifest = (
             _draft_manifest()
             if has_draft
-            else ModelUpdateManifest.from_state_dict_info(
+            else ModelUpdateManifest.from_names(
                 {"model.weight": ((2,), torch.float32)},
                 target_owner_ranks=(0,),
                 draft_owner_ranks=(),
@@ -559,7 +611,7 @@ def test_common_speculator_refit_drops_tied_alias_then_finalizes_target_and_draf
         pp_rank=0,
         pp_size=1,
     )
-    ext._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
+    ext._model_update_manifest = ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "lm_head.weight": ((2,), torch.float32),
@@ -677,7 +729,7 @@ def test_nccl_reshard_misc_stream_requires_draft_coverage(monkeypatch, deliver_d
     }
     ext.nccl_reshard_refit_info = {"misc_meta": misc_meta}
     ext.model_update_group = object()
-    ext._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
+    ext._model_update_manifest = ModelUpdateManifest.from_names(
         {
             "model.layers.0.weight": ((2,), torch.float32),
             "model.norm.weight": ((2,), torch.float32),
