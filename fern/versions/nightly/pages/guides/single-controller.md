@@ -692,7 +692,7 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 | `in_flight_weight_updates` | Always effectively true; `false`-equivalent behavior is not yet supported (drain-gate tracked in [issue #2625](https://github.com/NVIDIA-NeMo/RL/issues/2625)) |
 | *(no legacy equivalent — matches legacy full-batch train semantics)* | `min_groups_for_streaming_train: ${grpo.num_prompts_per_step}`, or `${ppo.num_prompts_per_step}` on a PPO run |
 | *(no legacy equivalent — matches legacy `max_trajectory_age + 1` batches in flight)* | `max_inflight_prompts: num_prompts_per_step × (max_lookahead_versions + 1)` |
-| *(no legacy equivalent — legacy sizes its buffer to `num_prompts_per_step × max_trajectory_age_steps × 2`)* | `max_buffered_rollouts: num_prompts_per_step × (lookahead + 1)`, using `warmup_lookahead_versions` when set and `max_lookahead_versions` otherwise (tight — see the [Config → behavior map](#config-behavior-map) for per-sampler values) |
+| *(no legacy equivalent — legacy sizes its buffer to `num_prompts_per_step × max_trajectory_age_steps × 2` for GRPO, or `num_prompts_per_step × max(max_trajectory_age_steps, warmup_generation_lead_steps) × 2` for PPO)* | `max_buffered_rollouts: num_prompts_per_step × (lookahead + 1)`, using `warmup_lookahead_versions` when set and `max_lookahead_versions` otherwise (tight — see the [Config → behavior map](#config-behavior-map) for per-sampler values) |
 
 ## Known Missing Features
 

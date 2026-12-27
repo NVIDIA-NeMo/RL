@@ -57,7 +57,7 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 
    If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to upstream drift or omits checks needed by the recipe, trace `examples/run_single_controller.py` for the current CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to report any helper drift to the repository developers.
 
-3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement, weight-synchronizer construction (e.g., native MCore refit timeout), or unwired sparse refit transports (`vllm_zmq_sparse` / `vllm_s3_sparse`), so a local pass is not runtime or convergence proof.
+3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement, post-tokenizer derived generation checks, filesystem `save_data_plane` setup checks, weight-synchronizer construction (e.g., native MCore refit timeout), or unwired sparse refit transports (`vllm_zmq_sparse` / `vllm_s3_sparse`), so a local pass is not runtime or convergence proof.
 
 ### Step 4: Switch Launcher & Offer Smoke Comparison
 

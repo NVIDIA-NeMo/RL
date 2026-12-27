@@ -121,7 +121,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     )
     from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
     from nemo_rl.data_plane.interfaces import backend_config
-    from nemo_rl.models.generation import resolve_generation_class
     from nemo_rl.utils.config import register_omegaconf_resolvers
 
     register_omegaconf_resolvers()
@@ -132,9 +131,6 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     )
     validate_single_controller_config(master_config)
     backend_config(master_config.data_plane)
-    resolve_generation_class(master_config.policy["generation"]).validate_settings(
-        master_config
-    )
     _build_loss_fn(master_config)
     print(
         "SC static config checks passed "
