@@ -1066,6 +1066,13 @@ COUNTER_KEY_SEP = "|"
 HISTOGRAM_SUM_PART = "sum"
 HISTOGRAM_COUNT_PART = "count"
 
+_SPEC_DRAFT_TOKENS = "vllm:spec_decode_num_draft_tokens"
+_SPEC_VERIFIED_TOKENS = "vllm:spec_decode_num_verified_tokens"
+_SPEC_ACCEPTED_TOKENS = "vllm:spec_decode_num_accepted_tokens"
+_SPEC_TOKEN_COUNTERS = frozenset(
+    {_SPEC_DRAFT_TOKENS, _SPEC_VERIFIED_TOKENS, _SPEC_ACCEPTED_TOKENS}
+)
+
 # Metric names kept from a worker's snapshot. The snapshot carries every series
 # vLLM exposes (~40), and forwarding all of them would put unbounded,
 # version-dependent cardinality on the step metrics.
@@ -1133,6 +1140,11 @@ def aggregate_spec_decode_counters(
             else:
                 counters[metric_name] += value
 
+    # A partial verified count would mix denominators from different workers.
+    if _SPEC_VERIFIED_TOKENS in counters and any(
+        not _SPEC_TOKEN_COUNTERS.issubset(report) for report in worker_metrics
+    ):
+        del counters[_SPEC_VERIFIED_TOKENS]
     return dict(counters)
 
 
@@ -1270,6 +1282,9 @@ def compute_spec_decode_metrics(
             - vllm/spec_num_accepted_tokens: Total tokens accepted
             - vllm/spec_acceptance_length: Average accepted tokens per draft + 1
             - vllm/spec_acceptance_rate: Ratio of accepted to draft tokens
+            - vllm/spec_num_verified_tokens: Draft tokens verified by the target
+            - vllm/spec_verification_rate: Ratio of verified to draft tokens
+            - vllm/spec_acceptance_rate_given_verified: Accepted over verified tokens
             - vllm/{metric}-{position}: Per-position acceptance counts
             - vllm/spec_acceptance_rate-pos-{position}: Per-position acceptance rates
     """
@@ -1277,8 +1292,8 @@ def compute_spec_decode_metrics(
     delta = {k: end_counters.get(k, 0.0) - start_counters.get(k, 0.0) for k in keys}
 
     num_drafts = delta.get("vllm:spec_decode_num_drafts", 0.0)
-    num_draft_tokens = delta.get("vllm:spec_decode_num_draft_tokens", 0.0)
-    num_accepted_tokens = delta.get("vllm:spec_decode_num_accepted_tokens", 0.0)
+    num_draft_tokens = delta.get(_SPEC_DRAFT_TOKENS, 0.0)
+    num_accepted_tokens = delta.get(_SPEC_ACCEPTED_TOKENS, 0.0)
 
     # acceptance_length = 1 + (accepted / drafts) represents average tokens
     # generated per draft batch (1 target model token + accepted draft tokens)
@@ -1306,6 +1321,25 @@ def compute_spec_decode_metrics(
                 spec_metrics[f"vllm/spec_acceptance_rate-pos-{position}"] = (
                     value / num_drafts
                 )
+
+    # An empty initial snapshot precedes engine startup. A partial one has no
+    # reliable baseline for the verified count.
+    if not _SPEC_TOKEN_COUNTERS.issubset(end_counters) or (
+        start_counters and not _SPEC_TOKEN_COUNTERS.issubset(start_counters)
+    ):
+        return spec_metrics
+
+    num_verified_tokens = delta[_SPEC_VERIFIED_TOKENS]
+    if 0 <= num_accepted_tokens <= num_verified_tokens <= num_draft_tokens:
+        spec_metrics["vllm/spec_num_verified_tokens"] = num_verified_tokens
+        if num_draft_tokens > 0:
+            spec_metrics["vllm/spec_verification_rate"] = (
+                num_verified_tokens / num_draft_tokens
+            )
+        if num_verified_tokens > 0:
+            spec_metrics["vllm/spec_acceptance_rate_given_verified"] = (
+                num_accepted_tokens / num_verified_tokens
+            )
 
     return spec_metrics
 
