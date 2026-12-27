@@ -75,32 +75,6 @@ def maybe_configure_engine_reaping_env(enabled: bool) -> None:
     os.environ.setdefault("RAY_process_group_cleanup_enabled", "1")
 
 
-def resolve_generation_class(
-    generation_config: GenerationConfig,
-) -> type[GenerationInterface]:
-    """Map `generation_config` to its GenerationInterface class."""
-    backend = generation_config["backend"]
-    if backend == "vllm":
-        from nemo_rl.models.generation.vllm import VllmGeneration
-
-        return VllmGeneration
-    if backend == "sglang":
-        from nemo_rl.models.generation.sglang.sglang_generation import (
-            SGLangGeneration,
-        )
-
-        return SGLangGeneration
-    if backend == "megatron":
-        from nemo_rl.models.generation.megatron import megatron_generation_cls
-
-        return megatron_generation_cls(generation_config)
-    if backend == "trtllm":
-        from nemo_rl.models.generation.trtllm import TrtllmGeneration
-
-        return TrtllmGeneration
-    raise ValueError(f"Unknown generation backend: {backend!r}")
-
-
 def draft_full_refit_enabled(policy_cfg: dict) -> bool:
     """Whether the trainer streams the drafter's FULL weight set on refit.
 
