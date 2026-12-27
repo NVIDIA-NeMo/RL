@@ -441,7 +441,7 @@ policy:
       http_server_num_replicas: 8
 ```
 
-For a complete example, see `examples/configs/recipes/llm/grpo-llama3.2-1b-instruct-1n8g-megatron_generation.yaml`.
+For a complete example, see `examples/configs/recipes/llm/grpo-nanov3-30BA3B-2n8g-megatron_generation-noncolocated-async-gym.yaml`.
 
 ## Extend with New Backends
 
