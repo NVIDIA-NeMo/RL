@@ -152,14 +152,8 @@ def test_owner_without_a_draft_model_is_a_setup_error() -> None:
 
 
 def test_model_update_manifest_is_ordered_and_component_aware() -> None:
-    state_dict_info = {
-        "model.layers.0.weight": ((2, 3), torch.bfloat16),
-        "draft.model.layers.0.weight": ((4, 3), torch.float32),
-        "model.norm.weight": ((3,), torch.bfloat16),
-    }
-
-    manifest = ModelUpdateManifest.from_state_dict_info(
-        state_dict_info,
+    manifest = ModelUpdateManifest.from_names(
+        ("model.layers.0.weight", "draft.model.layers.0.weight", "model.norm.weight"),
         target_owner_ranks=(0, 1),
         draft_owner_ranks=(1,),
     )
@@ -175,7 +169,7 @@ def test_model_update_manifest_is_ordered_and_component_aware() -> None:
 
 
 def test_model_update_coverage_requires_every_input_exactly_once() -> None:
-    manifest = ModelUpdateManifest.from_state_dict_info(
+    manifest = ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "draft.model.weight": ((2,), torch.float32),
@@ -201,7 +195,7 @@ def test_model_update_coverage_requires_every_input_exactly_once() -> None:
 
 
 def test_model_update_coverage_require_covered_checks_only_named_subset() -> None:
-    manifest = ModelUpdateManifest.from_state_dict_info(
+    manifest = ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "draft.model.weight": ((2,), torch.float32),
@@ -221,7 +215,7 @@ def test_model_update_coverage_require_covered_checks_only_named_subset() -> Non
 
 
 def test_non_owner_records_draft_skip_but_still_requires_transport_coverage() -> None:
-    manifest = ModelUpdateManifest.from_state_dict_info(
+    manifest = ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "draft.model.weight": ((2,), torch.float32),

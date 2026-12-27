@@ -122,14 +122,23 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
         lambda: SimpleNamespace(rank_in_group=0, world_size=1),
     )
 
+    monkeypatch.setattr(
+        "nemo_rl.weight_sync.xferdtensor.follow_source_reshard_path",
+        lambda source_uses_real_op: None,
+    )
+    bulk = {
+        "name": "model.layers.0.weight",
+        "src_placements": [],
+        "dst_placements": [],
+    }
     meta = {"shape": [2], "dtype": "torch.float32"}
     misc_meta = {"model.norm.weight": meta}
     if include_draft:
         misc_meta["draft.model.weight"] = meta
     ext.prepare_nccl_reshard_refit_info(
         {
-            "layer_names": [],
-            "per_layer_params": {},
+            "layer_names": ["model.layers.0"],
+            "per_layer_params": {"model.layers.0": [bulk]},
             "source_uses_real_reshard_op": False,
             "misc_meta": misc_meta,
         }
@@ -139,7 +148,7 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
     assert ext._draft_runtime_adapter.model is draft_model
     manifest = ext._model_update_manifest
     assert manifest is not None
-    assert manifest.target.ordered_names == ("model.norm.weight",)
+    assert manifest.target.ordered_names == (bulk["name"], "model.norm.weight")
     if include_draft:
         assert manifest.draft is not None
         assert manifest.draft.ordered_names == ("draft.model.weight",)
@@ -149,6 +158,49 @@ def test_prepare_nccl_reshard_refit_info_builds_manifest(
         ext._maybe_process_draft_after_loading(process)
         process.assert_not_called()
     ext._validate_native_layerwise_refit.assert_called_once_with("nccl_reshard")
+
+
+@pytest.mark.vllm
+def test_reshard_context_parallel_defaults() -> None:
+    from dataclasses import fields
+
+    from vllm.engine.arg_utils import EngineArgs
+
+    from nemo_rl.config.utils import VLLM_RESHARD_CP_KEYS
+
+    defaults = {field.name: field.default for field in fields(EngineArgs)}
+    assert [defaults[key] for key in VLLM_RESHARD_CP_KEYS] == [1, 1]
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "owns_draft,refits_draft", [(True, False), (False, False), (True, True)]
+)
+def test_reshard_refreshes_derived_weights_only_on_static_draft_owner(
+    monkeypatch: pytest.MonkeyPatch, owns_draft: bool, refits_draft: bool
+) -> None:
+    from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
+
+    ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
+    ext.pp_comm_groups = {}
+    ext.nccl_reshard_refit_info = {"layer_names": []}
+    ext._receive_and_load_misc_params = MagicMock()
+    ext._draft_runtime_adapter = SimpleNamespace(is_owner=owns_draft)
+    ext._model_update_manifest = SimpleNamespace(
+        draft=object() if refits_draft else None
+    )
+    published = []
+    refreshed = []
+    ext.model_runner = SimpleNamespace(
+        on_target_weights_replaced=lambda: refreshed.append(published[-1])
+    )
+    for name in ("Stream", "synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, MagicMock())
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+
+    for version in (1, 2):
+        assert ext._nccl_reshard_refit_impl(lambda: published.append(version))
+    assert refreshed == ([1, 2] if owns_draft and not refits_draft else [])
 
 
 @pytest.mark.vllm
@@ -209,7 +261,7 @@ def test_native_refit_validation_accepts_dense_draft(monkeypatch, transport):
 def _draft_manifest(*, draft_owner_ranks=(0,)):
     from nemo_rl.models.generation.vllm.speculator_runtime import ModelUpdateManifest
 
-    return ModelUpdateManifest.from_state_dict_info(
+    return ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "draft.model.weight": ((2,), torch.float32),
@@ -469,7 +521,7 @@ def test_maybe_process_draft_after_loading(
         ext._model_update_manifest = (
             _draft_manifest()
             if has_draft
-            else ModelUpdateManifest.from_state_dict_info(
+            else ModelUpdateManifest.from_names(
                 {"model.weight": ((2,), torch.float32)},
                 target_owner_ranks=(0,),
                 draft_owner_ranks=(),
@@ -559,7 +611,7 @@ def test_common_speculator_refit_drops_tied_alias_then_finalizes_target_and_draf
         pp_rank=0,
         pp_size=1,
     )
-    ext._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
+    ext._model_update_manifest = ModelUpdateManifest.from_names(
         {
             "model.weight": ((2,), torch.float32),
             "lm_head.weight": ((2,), torch.float32),
@@ -677,7 +729,7 @@ def test_nccl_reshard_misc_stream_requires_draft_coverage(monkeypatch, deliver_d
     }
     ext.nccl_reshard_refit_info = {"misc_meta": misc_meta}
     ext.model_update_group = object()
-    ext._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
+    ext._model_update_manifest = ModelUpdateManifest.from_names(
         {
             "model.layers.0.weight": ((2,), torch.float32),
             "model.norm.weight": ((2,), torch.float32),
@@ -5102,7 +5154,9 @@ def test_eagle3_owner_rejects_dspark_only_extras(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_eagle3_megatron_partial_manifest_accepted(monkeypatch):
+def test_eagle3_megatron_partial_manifest_requires_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The megatron eagle3 exporter streams a PARTIAL drafter (midlayer.*
     alias, no embed_tokens) and relies on drafter module sharing; exact-key
     validation must only apply to the Automodel full stream."""
@@ -5122,6 +5176,11 @@ def test_eagle3_megatron_partial_manifest_accepted(monkeypatch):
         "draft.lm_head.weight": ((4, 4), torch.bfloat16),
         "draft.d2t": ((4,), torch.int64),
     }
+    monkeypatch.setenv(vllm_backend.DRAFT_DISABLE_MODULE_SHARING_ENV, "lm_head")
+    with pytest.raises(RuntimeError, match=r"requires draft\.lm_head\.weight"):
+        ext.prepare_refit_info(
+            {k: v for k, v in info.items() if k != "draft.lm_head.weight"}
+        )
     ext.prepare_refit_info(info)
     assert ext.state_dict_info is info
 
@@ -5151,34 +5210,57 @@ def test_eagle3_megatron_partial_manifest_without_drafter_hard_fails_at_prepare(
 
 
 @pytest.mark.vllm
-def test_eagle3_megatron_partial_stream_skips_alias_guard():
-    """Loading the megatron partial stream through target-shared modules is
-    the pre-existing behavior and must not trip the full-stream alias guard."""
-    from nemo_rl.models.generation.vllm.vllm_backend import (
-        VllmInternalWorkerExtension,
-    )
+@pytest.mark.parametrize("shared", [False, True])
+def test_eagle3_partial_refit_preserves_the_policy_head(shared: bool) -> None:
+    from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
 
     ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
-    shared_head = SimpleNamespace(weight=torch.zeros(4, 2))
+    target_head = SimpleNamespace(weight=torch.ones(4, 2))
+    draft_head = target_head if shared else SimpleNamespace(weight=torch.zeros(4, 2))
+
+    def load_weights(weights: list[tuple[str, torch.Tensor]]) -> None:
+        [(name, tensor)] = weights
+        assert name == "lm_head.weight"
+        draft_head.weight.copy_(tensor)
+
     drafter = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=None),
-        lm_head=shared_head,
+        lm_head=draft_head,
         named_parameters=lambda: [],
         named_modules=lambda: [],
-        load_weights=MagicMock(),
+        load_weights=load_weights,
     )
     ext.model_runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(method="eagle3")
         ),
         speculator=SimpleNamespace(model=drafter),
-        model=SimpleNamespace(
-            model=SimpleNamespace(embed_tokens=None), lm_head=shared_head
-        ),
+        model=SimpleNamespace(lm_head=target_head),
     )
-    weights = [("lm_head.weight", torch.zeros(4, 2))]
-    ext._load_draft_weights(weights)
-    drafter.load_weights.assert_called_once()
+    weights = [("lm_head.weight", torch.full((4, 2), 3.0))]
+    if shared:
+        with pytest.raises(RuntimeError, match="lm_head.*share storage"):
+            ext._load_draft_weights(weights)
+    else:
+        assert ext._load_draft_weights(weights)
+        torch.testing.assert_close(draft_head.weight, weights[0][1])
+    torch.testing.assert_close(target_head.weight, torch.ones(4, 2))
+
+
+@pytest.mark.vllm
+def test_eagle3_partial_refit_keeps_embedding_sharing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    from nemo_rl.models.generation.vllm.draft_utils import disable_draft_module_sharing
+
+    monkeypatch.setattr(eagle_utils, "_should_share", eagle_utils._should_share)
+    disable_draft_module_sharing(head_only=True)
+    eagle = SimpleNamespace(has_own_lm_head=False, has_own_embed_tokens=False)
+    assert not eagle_utils._should_share(eagle, "has_own_lm_head", None, None)
+    assert eagle_utils._should_share(eagle, "has_own_embed_tokens", None, None)
+    eagle.has_own_embed_tokens = True
+    assert not eagle_utils._should_share(eagle, "has_own_embed_tokens", None, None)
 
 
 @pytest.mark.vllm

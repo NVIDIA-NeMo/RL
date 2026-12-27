@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import socket
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Literal, Optional, Protocol
@@ -99,6 +99,8 @@ WeightUpdateFinalizer = Callable[[], None]
 
 if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
     disable_draft_module_sharing()
+elif os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "lm_head":
+    disable_draft_module_sharing(head_only=True)
 
 
 class IPCWeightManifestError(RuntimeError):
@@ -1083,7 +1085,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         # Reject before storing any refit state. The draft check needs this
         # refit's manifest, so it runs again once the manifest exists.
         self._validate_native_layerwise_refit()
-        self._prepare_model_update_manifest(state_dict_info)
+        self._prepare_model_update_manifest(state_dict_info.keys())
         self._reject_native_refit_of_trtllm_moe_draft()
         if uses_identity_radio(self.model_runner.model):
             prefetch_radio_checkpoint_index(self.model_config)
@@ -1118,7 +1120,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             if fp8._is_fp8_weight(name, self.model_runner.model)
         ]
 
-    def _prepare_model_update_manifest(self, state_dict_info: dict[str, Any]) -> None:
+    def _prepare_model_update_manifest(self, names: Collection[str]) -> None:
         """Bind target and draft metadata to the live speculative runtime."""
         pp_group = get_pp_group()
         pp_rank = int(getattr(pp_group, "rank_in_group", 0))
@@ -1134,7 +1136,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 pp_rank=pp_rank,
                 pp_size=pp_size,
             )
-        elif any(name.startswith("draft.") for name in state_dict_info):
+        elif any(name.startswith("draft.") for name in names):
             raise SpeculatorRuntimeError(
                 f"draft weights require a supported speculator_type, got "
                 f"{speculator_type!r} with vLLM={vllm.__version__}"
@@ -1145,8 +1147,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             if self._draft_runtime_adapter is not None
             else ()
         )
-        self._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
-            state_dict_info,
+        self._model_update_manifest = ModelUpdateManifest.from_names(
+            names,
             target_owner_ranks=tuple(range(pp_size)),
             draft_owner_ranks=draft_owner_ranks,
         )
@@ -1258,8 +1260,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if not draft_weights:
             return False
 
-        # A megatron partial stream (no embed_tokens) skips the alias guard.
-        strict_cotraining = _is_full_draft_stream([name for name, _ in draft_weights])
         if runtime_adapter is not None:
             if not runtime_adapter.is_owner:
                 return False
@@ -1276,7 +1276,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             # disappears between prepare and load.
             draft_model = self._get_drafter_model()
             if draft_model is None:
-                if strict_cotraining:
+                if _is_full_draft_stream([name for name, _ in draft_weights]):
                     if _draft_owns_speculator(self.model_runner, method):
                         # Draft co-training streams every draft weight on each
                         # refit; an owning rank without a speculator would
@@ -1294,8 +1294,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     "[draft] Received draft weights but vLLM drafter is unavailable; skipping draft update."
                 )
                 return False
-        if strict_cotraining:
-            _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
+        # A partial EAGLE3 refit can contain just the trained output head.
+        _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
         draft_model.load_weights(weights=draft_weights)
         return True
@@ -2642,21 +2642,13 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         follow_source_reshard_path(refit_info["source_uses_real_reshard_op"])
         refit_info = restore_refit_info_placements(refit_info)
-        state_dict_info = {
-            param["name"]: (
-                tuple(param["global_shape"]),
-                _STR_TO_DTYPE[param["dtype"]],
-            )
+        names = [
+            param["name"]
             for layer_name in refit_info["layer_names"]
             for param in refit_info["per_layer_params"][layer_name]
-        }
-        state_dict_info.update(
-            {
-                name: (tuple(meta["shape"]), _STR_TO_DTYPE[meta["dtype"]])
-                for name, meta in refit_info.get("misc_meta", {}).items()
-            }
-        )
-        self._prepare_model_update_manifest(state_dict_info)
+        ]
+        names.extend(refit_info.get("misc_meta", {}))
+        self._prepare_model_update_manifest(names)
         # The draft check needs this refit's manifest, so it runs before storing.
         self._reject_native_refit_of_trtllm_moe_draft()
         self.nccl_reshard_refit_info = (  # pyrefly: ignore[implicitly-defined-attribute]
@@ -3138,6 +3130,18 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         # rejects FP8 KV cache above because its static scales are outside this
         # targeted MoE lifecycle.
         finalize()
+        # A static drafter can keep a quantized copy of the target head.
+        adapter = self._draft_runtime_adapter
+        manifest = self._model_update_manifest
+        if (
+            adapter is not None
+            and adapter.is_owner
+            and manifest is not None
+            and manifest.draft is None
+        ):
+            refresh = getattr(self.model_runner, "on_target_weights_replaced", None)
+            if refresh is not None:
+                refresh()
 
         torch.cuda.empty_cache()
         return True

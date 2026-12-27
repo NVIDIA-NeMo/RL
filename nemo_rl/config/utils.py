@@ -342,13 +342,17 @@ def is_vllm_checkpoint_engine_transport(transport: object) -> bool:
     return isinstance(transport, str) and (transport == "nixl" or ":" in transport)
 
 
+# Mirror the pinned EngineArgs defaults without importing vLLM on the driver.
+VLLM_RESHARD_CP_KEYS = ("decode_context_parallel_size", "prefill_context_parallel_size")
+
+
 def unsupported_vllm_reshard_cp_sizes(
     generation: GenerationConfig,
 ) -> Iterator[tuple[str, int]]:
     """Yield non-unit vLLM context parallel sizes unsupported by nccl_reshard."""
     for section in ("vllm_cfg", "vllm_kwargs"):
         options = generation.get(section) or {}
-        for key in ("decode_context_parallel_size", "prefill_context_parallel_size"):
+        for key in VLLM_RESHARD_CP_KEYS:
             size = options.get(key)
             if size is not None and size != 1:
                 yield f"policy.generation.{section}.{key}", size
