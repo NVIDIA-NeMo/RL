@@ -5102,7 +5102,9 @@ def test_eagle3_owner_rejects_dspark_only_extras(monkeypatch):
 
 
 @pytest.mark.vllm
-def test_eagle3_megatron_partial_manifest_accepted(monkeypatch):
+def test_eagle3_megatron_partial_manifest_requires_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The megatron eagle3 exporter streams a PARTIAL drafter (midlayer.*
     alias, no embed_tokens) and relies on drafter module sharing; exact-key
     validation must only apply to the Automodel full stream."""
@@ -5122,6 +5124,11 @@ def test_eagle3_megatron_partial_manifest_accepted(monkeypatch):
         "draft.lm_head.weight": ((4, 4), torch.bfloat16),
         "draft.d2t": ((4,), torch.int64),
     }
+    monkeypatch.setenv(vllm_backend.DRAFT_DISABLE_MODULE_SHARING_ENV, "lm_head")
+    with pytest.raises(RuntimeError, match=r"requires draft\.lm_head\.weight"):
+        ext.prepare_refit_info(
+            {k: v for k, v in info.items() if k != "draft.lm_head.weight"}
+        )
     ext.prepare_refit_info(info)
     assert ext.state_dict_info is info
 
@@ -5151,34 +5158,57 @@ def test_eagle3_megatron_partial_manifest_without_drafter_hard_fails_at_prepare(
 
 
 @pytest.mark.vllm
-def test_eagle3_megatron_partial_stream_skips_alias_guard():
-    """Loading the megatron partial stream through target-shared modules is
-    the pre-existing behavior and must not trip the full-stream alias guard."""
-    from nemo_rl.models.generation.vllm.vllm_backend import (
-        VllmInternalWorkerExtension,
-    )
+@pytest.mark.parametrize("shared", [False, True])
+def test_eagle3_partial_refit_preserves_the_policy_head(shared: bool) -> None:
+    from nemo_rl.models.generation.vllm.vllm_backend import VllmInternalWorkerExtension
 
     ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
-    shared_head = SimpleNamespace(weight=torch.zeros(4, 2))
+    target_head = SimpleNamespace(weight=torch.ones(4, 2))
+    draft_head = target_head if shared else SimpleNamespace(weight=torch.zeros(4, 2))
+
+    def load_weights(weights: list[tuple[str, torch.Tensor]]) -> None:
+        [(name, tensor)] = weights
+        assert name == "lm_head.weight"
+        draft_head.weight.copy_(tensor)
+
     drafter = SimpleNamespace(
-        model=SimpleNamespace(embed_tokens=None),
-        lm_head=shared_head,
+        lm_head=draft_head,
         named_parameters=lambda: [],
         named_modules=lambda: [],
-        load_weights=MagicMock(),
+        load_weights=load_weights,
     )
     ext.model_runner = SimpleNamespace(
         vllm_config=SimpleNamespace(
             speculative_config=SimpleNamespace(method="eagle3")
         ),
         speculator=SimpleNamespace(model=drafter),
-        model=SimpleNamespace(
-            model=SimpleNamespace(embed_tokens=None), lm_head=shared_head
-        ),
+        model=SimpleNamespace(lm_head=target_head),
     )
-    weights = [("lm_head.weight", torch.zeros(4, 2))]
-    ext._load_draft_weights(weights)
-    drafter.load_weights.assert_called_once()
+    weights = [("lm_head.weight", torch.full((4, 2), 3.0))]
+    if shared:
+        with pytest.raises(RuntimeError, match="lm_head.*share storage"):
+            ext._load_draft_weights(weights)
+    else:
+        assert ext._load_draft_weights(weights)
+        torch.testing.assert_close(draft_head.weight, weights[0][1])
+    torch.testing.assert_close(target_head.weight, torch.ones(4, 2))
+
+
+@pytest.mark.vllm
+def test_eagle3_partial_refit_keeps_embedding_sharing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    from nemo_rl.models.generation.vllm.draft_utils import disable_draft_module_sharing
+
+    monkeypatch.setattr(eagle_utils, "_should_share", eagle_utils._should_share)
+    disable_draft_module_sharing(head_only=True)
+    eagle = SimpleNamespace(has_own_lm_head=False, has_own_embed_tokens=False)
+    assert not eagle_utils._should_share(eagle, "has_own_lm_head", None, None)
+    assert eagle_utils._should_share(eagle, "has_own_embed_tokens", None, None)
+    eagle.has_own_embed_tokens = True
+    assert not eagle_utils._should_share(eagle, "has_own_embed_tokens", None, None)
 
 
 @pytest.mark.vllm

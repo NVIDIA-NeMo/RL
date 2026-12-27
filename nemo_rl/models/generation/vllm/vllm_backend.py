@@ -99,6 +99,8 @@ WeightUpdateFinalizer = Callable[[], None]
 
 if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
     disable_draft_module_sharing()
+elif os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "lm_head":
+    disable_draft_module_sharing(head_only=True)
 
 
 class IPCWeightManifestError(RuntimeError):
@@ -1258,8 +1260,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if not draft_weights:
             return False
 
-        # A megatron partial stream (no embed_tokens) skips the alias guard.
-        strict_cotraining = _is_full_draft_stream([name for name, _ in draft_weights])
         if runtime_adapter is not None:
             if not runtime_adapter.is_owner:
                 return False
@@ -1276,7 +1276,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             # disappears between prepare and load.
             draft_model = self._get_drafter_model()
             if draft_model is None:
-                if strict_cotraining:
+                if _is_full_draft_stream([name for name, _ in draft_weights]):
                     if _draft_owns_speculator(self.model_runner, method):
                         # Draft co-training streams every draft weight on each
                         # refit; an owning rank without a speculator would
@@ -1294,8 +1294,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     "[draft] Received draft weights but vLLM drafter is unavailable; skipping draft update."
                 )
                 return False
-        if strict_cotraining:
-            _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
+        # A partial EAGLE3 refit can contain just the trained output head.
+        _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
         draft_model.load_weights(weights=draft_weights)
         return True
