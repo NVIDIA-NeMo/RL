@@ -551,8 +551,8 @@ ratios, and masks finalized in the advantage stage. Detached MTP heads are suppo
 the worker normalizes their gradients by valid tokens independently of the
 policy's group denominator. It rejects attached MTP with a nonzero loss weight,
 active MoE auxiliary losses, in-loss sequence filtering, positive-example NLL,
-and OPD. Draft training retains its existing independent normalization and
-backend restrictions, including the prohibition on packed deferred draft loss.
+and OPD. For packed Megatron drafts, SingleController normalizes the draft
+loss independently of the policy objective at the end of the step.
 
 `GroupTokenMeanReduction` declares one extra field,
 `group_token_mean_inverse_tokens`. Setup registers the declared fields before

@@ -86,21 +86,11 @@ _DRAFT_SKIPPED_KEY_SUBSTRINGS = {
 
 
 def _is_full_draft_stream(draft_keys: "set[str] | list[str]") -> bool:
-    """Whether a ``draft.*`` stream is the Automodel FULL drafter.
+    """Whether a draft stream needs exact manifest validation.
 
-    The Automodel co-training path streams the drafter's entire state_dict
-    (always including per-layer keys like ``layers.0.*``, and normally
-    ``embed_tokens`` too), regardless of method (dspark/dflash/eagle3). The
-    megatron eagle3 exporter instead streams a PARTIAL drafter -- it
-    intentionally omits ``embed_tokens`` and aliases its single collapsed
-    layer as ``midlayer.*`` instead of ``layers.0.*``, relying on drafter
-    module sharing at serve time.
-
-    Neither signal alone is reliable, so the stream is treated as FULL
-    unless it carries neither: a one-key batch slice carrying only
-    ``lm_head.weight`` -- the genuine megatron partial path's minimal
-    payload -- is read as partial, while a FULL stream missing just
-    ``embed_tokens`` is still caught by its remaining ``layers.*`` keys.
+    Automodel and Megatron block drafters export ``layers.*`` even when the
+    embedding is shared. Megatron EAGLE3 exports its single layer under
+    ``midlayer.*`` and omits the shared embedding.
     """
     return any("embed_tokens" in key or "layers." in key for key in draft_keys)
 
@@ -207,12 +197,7 @@ def _validate_draft_refit_info(
             "model_runner.speculator.model on a speculator-owning rank."
         )
     if not _is_full_draft_stream(provided):
-        # Megatron co-training (eagle3 today; block drafters may follow)
-        # can stream a PARTIAL drafter (no embed_tokens, e.g. eagle3's
-        # midlayer.* alias for the single layer) and relies on the
-        # drafter sharing the target's embedding; exact-key validation
-        # against the vLLM parameter layout only applies to the
-        # Automodel full stream.
+        # The partial EAGLE3 stream still needs a private output head.
         return
     expected = _expected_draft_keys(draft_model, method, model_runner.model)
     skipped = _DRAFT_SKIPPED_KEY_SUBSTRINGS[method]

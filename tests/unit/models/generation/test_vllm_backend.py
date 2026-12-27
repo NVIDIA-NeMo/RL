@@ -5157,9 +5157,7 @@ def test_eagle3_owner_rejects_dspark_only_extras(monkeypatch):
 def test_eagle3_megatron_partial_manifest_requires_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The megatron eagle3 exporter streams a PARTIAL drafter (midlayer.*
-    alias, no embed_tokens) and relies on drafter module sharing; exact-key
-    validation must only apply to the Automodel full stream."""
+    """Megatron EAGLE3 can omit the shared embedding but must send its head."""
     from nemo_rl.models.generation.vllm import vllm_backend
 
     ext, _ = _make_dspark_refit_extension(
