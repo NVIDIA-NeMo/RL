@@ -43,6 +43,8 @@ async_rl:
   max_groups_for_streaming_train: null
   # Cap on in-flight generate_and_push calls in the rollout pump.
   max_inflight_prompts: ${grpo.num_prompts_per_step}
+  # Concurrent validation prompts across batches. Null inherits max_inflight_prompts.
+  max_inflight_val_prompts: null
   # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
   max_buffered_rollouts: 64
   # Enable per-rollout diagnostic prints (prompt content / completion previews).
