@@ -1,12 +1,21 @@
 defaults: ./grpo-qwen3-30ba3b-8n8g-megatron-cp2-r3.yaml
 grpo:
-  async_grpo:
-    enabled: true
-    in_flight_weight_updates: true
+  async_grpo: null
 loss_fn:
   use_importance_sampling_correction: true
 checkpointing:
   checkpoint_dir: results/grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async
+  save_data_plane: true
+data_plane:
+  enabled: true
+async_rl:
+  recompute_kv_cache_after_weight_updates: true
+  sampler:
+    name: in_order
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${mul:${grpo.num_prompts_per_step}, 2}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
 policy:
   generation:
     colocated:
