@@ -18,6 +18,7 @@ import json
 import sys
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 import safetensors.torch
@@ -62,12 +63,37 @@ def test_duplicate_tensor_across_shards_is_rejected(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    "index", [{}, {"weight_map": {}}, {"weight_map": {"weight": 7}}]
+    "index",
+    [
+        {},
+        {"weight_map": {}},
+        {"weight_map": ["model.safetensors"]},
+        {"weight_map": {"weight": 7}},
+        {"weight_map": {"weight": "/absolute.safetensors"}},
+        {"weight_map": {"weight": "../source/model.safetensors"}},
+        {"weight_map": {"weight": "subdir/model.safetensors"}},
+        {"weight_map": {"first": "a.safetensors", "last": "z.bin"}},
+    ],
 )
-def test_corrupt_checkpoint_index_is_rejected(tmp_path: Path, index):
-    (tmp_path / "model.safetensors.index.json").write_text(json.dumps(index))
+def test_corrupt_checkpoint_index_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: dict[str, object]
+) -> None:
+    source, output = tmp_path / "source", tmp_path / "output"
+    source.mkdir()
+    (source / "config.json").write_text(json.dumps({"num_hidden_layers": 2}))
+    (source / "model.safetensors.index.json").write_text(json.dumps(index))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+
     with pytest.raises(ValueError, match="weight_map"):
-        mxfp8_setup._checkpoint_weight_names(str(tmp_path))
+        mxfp8_setup._checkpoint_weight_names(str(source))
+    with (
+        patch("safetensors.safe_open", side_effect=AssertionError("opened a shard")),
+        pytest.raises(ValueError, match="weight_map"),
+    ):
+        mxfp8_setup.convert_mxfp8(
+            str(source), str(output), quantization_cfg={}, device="cpu"
+        )
+    assert not output.exists()
 
 
 def test_checkpoint_without_weight_files_is_rejected(tmp_path: Path):
@@ -183,11 +209,17 @@ def test_offline_checkpoint_matches_online_quantization(
         monkeypatch.setattr(mxfp8_setup, "quantize_mxfp8", quantize_for_checkpoint_io)
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
 
-    safetensors.torch.save_file(weights, source / "model.safetensors")
+    shard = source / "model.safetensors"
     if indexed:
+        # HF cache snapshots link shard basenames to blobs outside the snapshot.
+        blob = tmp_path / "blob"
+        safetensors.torch.save_file(weights, blob)
+        shard.symlink_to(blob)
         (source / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {name: "model.safetensors" for name in weights}})
         )
+    else:
+        safetensors.torch.save_file(weights, shard)
 
     recipe = tmp_path / "recipe.yaml"
     recipe.write_text(

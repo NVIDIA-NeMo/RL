@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING, cast
+
 import pytest
 
 from nemo_rl.models.generation.sglang.quantization import quantization_utils
@@ -21,6 +23,10 @@ from nemo_rl.models.generation.sglang.quantization.quantization_utils import (
     prepare_sglang_quantized_generation,
 )
 from tests.unit.models.generation.config_validation import check_generation
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.sglang.config import SGLangConfig
+    from nemo_rl.models.policy import PolicyConfig
 
 
 @pytest.mark.parametrize(
@@ -51,6 +57,24 @@ def test_quantized_refit_rejects_automodel() -> None:
             automodel_cfg={"enabled": True},
             megatron_cfg={"enabled": False},
         )
+
+
+def test_mxfp8_refit_allows_blockwise_fp8_compute_without_fp8_storage() -> None:
+    generation = {
+        "backend": "sglang",
+        "sglang_cfg": {"quantization": {"scheme": "mxfp8"}},
+    }
+    fp8 = {"enabled": True, "fp8_recipe": "blockwise", "fp8_param": False}
+    megatron = {"enabled": True, "fp8_cfg": fp8}
+    check_generation(generation, megatron_cfg=megatron)
+
+    fp8["fp8_param"] = True
+    with pytest.raises(
+        ValueError,
+        match=r"SGLang MXFP8 refit from blockwise FP8 weights.*"
+        r"policy\.megatron_cfg\.fp8_cfg\.fp8_param=false",
+    ):
+        check_generation(generation, megatron_cfg=megatron)
 
 
 def test_high_precision_substrings_combine_extra_head_tail_and_deduplicate() -> None:
@@ -124,8 +148,8 @@ def test_prepare_sglang_quantized_generation_resolves_shared_startup(
     }
 
     prepare_sglang_quantized_generation(
-        generation_config=generation_config,
-        policy_config=policy_config,
+        generation_config=cast("SGLangConfig", generation_config),
+        policy_config=cast("PolicyConfig", policy_config),
     )
 
     assert generation_config["sglang_cfg"]["model_path"] == "/shared/model-mxfp8"

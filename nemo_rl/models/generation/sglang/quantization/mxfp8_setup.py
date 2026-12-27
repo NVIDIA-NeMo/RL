@@ -123,6 +123,31 @@ def _process_file(
     result_collector.add_result(filename, q_weights, modules_to_not_convert)
 
 
+def _read_checkpoint_weight_map(model_dir: str) -> dict[str, str] | None:
+    """Validate every shard name before conversion or reuse of an indexed checkpoint."""
+    index_path = os.path.join(model_dir, "model.safetensors.index.json")
+    if not os.path.isfile(index_path):
+        return None
+
+    with open(index_path) as file:
+        index = json.load(file)
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict) or not weight_map:
+        raise ValueError(f"Missing non-empty weight_map in {index_path}.")
+
+    # Shard names also become output paths. HF cache symlinks may point outside the snapshot.
+    for filename in weight_map.values():
+        if (
+            not isinstance(filename, str)
+            or os.path.basename(filename) != filename
+            or not filename.endswith(".safetensors")
+        ):
+            raise ValueError(
+                f"{index_path} weight_map requires .safetensors basenames, got {filename!r}."
+            )
+    return weight_map
+
+
 def convert_mxfp8(
     model_dir: str,
     save_dir: str,
@@ -134,12 +159,11 @@ def convert_mxfp8(
 
     Uses the shared quantization core in ``mxfp8_quantization_core``.
     """
+    input_path = os.path.abspath(model_dir)
+    weight_map = _read_checkpoint_weight_map(input_path)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is not available, cannot run MXFP8 quantization.")
 
-    input_path = os.path.abspath(model_dir)
-    output_path = os.path.abspath(save_dir)
-    os.makedirs(output_path, exist_ok=True)
     config_path = os.path.join(input_path, "config.json")
     with open(config_path) as f:
         cfg = json.load(f)
@@ -160,6 +184,8 @@ def convert_mxfp8(
             "which always hands over high-precision HF tensors."
         )
 
+    output_path = os.path.abspath(save_dir)
+    os.makedirs(output_path, exist_ok=True)
     for filename in os.listdir(input_path):
         if not filename.endswith(".safetensors") and not os.path.isdir(
             os.path.join(input_path, filename)
@@ -169,10 +195,7 @@ def convert_mxfp8(
                 os.path.join(output_path, filename),
             )
 
-    index_path = os.path.join(input_path, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path) as f:
-            weight_map = json.load(f)["weight_map"]
+    if weight_map is not None:
         weight_names: tuple[str, ...] = tuple(weight_map)
         safetensors_files = sorted(set(weight_map.values()))
     else:
@@ -247,18 +270,8 @@ def _read_source_config(model_dir: str) -> dict[str, Any]:
 
 def _checkpoint_weight_names(model_dir: str) -> tuple[str, ...]:
     """Read tensor names from an indexed or single-file safetensors checkpoint."""
-    index_path = os.path.join(model_dir, "model.safetensors.index.json")
-    if os.path.isfile(index_path):
-        with open(index_path) as file:
-            index = json.load(file)
-        weight_map = index.get("weight_map") if isinstance(index, dict) else None
-        if not isinstance(weight_map, dict) or not weight_map:
-            raise ValueError(f"Missing non-empty weight_map in {index_path}.")
-        if any(
-            not isinstance(name, str) or not isinstance(filename, str)
-            for name, filename in weight_map.items()
-        ):
-            raise ValueError(f"{index_path} weight_map must map strings to strings.")
+    weight_map = _read_checkpoint_weight_map(model_dir)
+    if weight_map is not None:
         return tuple(weight_map)
 
     import safetensors
