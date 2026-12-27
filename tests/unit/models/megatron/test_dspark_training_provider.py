@@ -69,22 +69,8 @@ def _config() -> MegatronDSparkDraftConfig:
     )
 
 
-def test_dspark_builds_an_asymmetric_qwen_attention_body() -> None:
-    provider = DSparkSpeculator(
-        MegatronDSparkDraftConfig(
-            enabled=True,
-            model_name=None,
-            block_size=8,
-            anchors_per_sample=2,
-            mask_token_id=31,
-            target_hidden_state_layer_ids=[1, 12, 23, 34, 45],
-            num_layers=5,
-            markov_rank=8,
-            confidence_enabled=True,
-            confidence_with_markov=True,
-        )
-    )
-    target = SimpleNamespace(
+def _small_target() -> SimpleNamespace:
+    return SimpleNamespace(
         num_layers=48,
         tensor_model_parallel_size=1,
         use_cpu_initialization=True,
@@ -102,14 +88,102 @@ def test_dspark_builds_an_asymmetric_qwen_attention_body() -> None:
         vocab_size=32,
     )
 
+
+def test_dspark_builds_an_asymmetric_qwen_attention_body() -> None:
+    provider = DSparkSpeculator(
+        MegatronDSparkDraftConfig(
+            enabled=True,
+            model_name=None,
+            block_size=8,
+            anchors_per_sample=2,
+            mask_token_id=31,
+            target_hidden_state_layer_ids=[1, 12, 23, 34, 45],
+            num_layers=5,
+            markov_rank=8,
+            confidence_enabled=True,
+            confidence_with_markov=True,
+        )
+    )
     adapter = provider.build_model(
-        model_provider=target,
+        model_provider=_small_target(),
         pg_collection=SimpleNamespace(tp=None),
         policy_model_chunk=SimpleNamespace(),
     )
 
     assert adapter is not None
     assert adapter.body.layers[0].self_attn.q_proj.weight.shape == (16, 8)
+
+
+@pytest.mark.parametrize(
+    ("ce", "tv", "confidence", "with_markov"),
+    [
+        (1.0, 0.0, 0.0, True),
+        (0.0, 1.0, 0.0, False),
+        (0.0, 0.0, 1.0, False),
+        (0.0, 0.0, 1.0, True),
+        (1.0, 1.0, 1.0, True),
+    ],
+)
+def test_dspark_only_registers_heads_reached_by_backward(
+    ce: float,
+    tv: float,
+    confidence: float,
+    with_markov: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gradient reduction expects a hook from each trainable head parameter."""
+    from nemo_rl.models.megatron.draft import training
+
+    monkeypatch.setattr(training, "register_draft_grad_norm_group", lambda: None)
+    config = MegatronDSparkDraftConfig(
+        enabled=True,
+        model_name=None,
+        block_size=2,
+        anchors_per_sample=1,
+        mask_token_id=7,
+        target_hidden_state_layer_ids=[0],
+        num_layers=1,
+        markov_rank=2,
+        confidence_enabled=True,
+        confidence_with_markov=with_markov,
+        ce_loss_weight=ce,
+        tv_loss_weight=tv,
+        confidence_loss_weight=confidence,
+    )
+    adapter = DSparkSpeculator(config).build_model(
+        model_provider=_small_target(),
+        pg_collection=SimpleNamespace(tp=None),
+        policy_model_chunk=SimpleNamespace(),
+    )
+    assert adapter is not None
+    assert adapter.confidence_head is not None
+    token_loss = ce > 0 or tv > 0
+    assert adapter.markov_head.markov_w2.weight.requires_grad == token_loss
+    assert adapter.markov_head.markov_w1.weight.requires_grad == (
+        token_loss or with_markov
+    )
+    assert all(
+        p.requires_grad == (confidence > 0)
+        for p in adapter.confidence_head.parameters()
+    )
+    for _ in range(2):
+        adapter.zero_grad(set_to_none=True)
+        stats = adapter.objective_stats(
+            draft_hidden=torch.randn(1, 2, 8, requires_grad=True),
+            target_output_weight=torch.randn(32, 8),
+            target_logits=torch.randn(1, 2, 32),
+            previous_token_ids=torch.tensor([[1, 2]]),
+            hard_labels=torch.tensor([[2, 3]]),
+            valid_mask=torch.ones(1, 2, dtype=torch.bool),
+            slot_bins=torch.tensor([[0, 1]]),
+            loss_weights=(ce, tv, confidence),
+            token_chunk_size=2,
+            tp_group=None,
+        )
+        stats.numerators.sum().backward()
+        for head in (adapter.confidence_head, adapter.markov_head):
+            for param in head.parameters():
+                assert (param.grad is not None) == param.requires_grad
 
 
 def test_dspark_registry_resolves_public_training_provider() -> None:

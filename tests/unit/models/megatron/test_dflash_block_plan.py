@@ -574,6 +574,40 @@ def test_partitioned_plan_with_empty_packed_stream_emits_no_valid_slots() -> Non
     assert torch.all(plan.owner_cp_ranks == -1)
 
 
+@pytest.mark.parametrize("cp_size", [1, 2])
+@pytest.mark.parametrize("method", ["dflash", "dspark"])
+def test_trailing_empty_segment_preserves_valid_anchors(
+    method: str, cp_size: int
+) -> None:
+    """An empty final sample starts one past the end of the packed owner map."""
+    module = _load_plan_module()
+    sample_ids = torch.tensor([11, 22])
+    mask = torch.tensor([[True] * 8, [False] * 8])
+    rows = []
+    for rank in range(cp_size):
+        layout = _build_layout(
+            cp_rank=rank,
+            cp_size=cp_size,
+            cu_seqlens_q=[0, 8, 8],
+            cu_seqlens_q_padded=[0, 8, 8],
+        )
+        kwargs = dict(
+            anchors_per_sample=1,
+            optimizer_step=0,
+            seed=0,
+            sequence_layout=layout,
+        )
+        if method == "dflash":
+            plan = module.build_dflash_batch_plan(mask, sample_ids, gamma=1, **kwargs)
+        else:
+            plan = module.build_dspark_batch_plan(
+                mask, sample_ids, block_size=1, **kwargs
+            )
+        assert torch.all(plan.owner_cp_ranks == rank)
+        rows.extend(plan.sample_rows.tolist())
+    assert rows == [0]
+
+
 def test_dspark_plan_rejects_non_positive_block_size() -> None:
     """Catches a zero-slot DSpark plan that would train on nothing."""
     token_valid_mask, sample_ids = _two_row_inputs()

@@ -344,11 +344,8 @@ class Eagle3Speculator:
         )
 
     def capture_layer_ids(self) -> tuple[int, ...] | None:
-        return (
-            tuple(self.config.aux_layer_indices)
-            if self.config.aux_layer_indices is not None
-            else None
-        )
+        layers = self.config.aux_layer_indices
+        return tuple(layers) if layers else None
 
     def prepare_batch(
         self,
@@ -878,6 +875,18 @@ class DSparkSpeculator:
                     "[draft] DSpark checkpoint schema mismatch: "
                     f"missing={missing_keys}, unexpected={unexpected_keys}."
                 )
+        # Overlapped gradient reduction waits for every trainable parameter.
+        # Keep inactive heads in checkpoints, but exclude them from DDP buckets.
+        if (
+            adapter.confidence_head is not None
+            and self.config.confidence_loss_weight == 0
+        ):
+            adapter.confidence_head.requires_grad_(False)
+        if self.config.ce_loss_weight == 0 and self.config.tv_loss_weight == 0:
+            adapter.markov_head.markov_w2.requires_grad_(False)
+            if not self.config.confidence_with_markov:
+                adapter.markov_head.markov_w1.requires_grad_(False)
+
         register_draft_grad_norm_group()
         for parameter in adapter.parameters():
             parameter.grad_norm_group = DRAFT_GRAD_NORM_GROUP

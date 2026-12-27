@@ -383,40 +383,29 @@ def _validate_draft_training_setup(
             "target_hidden_state_layer_ids exceed the target model: "
             + ", ".join(str(layer_id) for layer_id in invalid_taps)
         )
-    generation_config = config.get("generation")
-    vllm_config = (
-        generation_config.get("vllm_kwargs") if generation_config is not None else None
-    )
-    speculative_config = (
-        vllm_config.get("speculative_config") if vllm_config is not None else None
-    )
-    if speculative_config is not None and speculative_config.get("method") != method:
-        unsupported.append(f"generation speculative method must be {method}")
-    mcore_generation_config = (
-        generation_config.get("mcore_generation_config")
-        if generation_config is not None
-        else None
-    )
-    # Megatron inference inherits pipeline parallelism but always resets CP to 1.
-    generation_backend = (
-        generation_config.get("backend") if generation_config is not None else None
-    )
-    generation_pipeline_size = (
-        mcore_generation_config.get("pipeline_model_parallel_size")
-        if mcore_generation_config is not None
-        else None
-    )
-    if generation_pipeline_size is None and generation_backend == "megatron":
-        generation_pipeline_size = pipeline_parallel_size
-    if generation_pipeline_size is not None and int(generation_pipeline_size) != 1:
-        unsupported.append("generation pipeline_model_parallel_size must be 1")
-    generation_context_size = (
-        mcore_generation_config.get("context_parallel_size")
-        if mcore_generation_config is not None
-        else None
-    )
-    if generation_context_size is not None and int(generation_context_size) != 1:
-        unsupported.append("generation context_parallel_size must be 1")
+    generation_config = config.get("generation") or {}
+    generation_backend = generation_config.get("backend")
+    if generation_backend in (None, "vllm"):
+        vllm_config = generation_config.get("vllm_kwargs") or {}
+        speculative_config = vllm_config.get("speculative_config")
+        if (
+            speculative_config is not None
+            and speculative_config.get("method") != method
+        ):
+            unsupported.append(f"generation speculative method must be {method}")
+    if generation_backend in (None, "megatron"):
+        # Megatron inference inherits pipeline parallelism but always resets CP to 1.
+        mcore_generation_config = generation_config.get("mcore_generation_config") or {}
+        generation_pipeline_size = mcore_generation_config.get(
+            "pipeline_model_parallel_size"
+        )
+        if generation_pipeline_size is None and generation_backend == "megatron":
+            generation_pipeline_size = pipeline_parallel_size
+        if generation_pipeline_size is not None and int(generation_pipeline_size) != 1:
+            unsupported.append("generation pipeline_model_parallel_size must be 1")
+        generation_context_size = mcore_generation_config.get("context_parallel_size")
+        if generation_context_size is not None and int(generation_context_size) != 1:
+            unsupported.append("generation context_parallel_size must be 1")
     if unsupported:
         raise ValueError(
             f"{display_method} co-training setup is unsupported: "

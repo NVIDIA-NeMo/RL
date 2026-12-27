@@ -158,12 +158,13 @@ def _build_partitioned_dflash_batch_plan(
         eligible_ranks,
         anchor_ordinals_2d + 1,
     )
-    logical_anchor_positions_2d = torch.where(
+    # An empty trailing segment can start past the last owner. Mask its
+    # global index before the gather, then drop the row in local_selected.
+    global_anchor_positions_2d = torch.where(
         row_has_eligible_window[:, None],
-        logical_anchor_positions_2d,
-        torch.zeros_like(logical_anchor_positions_2d),
+        segment_starts[:, None] + logical_anchor_positions_2d,
+        0,
     )
-    global_anchor_positions_2d = segment_starts[:, None] + logical_anchor_positions_2d
     if sequence_layout.owner_cp_rank.numel() == 0:
         selected_owner_ranks_2d = torch.full_like(
             global_anchor_positions_2d,

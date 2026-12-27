@@ -82,6 +82,23 @@ def test_raw_mapping_draft_config_resolves_to_speculator() -> None:
     assert speculator.config.model_name == "draft"
 
 
+@pytest.mark.parametrize(
+    ("layers", "expected"),
+    [(None, None), ([], None), ([1, 5, 9], (1, 5, 9))],
+)
+def test_eagle3_uses_default_capture_layers_for_an_empty_selection(
+    layers: list[int] | None,
+    expected: tuple[int, ...] | None,
+) -> None:
+    from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
+
+    provider = resolve_draft_speculator(
+        Eagle3DraftConfig(enabled=True, aux_layer_indices=layers)
+    )
+    assert provider is not None
+    assert provider.capture_layer_ids() == expected
+
+
 @patch("nemo_rl.models.megatron.draft.training.build_draft_model")
 def test_eagle3_speculator_delegates_existing_model_build(
     mock_build: MagicMock,

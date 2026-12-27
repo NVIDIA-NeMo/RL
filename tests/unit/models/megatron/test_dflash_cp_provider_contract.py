@@ -17,6 +17,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from nemo_rl.models.policy import draft_config
+
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
@@ -126,22 +128,6 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
     }
     assert capability_names <= protocol_capabilities
 
-    draft_config = ast.parse(
-        (_REPO_ROOT / "nemo_rl/models/policy/draft_config.py").read_text()
-    )
-    config_capabilities = {
-        node.name: {
-            item.target.id: item.value.value
-            for item in node.body
-            if isinstance(item, ast.AnnAssign)
-            and isinstance(item.target, ast.Name)
-            and isinstance(item.value, ast.Constant)
-            and item.target.id in capability_names
-        }
-        for node in draft_config.body
-        if isinstance(node, ast.ClassDef)
-    }
-
     def resolve(name: str, value: ast.expr) -> object:
         if isinstance(value, ast.Constant):
             return value.value
@@ -149,7 +135,7 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
         # alias its config's capability of the same name.
         assert isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name)
         assert value.attr == name
-        return config_capabilities[value.value.id][name]
+        return getattr(getattr(draft_config, value.value.id), name)
 
     for class_name, expected in (
         (
@@ -181,21 +167,25 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
         assert assignments == expected
 
 
-def test_dflash_allows_target_sp_but_keeps_draft_sp_disabled() -> None:
+def test_block_drafts_allow_target_sp_but_keep_draft_sp_disabled() -> None:
     training = ast.parse(
         (_REPO_ROOT / "nemo_rl/models/megatron/draft/training.py").read_text()
     )
-    build_model = _function(
-        training,
-        class_name="DFlashSpeculator",
-        function_name="build_model",
-    )
-    source = ast.unparse(build_model)
+    for provider in ("DFlashSpeculator", "DSparkSpeculator"):
+        build_model = _function(
+            training, class_name=provider, function_name="build_model"
+        )
+        source = ast.unparse(build_model)
+        assert "if model_provider.sequence_parallel" not in source
+        assert "_build_block_draft_body(" in source
 
-    assert "if model_provider.sequence_parallel" not in source
+    build_body = _function(
+        training, class_name=None, function_name="_build_block_draft_body"
+    )
+    assert "if model_provider.sequence_parallel" not in ast.unparse(build_body)
     sequence_parallel_keywords = [
         keyword
-        for node in ast.walk(build_model)
+        for node in ast.walk(build_body)
         if isinstance(node, ast.Call)
         for keyword in node.keywords
         if keyword.arg == "sequence_parallel"

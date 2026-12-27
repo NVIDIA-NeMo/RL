@@ -420,6 +420,19 @@ def test_block_draft_setup_ignores_missing_capabilities_for_unused_features(
     )
 
 
+def test_megatron_generation_ignores_inactive_vllm_speculator() -> None:
+    _validate_draft_training_setup(
+        draft_provider=_provider(),
+        config={
+            "generation": {
+                "backend": "megatron",
+                "vllm_kwargs": {"speculative_config": {"method": "dspark"}},
+            },
+        },
+        model_cfg=_model_cfg(),
+    )
+
+
 def test_megatron_generation_inherits_training_pipeline_size() -> None:
     with pytest.raises(
         ValueError, match="generation pipeline_model_parallel_size must be 1"
@@ -439,6 +452,7 @@ def test_megatron_generation_inherits_training_pipeline_size() -> None:
     [
         ("vllm", None, 2),
         ("vllm", None, 4),
+        ("vllm", {"pipeline_model_parallel_size": 2, "context_parallel_size": 2}, 2),
         (
             "megatron",
             {"pipeline_model_parallel_size": 1, "context_parallel_size": 1},
@@ -452,6 +466,7 @@ def test_megatron_generation_inherits_training_pipeline_size() -> None:
     ids=[
         "vllm_cp2",
         "vllm_cp4",
+        "vllm_ignores_inactive_megatron_parallelism",
         "megatron_explicit_override_cp2",
         "megatron_cp1",
         "megatron_cp2",
