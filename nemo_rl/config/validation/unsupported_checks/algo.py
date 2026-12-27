@@ -566,8 +566,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             ),
             "token_capture.enabled": token_capture.enabled,
             "score centering or sampler replay with context_parallel_size > 1": (
-                automodel["context_parallel_size"] > 1
-                and (loss_fn.score_centering or (replay is not None and replay.enabled))
+                (loss_fn.score_centering or (replay is not None and replay.enabled))
+                and automodel["context_parallel_size"] > 1
             ),
             "async_rl.sampler.name": sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
