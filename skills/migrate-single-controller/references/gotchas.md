@@ -32,7 +32,7 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Fix:** Set `policy.is_vlm: true` based on the original entrypoint / VLM intent — never infer it from model architecture fields (text-only runs of hybrid models should keep it unset/`false`).
 
 ### 5. Inherited `val_period > 0` on Validation-Unsupported Backends
-- **Applies to:** Configs using backends/algorithms where SingleController forbids validation (e.g., Megatron generation, TRT-LLM, PPO, colocated mode).
+- **Applies to:** Configs using backends/algorithms where SingleController forbids validation (e.g., Megatron generation, TRT-LLM, Dynamo, PPO, colocated mode).
 - **Trap:** Base YAMLs (e.g., `grpo_math_1B.yaml`) inherit `val_period: 10`, which never ran in short v1 jobs (`max_num_steps < val_period`) but fails SingleController startup validation. Disabling validation without clearing `val:*` checkpoint ranking or validation early stopping also fails validation.
 - **Fix:** If validation was genuinely unreachable in v1 (`max_num_steps < val_period`, `val_at_start: false`, `val_at_end: false`, no validation assertions/early stopping), explicitly set `val_period: 0` and clear any `val:*` `checkpointing.metric_name` (preserve `train:*` rankings). If validation actually ran or is asserted, stop for user approval or report `UNSUPPORTED` per Core Principle #1.
 
@@ -45,3 +45,13 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Applies to:** Configs whose inheritance chain does not inherit the `data_plane` block from `examples/configs/grpo_math_1B.yaml` (e.g., certain NeMo-Gym base configs).
 - **Trap:** Setting `data_plane.enabled: true` with `backend: simple` passes static `validate_single_controller_config()`, because `SimpleStorageConfig` is only validated when `nemo_rl.data_plane.interfaces.backend_config(cfg.data_plane)` runs at TransferQueue startup — where `num_storage_units` has no default and fails.
 - **Fix:** Check the expanded `data_plane` block; if `simple.num_storage_units` is absent, set `data_plane.simple.num_storage_units: ${mul:2, ${cluster.num_nodes}}` (or match the target backend's sizing block) and verify `nemo_rl.data_plane.interfaces.backend_config(master_config.data_plane)` during local CPU validation.
+
+### 8. Legacy `max_generation_failures > 0` Has No 1:1 SC Equivalent
+- **Applies to:** Enabled legacy async GRPO configs with effective `grpo.async_grpo.max_generation_failures > 0`.
+- **Trap:** Nulling `grpo.async_grpo` removes the legacy batch-worker failure allowance; SC defaults `async_rl.rollout_failure.max_consecutive_dropped_prompts` to `0` (after per-prompt retries `max_infra_attempts_per_prompt: 5`), and nonzero drop budgets or `on_dropped_prompt: replace` are rejected by several SC modes/samplers.
+- **Fix:** Do not silently drop or numerically copy `N`. Disclose the semantic difference and ask the user whether to keep SC's fail-fast default or configure a compatible `async_rl.rollout_failure` policy.
+
+### 9. Inherited `needs_offload: true` Crashes Non-Colocated SGLang on Step 2 Refit
+- **Applies to:** Non-colocated SGLang configs (`policy.generation.backend: sglang`, `colocated.enabled: false`) inheriting from `examples/configs/grpo_math_1B_sglang.yaml` (which defaults `needs_offload: true`, `cpu_weight_backup: true`).
+- **Trap:** Static CPU validation passes and step 1 succeeds, but SC calls `resume_memory_occupation(tags=['weights'])` during refit without prior offload, crashing SGLang with `KeyError: 'weights'`.
+- **Fix:** Explicitly set `policy.generation.sglang_cfg.sglang_server_config.needs_offload: false` and `cpu_weight_backup: false` (matching `examples/configs/grpo_math_1B_sglang_single_controller.yaml`).

@@ -26,7 +26,7 @@ when_to_use: Migrating a legacy v1 GRPO/PPO/DAPO/MOPD/VLM/Gym YAML config to Sin
    ```
 
    Add `--no-sync` to `uv run` if your venv is already provisioned. Use `uv run python tools/config_cli.py expand <yaml>` only when inspecting raw `${...}` interpolations.
-2. Check compatibility (algorithm, generation backend, parallelism/placement, batch math, validation/feature constraints) against `fern/versions/nightly/pages/guides/single-controller.md`. If blocked, stop and explain why.
+2. Check compatibility (algorithm, generation backend, parallelism/placement, batch math, validation/feature constraints) against `fern/versions/nightly/pages/guides/single-controller.md` and [references/gotchas.md](references/gotchas.md). If blocked or a semantic trade-off requires approval, stop and explain why.
 3. Read effective legacy async settings from `/tmp/v1.json` and check raw YAML / `expand` output for `${grpo.async_grpo.*}` or `${ppo.async_ppo.*}` interpolations before nulling those blocks.
 
 ### Step 2: Convert the YAML
@@ -38,7 +38,6 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 3. Add `async_rl:` (sampler, lookahead/staleness, streaming and buffer sizing).
 4. Configure `policy.generation` backend and placement.
 5. If checkpointing is enabled (in YAML or CLI), set `checkpointing.save_data_plane: true` (except `msc://` paths).
-6. Check [references/gotchas.md](references/gotchas.md) for high-leverage silent traps.
 
 ### Step 3: Compare & Validate Locally
 
@@ -58,13 +57,15 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 
    If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to upstream drift or omits checks needed by the recipe, trace `examples/run_single_controller.py` for the current CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to report any helper drift to the repository developers.
 
-3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement or weight-synchronizer construction (e.g., native MCore refit timeout), so a local pass is not runtime or convergence proof.
+3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement, weight-synchronizer construction (e.g., native MCore refit timeout), or unwired sparse refit transports (`vllm_zmq_sparse` / `vllm_s3_sparse`), so a local pass is not runtime or convergence proof.
 
 ### Step 4: Switch Launcher & Offer Smoke Comparison
 
 ```bash
 uv run examples/run_single_controller.py --config <yaml> [overrides...]
 ```
+
+- If also updating a companion `.sh` launch/test script, switch the launcher, check for delegated wrapper `.sh` scripts that call it, and preserve existing metric assertions and `checkpointing.metric_name` unless verified absent in SC emitters (e.g., legacy sync `timing/train/prepare_for_generation/transfer_and_update_weights` → `timing/train/weight_sync`). Also audit `--require-tag-prefix` flags and `RUN_LOG` `grep` assertions against actual SC output so checks neither fail on renamed prefixes nor pass vacuously (`0 == 0`).
 
 - Summarize the resolved config diff and any semantic caveats.
 - Offer a short v1 vs. v2 smoke comparison (e.g., scaled-down batch size, nodes, or steps).
