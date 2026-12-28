@@ -1204,7 +1204,7 @@ class SingleControllerActor:
         self._validation_complete.clear()
         await asyncio.gather(*tuple(self._dispatched_rollouts))
 
-    async def _stand_down_generation(self) -> None:
+    async def _yield_generation_gpus(self) -> None:
         """Yield shared GPUs to training or checkpointing without aging requests."""
         self._rollout_permitted.clear()
         self._rollout_manager.suspend_request_deadlines()
@@ -3650,7 +3650,7 @@ class SingleControllerActor:
                         ):
                             with self._timer.time("validation_rollout_drain"):
                                 await self._drain_training_rollouts_for_validation()
-                        await self._stand_down_generation()
+                        await self._yield_generation_gpus()
 
                     if self._forest_step_row_multiple > 1:
                         with self._timer.time("data_processing"):
@@ -4510,7 +4510,7 @@ class SingleControllerActor:
                         early_stop and self._master_config.checkpointing.enabled
                     )
                     if will_save_checkpoint and self._gen.blocks_training():
-                        await self._stand_down_generation()
+                        await self._yield_generation_gpus()
                     elif not (early_stop or is_last_step or should_save_by_timeout):
                         self._rollout_permitted.set()
                         assert self._validation_complete is not None
@@ -4667,7 +4667,7 @@ class SingleControllerActor:
                 await asyncio.to_thread(self._checkpointer.remove_old_checkpoints)
                 return
         if self._gen.blocks_training():
-            await self._stand_down_generation()
+            await self._yield_generation_gpus()
         await self._save_checkpoint(
             step_metrics,
             is_policy_training_step=True,

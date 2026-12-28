@@ -1166,6 +1166,8 @@ def _nemo_gym_impl(
     *,
     log_full_result_tables=False,
     mask_sample_rules=(),
+    backend="vllm",
+    top_k=None,
 ):
     return AsyncNemoGymRolloutImpl(
         tokenizer=None,
@@ -1179,13 +1181,20 @@ def _nemo_gym_impl(
             "max_new_tokens": 100,
             "stop_strings": None,
             "stop_token_ids": None,
-            "top_k": None,
+            "backend": backend,
+            "top_k": top_k,
+            "val_top_k": top_k,
         },
         mask_env_flagged_samples=mask_env_flagged_samples,
         mask_sample_rules=mask_sample_rules,
         log_full_result_tables=log_full_result_tables,
         reward_penalty_config=reward_penalty_config,
     )
+
+
+@pytest.mark.parametrize("top_k", [20, -1])
+def test_nemo_gym_megatron_top_k(top_k):
+    _nemo_gym_impl(mask_env_flagged_samples=True, backend="megatron", top_k=top_k)
 
 
 @pytest.mark.parametrize(

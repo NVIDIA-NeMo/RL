@@ -8231,6 +8231,8 @@ class TestValidateFunction:
     ) -> None:
         sc = SingleControllerMasterConfig.model_construct(
             policy=sampling_config.policy,
+            loss_fn=sampling_config.loss_fn,
+            checkpointing=sampling_config.checkpointing,
             grpo=sampling_config.grpo,
             env=sampling_config.env,
             async_rl=AsyncRLConfig(),

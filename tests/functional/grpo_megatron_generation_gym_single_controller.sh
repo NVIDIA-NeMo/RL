@@ -1,9 +1,8 @@
 #!/bin/bash
 # SingleController + NeMo-Gym + Megatron generation e2e smoke.
-# Mirrors grpo_async_gym_single_controller.sh with the generation backend
-# swapped to non-colocated Megatron Inference. The config is loaded from the
-# exemplar YAML, which resolves value-equal to that test's CLI monolith
-# everywhere but the generation backend.
+# This test uses non-colocated Megatron Inference and adds periodic validation
+# with validation sampling overrides to the exemplar YAML. The vLLM smoke
+# test grpo_async_gym_single_controller.sh disables validation.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)

@@ -2,10 +2,9 @@
 # using non-colocated Megatron Inference.
 # Gym rollouts go through the persistent Megatron engine's OpenAI-compatible server,
 # Smoke-test scale; Qwen3-0.6B on one node with 2 GPUs (1 training + 1 generation).
-# The CI-run variant, tests/functional/grpo_megatron_generation_gym_single_controller.sh,
-# loads this file and overrides only test scale, data paths, and logging; the resolved
-# config stays value-equal to the vLLM SC test (grpo_async_gym_single_controller.sh)
-# everywhere but the generation backend.
+# tests/functional/grpo_megatron_generation_gym_single_controller.sh enables periodic
+# validation and overrides validation sampling on top of this example. The vLLM
+# counterpart grpo_async_gym_single_controller.sh disables validation.
 defaults: "grpo_qwen3_30ba3b_instruct.yaml"
 
 grpo:

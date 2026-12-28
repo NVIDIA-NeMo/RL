@@ -1507,9 +1507,11 @@ Depending on your data shape, you may want to change these values."""
             policy_overrides["return_token_id_information"] = False
             staging_backend = _external_staging_backend(token_capture)
             if staging_backend == "megatron_worker":
-                # Validation skips staging. MCore then returns generation_log_probs
-                # inline, and Gym requires a list even when token echo is disabled.
-                policy_overrides["sampling_overrides"] = {"logprobs": True}
+                # MCore defaults prevent_retokenization to true, which forces inline
+                # token metadata on validation calls that skip external staging.
+                policy_overrides.setdefault("extra_body", {}).update(
+                    return_tokenized_data=False, prevent_retokenization=False
+                )
             elif token_capture.get("top_logprobs", 0) > 0:
                 policy_overrides.setdefault("sampling_overrides", {}).update(
                     build_score_centering_request_overrides(

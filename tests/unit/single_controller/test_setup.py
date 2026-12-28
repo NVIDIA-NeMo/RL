@@ -3207,17 +3207,13 @@ class TestSetup:
         mc.policy["generation"]["top_k"] = 20
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    @pytest.mark.parametrize("top_k", [20, -1])
-    def test_megatron_top_k_requires_native_rollouts(self, top_k):
+    @pytest.mark.parametrize("top_k", [20, -1, None])
+    def test_megatron_top_k_with_native_and_gym_rollouts(self, top_k):
         mc = _make_master_config(backend="megatron", megatron_enabled=True)
-        mc.policy["generation"]["top_k"] = top_k
+        mc.policy["generation"].update(top_k=top_k, val_top_k=top_k)
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.env["should_use_nemo_gym"] = True
-        with pytest.raises(ValueError, match="policy.generation.top_k"):
-            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-
-        mc.policy["generation"]["top_k"] = None
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("section", ["grpo", "ppo"])

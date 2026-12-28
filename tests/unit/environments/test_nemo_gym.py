@@ -2880,10 +2880,10 @@ def test_sampling_names_match_gym():
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize(("backend", "top_logprobs"), [("vllm", 4), ("megatron", 0)])
-def test_spinup_keeps_logprob_reporting_on_the_required_policy_model(
+def test_spinup_configures_policy_model_for_capture(
     monkeypatch, tmp_path, backend, top_logprobs
 ):
-    """Gym accepts reporting overrides for score centering and Megatron validation."""
+    """Gym requests score centering on vLLM and skips inline token echo on Megatron."""
     from unittest.mock import MagicMock
 
     import nemo_gym.cli as gym_cli
@@ -2934,12 +2934,16 @@ def test_spinup_keeps_logprob_reporting_on_the_required_policy_model(
     }
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
     config = started[-1]
-    pins = config["policy_model"]["responses_api_models"]["vllm_model"][
-        "sampling_overrides"
-    ]
-    assert pins and set(pins) <= {"logprobs", "top_logprobs"}
+    model = config["policy_model"]["responses_api_models"]["vllm_model"]
     if backend == "megatron":
-        assert pins == {"logprobs": True}
+        assert "sampling_overrides" not in model
+        assert model["extra_body"]["return_tokenized_data"] is False
+        assert model["extra_body"]["prevent_retokenization"] is False
+    else:
+        assert model["sampling_overrides"] == {
+            "logprobs": True,
+            "top_logprobs": top_logprobs,
+        }
     VLLMModel(
         config=VLLMModelConfig(
             host="127.0.0.1",
@@ -2951,7 +2955,8 @@ def test_spinup_keeps_logprob_reporting_on_the_required_policy_model(
             model="policy",
             return_token_id_information=False,
             uses_reasoning_parser=False,
-            sampling_overrides=pins,
+            sampling_overrides=model.get("sampling_overrides", {}),
+            extra_body=model.get("extra_body", {}),
         ),
         server_client=MagicMock(
             spec=gym_server_utils.ServerClient, global_config_dict=config
