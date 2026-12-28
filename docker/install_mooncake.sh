@@ -317,7 +317,7 @@ for lib in "${libs[@]}"; do
 
     new_lib="$(build_wrapper "${version}" "${soname}")"
 
-    # The C++ side (engine.so, store.so, mooncake_master) is linked against this
+    # The C++ side (engine.so, the store extension, mooncake_master) is linked against this
     # library's C API, so refuse to replace it with anything that exports a different one.
     if ! diff <(exported_api "${lib}") <(exported_api "${new_lib}") >&2; then
         echo "${lib}: rebuilt library exports a different C API" >&2

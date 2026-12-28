@@ -123,7 +123,7 @@ dependencies = [
   # libcudart.so.12), which breaks on cu13 containers. Upstream now also
   # publishes a cu13 variant as a separate distribution name
   # `mooncake-transfer-engine-cuda13` (same `mooncake/` import namespace,
-  # store.so linked against libcudart.so.13). Resolve from PyPI rather
+  # store extension linked against libcudart.so.13). Resolve from PyPI rather
   # than the GitHub release URL — the wheel is byte-identical (verified
   # sha256), and PyPI's CDN is far more reliable than github releases
   # from compute nodes.
