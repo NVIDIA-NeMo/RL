@@ -118,7 +118,7 @@ See [Data Format Translation](#data-format-translation) for the field layout of 
 
 #### Train on a taskset
 
-`examples/nemo_gym/grpo_openmathreasoning_nemotron_nano_v2_9b_single_agent_turn.yaml` trains on OpenMathReasoning and validates on AIME24. It routes the `openmathreasoning` taskset to a `single_agent_turn` Environment Server that runs Simple Agent with the `math_with_judge` resources server, using local math verification without a judge model. The recipe uses Nemotron Nano 9B v2's default thinking mode and a 16K sequence limit. Its header shows how to prepare the train and validation splits as taskset rows, which have this shape:
+`examples/nemo_gym/grpo_openmathreasoning_nemotron_nano_v2_9b_single_agent_turn.yaml` trains on OpenMathReasoning and validates on AIME24. It routes the `openmathreasoning` taskset to a `single_agent_turn` Environment Server that runs Simple Agent with the `math_with_judge` resources server, using sandboxed Math-Verify without a judge model. The recipe uses Nemotron Nano 9B v2's default thinking mode and a 16K sequence limit. Its header shows how to prepare the train and validation splits as taskset rows, which have this shape:
 
 ```json
 {

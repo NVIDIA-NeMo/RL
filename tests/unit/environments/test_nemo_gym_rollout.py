@@ -46,8 +46,8 @@ _CASES_PATH = Path(__file__).parent / "nemo_gym_test_data/l0_rollout_acceptance.
 _POLICY_MODEL_CONFIG = (
     "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"
 )
-# math_with_judge and code_gen grade in a no-network sandbox, which GitHub CI cannot provide.
-# The nanov3 Gym nightly tests cover them.
+# math_with_judge and code_gen grade in a no-network sandbox, which GitHub CI cannot provide,
+# so no GitHub CI test checks their rewards.
 _REQUIRED_L0_CASES = {
     "equivalence_llm_judge",
     "mcqa",
