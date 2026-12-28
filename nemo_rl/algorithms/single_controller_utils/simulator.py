@@ -190,13 +190,9 @@ def reject_dummy_weights_only_checkpoint(model_name: str) -> None:
 
 
 def reject_online_quantization(generation_config: GenerationConfig) -> None:
-    """Refuse engines that quantize from the weights a refit sends.
+    """Rollout-only simulation requires vLLM with online quantization disabled.
 
-    fp8 precision, NVFP4 per-token rollout and ModelOpt quant_cfg /
-    real_quant all quantize at refit time. A simulator run has no refit, so
-    such an engine would serve whatever the checkpoint holds, which is not what
-    the recipe trains with. Point a quantized recipe at a pre-quantized
-    checkpoint instead.
+    For quantized vLLM inference, use a pre-quantized checkpoint.
     """
     config = cast(dict[str, Any], generation_config)
     backend = config["backend"]
@@ -216,10 +212,15 @@ def reject_online_quantization(generation_config: GenerationConfig) -> None:
         if config.get("real_quant"):
             online.append("generation.real_quant")
     if online:
+        if backend != "vllm":
+            raise ValueError(
+                "The rollout-only simulator requires policy.generation.backend='vllm' "
+                f"with online quantization disabled. Got {backend!r} with {', '.join(online)}."
+            )
         raise ValueError(
-            f"{', '.join(online)} quantizes the engine online from the weights a "
-            "trainer refit sends; a simulator run has no refit. Use an "
-            "unquantized engine, or point the model at a pre-quantized checkpoint."
+            f"{', '.join(online)} requires online quantization. The rollout-only "
+            "simulator has no trainer refit. Disable online quantization and use "
+            "an unquantized or pre-quantized vLLM checkpoint."
         )
 
 

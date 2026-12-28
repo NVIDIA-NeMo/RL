@@ -39,7 +39,10 @@ from nemo_rl.models.generation.disagg_layout import (
     resolve_disagg_layout,
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
-from nemo_rl.models.generation.interfaces import DisaggConfig
+from nemo_rl.models.generation.interfaces import (
+    ROUTED_EXPERT_COUNT_FIELDS,
+    DisaggConfig,
+)
 from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
@@ -584,42 +587,59 @@ def _check_sglang(config: BaseModel) -> None:
             f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
         )
 
+    # per-token nvfp4 rollout
     if parse_nvfp4_pertoken_rollout(generation) is not None:
+        path = "policy.generation.sglang_cfg"
+        sizes = ("tp_size", "pp_size", "dp_size", "ep_size")
+        missing = [name for name in sizes if sglang.get(name) is None]
+        if missing:
+            raise ValueError(
+                f"Missing or null {path} settings {missing}. Set each size to 1 "
+                "for SGLang nvfp4_online."
+            )
         if sglang.get("dtype") not in (None, "bfloat16"):
             raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires SGLang dtype=bfloat16"
+                f"Got {path}.dtype={sglang['dtype']!r}. "
+                "Set dtype=bfloat16 for SGLang nvfp4_online."
             )
         if sglang.get("kv_cache_dtype") not in (None, "auto"):
             raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
+                f"Got {path}.kv_cache_dtype={sglang['kv_cache_dtype']!r}. "
+                "Set kv_cache_dtype=auto for SGLang nvfp4_online."
             )
         if (
             policy
-            and sglang.get("model_path") is not None
+            and "model_path" in sglang
             and sglang["model_path"] != policy.get("model_name")
         ):
             raise ValueError(
-                "SGLang nvfp4_online derives BF16 boundaries from policy.model_name. "
-                "Remove the conflicting sglang_cfg.model_path."
+                f"Got {path}.model_path={sglang['model_path']!r}. Omit model_path "
+                f"to use policy.model_name={policy.get('model_name')!r} for SGLang nvfp4_online."
             )
-        # SGLang loads the source checkpoint directly, without policy HF overrides.
+
+        # SGLang reads the checkpoint's layout and routing rules without policy overrides.
         overrides = policy.get("hf_config_overrides") if policy else None
-        if overrides and any(
-            key in overrides
-            for key in (
-                "num_hidden_layers",
-                "hidden_size",
-                "moe_intermediate_size",
-                "num_experts",
-                "num_local_experts",
-                "n_routed_experts",
-                "text_config",
-            )
-        ):
+        layout_keys = {
+            "num_hidden_layers",
+            "hidden_size",
+            "moe_intermediate_size",
+            *ROUTED_EXPERT_COUNT_FIELDS,
+            "num_experts_per_tok",
+            "norm_topk_prob",
+            "first_k_dense_replace",
+            "moe_layer_freq",
+            "mlp_only_layers",
+            "mlp_layer_types",
+            "decoder_sparse_step",
+            "text_config",
+        }
+        conflicts = sorted(layout_keys.intersection(overrides or {}))
+        if conflicts:
             raise ValueError(
-                "SGLang nvfp4_online requires the original checkpoint layout. "
-                "Remove structural policy.hf_config_overrides."
+                "SGLang nvfp4_online requires the original checkpoint layout and routing. "
+                f"Remove {conflicts} from policy.hf_config_overrides."
             )
+
         if runner not in (
             None,
             "auto",
@@ -627,7 +647,8 @@ def _check_sglang(config: BaseModel) -> None:
             "flashinfer_trtllm_routed",
         ):
             raise ValueError(
-                "SGLang nvfp4_online requires moe_runner_backend=auto, flashinfer_trtllm or flashinfer_trtllm_routed"
+                f"Got {path}.moe_runner_backend={runner!r}. Use auto, flashinfer_trtllm "
+                "or flashinfer_trtllm_routed for SGLang nvfp4_online."
             )
         # Only the routed runner restores the BF16 expert shapes for refit.
         # MCore defaults each omitted boundary count to one.
@@ -641,18 +662,24 @@ def _check_sglang(config: BaseModel) -> None:
             )
         ):
             raise ValueError(
+                f"Got {path}.moe_runner_backend={runner!r}. "
                 "BF16 boundary layers require moe_runner_backend=auto or "
                 "flashinfer_trtllm_routed for SGLang nvfp4_online refit."
             )
-        if quantization and set(quantization) != {"scheme"}:
+
+        extra_keys = sorted(set(quantization or {}) - {"scheme"})
+        if extra_keys:
             raise ValueError(
-                "Use generation.nvfp4_pertoken_rollout for NVFP4 and keep "
-                "sglang_cfg.quantization limited to scheme=bf16."
+                f"Remove {extra_keys} from {path}.quantization. Keep this block "
+                "limited to scheme=bf16 and configure NVFP4 through "
+                "policy.generation.nvfp4_pertoken_rollout."
             )
         server = sglang.get("sglang_server_config") or {}
-        if server.get("pause_generation_mode") == "in_place":
+        pause_mode = server.get("pause_generation_mode")
+        if pause_mode not in ("retract", "abort"):
             raise ValueError(
-                "SGLang nvfp4_online refit requires pause_generation_mode=retract or abort"
+                f"Got {path}.sglang_server_config.pause_generation_mode={pause_mode!r}. "
+                "SGLang nvfp4_online refit requires pause_generation_mode=retract or abort."
             )
 
     # managed router retry budgets

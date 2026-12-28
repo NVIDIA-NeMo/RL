@@ -475,15 +475,26 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 condition="using colocated SGLang generation",
                 suggestion="set policy.generation.colocated.enabled=false for distributed BF16 refit.",
             )
-        if (
-            sglang.get("pp_size", 1) != 1
-            or sglang.get("ep_size", 1) != 1
-            or sglang.get("dp_size", 1) != 1
-        ):
+        # Only TP rank zero reports refit failures back to the engine client.
+        if sglang["tp_size"] != 1:
             raise_unsupported_feature(
                 feature=feature,
-                condition="using SGLang pipeline, expert or data parallelism within one engine",
-                suggestion="set sglang_cfg.pp_size=1, ep_size=1 and dp_size=1.",
+                condition=f"using sglang_cfg.tp_size={sglang['tp_size']!r} without per-rank refit acknowledgements",
+                suggestion="set policy.generation.sglang_cfg.tp_size=1 and sglang_server_config.num_gpus_per_engine=1.",
+            )
+        for key in ("pp_size", "ep_size", "dp_size"):
+            if sglang[key] != 1:
+                raise_unsupported_feature(
+                    feature=feature,
+                    condition=f"using sglang_cfg.{key}={sglang[key]!r} within one engine",
+                    suggestion=f"set policy.generation.sglang_cfg.{key}=1.",
+                )
+        server = sglang.get("sglang_server_config") or {}
+        if server.get("num_gpus_per_engine") != 1:
+            raise_unsupported_feature(
+                feature=feature,
+                condition=f"using sglang_server_config.num_gpus_per_engine={server.get('num_gpus_per_engine')!r} with TP1 and PP1",
+                suggestion="set policy.generation.sglang_cfg.sglang_server_config.num_gpus_per_engine=1.",
             )
         if (
             sglang.get("enable_lora")

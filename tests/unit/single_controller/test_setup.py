@@ -1620,6 +1620,7 @@ class TestSetup:
             num_layers_at_end_in_bf16=2,
         )
         mc.policy["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
+        mc.policy["generation"]["sglang_cfg"]["tp_size"] = 1
         observed = {}
 
         def capture(name: str) -> Callable:

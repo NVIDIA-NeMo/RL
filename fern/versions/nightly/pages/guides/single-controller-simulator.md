@@ -82,7 +82,7 @@ Without a dedicated head, the Ray head node has GPUs and hosts a vLLM rank next 
 `rollout_only` does not support the following. Setup rejects each before any engine starts.
 
 - PPO.
-- Generation backends other than vLLM. Megatron generation serves the trainer's own weights; TRT-LLM and SGLang are not validated under the SC refit lifecycle.
+- Generation backends other than vLLM. The rollout-only simulator requires vLLM regardless of the checkpoint format.
 - Dynamo serving (`policy.generation.dynamo: true`), which is not validated under the simulator's refit lifecycle yet.
 - Checkpointing and on-policy distillation.
 - Trainer-side initial weights: `checkpointing.pretrained_checkpoint`, `policy.pretrained_checkpoint`, `policy.megatron_cfg.peft.restore_from`, and `policy.automodel_cfg.lora_cfg.restore_from`. The engine serves `policy.model_name`, so point it at an HF-exported checkpoint with any adapter already merged.
@@ -90,5 +90,5 @@ Without a dedicated head, the Ray head node has GPUs and hosts a vLLM rank next 
 - `token_capture.defer_routed_experts_to_policy` and `token_capture.forest.enabled`.
 - Refittable fp8 KV caches and adaptive-ppo-clip.
 - Quantized GPT-OSS and FP8 Mistral3 checkpoints: training serves them in bf16 from dummy weights filled by refit. Point `policy.model_name` at a bf16 export.
-- Online quantization (`precision: fp8`, `nvfp4_pertoken_rollout`, `quant_cfg`, `real_quant`): those quantize at refit, which this run has none of.
+- Online quantization (`precision: fp8`, `nvfp4_pertoken_rollout`, `quant_cfg`, `real_quant`). The simulator has no trainer refit. For quantized vLLM inference, disable online quantization and point `policy.model_name` at a compatible pre-quantized checkpoint.
 

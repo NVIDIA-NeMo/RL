@@ -48,6 +48,7 @@ ROUTED_EXPERTS_FALLBACK_DTYPE = torch.int16
 # captured for this token"; the Megatron replay install falls back to the model's
 # own router for those rows. Partially-negative rows are rejected as corruption.
 ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL = -1
+ROUTED_EXPERT_COUNT_FIELDS = ("num_experts", "n_routed_experts", "num_local_experts")
 
 _ROUTED_EXPERTS_DTYPE_NAMES = {
     torch.int8: "int8",
@@ -75,7 +76,7 @@ def get_num_routed_experts(hf_config: Any) -> Optional[int]:
     for owner in (hf_config, getattr(hf_config, "text_config", None)):
         if owner is None:
             continue
-        for attr in ("num_experts", "n_routed_experts", "num_local_experts"):
+        for attr in ROUTED_EXPERT_COUNT_FIELDS:
             value = getattr(owner, attr, None)
             if isinstance(value, int) and value > 0:
                 return value

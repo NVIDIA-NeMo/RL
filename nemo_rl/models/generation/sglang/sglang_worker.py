@@ -391,7 +391,15 @@ class SGLangGenerationWorker:
         group_name,
         flush_cache=False,
         weight_version: str | None = None,
-    ):
+    ) -> dict | None:
+        """Send one distributed refit bucket.
+
+        Returns:
+            The SGLang response on node zero, or None on other nodes.
+
+        Raises:
+            RuntimeError: An online NVFP4 update lacks an explicit success acknowledgement.
+        """
         payload = {
             "names": names,
             "dtypes": [str(dtype).replace("torch.", "") for dtype in dtypes],

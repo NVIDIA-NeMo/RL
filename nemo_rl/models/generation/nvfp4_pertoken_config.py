@@ -218,7 +218,11 @@ def normalize_nvfp4_pertoken_policy_config(
         raise ValueError(
             "NVFP4 per-token boundary resolution requires policy.model_name"
         )
-    overrides = policy_config.get("hf_config_overrides") or {}
+    # Inspect the same source metadata as the engine. SGLang opens the
+    # checkpoint directly, so policy overrides could mask quantization.
+    overrides = (
+        (policy_config.get("hf_config_overrides") or {}) if backend == "vllm" else {}
+    )
     hf_config = AutoConfig.from_pretrained(
         model_name, trust_remote_code=True, **overrides
     )
@@ -266,36 +270,12 @@ def normalize_nvfp4_pertoken_policy_config(
         expected_additional_ignore=expected_ignore,
     )
     if backend == "sglang":
-        validate_nvfp4_pertoken_model(hf_config)
-        expert_config = text_config if text_config is not None else hf_config
-        if getattr(hf_config, "quantization_config", None) or getattr(
-            expert_config, "quantization_config", None
-        ):
-            raise ValueError("SGLang nvfp4_online requires a BF16 source checkpoint")
-        # The online loader pairs the gate/up shards of each routed expert.
-        if (
-            getattr(expert_config, "hidden_act", None) == "relu2"
-            or getattr(expert_config, "is_gated", True) is False
-        ):
-            raise ValueError("SGLang nvfp4_online requires gated routed experts")
-        # FlashInfer pads the per-rank intermediate dimension to 128. A
-        # checkpoint-form refit must overwrite every element of the layout.
-        tp_size = (generation_config.get("sglang_cfg") or {}).get("tp_size", 1)
-        hidden_size = getattr(expert_config, "hidden_size", None)
-        intermediate = getattr(expert_config, "moe_intermediate_size", None)
-        if (
-            tp_size <= 0
-            or (intermediate and intermediate % (128 * tp_size))
-            or (hidden_size and hidden_size % 16)
-        ):
-            raise ValueError(
-                "SGLang nvfp4_online requires hidden_size divisible by 16 and "
-                "moe_intermediate_size divisible by 128 * tp_size for unpadded refit"
-            )
-        if len(resolved) == int(num_hidden_layers):
-            raise ValueError(
-                "SGLang nvfp4_online has no layers outside the BF16 boundary"
-            )
+        _validate_sglang_nvfp4_model(
+            hf_config,
+            num_hidden_layers=int(num_hidden_layers),
+            ignored_layers=boundary_layer_indices(resolved),
+            tp_size=generation_config["sglang_cfg"]["tp_size"],
+        )
     if isinstance(raw_rollout, NvFp4PerTokenRolloutConfig):
         raw_rollout.additional_ignore = resolved
     else:
@@ -317,3 +297,83 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
             "generation.nvfp4_pertoken_rollout requires a model with routed "
             f"experts; no routed-expert count was found for {architectures or 'the HF config'}."
         )
+
+
+def _validate_sglang_nvfp4_model(
+    hf_config: Any, *, num_hidden_layers: int, ignored_layers: set[int], tp_size: int
+) -> None:
+    """Check that the source has at least one loadable, gated NVFP4 expert layer."""
+    validate_nvfp4_pertoken_model(hf_config)
+    text_config = getattr(hf_config, "text_config", None)
+    for owner in (hf_config, text_config):
+        for key in ("quantization_config", "compression_config"):
+            if getattr(owner, key, None):
+                raise ValueError(
+                    "SGLang nvfp4_online requires a BF16 source checkpoint. "
+                    f"The checkpoint declares {key}."
+                )
+
+    # Nemotron-H exports up and down only. The online loader waits for a
+    # paired gate and up projection before it quantizes either one.
+    expert = text_config if text_config is not None else hf_config
+    if (
+        getattr(expert, "model_type", None) == "nemotron_h"
+        or getattr(expert, "hidden_act", None) == "relu2"
+        or getattr(expert, "mlp_hidden_act", None) == "relu2"
+        or getattr(expert, "is_gated", True) is False
+    ):
+        raise ValueError(
+            "SGLang nvfp4_online requires gated routed experts with paired gate and up projections."
+        )
+
+    # FlashInfer shuffles W2 scale rows in groups of 128 and pads each
+    # intermediate partition to 128. Refit must overwrite the entire layout.
+    hidden_size = getattr(expert, "hidden_size", None)
+    intermediate = getattr(expert, "moe_intermediate_size", None)
+    if (
+        tp_size <= 0
+        or (intermediate and intermediate % (128 * tp_size))
+        or (hidden_size and hidden_size % 128)
+    ):
+        raise ValueError(
+            "SGLang nvfp4_online requires hidden_size divisible by 128 and "
+            "moe_intermediate_size divisible by 128 * tp_size for unpadded refit. "
+            f"Got hidden_size={hidden_size}, moe_intermediate_size={intermediate}, tp_size={tp_size}."
+        )
+
+    if not _routed_layer_indices(expert, num_hidden_layers) - ignored_layers:
+        raise ValueError(
+            "SGLang nvfp4_online has no routed expert layers outside the BF16 boundary. "
+            "Reduce the Megatron BF16 boundary counts."
+        )
+
+
+def _routed_layer_indices(expert: Any, num_hidden_layers: int) -> set[int]:
+    """Exclude dense layers when checking which experts can be quantized."""
+    mlp_types = getattr(expert, "mlp_layer_types", None)
+    if mlp_types is not None:
+        if len(mlp_types) != num_hidden_layers:
+            raise ValueError(
+                f"Expected one mlp_layer_types entry per decoder layer, got "
+                f"{len(mlp_types)} entries for {num_hidden_layers} layers."
+            )
+        return {i for i, kind in enumerate(mlp_types) if kind == "sparse"}
+
+    dense_prefix = getattr(expert, "first_k_dense_replace", None) or 0
+    dense_layers = set(getattr(expert, "mlp_only_layers", None) or ())
+    # DeepSeek counts from layer zero, Qwen's sparse step from layer one.
+    frequency = getattr(expert, "moe_layer_freq", 1)
+    step = getattr(expert, "decoder_sparse_step", 1)
+    if frequency <= 0 or step <= 0:
+        raise ValueError(
+            f"Expected positive layer intervals, got moe_layer_freq={frequency} "
+            f"and decoder_sparse_step={step}."
+        )
+    return {
+        i
+        for i in range(num_hidden_layers)
+        if i >= dense_prefix
+        and i not in dense_layers
+        and i % frequency == 0
+        and (i + 1) % step == 0
+    }

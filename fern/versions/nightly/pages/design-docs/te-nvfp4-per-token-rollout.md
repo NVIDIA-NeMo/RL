@@ -106,7 +106,7 @@ Checkpoint save and resume have not been run on SingleController (the test scrip
 
 ### Experimental SGLang rollout
 
-SingleController can use SGLang on separate rollout GPUs. This path still needs end-to-end Blackwell validation. Use the same BF16 policy, TE recipe, Megatron boundaries and `policy.generation.nvfp4_pertoken_rollout` block as for vLLM. Keep `refit_transport: null` and `sglang_cfg.quantization.scheme: bf16`. The latter describes the tensors on the wire. Start from a BF16 gated MoE checkpoint with separate gate, up and down projections. Use PP, EP and DP of one per engine. The expert intermediate size must be divisible by 128 per TP rank. Legacy GRPO and colocated SGLang refit are unsupported.
+SingleController can use SGLang on separate rollout GPUs. This path still needs end-to-end Blackwell validation. Use the same BF16 policy, TE recipe, Megatron boundaries and `policy.generation.nvfp4_pertoken_rollout` block as for vLLM. Keep `refit_transport: null` and `sglang_cfg.quantization.scheme: bf16`. The latter describes the tensors on the wire. Start from a BF16 gated MoE checkpoint with separate gate, up and down projections. Set `tp_size`, `pp_size`, `ep_size`, `dp_size` and `sglang_server_config.num_gpus_per_engine` explicitly to 1. TP1 is required because the pinned engine reports only rank zero's refit result. A failure on another rank could leave stale weights in service. Both the hidden size and expert intermediate size must be divisible by 128. Leave at least one routed layer outside the BF16 boundaries. Legacy GRPO and colocated SGLang refit are unsupported.
 
 The [pinned SGLang engine](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/nvfp4_online.py#L68-L102) sets `use_per_token_activation=True` internally for `--quantization nvfp4_online`. FlashInfer computes the activation scales per token on SM100/SM103. No calibration artifact or extra activation flag is needed.
 
@@ -172,20 +172,23 @@ logger:
   log_dir: logs/sglang-nvfp4-smoke
 ```
 
-Run each command on a fresh fleet. The first run keeps the same TE training policy with BF16 rollout. The next two exercise online NVFP4 with eager execution and with decode graphs.
+Run each command on a fresh fleet. The BF16 control uses Triton to preserve expert weight shapes across refits on GB200. The next two runs exercise online NVFP4 with eager execution and decode graphs. The fourth removes the BF16 boundaries to exercise the plain FlashInfer runner.
 
 ```bash
 cfg=.cache/sglang-nvfp4.yaml
 uv run examples/run_single_controller.py --config "$cfg" \
-  policy.generation.nvfp4_pertoken_rollout.enabled=false logger.log_dir=logs/sglang-bf16
+  policy.generation.nvfp4_pertoken_rollout.enabled=false \
+  +policy.generation.sglang_cfg.moe_runner_backend=triton logger.log_dir=logs/sglang-bf16
 uv run examples/run_single_controller.py --config "$cfg" \
   policy.generation.sglang_cfg.disable_cuda_graph=true logger.log_dir=logs/sglang-nvfp4-eager
 uv run examples/run_single_controller.py --config "$cfg" logger.log_dir=logs/sglang-nvfp4-graphs
+uv run examples/run_single_controller.py --config "$cfg" \
+  policy.megatron_cfg.first_last_layers_bf16=false logger.log_dir=logs/sglang-nvfp4-all
 ```
 
-1. Confirm layers 0, 1 and 44–47 remain BF16 on both sides. Check that all 42 interior expert layers use the online FP4 method. Inspect the initial refit and at least two subsequent policy versions. Verify one begin/end pair per version across multiple BF16 buckets and no generation before finalization.
+1. For the two mixed-precision runs, confirm layers 0, 1 and 44–47 remain BF16 on both sides and all 42 interior expert layers use the online FP4 method. In the fourth run, check all 48 expert layers. Inspect the initial refit and at least two subsequent policy versions. Verify one begin/end pair per version across multiple BF16 buckets and no generation before finalization.
 2. On a debug engine, record tensor shapes, dtypes, `data_ptr()` and values after graph capture and after each finalization. Include `w13_weight`, `w2_weight`, their `_scale` and `_scale_2` tensors, `g1_alphas`, `g1_alphas_up`, `g2_alphas` and `g1_scale_c`. Replay a fixed BF16 export with one expert's gate/up and down maxima doubled, splitting gate and up across buckets. Check the expected scale changes against a fresh load of that export. Require stable graph addresses, restored BF16 boundaries and unchanged unrelated experts.
-3. On identical weights and fixed prompts, compare greedy decode and token log probabilities against eager execution after each refit. Confirm graph replay in a CUDA trace. Check all four training steps for finite losses and log probabilities, valid samples and no stale-cache responses. Repeat once with `policy.megatron_cfg.first_last_layers_bf16=false` to cover the plain runner.
+3. After each refit, compare greedy decode and token log probabilities against eager execution with identical weights and fixed prompts. After at least three refits, start an independent NVFP4 engine directly from the same BF16 export with the same boundaries. Score the same token IDs on that fresh engine and on the refitted engine with graph replay. Compare their token log probabilities and confirm replay in a CUDA trace. Check all four training steps for finite losses and log probabilities, valid samples and no stale-cache responses.
 
 <span id="nemotron-3-5-lightning"></span>
 
