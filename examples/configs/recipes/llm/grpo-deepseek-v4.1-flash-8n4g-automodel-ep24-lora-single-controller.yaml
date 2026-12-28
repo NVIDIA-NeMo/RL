@@ -40,7 +40,6 @@ policy:
     chat_template: deepseek_v4
     chat_template_kwargs:
       enable_thinking: false
-  dequantize_base_checkpoint: true
   hf_config_overrides:
     vision_config:
       num_hidden_layers: 0

@@ -20,7 +20,7 @@ Use SingleController to train [DeepSeek V4.1 Flash](https://huggingface.co/deeps
 
 - **LoRA targets.** The optimizer updates adapters on routed experts (`*.ffn.experts`) and shared expert projections (`*.ffn.shared_experts.*_proj`). Attention, Engram and all base weights stay frozen.
 - **Rank and learning rate.** Shared projections use rank 24. With six active routed experts per token, `moe_rank_scaling: true` divides 24 by six for rank 4 per routed expert. The recipe uses LoRA alpha 32 and warms up to a learning rate of `1e-5` over five steps.
-- **Precision and refit.** AutoModel dequantizes the released checkpoint for BF16 training (`policy.dequantize_base_checkpoint: true`). It merges the LoRA updates into the expert weights for rollout. vLLM starts with dummy weights, so the first refit initializes the frozen Engram tables too. Each vLLM rank converts its own rows to MXFP8.
+- **Precision and refit.** AutoModel automatically dequantizes the released checkpoint for BF16 training during `from_pretrained`. It merges the LoRA updates into the expert weights for rollout. vLLM starts with dummy weights, so the first refit initializes the frozen Engram tables too. Each vLLM rank converts its own rows to MXFP8.
 
 ## Topology and Memory Constraints
 

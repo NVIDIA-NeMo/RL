@@ -7,7 +7,7 @@ For the full list of supported models, see [Model Support](/about/model-support)
 
 ## Families
 
-- **[DeepSeek](/guides/models/deepseek)** — DeepSeek V4 Flash GRPO with AutoModel training and block-FP8 vLLM generation.
+- **[DeepSeek](/guides/models/deepseek)** — DeepSeek V4 Flash GRPO with block-FP8 vLLM generation and DeepSeek V4.1 Flash MoE LoRA GRPO with AutoModel SingleController and vLLM.
 - **[Flint](/guides/models/flint)** — Flint 4K GRPO with AutoModel SingleController training and BF16 vLLM generation on GB200.
 - **[GLM](/guides/models/glm)** — GLM-5.1 and GLM-5.2 GRPO recipes on the Megatron backend, plus GLM-5.3-Flash GRPO on the AutoModel SingleController path with vLLM.
 - **[Gemma](/guides/models/gemma)** — Gemma 4 text-only DAPO and VLM GRPO recipes on AutoModel, including Context Parallel layouts for the text-only variants.

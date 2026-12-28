@@ -908,14 +908,27 @@ def test_apply_vllm_patches_registers_flint_and_muse_spark(
 def test_apply_vllm_patches_registers_deepseek_v41(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # Only the vLLM test environment provides this config.
+    from vllm.transformers_utils.configs import DeepseekV41Config
+
     _stub_vllm_patches(monkeypatch, [])
     (tmp_path / "config.json").write_text(
         '{"model_type":"deepseek_v41","text_config":{"hidden_size":64}}'
     )
+    assert "deepseek_v41" not in CONFIG_MAPPING, (
+        "Transformers now supports DeepSeek V4.1 natively. Remove the "
+        "deepseek_v41 registration from _apply_vllm_patches and update this test."
+    )
     patches._apply_vllm_patches()
+
     config = AutoConfig.from_pretrained(tmp_path)
     assert config.model_type == "deepseek_v41"
     assert config.hidden_size == 64
+    assert CONFIG_MAPPING["deepseek_v41"] is DeepseekV41Config
+
+    with patch.object(AutoConfig, "register") as register:
+        patches._apply_vllm_patches()
+        register.assert_not_called()
 
 
 @pytest.mark.usefixtures("isolated_auto_config")
