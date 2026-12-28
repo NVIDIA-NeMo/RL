@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter, defaultdict
@@ -492,6 +493,34 @@ class RolloutReassembler:
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
         self._thinking_tags = thinking_tags
+        self._thinking_markers = None
+        if (
+            reward_penalty_config is not None
+            and reward_penalty_config.penalize_malformed_think_tag
+        ):
+            # Importing the generation package also loads the vLLM workers.
+            from nemo_rl.models.generation.openai_server_utils import (
+                thinking_marker_ids,
+            )
+
+            ids = thinking_marker_ids(tokenizer, thinking_tags or ())
+            cfg = reward_penalty_config.token_ids
+            if ids is None:
+                reason = "the tokenizer lacks single-token thinking tags"
+            elif ids.turn_end is None:
+                reason = "the tokenizer lacks <|im_end|>"
+            elif cfg is None or (cfg.think_open, cfg.think_close) != (
+                ids.open,
+                ids.close,
+            ):
+                reason = f"reward_penalties.token_ids must match think_open={ids.open} and think_close={ids.close}"
+            else:
+                reason = None
+                self._thinking_markers = ids
+            if reason:
+                logging.getLogger(__name__).warning(
+                    "Thinking-cutoff close credit is off because %s.", reason
+                )
         self._effort_config = effort_config
         self._dp_client = dp_client
         self._partition_id = partition_id
@@ -637,6 +666,11 @@ class RolloutReassembler:
             NotImplementedError,
         ) as error:
             return rejected(f"rebuild_failed:{error}", staging_keys)
+        cutoff_call_ids = frozenset(
+            call_id
+            for call_id, _, _ in row.link_spans
+            if records_by_call[call_id].finish_reason in LENGTH_FINISH_REASONS
+        )
         penalty_counts: dict[str, int] = {}
         reward_metrics: dict[str, float] = {}
         # Forest applies shaping once, using the scored call rather than an arbitrary
@@ -658,6 +692,8 @@ class RolloutReassembler:
                     link_spans=reward_spans,
                     decode=self._decode if self._tokenizer is not None else None,
                     thinking_tags=self._thinking_tags,
+                    thinking_markers=self._thinking_markers,
+                    cutoff_call_ids=cutoff_call_ids,
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
@@ -672,6 +708,8 @@ class RolloutReassembler:
                 link_spans=row.link_spans,
                 decode=self._decode if self._tokenizer is not None else None,
                 thinking_tags=self._thinking_tags,
+                thinking_markers=self._thinking_markers,
+                cutoff_call_ids=cutoff_call_ids,
             )
         weight_versions = [record.weight_version for record in parsed.manifest]
         min_wv, max_wv = min(weight_versions), max(weight_versions)

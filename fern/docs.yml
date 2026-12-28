@@ -854,7 +854,7 @@ redirects:
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.utils.nvml.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/utils/nvml"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.utils.outdated_config_checks.html"
-    destination: "/nemo/rl/:version/nemo-rl/nemo_rl/utils/outdated_config_checks"
+    destination: "/nemo/rl/:version/nemo-rl/nemo_rl/config/validation/outdated_checks"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.utils.packed_tensor.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/utils/packed_tensor"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.utils.path_utils.html"

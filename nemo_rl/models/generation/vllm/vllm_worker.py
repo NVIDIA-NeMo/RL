@@ -24,6 +24,7 @@ import ray
 import torch
 from transformers import AutoConfig
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_abort
 from nemo_rl.distributed.virtual_cluster import (
@@ -44,7 +45,6 @@ from nemo_rl.models.generation.vllm.checkpoint_engine import (
     VllmCheckpointEngineRpcMixin,
 )
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
     validate_nvfp4_pertoken_model,
@@ -238,13 +238,7 @@ def _apply_fp32_lm_head(vllm_cfg: dict[str, Any], vllm_kwargs: dict[str, Any]) -
     """
     if not vllm_fp32_lm_head_enabled(vllm_cfg):
         return
-    hf_overrides = vllm_kwargs["hf_overrides"]
-    if hf_overrides.get("head_dtype", "float32") != "float32":
-        raise ValueError(
-            "vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
-            f"{hf_overrides['head_dtype']!r}; remove the override."
-        )
-    hf_overrides["head_dtype"] = "float32"
+    vllm_kwargs["hf_overrides"]["head_dtype"] = "float32"
 
 
 def _use_vllm_sampling_defaults(llm_kwargs: dict[str, Any]) -> None:
@@ -258,18 +252,6 @@ def _use_vllm_sampling_defaults(llm_kwargs: dict[str, Any]) -> None:
     ``generation_config`` set in ``vllm_kwargs`` is kept.
     """
     llm_kwargs.setdefault("generation_config", "vllm")
-
-
-def _validate_worker_extension_cls(
-    vllm_kwargs: dict[str, Any], required_worker_extension_cls: str
-) -> None:
-    """Reserve ``worker_extension_cls`` for NeMo-RL's refit protocol."""
-    if "worker_extension_cls" in vllm_kwargs:
-        raise ValueError(
-            "generation.vllm_kwargs.worker_extension_cls is not supported: "
-            "NeMo-RL's refit protocol requires "
-            f"{required_worker_extension_cls}."
-        )
 
 
 def _log_effective_quantization_ignore_patterns(
@@ -565,13 +547,6 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
-        if "ray_workers_use_nsight" in (self.cfg.get("vllm_kwargs") or {}):
-            raise ValueError(
-                "generation.vllm_kwargs.ray_workers_use_nsight is not supported: NeMo RL "
-                "sets it from NRL_NSYS_WORKER_PATTERNS. To profile the vLLM workers, set "
-                "NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead."
-            )
-
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -708,8 +683,6 @@ class BaseVllmGenerationWorker:
             vllm_kwargs["ray_workers_use_nsight"] = True
             self._check_vllm_nsight_plugin()
 
-        # Call init_fp8 when precision is fp8
-        # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
         if self.cfg["vllm_cfg"]["precision"] == "fp8":
             from nemo_rl.models.generation.vllm.quantization.fp8 import init_fp8
 
@@ -791,7 +764,6 @@ class BaseVllmGenerationWorker:
             else "nemo_rl.models.generation.vllm.vllm_backend."
             "VllmInternalWorkerExtension"
         )
-        _validate_worker_extension_cls(vllm_kwargs, default_worker_extension_cls)
         _log_effective_quantization_ignore_patterns(self.cfg["vllm_cfg"], vllm_kwargs)
         if vllm_kwargs.get(
             "enable_return_routed_experts", False

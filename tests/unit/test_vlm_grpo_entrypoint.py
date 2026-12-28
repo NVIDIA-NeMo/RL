@@ -30,15 +30,14 @@ def test_vlm_entrypoint_materializes_video_contract(monkeypatch):
         "to_container",
         lambda *_args, **_kwargs: {},
     )
-    monkeypatch.setattr(
-        run_vlm_grpo, "MasterConfig", SimpleNamespace(model_validate=lambda _: config)
-    )
-    check_features = MagicMock()
-    monkeypatch.setattr(run_vlm_grpo, "check_unsupported_feature", check_features)
+    validate = MagicMock(return_value=config)
+    monkeypatch.setattr(run_vlm_grpo, "validate_config", validate)
     monkeypatch.setattr(run_vlm_grpo, "materialize_vllm_video_config", materialize)
 
     with pytest.raises(Materialized):
         run_vlm_grpo.main()
 
-    check_features.assert_called_once_with(config, entrypoint=EntryPoint.GRPO)
+    validate.assert_called_once_with(
+        {}, entrypoint=EntryPoint.GRPO, config_type=run_vlm_grpo.MasterConfig
+    )
     materialize.assert_called_once_with(config.policy, config.data)

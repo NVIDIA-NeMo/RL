@@ -34,6 +34,11 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
 from nemo_rl.models.automodel.router_replay import (
     enable_routing_replay_in_automodel_kwargs,
     microbatch_replay_context,
@@ -41,7 +46,6 @@ from nemo_rl.models.automodel.router_replay import (
     replay_routes,
     require_automodel_moe_model,
     router_replay_gates,
-    validate_automodel_router_replay_config,
 )
 
 NUM_EXPERTS = 32
@@ -101,50 +105,41 @@ def _config(**overrides):
 
 @pytest.mark.automodel
 @pytest.mark.parametrize(
-    "overrides, error",
+    "overrides",
     [
-        ({"generation": {"backend": "megatron"}}, ValueError),
-        (
-            {"sequence_packing": {"enabled": True, "train_mb_tokens": 1024}},
-            NotImplementedError,
-        ),
-        (
-            {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 2,
-                    "sequence_parallel": False,
-                }
-            },
-            NotImplementedError,
-        ),
-        (
-            {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 1,
-                    "sequence_parallel": True,
-                }
-            },
-            NotImplementedError,
-        ),
-        ({"automodel_cfg": {"enabled": False}}, ValueError),
+        {"generation": {"backend": "megatron"}},
+        {"sequence_packing": {"enabled": True, "train_mb_tokens": 1024}},
+        {
+            "automodel_cfg": {
+                "enabled": True,
+                "context_parallel_size": 1,
+                "sequence_parallel": True,
+            }
+        },
     ],
 )
-def test_validate_rejects_unsupported_setups(overrides, error):
-    with pytest.raises(error):
-        validate_automodel_router_replay_config(_config(**overrides))
+def test_validate_rejects_unsupported_setups(overrides):
+    with pytest.raises(ValueError, match="router_replay.enabled"):
+        check_policy(
+            MasterConfig.model_construct(policy=_config(**overrides)),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.automodel
 def test_validate_accepts_supported_layout_and_disabled_replay():
-    validate_automodel_router_replay_config(_config())
-    validate_automodel_router_replay_config(
-        _config(
-            router_replay={"enabled": False},
-            generation={"backend": "megatron"},
-            sequence_packing={"enabled": True, "train_mb_tokens": 1024},
-        )
+    config = _config()
+    config["automodel_cfg"]["context_parallel_size"] = 2
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
+    policy = _config(
+        router_replay={"enabled": False},
+        generation={"backend": "megatron"},
+        sequence_packing={"enabled": True, "train_mb_tokens": 1024},
+    )
+    check_policy(
+        MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
     )
 
 
@@ -207,8 +202,20 @@ def test_replay_moe_layer_layout_with_missing_route_fallback():
     routed = torch.tensor(
         [[[[7, 8], [9, 10]], [[-1, -1], [11, 12]], [[13, 14], [15, 16]]]]
     )
-    with replay_routes(gates, routed):
+    microbatch = ProcessedMicrobatch(
+        data_dict=BatchedDataDict(
+            input_lengths=torch.tensor([3]), routed_experts=routed
+        ),
+        processed_inputs=ProcessedInputs(
+            input_ids=torch.zeros(1, 3, dtype=torch.long), seq_len=3
+        ),
+        original_batch_size=1,
+        original_seq_len=3,
+    )
+    with microbatch_replay_context(gates, microbatch, cp_sharder=None) as keep_live:
         first, second = _apply_all(model)
+    assert keep_live.shape == (3, 2, 1)
+    assert (~keep_live).sum().item() == 5
     assert torch.equal(first, torch.tensor([[7, 8], [2, 3], [13, 14]]))
     assert torch.equal(second, torch.tensor([[9, 10], [11, 12], [15, 16]]))
     # Outside the context the gates select live again.
@@ -334,7 +341,9 @@ def test_replay_through_a_real_automodel_gate():
 
 @pytest.mark.automodel
 def test_microbatch_replay_context_is_noop_without_gates():
-    assert isinstance(microbatch_replay_context(None, SimpleNamespace()), nullcontext)
+    assert isinstance(
+        microbatch_replay_context(None, SimpleNamespace(), cp_sharder=None), nullcontext
+    )
 
 
 class _NumExpertsGate(nn.Module):

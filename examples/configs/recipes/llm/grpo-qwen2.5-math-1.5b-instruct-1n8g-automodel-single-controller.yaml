@@ -32,7 +32,6 @@ async_rl:
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 policy:
-  # AutoModel SC supports fixed microbatches only.
   dynamic_batching:
     enabled: false
   generation:

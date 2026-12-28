@@ -92,7 +92,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     apply_simulator_overrides = MagicMock()
     reject_online_quantization = MagicMock()
     reject_dummy_weights_only_checkpoint = MagicMock()
-    # What the two YAML files hold. The recipe is empty because MasterConfig is
+    # What the two YAML files hold. The recipe is empty because validate_config is
     # replaced below; the simulator YAML is read for real.
     yaml_files = {
         _RECIPE_PATH: {},
@@ -117,13 +117,8 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
     )
     monkeypatch.setattr(entrypoint_utils, "load_config", load_config)
-    monkeypatch.setattr(
-        entrypoint_utils,
-        "MasterConfig",
-        SimpleNamespace(model_validate=lambda _: config),
-    )
-    check_features = MagicMock()
-    monkeypatch.setattr(entrypoint_utils, "check_unsupported_feature", check_features)
+    validate = MagicMock(return_value=config)
+    monkeypatch.setattr(entrypoint_utils, "validate_config", validate)
     monkeypatch.setattr(entrypoint_utils, "init_ray", lambda: None)
     monkeypatch.setattr(entrypoint_utils, "get_tokenizer", lambda _: "tokenizer")
     monkeypatch.setattr(
@@ -169,7 +164,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         actor_args=actor_args,
         actor_options=actor_options,
         apply_simulator_overrides=apply_simulator_overrides,
-        check_features=check_features,
+        validate=validate,
         config=config,
         configure_generation=configure_generation,
         configured_generation=configured_generation,
@@ -423,13 +418,13 @@ def test_main_passes_processor_for_vlm(
 
 
 @pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
-def test_main_checks_single_controller_features(
+def test_main_validates_single_controller_config(
     entrypoint: ModuleType, main_context: SimpleNamespace
 ) -> None:
     entrypoint.main()
 
-    main_context.check_features.assert_called_once_with(
-        main_context.config, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    main_context.validate.assert_called_once_with(
+        {}, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
     )
 
 

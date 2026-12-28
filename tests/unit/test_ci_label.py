@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import importlib.util
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -200,3 +201,124 @@ def test_comment_shows_kept_override_not_pick() -> None:
     )
     assert "**CI label:** `CI:L1`, set by a maintainer" in body
     assert "set automatically" not in body
+
+
+def test_read_dispatch_takes_a_synchronize_event() -> None:
+    dispatch = ci_label.read_dispatch(
+        {
+            "PR_NUMBER": "42",
+            "ACTION": "synchronize",
+            "BEFORE_SHA": "a" * 40,
+            "PUSHED_AT": "2026-12-18T09:00:00Z",
+        }
+    )
+    assert dispatch == ci_label.Dispatch(
+        42, "synchronize", "a" * 40, datetime(2026, 12, 18, 9, tzinfo=timezone.utc)
+    )
+
+
+def test_read_dispatch_leaves_push_inputs_empty_for_other_events() -> None:
+    dispatch = ci_label.read_dispatch(
+        {"PR_NUMBER": "7", "ACTION": "labeled", "BEFORE_SHA": "", "PUSHED_AT": ""}
+    )
+    assert dispatch == ci_label.Dispatch(7, "labeled")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {},
+        {"PR_NUMBER": "07"},
+        {"PR_NUMBER": "7 && id"},
+        {"PR_NUMBER": "1" * 19},
+        {"PR_NUMBER": "7", "BEFORE_SHA": "abc123"},
+        {"PR_NUMBER": "7", "PUSHED_AT": "yesterday"},
+        {"PR_NUMBER": "7", "PUSHED_AT": "2026-12-18T09:00:00"},
+    ],
+)
+def test_read_dispatch_rejects_bad_inputs_without_echo(env: dict[str, str]) -> None:
+    with pytest.raises(ValueError) as raised:
+        ci_label.read_dispatch(env)
+    assert all(value not in str(raised.value) for value in env.values())
+
+
+LABEL_SET_AT = "2026-12-18T09:00:30Z"
+
+
+def run_main(monkeypatch: pytest.MonkeyPatch, env: dict[str, str]) -> list[tuple]:
+    """Run `main` for PR #7, whose push moves the pick from CI:docs to CI:L1.
+
+    A maintainer set CI:L0 at LABEL_SET_AT; the PR was last updated an hour later.
+    Returns the write calls.
+    """
+    base, before = "b" * 40, "a" * 40
+    reads = {
+        "/pulls/7": {
+            "number": 7,
+            "base": {"sha": base},
+            "updated_at": "2026-12-18T10:00:00Z",
+        },
+        f"/compare/{base}...{before}": {"files": [{"filename": "docs/x.md"}]},
+    }
+    pages = {
+        "/pulls/7/files": [{"filename": "uv.lock"}],
+        "/issues/7/labels": [{"name": "CI:L0"}],
+        "/issues/7/events": [
+            {
+                "event": "labeled",
+                "label": {"name": "CI:L0"},
+                "actor": {"login": "maintainer"},
+                "created_at": LABEL_SET_AT,
+            }
+        ],
+    }
+    writes = []
+
+    def call(self, method: str, path: str, body: dict | None = None):
+        if method == "GET":
+            return reads[path]
+        writes.append((method, path, body))
+
+    monkeypatch.setattr(ci_label.GitHub, "call", call)
+    monkeypatch.setattr(ci_label.GitHub, "pages", lambda self, path: pages[path])
+    monkeypatch.setattr(ci_label.GitHub, "is_maintainer", lambda self, login: True)
+    for name in ("BEFORE_SHA", "PUSHED_AT"):
+        monkeypatch.delenv(name, raising=False)
+    env = {"REPO": "o/r", "GITHUB_TOKEN": "unused", "BEFORE_SHA": before, **env}
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ci_label.main() == 0
+    return writes
+
+
+@pytest.mark.parametrize(
+    ("pushed_at", "kept"),
+    [
+        ("2026-12-18T09:00:00Z", True),
+        ("2026-12-18T09:01:00Z", False),
+        ("", False),
+    ],
+)
+def test_push_time_input_decides_if_a_maintainer_label_survives(
+    monkeypatch: pytest.MonkeyPatch, pushed_at: str, kept: bool
+) -> None:
+    writes = run_main(
+        monkeypatch,
+        {"PR_NUMBER": "7", "ACTION": "synchronize", "PUSHED_AT": pushed_at},
+    )
+    expired = [
+        ("DELETE", "/issues/7/labels/CI%3AL0", None),
+        ("POST", "/issues/7/labels", {"labels": ["CI:L1"]}),
+    ]
+    assert writes == ([] if kept else expired)
+
+
+def test_bad_input_fails_before_any_api_call(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ci_label, "GitHub", None)
+    monkeypatch.setenv("PR_NUMBER", "7; id")
+    assert ci_label.main() == 1
+    out = capsys.readouterr().out
+    assert out.startswith("::error::Input pr_number")
+    assert "7; id" not in out

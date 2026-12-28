@@ -374,6 +374,62 @@ def test_shutdown_clears_initializer_pool(
     assert worker_group._initializer_pool == {}
 
 
+class _RecordingMethod:
+    """Stands in for an actor method; any call is recorded, then rejected."""
+
+    def __init__(self, calls: list[str], name: str):
+        self._calls = calls
+        self._name = name
+
+    def remote(self, *args, **kwargs):
+        self._calls.append(self._name)
+        raise AssertionError(f"{self._name}.remote() was called while Ray was down")
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["graceful", "force"])
+def test_shutdown_makes_no_ray_call_once_ray_is_down(monkeypatch, force):
+    """Once Ray is down, shutdown() makes no Ray call: each would auto-reinitialize Ray (#4138)."""
+    calls: list[str] = []
+    group = object.__new__(RayWorkerGroup)
+    group._workers = [
+        types.SimpleNamespace(shutdown=_RecordingMethod(calls, f"worker{i}.shutdown"))
+        for i in range(2)
+    ]
+    group._worker_metadata = [{}, {}]
+    group._initializer_pool = {0: "initializer"}
+    group.sharding_annotations = types.SimpleNamespace(
+        names=[], get_worker_coords=lambda worker_idx: {}
+    )
+    group.name_prefix = "lm_policy"
+
+    def _no_ray(name):
+        def _reject(*args, **kwargs):
+            calls.append(f"ray.{name}")
+            raise AssertionError(f"ray.{name}() was called while Ray was down")
+
+        return _reject
+
+    monkeypatch.setattr(ray, "is_initialized", lambda: False)
+    for name in ("init", "get", "kill", "put", "wait"):
+        monkeypatch.setattr(ray, name, _no_ray(name))
+    forgotten: list[str] = []
+    monkeypatch.setattr(
+        "nemo_rl.distributed.worker_groups.forget_worker_group_nodes",
+        forgotten.append,
+    )
+
+    assert group.shutdown(cleanup_method="shutdown", force=force) is True
+
+    assert calls == []
+    assert group._workers == []
+    assert group._worker_metadata == []
+    assert group._initializer_pool == {}
+    assert forgotten == ["lm_policy"]
+    # Idempotent: a second call (e.g. an explicit shutdown, then __del__) is a no-op.
+    assert group.shutdown(cleanup_method="shutdown", force=force) is True
+    assert calls == []
+
+
 def test_actor_initialization_with_args_kwargs(register_test_actor, virtual_cluster):
     actor_fqn = register_test_actor
     init_args = ("arg1", 123)

@@ -28,7 +28,11 @@ from nemo_rl.models.generation.interfaces import (
     get_num_routed_experts,
     resolve_routed_experts_dtype,
 )
-from nemo_rl.models.generation.openai_server_utils import PrefixSplice
+from nemo_rl.models.generation.openai_server_utils import (
+    PrefixSplice,
+    ThinkTagIds,
+    splice_prefix_tokens,
+)
 from nemo_rl.models.generation.vllm import utils as vllm_utils
 from nemo_rl.models.generation.vllm.utils import (
     R3_MISSING_ROUTE_SENTINEL,
@@ -1910,3 +1914,24 @@ class TestRoutedExpertsTensorDtype:
             _as_routed_experts_tensor(
                 value, device=torch.device("cpu"), dtype=torch.int8
             )
+
+
+def test_cutoff_close_keeps_image_after_template_separator():
+    history = [70, 42, 71, 88, 72, 99, 198]
+    template = history + [70, 18, 18, 99]
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=ThinkTagIds(open=71, close=72, turn_end=99),
+        model_prefix_token_ids=[70, 42, 71, 80, 81],
+        template_prefix_token_ids=history,
+        template_token_ids=template,
+        eos_token_id=99,
+    )
+    result = remap_multimodal_placeholders(
+        template_token_ids=template,
+        final_token_ids=splice.token_ids,
+        mm_placeholders={"image": [_PlaceholderRange(offset=8, length=2)]},
+        splice=splice,
+    )
+    assert result["image"][0].offset == 9
+    assert splice.token_ids[9:11] == [18, 18]

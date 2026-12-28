@@ -20,6 +20,7 @@ import argparse
 import os
 import pprint
 import warnings
+from typing import Any, cast
 
 import ray
 from omegaconf import OmegaConf
@@ -30,7 +31,7 @@ from nemo_rl.algorithms.sft_v2 import (
     setup_sft_v2,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.telemetry.instrumentation import (
     current_trace_carrier,
@@ -47,7 +48,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -74,10 +74,10 @@ def main() -> None:
     config = load_config(args.config)
     if overrides:
         config = parse_hydra_overrides(config, overrides)
-    resolved = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(resolved)
-    master_config = MasterConfig.model_validate(resolved)
-    check_unsupported_feature(master_config, entrypoint=EntryPoint.SFT_V2)
+    resolved = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    master_config = validate_config(
+        resolved, entrypoint=EntryPoint.SFT_V2, config_type=MasterConfig
+    )
     master_config.logger.log_dir = get_next_experiment_dir(master_config.logger.log_dir)
     pprint.pprint(master_config.model_dump())
 
