@@ -79,6 +79,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
+    VLLM_LOGPROB_FLOOR,
     extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
@@ -744,9 +745,19 @@ def _wire_logprobs(logprobs: Any) -> Optional[list[dict[str, list[Any]]]]:
     """Per-position logprobs as JSON, for the frontend's OpenAI ``logprobs``."""
     if logprobs is None:
         return None
+
+    def wire_value(value: float) -> float:
+        # Processed logprobs mask filtered candidates with -inf. Apply vLLM's
+        # floor before Dynamo's JSON encoder turns these values into null.
+        if value == -math.inf:
+            return VLLM_LOGPROB_FLOOR
+        if not math.isfinite(value):
+            raise RuntimeError(f"Generation produced a non-finite log-prob ({value})")
+        return value
+
     return [
         {
-            str(token_id): [entry.logprob, entry.rank, entry.decoded_token]
+            str(token_id): [wire_value(entry.logprob), entry.rank, entry.decoded_token]
             for token_id, entry in position.items()
         }
         for position in logprobs

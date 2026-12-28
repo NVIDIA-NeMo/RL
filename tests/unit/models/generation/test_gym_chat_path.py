@@ -86,6 +86,7 @@ from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.adapter import (  # noqa: E402
     PROGRESS_INTERVAL_TOKENS,
     DynamoVllmAdapter,
+    _wire_logprobs,
     chat_runtime_data,
 )
 from nemo_rl.models.generation.dynamo.vllm.render_pool import RenderPool  # noqa: E402
@@ -1059,6 +1060,42 @@ CASES = [
         },
     ),
 ]
+
+
+def test_validation_masked_top_logprobs_survive_dynamo_json(kits) -> None:
+    kit = kits("qwen3")
+    token_id = kit.ids("A")[0]
+    masked_id = kit.ids("B")[0]
+    logprobs = _wire_logprobs(
+        [{token_id: Logprob(-0.5, 1, "A"), masked_id: Logprob(float("-inf"), 2, "B")}]
+    )
+
+    async def serve():
+        rendered = await kit.pool.render(
+            {
+                "model": kit.path,
+                "messages": [{"role": "user", "content": "A or B?"}],
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": 1,
+                "logprobs": True,
+                "top_logprobs": 2,
+            }
+        )
+        return await kit.pool.respond(
+            rendered.request,
+            rendered.template_token_ids,
+            {
+                "text": "A",
+                "token_ids": [token_id],
+                "finish_reason": "stop",
+                "logprobs": json.loads(json.dumps(logprobs, allow_nan=False)),
+            },
+        )
+
+    reply = asyncio.run(serve())
+    token = reply["choices"][0]["logprobs"]["content"][0]
+    assert [entry["logprob"] for entry in token["top_logprobs"]] == [-0.5, -9999.0]
 
 
 @pytest.mark.parametrize("case", CASES, ids=[case.id for case in CASES])
