@@ -900,13 +900,19 @@ def test_per_token_method_rebuilds_kernel_through_the_installed_vllm_signature(
 
     signature = inspect.signature(make_nvfp4_moe_kernel)
     calls = []
+    hook_calls = []
 
     def recording_make_kernel(**kwargs):
         signature.bind(**kwargs)  # TypeError on any kwarg the installed vLLM lacks
         calls.append(kwargs)
         return types.SimpleNamespace(
             fused_experts=types.SimpleNamespace(
-                process_weights_after_loading=lambda layer: None
+                process_weights_after_loading=lambda layer: hook_calls.append(
+                    ("process_weights_after_loading", layer)
+                ),
+                keep_constants=lambda layer: hook_calls.append(
+                    ("keep_constants", layer)
+                ),
             )
         )
 
@@ -957,6 +963,11 @@ def test_per_token_method_rebuilds_kernel_through_the_installed_vllm_signature(
     kwargs = calls[0]
     assert kwargs["experts_cls"] is method.experts_cls
     assert kwargs["per_token_activation"] is True
+    # vLLM 0.35's ModelOptNvFp4FusedMoE runs keep_constants first.
+    assert hook_calls == [
+        ("keep_constants", layer),
+        ("process_weights_after_loading", layer),
+    ]
     assert kwargs["backend"] is NvFp4MoeBackend.FLASHINFER_TRTLLM
     assert kwargs["routing_tables"] == ("routing-tables",)
     assert kwargs["moe_quant_config"] == "quant-config"
@@ -1104,7 +1115,8 @@ def test_finalize_uses_activation_specific_alignment(
         assert kwargs["per_token_activation"] is True
         return types.SimpleNamespace(
             fused_experts=types.SimpleNamespace(
-                process_weights_after_loading=lambda layer: None
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
             )
         )
 

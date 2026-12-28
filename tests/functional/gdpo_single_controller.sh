@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # GDPO on a native multi-reward environment (math_multi_reward) through
-# examples/run_grpo_single_controller.py. Same shape as gdpo.sh.
+# examples/run_single_controller.py. Same shape as gdpo.sh.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)
@@ -35,7 +35,7 @@ mkdir -p $EXP_DIR $LOG_DIR
 
 cd $PROJECT_ROOT
 uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    $PROJECT_ROOT/examples/run_single_controller.py \
     --config $PROJECT_ROOT/examples/configs/grpo_math_1B_automodel_single_controller.yaml \
     grpo.adv_estimator.name=gdpo \
     grpo.adv_estimator.use_leave_one_out_baseline=false \

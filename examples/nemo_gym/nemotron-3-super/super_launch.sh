@@ -60,7 +60,6 @@ if [[ "${ENABLE_MTP_INFERENCE}" == "1" ]]; then
 ++policy.generation.vllm_cfg.enable_prefix_caching=false \
 ++policy.generation.vllm_kwargs.enable_chunked_prefill=true \
 ++policy.generation.vllm_kwargs.max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS} \
-++policy.generation.vllm_kwargs.mamba_cache_mode=align \
 ~policy.generation.vllm_kwargs.compilation_config.cudagraph_capture_sizes \
 ++policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=${NUM_SPECULATIVE_TOKENS} \
 ++policy.generation.vllm_kwargs.speculative_config.method=mtp"
@@ -121,7 +120,11 @@ if [[ "${SKIP_CODE_SNAPSHOT}" != true && "${REFRESH_CODE_SNAPSHOT}" == true ]]; 
     echo "Refreshing tracked files in code snapshot: ${SNAPSHOT_DIR}"
     (
         cd "${CODE_DIR}"
-        rsync -a --files-from=<(git ls-files --recurse-submodules --cached --full-name) ./ "${SNAPSHOT_DIR}/"
+        # Leave out Megatron-LM's own megatron.bridge, as tools/code_snapshot.sh does; it
+        # shadows Megatron-Bridge.
+        MLM_BRIDGE_PREFIX=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/
+        rsync -a --files-from=<(git ls-files --recurse-submodules --cached --full-name \
+            | awk -v p="$MLM_BRIDGE_PREFIX" 'index($0, p) != 1') ./ "${SNAPSHOT_DIR}/"
     )
 fi
 

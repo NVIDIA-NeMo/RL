@@ -13,11 +13,15 @@
 # limitations under the License.
 
 import gc
+import importlib.util
 import os
+import re
+import subprocess
 import traceback
 import warnings
 from datetime import timedelta
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, cast
 
 import torch
@@ -25,12 +29,8 @@ import torch.distributed as dist
 import zmq
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
+from nemo_rl.config.utils import is_lora_enabled
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
-from nemo_rl.models.generation.vllm.config import (
-    LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR,
-    VllmSpecificArgs,
-    vllm_fp32_lm_head_enabled,
-)
 from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
 
@@ -78,18 +78,6 @@ POLICY_WORKER_OVERRIDES = {
 LoraRefitMode = Literal["native", "merged"]
 
 
-def is_lora_enabled(policy_config: "PolicyConfig") -> bool:
-    """Return whether either supported training backend has LoRA enabled."""
-    automodel_config = policy_config.get("automodel_cfg") or {}
-    automodel_lora = automodel_config.get("lora_cfg") or {}
-    megatron_config = policy_config.get("megatron_cfg") or {}
-    megatron_lora = megatron_config.get("peft") or {}
-    return bool(
-        (automodel_config.get("enabled") and automodel_lora.get("enabled"))
-        or (megatron_config.get("enabled") and megatron_lora.get("enabled"))
-    )
-
-
 def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
     """Return whether LoRA shares a frozen base parameter between policy and reference."""
     return (
@@ -97,78 +85,18 @@ def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
     )
 
 
-def validate_lora_refit_policy_config(
-    policy_config: "PolicyConfig",
-) -> LoraRefitMode | None:
-    """Validate backend-independent policy requirements for LoRA refit."""
-    if not is_lora_enabled(policy_config):
-        return None
-
-    raw_generation_config = policy_config.get("generation")
-    if raw_generation_config is None:
-        return None
-    generation_config = cast(dict[str, Any], raw_generation_config)
-
-    if "lora_refit_mode" not in generation_config:
-        raise KeyError(
-            "LoRA training with rollout requires policy.generation.lora_refit_mode."
-        )
-    mode = generation_config["lora_refit_mode"]
-    if mode not in ("native", "merged"):
-        raise ValueError(
-            "policy.generation.lora_refit_mode must be 'native' or 'merged'."
-        )
-    if mode == "merged":
-        return cast(LoraRefitMode, mode)
-
-    if generation_config["backend"] != "vllm":
-        raise ValueError(
-            "Native LoRA refit requires policy.generation.backend=vllm. "
-            "Use lora_refit_mode=merged with other rollout backends."
-        )
-
-    automodel_config = policy_config.get("automodel_cfg") or {}
-    automodel_lora = automodel_config.get("lora_cfg") or {}
-    if not automodel_lora.get("enabled"):
-        raise ValueError(
-            "Native LoRA refit currently requires the Automodel LoRA policy. "
-            "Set policy.generation.lora_refit_mode=merged for Megatron LoRA."
-        )
-    if automodel_lora.get("use_dora"):
-        raise ValueError(
-            "Native LoRA refit does not support use_dora=true because vLLM "
-            "cannot apply the additional trainable magnitude vector."
-        )
-    if automodel_lora.get("moe_rank_scaling"):
-        raise ValueError(
-            "Native LoRA refit does not support moe_rank_scaling=true because "
-            "vLLM currently accepts one adapter rank and scaling factor."
-        )
-    if policy_config["precision"] not in (
-        "bfloat16",
-        "bf16",
-        "float16",
-        "fp16",
-    ):
-        raise ValueError(
-            "Native LoRA refit currently supports bfloat16 or float16 policy "
-            f"precision, got {policy_config['precision']!r}."
-        )
-    return cast(LoraRefitMode, mode)
-
-
 def configure_lora_refit(policy_config: "PolicyConfig") -> None:
-    """Validate LoRA refit for every backend and configure native vLLM."""
-    mode = validate_lora_refit_policy_config(policy_config)
-    if mode != "native":
+    """Materialize adapter settings for native vLLM refit."""
+    generation = policy_config.get("generation")
+    if (
+        generation is None
+        or not is_lora_enabled(policy_config)
+        or generation.get("lora_refit_mode") != "native"
+    ):
         return
 
-    from nemo_rl.models.generation.vllm.lora_utils import (
-        configure_vllm_lora_refit,
-        validate_vllm_lora_refit,
-    )
+    from nemo_rl.models.generation.vllm.lora_utils import configure_vllm_lora_refit
 
-    validate_vllm_lora_refit(policy_config)
     configure_vllm_lora_refit(policy_config)
 
 
@@ -179,73 +107,12 @@ def validate_automodel_pipeline_config(
     model_config: "PretrainedConfig",
 ) -> None:
     """Reject unsupported PP settings on the driver before creating workers."""
-    from nemo_rl.models.policy import AutomodelPipelineConfig
-    from nemo_rl.models.policy.draft_config import draft_refit_enabled
-
-    automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
-    pp_size = automodel_cfg["pipeline_parallel_size"]
-    if pp_size < 1:
-        raise ValueError(
-            f"policy.automodel_cfg.pipeline_parallel_size must be >= 1, got {pp_size}."
-        )
-    if pp_size == 1:
+    automodel = cast("AutomodelConfig", config["automodel_cfg"])
+    if automodel["pipeline_parallel_size"] == 1:
         return
 
-    if "pipeline" not in automodel_cfg:
-        raise ValueError(
-            "PP > 1 requires policy.automodel_cfg.pipeline.microbatches_per_step."
-        )
-    pipeline_cfg = AutomodelPipelineConfig.model_validate(automodel_cfg["pipeline"])
-    if pipeline_cfg.microbatches_per_step < pp_size:
-        raise ValueError(
-            "policy.automodel_cfg.pipeline.microbatches_per_step="
-            f"{pipeline_cfg.microbatches_per_step} must be >= "
-            f"pipeline_parallel_size={pp_size}."
-        )
-
-    if "defer_fsdp_grad_sync" not in automodel_cfg:
-        raise ValueError(
-            "PP > 1 requires policy.automodel_cfg.defer_fsdp_grad_sync to be set "
-            "explicitly (false is recommended)."
-        )
-
-    if (
-        "logprob_batch_size" in config
-        and config["logprob_batch_size"] != config["train_micro_batch_size"]
-    ):
-        raise ValueError(
-            "PP > 1 requires policy.logprob_batch_size "
-            f"({config['logprob_batch_size']}) to equal "
-            f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
-        )
-
-    generation_cfg = config.get("generation")
-    unsupported = {
-        "sequence_packing.enabled": "sequence_packing" in config
-        and config["sequence_packing"]["enabled"],
-        "dynamic_batching.enabled": config["dynamic_batching"]["enabled"],
-        "automodel_cfg.sequence_parallel": automodel_cfg["sequence_parallel"],
-        "automodel_cfg.cpu_offload": automodel_cfg["cpu_offload"],
-        "automodel_cfg.clear_cache_every_n_steps": automodel_cfg.get(
-            "clear_cache_every_n_steps"
-        ),
-        "automodel_cfg.lora_cfg.enabled": "lora_cfg" in automodel_cfg
-        and automodel_cfg["lora_cfg"]["enabled"],
-        "draft.enabled": draft_refit_enabled(config.get("draft")),
-        "router_replay.enabled": "router_replay" in config
-        and config["router_replay"]["enabled"],
-        "reward_model_cfg.enabled": "reward_model_cfg" in config
-        and config["reward_model_cfg"]["enabled"],
-        "quant_cfg": config.get("quant_cfg") is not None,
-        "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
-        "generation.refit_transport": generation_cfg is not None
-        and generation_cfg.get("refit_transport") is not None,
-    }
-    enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
-    if enabled_unsupported:
-        raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+    if is_vlm:
+        raise ValueError("PP > 1 does not support multimodal (VLM) models.")
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):
@@ -279,88 +146,6 @@ def resolve_policy_worker_cls(default_cls: str, config: "PolicyConfig") -> str:
             else None
         ),
     )
-
-
-def validate_fp32_lm_head_config(
-    config: "PolicyConfig",
-    *,
-    megatron_enabled: bool,
-    automodel_enabled: bool,
-) -> None:
-    """Reject fp32 LM-head settings that the selected backends cannot match."""
-    megatron_cfg = config.get("megatron_cfg")
-    megatron_fp32_value = (
-        megatron_cfg.get("fp32_lm_head")
-        if megatron_enabled and megatron_cfg is not None
-        else None
-    )
-    if megatron_fp32_value not in (None, True, False):
-        raise ValueError("policy.megatron_cfg.fp32_lm_head must be true or false.")
-    megatron_fp32 = bool(megatron_fp32_value)
-
-    if (
-        megatron_fp32
-        and megatron_cfg is not None
-        and megatron_cfg.get("use_fused_linear_logprobs")
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.fp32_lm_head has no effect with "
-            "use_fused_linear_logprobs=true (the fused linear+CE kernel bypasses "
-            "output_layer). Disable one of them."
-        )
-
-    generation_config = config.get("generation")
-    if generation_config is None:
-        return
-
-    generation_backend = generation_config["backend"]
-    if generation_backend != "vllm":
-        return
-
-    vllm_cfg = generation_config.get("vllm_cfg")
-    if vllm_cfg is None:
-        return
-    vllm_cfg = cast(VllmSpecificArgs | dict[str, Any], vllm_cfg)
-
-    env_vars = vllm_cfg.get("env_vars") or {}
-    if LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
-        raise ValueError(
-            f"{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read; configure "
-            "the fp32 LM head with policy.generation.vllm_cfg.fp32_lm_head "
-            "instead."
-        )
-    # vLLM's head_dtype is set only through vllm_cfg.fp32_lm_head, so the
-    # trainer-match check below covers it.
-    for name, overrides in (
-        ("policy.hf_config_overrides", config.get("hf_config_overrides")),
-        (
-            "policy.generation.vllm_kwargs.hf_overrides",
-            (generation_config.get("vllm_kwargs") or {}).get("hf_overrides"),
-        ),
-    ):
-        if isinstance(overrides, dict) and "head_dtype" in overrides:
-            raise ValueError(
-                f"{name}.head_dtype is not supported; set "
-                "policy.generation.vllm_cfg.fp32_lm_head instead."
-            )
-
-    vllm_fp32 = vllm_fp32_lm_head_enabled(vllm_cfg)
-    if automodel_enabled and vllm_fp32:
-        raise ValueError(
-            "policy.generation.vllm_cfg.fp32_lm_head=true is only supported "
-            "with the Megatron trainer because Automodel has no matching "
-            "policy.automodel_cfg fp32 LM-head implementation."
-        )
-    if megatron_enabled and megatron_fp32 != vllm_fp32:
-        raise ValueError(
-            "fp32 LM head must be enabled on both Megatron training and vLLM "
-            "generation or neither: "
-            f"policy.megatron_cfg.fp32_lm_head={megatron_fp32_value!r} but "
-            f"policy.generation.vllm_cfg.fp32_lm_head="
-            f"{vllm_cfg.get('fp32_lm_head')!r}. "
-            "A one-sided fp32 head increases the generation/training logprob "
-            "mismatch instead of reducing it."
-        )
 
 
 def is_vllm_v1_engine_enabled() -> bool:
@@ -520,6 +305,61 @@ def get_megatron_checkpoint_dir() -> str:
             )
     print(f"Using default megatron checkpoint dir: {checkpoint_dir}")
     return checkpoint_dir
+
+
+def get_megatron_conversion_cache_tag() -> str:
+    """Return the tag that keys HF -> Megatron conversions by the Megatron-Bridge build.
+
+    Megatron-Bridge can rename checkpoint keys between commits, so a conversion written
+    by one Bridge build may not load under another. The tag is ``<release>_<short
+    commit>`` when Bridge is a git checkout with its own ``.git``, and ``<release>``
+    alone otherwise (for example in a code snapshot or a site-packages install).
+    """
+    # Read package_info.py on its own: importing megatron.bridge pulls in
+    # Megatron-core and every model bridge, which the driver environment lacks.
+    spec = importlib.util.find_spec("megatron.bridge")
+    if spec is None or not spec.submodule_search_locations:
+        raise ModuleNotFoundError("No module named 'megatron.bridge'")
+    bridge_dir = next(iter(spec.submodule_search_locations))
+    info_spec = importlib.util.spec_from_file_location(
+        "_megatron_bridge_package_info", os.path.join(bridge_dir, "package_info.py")
+    )
+    assert info_spec is not None and info_spec.loader is not None
+    package_info = importlib.util.module_from_spec(info_spec)
+    info_spec.loader.exec_module(package_info)
+    # Bridge's __version__ appends the commit of whatever git repo holds its files,
+    # which is NeMo-RL's in a code snapshot, so keep only the release here.
+    tag = package_info.__version__.split("+", 1)[0]
+
+    commit = _megatron_bridge_git_commit(bridge_dir)
+    if commit:
+        tag = f"{tag}_{commit}"
+    return "mbridge_" + re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+
+
+def _megatron_bridge_git_commit(bridge_dir: str) -> Optional[str]:
+    """Return Bridge's short commit, or None when Bridge has no ``.git`` of its own."""
+    if int(os.getenv("NO_VCS_VERSION", "0")):
+        return None
+    # <repo>/src/megatron/bridge -> <repo>. Only Bridge's own .git counts: without it,
+    # git walks up and returns the commit of an enclosing repo such as NeMo-RL.
+    repo = Path(bridge_dir).resolve().parents[2]
+    if not (repo / ".git").exists():
+        return None
+    try:
+        # A checkout owned by another user (e.g. root over a user's tree) is
+        # otherwise refused as "dubious ownership".
+        result = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(repo)] + ["rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    # A fixed length: git's --short grows with the repo's object count, so the
+    # same commit would get different tags in shallow and full clones.
+    return result.stdout.strip()[:7] or None
 
 
 def get_handle_from_tensor(tensor: torch.Tensor) -> tuple[Any]:
@@ -1022,6 +862,14 @@ def _check_weight_sync_results(results: list) -> None:
             )
 
 
+def materialize_refit_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Finish any pending DTensor redistribution before using or releasing a weight."""
+    # PyTorch exposes wait() only on async results; the wrapper type is private.
+    if hasattr(tensor, "wait"):
+        return tensor.wait()
+    return tensor
+
+
 def iter_named_tensor_buckets(
     params_generator: Iterable[tuple[str, torch.Tensor]],
     buffer_size_bytes: int,
@@ -1037,8 +885,7 @@ def iter_named_tensor_buckets(
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
     for name, tensor in params_generator:
-        if hasattr(tensor, "wait"):
-            tensor = tensor.wait()
+        tensor = materialize_refit_tensor(tensor)
         tensor_size = tensor.numel() * tensor.element_size()
         if bucket and bucket_size + tensor_size > buffer_size_bytes:
             yield bucket
@@ -1299,13 +1146,9 @@ def connect_rollout_engines_from_distributed(
     rollout_engines: list,
     engine_gpu_counts: list[int],
 ) -> "torch.distributed.ProcessGroup":
-    """Set up the SGLang NCCL weight-update group with trainer rank 0 as rank 0.
+    """Connect only trainer rank 0 to the SGLang NCCL weight-update group.
 
-    Only trainer rank 0 broadcasts because the AutoBridge path restores
-    full HF weights, not per-PP slices.
-
-    The caller (a trainer) must invoke this only on rank 0; other ranks must
-    not call it.
+    Both Automodel and Megatron export full HF weights on that rank.
     """
     import ray
 
@@ -1401,9 +1244,7 @@ def broadcast_hf_buckets_via_distributed_impl(
         if not bucket:
             continue
 
-        # No async-collective ``.wait()`` here — AutoBridge yields plain
-        # ``torch.Tensor`` for the Megatron path (no DTensor wrapping).
-
+        # Both Automodel and Megatron supply fully materialized HF tensors.
         names = [name for name, _ in bucket]
         dtypes = [tensor.dtype for _, tensor in bucket]
         shapes = [tensor.shape for _, tensor in bucket]
@@ -1428,8 +1269,8 @@ def broadcast_hf_buckets_via_distributed_impl(
                 )
                 for engine in rollout_engines
             ]
-            # broadcast needs contiguous buffers; AutoBridge yields views. Held
-            # in a list because with async_op=True they must outlive wait().
+            # Exported views may be noncontiguous. Keep contiguous buffers alive
+            # until every asynchronous NCCL broadcast completes.
             send_buffers = [
                 tensor.data if tensor.data.is_contiguous() else tensor.data.contiguous()
                 for _, tensor in bucket

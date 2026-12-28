@@ -44,7 +44,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from examples import run_grpo_single_controller
+from examples import run_single_controller
 from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
 from nemo_rl.algorithms.single_controller_utils import setup as sc_setup
 from nemo_rl.experience.rollout_manager import RolloutCompletionCallback
@@ -359,4 +359,4 @@ entrypoint_utils.setup_single_controller = _setup_with_gym_recovery_hook
 
 
 if __name__ == "__main__":
-    run_grpo_single_controller.main()
+    run_single_controller.main()

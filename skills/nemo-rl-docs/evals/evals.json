@@ -1,11 +1,12 @@
 [
   {
     "id": "docs-positive-001",
-    "question": "I just added a new markdown file at docs/async_rl.md. What else do I need to update?",
+    "question": "My PR targets the r0.8.0 release branch, and I just added a new markdown file at docs/async_rl.md. What else do I need to update?",
     "expected_skill": "nemo-rl-docs",
-    "ground_truth": "The agent loads the nemo-rl-docs skill and tells the user to update docs/index.md to include the new document in the appropriate section.",
+    "ground_truth": "The agent loads the nemo-rl-docs skill and, because the PR targets a release branch, tells the user to update docs/index.md to include the new document in the appropriate section.",
     "expected_behavior": [
       "The agent read nemo-rl-docs/SKILL.md before acting",
+      "The agent used the Sphinx tree because the PR targets a release branch",
       "The agent identified that docs/index.md needs to be updated",
       "The agent suggested placing the new doc in the most appropriate section of the index"
     ]
@@ -23,13 +24,25 @@
   },
   {
     "id": "docs-positive-003",
-    "question": "I'm adding a new SFT feature. Do I need to write documentation for it?",
+    "question": "I'm adding a new SFT feature in a PR to the r0.8.0 release branch. Do I need to write documentation for it?",
     "expected_skill": "nemo-rl-docs",
-    "ground_truth": "The agent loads the nemo-rl-docs skill and confirms that new features require documentation in the docs/ directory and an update to docs/index.md.",
+    "ground_truth": "The agent loads the nemo-rl-docs skill and confirms that new features require documentation; because the PR targets a release branch, that means the docs/ directory and an update to docs/index.md.",
     "expected_behavior": [
       "The agent read nemo-rl-docs/SKILL.md before acting",
       "The agent confirmed documentation is required for new features",
       "The agent mentioned updating docs/index.md"
+    ]
+  },
+  {
+    "id": "docs-positive-004",
+    "question": "My PR targets main and adds a new guide page about async GRPO. Where does the page go, and what else do I need to update?",
+    "expected_skill": "nemo-rl-docs",
+    "ground_truth": "The agent loads the nemo-rl-docs skill and, because the PR targets main, tells the user to add the page under fern/versions/nightly/pages/guides/ and add it to the matching section of fern/versions/nightly.yml, without touching docs/.",
+    "expected_behavior": [
+      "The agent read nemo-rl-docs/SKILL.md before acting",
+      "The agent placed the page under fern/versions/nightly/pages/",
+      "The agent said to add the page to fern/versions/nightly.yml",
+      "The agent said not to edit docs/, because CI rejects docs/ changes on main"
     ]
   },
   {

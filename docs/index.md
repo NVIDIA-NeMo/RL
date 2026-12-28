@@ -114,6 +114,13 @@ Step-by-step guide for supervised fine-tuning on the OpenMathInstruct2 dataset.
 Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB200 NVL72 hardware.
 :::
 
+:::{grid-item-card} {octicon}`rocket` Muse Glimmer
+:link: guides/models/muse/muse-glimmer
+:link-type: doc
+
+Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
+:::
+
 :::{grid-item-card} {octicon}`stack` Environments
 :link: guides/environments
 :link-type: doc

@@ -688,11 +688,6 @@ env:
           unit_test_timeout_secs: 10
           debug: false
 
-    math_formal_lean_refinement_agent:
-      responses_api_agents:
-        proof_refinement_agent:
-          max_correction_turns: 2
-
 # =============================================================================
 # Logger — log_dir, wandb.name, wandb.project are overridden by the launcher
 # =============================================================================

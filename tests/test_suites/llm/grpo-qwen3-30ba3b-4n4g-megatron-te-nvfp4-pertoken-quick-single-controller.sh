@@ -32,7 +32,7 @@ SNAPSHOT_MEGATRON_BRIDGE=1
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
-uv run --no-sync examples/run_grpo_single_controller.py \
+uv run --no-sync examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \
@@ -54,7 +54,9 @@ grep -F -q \
 grep -q "\[fp4_cfg\] TE per-module precision recipe loaded" "$RUN_LOG"
 grep -q "\[fp4_cfg\] verified routed-expert NVFP4 coverage" "$RUN_LOG"
 grep -q "\[nvfp4_pertoken\] inventory: selected [1-9]" "$RUN_LOG"
-grep -F -q "Using 'FLASHINFER_TRTLLM' NvFp4 MoE backend" "$RUN_LOG"
+# vLLM 0.35 logs the chosen NVFP4 MoE backend only at debug level. The
+# per-token marker below proves FLASHINFER_TRTLLM: the per-token method
+# refuses every other backend.
 grep -q "ordinary linears remain BF16" "$RUN_LOG"
 grep -q "\[nvfp4_pertoken\] per-token NVFP4 activation scaling active" "$RUN_LOG"
 REFIT_COUNT=$(grep -F -c "[nvfp4_pertoken] refit: quantized" "$RUN_LOG" || true)

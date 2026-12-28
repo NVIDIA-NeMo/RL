@@ -51,6 +51,7 @@ from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
     GymCallResult,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 EOS = 2
 MAX_MODEL_LEN = 16
@@ -117,7 +118,11 @@ class _Pool:
         self.error: Exception | None = None
 
     async def info(self) -> dict:
-        return {"turn_end_token_ids": [EOS], "max_model_len": MAX_MODEL_LEN}
+        return {
+            "turn_end_token_ids": [EOS],
+            "thinking_markers": ThinkTagIds(open=71, close=72, turn_end=EOS),
+            "max_model_len": MAX_MODEL_LEN,
+        }
 
     async def render(self, body: dict, *, measure: bool = False) -> RenderedCall:
         self.bodies.append(body)
@@ -396,6 +401,21 @@ def _dynamos_media_marker():
     return namespace["mark_forwarded_mm_hashes_for_routing"]
 
 
+@pytest.mark.parametrize(
+    "mm_hash,media_id",
+    [
+        (CAT, CAT_ID),
+        # vLLM 0.35 tags the digest of an item's content...
+        ("content:" + CAT, CAT_ID),
+        # ...and a caller's own ID, which the router does not know, even a hex one.
+        ("uuid:" + CAT, None),
+        ("0123456789abcdef-photo", None),
+    ],
+)
+def test_the_router_reads_a_media_id_from_vllms_hash(mm_hash, media_id) -> None:
+    assert chat_engine.media_router_id(mm_hash) == media_id
+
+
 def _named(*media_ids: int) -> dict:
     """A block of the prompt, as the router is told it holds these images."""
     return {"mm_objects": [{"mm_hash": i, "offsets": []} for i in media_ids]}
@@ -485,6 +505,29 @@ def test_a_spliced_media_call_tells_the_router_its_image_in_the_final_prompt(
     assert (routed.get("mm_routing_info") or {}).get("block_mm_infos") == (
         block_mm_infos
     )
+
+
+def test_remote_renderer_preserves_thinking_close_and_budget() -> None:
+    prefix = [70, 42, 71, 80]
+    history = [70, 42, 71, 88, 72, EOS, 198]
+    pool = _Pool(
+        _rendered(
+            template_token_ids=history + [70, 83],
+            history_token_ids=history,
+            required_prefix_token_ids=prefix,
+            request={"model": "model", "max_tokens": 20, "max_completion_tokens": None},
+            request_max_tokens=20,
+        )
+    )
+    router = _Router()
+    _serve(pool, router, _call({"required_prefix_token_ids": prefix}))
+    (routed,) = router.requests
+    assert routed["token_ids"] == prefix + [72, EOS, 198, 70, 83]
+    assert routed["stop_conditions"] == {"max_tokens": MAX_MODEL_LEN - 9}
+    assert routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]["splice"] == [
+        4,
+        4,
+    ]
 
 
 def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:

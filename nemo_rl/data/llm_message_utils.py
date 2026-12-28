@@ -23,6 +23,7 @@ from nemo_rl.data.interfaces import (
     FlatMessagesType,
     LLMMessageLogType,
     TaskDataSpec,
+    VLMMessageLogType,
 )
 from nemo_rl.data.multimodal_utils import (
     PackedTensor,
@@ -148,16 +149,16 @@ def message_log_to_flat_messages(
 
 
 def get_keys_from_message_log(
-    message_log: LLMMessageLogType, keys: list[str]
-) -> LLMMessageLogType:
-    """Return a new LLMMessageLogType containing only the specified keys from each message.
+    message_log: LLMMessageLogType | VLMMessageLogType, keys: list[str]
+) -> LLMMessageLogType | VLMMessageLogType:
+    """Return a new message log containing only the specified keys from each message.
 
     Args:
         message_log: Original message log to extract keys from
         keys: List of keys to keep in each message
 
     Returns:
-        LLMMessageLogType: New list with only specified keys
+        New list with only specified keys
     """
     return [{k: msg[k] for k in keys if k in msg} for msg in message_log]
 
@@ -409,6 +410,11 @@ def batched_message_log_to_flat_message(
         input_lengths.append(seq_len)
     input_lengths_tensor = torch.tensor(input_lengths, dtype=torch.int32)
 
+    preserve_image_segments = any(
+        isinstance(pixels := seq.get("pixel_values"), PackedTensor)
+        and pixels.preprocess_mode == "patchify"
+        for seq in sequenced_lists
+    )
     # Process each key
     result = BatchedDataDict()
     for key in all_keys:
@@ -427,7 +433,11 @@ def batched_message_log_to_flat_message(
                 )
                 for value in values
             ]
-            result[key] = PackedTensor.flattened_concat(aligned_values)
+            result[key] = PackedTensor.flattened_concat(
+                aligned_values,
+                preserve_segments=preserve_image_segments
+                and key in ("imgs_sizes", "num_frames"),
+            )
             continue
         if not values or not isinstance(values[0], Tensor):
             result[key] = values

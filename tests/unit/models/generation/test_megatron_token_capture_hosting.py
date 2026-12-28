@@ -22,6 +22,7 @@ from nemo_rl.models.generation.megatron.megatron_generation import (  # noqa: E4
 from nemo_rl.models.generation.megatron.megatron_worker import (  # noqa: E402
     MegatronGenerationMixin,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -199,8 +200,9 @@ def test_worker_installs_prompt_preparer_and_stager_only_on_mp_coordinator(
             installed_sources.append((client, staging_partition, capture_media))
 
     class _Preparer:
-        def __init__(self, source):
+        def __init__(self, source, *, thinking_markers):
             self.source = source
+            self.thinking_markers = thinking_markers
 
     class _Stager:
         def __init__(self, sink, *, require_routed_experts, expected_route_dims):
@@ -240,6 +242,14 @@ def test_worker_installs_prompt_preparer_and_stager_only_on_mp_coordinator(
         is_mp_coordinator=True,
     )
     monkeypatch.setattr(MegatronGenerationMixin, "_gen_model", lambda self: gen_model)
+    worker.tokenizer = SimpleNamespace(
+        get_added_vocab=lambda: {
+            "<|im_start|>": 10,
+            "<think>": 1,
+            "</think>": 2,
+            "<|im_end|>": 11,
+        }
+    )
     loop, loop_thread = inference_loop
     worker._inference_loop = loop
     epochs = []
@@ -254,6 +264,9 @@ def test_worker_installs_prompt_preparer_and_stager_only_on_mp_coordinator(
     worker._request_prompt_preparer = None
 
     assert worker.setup_token_capture({}, "rollout_staging") is None  # text-only
+    assert worker._request_prompt_preparer.thinking_markers == ThinkTagIds(
+        open=1, close=2, turn_end=11
+    )
     assert (
         worker.dynamic_inference_engine.payload_stager is worker._request_payload_stager
     )
@@ -307,6 +320,7 @@ def _capture_ready_worker() -> MegatronGenerationMixin:
     worker._router_replay_enabled = False
     worker._request_payload_stager = None
     worker._request_prompt_preparer = None
+    worker.tokenizer = None
     return worker
 
 

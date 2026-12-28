@@ -79,7 +79,7 @@ uv run --extra nemo_gym python examples/nemo_gym/mm_coding/check_mm_coding_runti
 uv run --extra nemo_gym python examples/nemo_gym/mm_coding/check_mm_coding_runtime.py \
     --mode "${mode}" --config "${recipe}" "${resume_overrides[@]}" \
     --expected-checkpoint-dir "${checkpoint_dir}" > "${output}/runtime-check-resume.json"
-common=(examples/run_grpo_single_controller.py --config "${recipe}")
+common=(examples/run_single_controller.py --config "${recipe}")
 # These are separate interpreter/driver processes. Both phases use the same split and checkpoint root.
 uv run --no-sync python "${common[@]}" "${save_overrides[@]}" \
     > "${output}/save.log" 2>&1

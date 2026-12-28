@@ -25,6 +25,7 @@ grpo:
   # Not needed for MoE pure online workflow
   # ============================================================================
   use_dynamic_sampling: false
+  batch_multiplier: 1
 
 loss_fn:
   # ============================================================================

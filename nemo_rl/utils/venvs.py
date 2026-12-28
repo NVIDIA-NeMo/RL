@@ -36,6 +36,15 @@ G_VENV_BUILD_LOCKS: dict[tuple[str, str, frozenset[str]], Lock] = {}
 G_VENV_CACHE_LOCK = Lock()
 
 
+def uv_lock_flag() -> str:
+    """Return ``--frozen`` when ``UV_FROZEN`` is truthy, else ``--locked``."""
+    return (
+        "--frozen"
+        if os.environ.get("UV_FROZEN", "").strip().lower() in {"1", "true", "yes", "on"}
+        else "--locked"
+    )
+
+
 def driver_env_for_workers() -> dict[str, str]:
     """Return a copy of os.environ without the names listed in NRL_WORKER_ENV_EXCLUDE."""
     excluded = {
@@ -76,7 +85,7 @@ def create_local_venv(
     which avoids duplicate logging.
 
     Args:
-        py_executable (str): Command to run with the virtual environment (e.g., "uv.sh run --locked")
+        py_executable (str): Command to run with the virtual environment (e.g., "uv run --frozen")
         venv_name (str): Name of the virtual environment (e.g., "foobar.Worker")
         force_rebuild (bool): If True, force rebuild the venv even if it already exists
 
@@ -142,7 +151,9 @@ def create_local_venv(
     # pre-materialized in the image; pruning and re-adding hardlinked packages would copy
     # them up into the image's final layer.
     subprocess.run(
-        ["uv", "sync", "--inexact", "--directory", git_root], env=env, check=True
+        ["uv", "sync", uv_lock_flag(), "--inexact", "--directory", git_root],
+        env=env,
+        check=True,
     )
     subprocess.run(exec_cmd, env=env, check=True)
 

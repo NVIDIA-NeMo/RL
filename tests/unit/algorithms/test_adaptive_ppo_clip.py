@@ -20,6 +20,8 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
+    MasterConfig,
     _get_grpo_save_state,
     _initial_grpo_save_state,
     _restore_adaptive_loss_state,
@@ -28,10 +30,12 @@ from nemo_rl.algorithms.grpo import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
-def _adaptive_loss(**overrides: Any) -> ClippedPGLossFn:
+def _adaptive_config(**overrides: Any) -> ClippedPGLossConfig:
     config = {
         "reference_policy_kl_penalty": 0.0,
         "normalization": "global_token_mean",
@@ -43,7 +47,11 @@ def _adaptive_loss(**overrides: Any) -> ClippedPGLossFn:
         "truncated_importance_sampling_adaptive_target_entropy": 0.3,
     }
     config.update(overrides)
-    return ClippedPGLossFn(ClippedPGLossConfig(**config))
+    return ClippedPGLossConfig(**config)
+
+
+def _adaptive_loss(**overrides: Any) -> ClippedPGLossFn:
+    return ClippedPGLossFn(_adaptive_config(**overrides))
 
 
 def _loss_inputs(weights: list[float], advantages: list[float]) -> dict[str, Any]:
@@ -191,13 +199,21 @@ def test_other_tis_types_do_not_acquire_adaptive_state() -> None:
     ],
 )
 def test_rejects_incompatible_configuration(overrides: dict) -> None:
-    with pytest.raises(AssertionError):
-        _adaptive_loss(**overrides)
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(), loss_fn=_adaptive_config(**overrides)
+    )
+    with pytest.raises(
+        ValueError, match="adaptive-ppo-clip|truncated_importance_sampling_ratio_min"
+    ):
+        check_common(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_requires_force_on_policy_ratio() -> None:
-    with pytest.raises(AssertionError, match="intended for async RL"):
-        _adaptive_loss(force_on_policy_ratio=False)
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(), loss_fn=_adaptive_config(force_on_policy_ratio=False)
+    )
+    with pytest.raises(ValueError, match="intended for async RL"):
+        check_common(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(

@@ -12,17 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ray actor wrapping ``tensorrt_llm._torch.async_llm.AsyncLLM``.
+"""Ray actor for TRT-LLM generation with AsyncLLM.
 
-The sole TRT-LLM generation worker (the synchronous engine path was removed;
-see :class:`TrtllmGeneration`, which asserts ``trtllm_cfg.async_engine=true``).
-Every method that calls into ``AsyncLLM`` is exposed as ``async def`` with the
-``_async`` suffix, so Ray's actor runtime runs them on the actor's own asyncio
-loop; process-lifecycle / helper methods (e.g. ``shutdown``,
-``configure_worker``) stay sync.
-
-Weight updates flow through ``NcclExtension`` inside TRT-LLM's internal
-``RayGPUWorker``, invoked via ``llm.collective_rpc()``.
+Startup validation requires trtllm_cfg.async_engine=true. Ray runs async methods
+on the actor's event loop. configure_worker and shutdown are synchronous.
+Weight updates use llm.collective_rpc() to call NcclExtension on each RayGPUWorker.
 """
 
 import asyncio
@@ -44,8 +38,9 @@ from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     requires_kv_cache_manager_v1,
     role_engine_config,
-    validate_kv_cache_v2_compatibility,
+    to_trtllm_sampling_logprobs_mode,
 )
+from nemo_rl.models.generation.trtllm.ucx_env import configure_kv_transfer_ucx_env
 
 
 def _tag_nsys_output(output_spec: str, tag: str) -> str:
@@ -263,11 +258,6 @@ class TrtllmAsyncGenerationWorkerImpl:
             )
             or {}
         )
-        validate_kv_cache_v2_compatibility(
-            engine_cfg,
-            extra_trtllm_kwargs,
-            disagg_enabled=self._disagg_role is not None,
-        )
         needs_kvcm1 = requires_kv_cache_manager_v1(engine_cfg)
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})
 
@@ -314,6 +304,10 @@ class TrtllmAsyncGenerationWorkerImpl:
                 if transceiver_cfg.get("transceiver_runtime") is None:
                     transceiver_cfg["transceiver_runtime"] = "CPP"
                 extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
+            configure_kv_transfer_ucx_env(
+                llm_kwargs.get("cache_transceiver_config")
+                or extra_trtllm_kwargs.get("cache_transceiver_config")
+            )
 
         moe_tp = engine_cfg.get("moe_tensor_parallel_size")
         moe_ep = engine_cfg.get("moe_expert_parallel_size")
@@ -339,9 +333,6 @@ class TrtllmAsyncGenerationWorkerImpl:
         # Escape hatch: spread remaining user-provided TRT-LLM kwargs last so
         # they can override anything above for advanced tuning.
         llm_kwargs.update(extra_trtllm_kwargs)
-
-        if engine_cfg.get("is_mx") and engine_cfg["precision"] != "fp8":
-            raise ValueError("engine_cfg.is_mx=True requires precision='fp8'")
 
         if engine_cfg["precision"] == "fp8":
             # Imported here: TRT-LLM is an optional dependency.
@@ -479,6 +470,7 @@ class TrtllmAsyncGenerationWorkerImpl:
                 "top_k": self.cfg["val_top_k"],
             },
             stop_token_ids=list(self.cfg.get("stop_token_ids") or []),
+            logprobs_mode=self.cfg["trtllm_cfg"].get("logprobs_mode"),
             default_chat_template_kwargs=self.engine_cfg.get(
                 "default_chat_template_kwargs"
             ),
@@ -862,12 +854,13 @@ class TrtllmAsyncGenerationWorkerImpl:
         top_k_cfg = self.cfg["top_k"]
         top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else 0)
         temperature = 0.0 if greedy else self.cfg["temperature"]
+        top_p = self.cfg["top_p"]
 
         stop_ids = list(self.cfg.get("stop_token_ids") or [])
 
         return self.TrtSamplingParams(
             temperature=temperature,
-            top_p=self.cfg["top_p"],
+            top_p=top_p,
             top_k=top_k_val,
             max_tokens=self.cfg["max_new_tokens"],
             stop_token_ids=stop_ids or None,
@@ -876,6 +869,10 @@ class TrtllmAsyncGenerationWorkerImpl:
             # logprob alignment with training-side Megatron.
             include_stop_str_in_output=True,
             logprobs=True,
+            logprobs_mode=to_trtllm_sampling_logprobs_mode(
+                self.cfg["trtllm_cfg"].get("logprobs_mode"),
+                greedy=greedy or float(temperature) <= 0.0 or int(top_k_val) == 1,
+            ),
             logprobs_simple_format=True,
         )
 

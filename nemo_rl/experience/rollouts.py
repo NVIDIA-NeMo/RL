@@ -977,7 +977,7 @@ def calculate_rewards(
     task_names = batch["task_name"]
 
     # Group messages by task type
-    task_groups: dict[str, list[tuple[int, LLMMessageLogType]]] = {}
+    task_groups: dict[str, list[tuple[int, LLMMessageLogType | VLMMessageLogType]]] = {}
     for i, task_name in enumerate(task_names):
         if task_name not in task_groups:
             task_groups[task_name] = []
@@ -2213,12 +2213,6 @@ def resolve_reward_penalty_config(
         value = _get_reward_penalty_token_id(reward_penalty_config, key)
         if value is not None:
             token_ids[key] = value
-
-    if resolved.get("penalize_unwanted_tokens") and not token_ids.get("unwanted"):
-        raise ValueError(
-            "reward_penalties.token_ids.unwanted must be set when "
-            "reward_penalties.penalize_unwanted_tokens is true"
-        )
 
     if resolved.get("penalize_malformed_think_tag"):
         configured_thinking_tags = _get_reward_penalty_config_value(

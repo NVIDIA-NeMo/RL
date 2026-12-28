@@ -366,13 +366,18 @@ def _require_nemo_gym_response_without_capture(
 
 
 def _normalize_nemo_gym_episode_result(
-    row: dict, reply: Any, *, token_capture_enabled: bool = False
+    row: dict,
+    reply: Any,
+    *,
+    token_capture_enabled: bool = False,
+    skip_postprocess: bool = False,
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
-    Replies to flat rows and successful flat compatibility-server replies are
-    opaque and must not be unwrapped just because a verifier returns a field
-    called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Replies to flat rows and flat compatibility-server replies are opaque and
+    must not be unwrapped just because a verifier returns a field called
+    ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
         return reply
@@ -385,24 +390,10 @@ def _normalize_nemo_gym_episode_result(
         and isinstance(reply.get("task_id"), Mapping)
         and ("result" in reply or "failure" in reply)
     ):
-        # single_agent_turn_legacy reports episode failures in a flat HTTP 200 body.
-        # Other failure classes, such as judge_failed, mark a scored result.
-        if (
-            isinstance(reply, Mapping)
-            and reply.get("_ng_failure_class") == "environment_server_failed"
-        ):
-            detail = (
-                f"NeMo-Gym task {row['task_id']} failed: "
-                f"{reply.get('_ng_failure_message')}"
+        if not skip_postprocess:
+            _require_nemo_gym_response_without_capture(
+                row, reply, token_capture_enabled=token_capture_enabled
             )
-            if reply.get("_ng_failure_stage"):
-                detail += f" (stage={reply['_ng_failure_stage']})"
-            if reply.get("_ng_failure_terminal"):
-                raise GymTerminalEpisodeFailure(detail)
-            raise GymTransportError(detail)
-        _require_nemo_gym_response_without_capture(
-            row, reply, token_capture_enabled=token_capture_enabled
-        )
         return reply
 
     # Gym is only installed in the rollout worker's optional environment.
@@ -452,9 +443,10 @@ def _normalize_nemo_gym_episode_result(
         raise RolloutDataFailure(
             "NeMo-Gym episode training results must contain a finite scalar reward"
         )
-    _require_nemo_gym_response_without_capture(
-        row, result, token_capture_enabled=token_capture_enabled
-    )
+    if not skip_postprocess:
+        _require_nemo_gym_response_without_capture(
+            row, result, token_capture_enabled=token_capture_enabled
+        )
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -546,25 +538,6 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
     return True
 
 
-def reject_turn_priority_without_nemo_gym(
-    master_config: NemoGymCompatibleConfig,
-) -> None:
-    """Refuse ``prioritize_later_turns`` when NeMo Gym does not run the rollouts.
-
-    Only Gym's policy model server sends a per-call priority; NeMo RL's own
-    rollouts send none, so every request would get 0 and the switch would do nothing.
-    """
-    generation_config = master_config.policy["generation"]
-    if not (generation_config.get("vllm_cfg") or {}).get("prioritize_later_turns"):
-        return
-    if not should_use_nemo_gym(master_config):
-        raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym "
-            "rollouts (env.should_use_nemo_gym=true). Set it to false, or set "
-            "policy.generation.vllm_kwargs.scheduling_policy=priority on its own."
-        )
-
-
 def set_nemo_gym_log_dir(env_config: dict[str, Any], log_dir: str) -> None:
     """Point NeMo Gym's server logs at ``<log_dir>/nemo_gym``.
 
@@ -654,15 +627,16 @@ def _gym_failure_row_error(
     ``run_examples(route_failures_to_sidecar=True)`` resolves a failed ``/run`` to its
     row plus ``_ng_failure_*`` fields instead of an exception that carries no row. That
     is what lets an ``admission_closed`` refusal name the row it refused while the rest
-    of the batch keeps streaming. An environment server's failed episode is data when
-    Gym marks it terminal and is re-sent otherwise. Every other failure maps to what
+    of the batch keeps streaming. A reply that reports a failed episode is data when
+    it is marked terminal and is re-sent otherwise. Every other failure maps to what
     :func:`_typed_gym_failure` returns for the same error status, and one without an
     error status, including a reply whose body broke off, is transport-shaped unless
     the reply arrived but was not JSON.
 
-    Only Gym's no-rollout classes are failures. A row that ran can carry a class
-    too, such as the ``judge_failed`` row Gym's judge failsafe scores zero and masks;
-    it is post-processed like any other.
+    Gym's no-result classes are failures, and so is any other class on a reply that
+    holds no reward. A row that ran can carry a class too, such as the ``judge_failed``
+    row Gym's judge failsafe scores zero and masks; it holds a reward and is
+    post-processed like any other.
 
     Returns None for a row that ran.
     """
@@ -681,17 +655,29 @@ def _gym_failure_row_error(
         NG_TERMINAL_KEY,
     )
 
-    if result[NG_FAILURE_CLASS_KEY] not in _NO_RESULT_FAILURE_CLASSES:
+    failure_class = result[NG_FAILURE_CLASS_KEY]
+    if (
+        failure_class not in _NO_RESULT_FAILURE_CLASSES
+        and result.get("reward") is not None
+    ):
         return None
+    message = result.get("_ng_failure_message")
     status = result.get("_ng_failure_http_status")
     body = result.get("_ng_failure_response_body")
-    message = result.get("_ng_failure_message")
     if status == 409 and _gym_error_code(body) == AdmissionClosedError.code:
         return GymAdmissionClosed(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    if result[NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS:
+    # A reply that reports a failed episode: class environment_server_failed, a class
+    # outside Gym's no-result classes, or _ng_failure_terminal without an HTTP status.
+    if (
+        failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS
+        or failure_class not in _NO_RESULT_FAILURE_CLASSES
+        or (NG_TERMINAL_KEY in result and status is None)
+    ):
+        if failure_class != ENVIRONMENT_SERVER_FAILURE_CLASS:
+            message = f"{failure_class}: {message}"
         detail = f"NeMo-Gym environment server failed the episode: {message}"
         if result.get(NG_TERMINAL_KEY):
             if is_nemo_gym_task(row):
@@ -889,7 +875,9 @@ def validate_rewritten_history_compaction(
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
     """Map the setup-derived generation backend to Gym's capture backend."""
     generation_backend = token_capture.get("generation_backend")
-    if generation_backend == "vllm":
+    # The TRT-LLM PD frontends host capture over the vLLM-worker wire
+    # (trtllm/token_capture.py).
+    if generation_backend in ("vllm", "trtllm"):
         return "vllm_worker"
     if generation_backend == "megatron":
         return "megatron_worker"
@@ -897,7 +885,7 @@ def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
         return "dynamo_worker"
     raise ValueError(
         "token_capture.enabled requires setup-derived generation_backend to be "
-        f"'vllm', 'megatron' or 'dynamo'; got {generation_backend!r}"
+        f"'vllm', 'megatron', 'dynamo' or 'trtllm'; got {generation_backend!r}"
     )
 
 
@@ -1548,7 +1536,7 @@ Depending on your data shape, you may want to change these values."""
             }
             if (
                 self._forest_training
-                and _external_staging_backend(token_capture) == "vllm_worker"
+                and token_capture.get("generation_backend") == "vllm"
             ):
                 initial_global_config_dict["token_id_capture"][
                     "allow_system_suffix"
@@ -1955,6 +1943,8 @@ Depending on your data shape, you may want to change these values."""
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
         per_prompt: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -1976,6 +1966,7 @@ Depending on your data shape, you may want to change these values."""
         wall clock they happened in.
 
         Args:
+            skip_postprocess: Return scored Gym responses without training postprocessing.
             per_prompt: Whether the caller dispatches this once per prompt.
                 Decided by the caller because ``in_per_prompt_scope`` reads a
                 ``ContextVar`` in the calling process, and this is a separate
@@ -2014,6 +2005,7 @@ Depending on your data shape, you may want to change these values."""
                 nemo_gym_examples,
                 timer_prefix,
                 deduplicate_multimodal_data,
+                skip_postprocess=skip_postprocess,
             )
             try:
                 while True:
@@ -2031,6 +2023,8 @@ Depending on your data shape, you may want to change these values."""
         nemo_gym_examples: list[dict],
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -2137,6 +2131,7 @@ Depending on your data shape, you may want to change these values."""
                         nemo_gym_row,
                         nemo_gym_result,
                         token_capture_enabled=capture_mode,
+                        skip_postprocess=skip_postprocess,
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
@@ -2158,7 +2153,9 @@ Depending on your data shape, you may want to change these values."""
             # they keep streaming, and the caller unwinds this one row.
             return nemo_gym_row, failure
 
-        capture_mode = self._forest_training or self._token_capture_enabled
+        capture_mode = (
+            self._forest_training or self._token_capture_enabled
+        ) and not skip_postprocess
         active_postprocessors = 0
 
         async def finish_capture(
@@ -2213,7 +2210,11 @@ Depending on your data shape, you may want to change these values."""
                         finish_row(attribution_key),
                     )
                     continue
-                if not capture_mode:
+                if skip_postprocess:
+                    nemo_rl_result = self._skipped_capture_result(
+                        nemo_gym_row, nemo_rl_result
+                    )
+                elif not capture_mode:
                     with timer.time(label=f"{timer_prefix}/postprocess_results"):
                         nemo_rl_result = self._postprocess_nemo_gym_to_nemo_rl_result(
                             nemo_gym_row,
@@ -2242,6 +2243,7 @@ Depending on your data shape, you may want to change these values."""
                 task.cancel()
             if capture_tasks:
                 await asyncio.gather(*capture_tasks, return_exceptions=True)
+            if capture_tasks or skip_postprocess:
                 # Older Gym returns a plain iterator; newer versions expose
                 # client-task cleanup. Neither acknowledges server-side writes.
                 close = getattr(nemo_gym_result_iterator, "aclose", None)
@@ -2301,7 +2303,7 @@ Depending on your data shape, you may want to change these values."""
         """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
         Gym captured none of its model calls, so there is no manifest to read.
-        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        SingleController validation reads the reward from ``full_result``.
         """
         return {
             "message_log": [],
@@ -3251,8 +3253,8 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
             # Each actor applies it to its own composed config (_apply_turn_priority).
             config.env.setdefault("nemo_gym", {})["turn_priority"] = True
     elif generation_config["backend"] == "megatron":
-        # Megatron Inference is always async; should_use_async_rollouts rejects
-        # an explicit mcore_generation_config.async_engine key.
+        # Megatron inference is always async. At startup, outdated_checks.py
+        # rejects an explicit mcore_generation_config.async_engine setting.
         generation_config["mcore_generation_config"]["expose_http_server"] = True
     elif generation_config["backend"] == "trtllm":
         # Must stay in sync with should_use_nemo_gym, which reads
@@ -3858,7 +3860,7 @@ class NemoGymShardSet:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
 
-    async def check_health(self, timeout_s: float) -> list[str]:
+    async def check_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every actor of the set whether its Gym servers are alive.
 
         The actors are asked concurrently and each call has its own timeout. The check
@@ -3869,9 +3871,10 @@ class NemoGymShardSet:
             timeout_s: Seconds each actor has to answer.
 
         Returns:
-            One message per actor that raised or did not answer in time, in the order of
-            ``all_handles``. Each message names the actor by its instance label. The
-            list is empty when every actor answered without raising.
+            The message of each actor that raised or did not answer in time, keyed by
+            its instance label, in the order of ``all_handles``. Each message also names
+            the actor by that label. The mapping is empty when every actor answered
+            without raising.
         """
 
         async def check_actor(actor: Any) -> str | None:
@@ -3898,10 +3901,13 @@ class NemoGymShardSet:
                 )
             return None
 
-        results = await asyncio.gather(
-            *(check_actor(actor) for actor in self.all_handles)
-        )
-        return [problem for problem in results if problem is not None]
+        actors = self.all_handles
+        results = await asyncio.gather(*(check_actor(actor) for actor in actors))
+        return {
+            self.instance_label(actor): problem
+            for actor, problem in zip(actors, results)
+            if problem is not None
+        }
 
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:

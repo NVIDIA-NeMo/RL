@@ -22,6 +22,7 @@ generation:
   vllm_cfg:
     http_api_server_count: 1 # Positive process count; values >1 require async_engine: true and expose_http_server: true.
     async_engine: false
+    discard_weights_on_sleep: false
     precision: "bfloat16"
     fp32_lm_head: false
     tensor_parallel_size: 1
@@ -30,6 +31,9 @@ generation:
     gpu_memory_utilization: 0.9
     max_model_len: 2048
     enforce_eager: False
+    actor_gil_switch_interval_ms: null # Requires async_engine: true. e.g. 0.5: threads that release the GIL (TransferQueue client, HTTP server) get it back sooner from vLLM's output loop
+    actor_gc_freeze: false # Requires async_engine: true. Freeze the post-startup heap out of later garbage collections
+    actor_gc_threshold: null # Requires async_engine: true. e.g. [50000, 50, 100]: collect less often with many requests in flight
     # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
     refit_with_reload_api: false
   colocated:
@@ -44,6 +48,7 @@ generation:
 
 tokenizer:
   name: ${generation.model_name} ## specify if you'd like to use a tokenizer different from the model's default
+  use_gigatoken: false
   chat_template: "default"
   chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
 

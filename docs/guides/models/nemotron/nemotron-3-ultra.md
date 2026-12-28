@@ -101,14 +101,36 @@ cd ultra-blends
 ./fill_placeholders.py --input-dir . --output-dir "$DATA_DIR"   # requires uv
 ```
 
-This produces `$DATA_DIR/{rlvr1,rlvr2,ifbench,rlhf,reasoning,swe,mopd}.jsonl`. Hold out the last 100 rows of each blend as a validation split — the launch commands below consume `<name>.train.jsonl` as `TRAIN_PATH` and `<name>.val.jsonl` as `VAL_PATH`:
+This produces `$DATA_DIR/{rlvr1,rlvr2,ifbench,rlhf,reasoning,swe,mopd}.jsonl`.
+
+[NeMo-Skills](https://github.com/NVIDIA-NeMo/Skills/pull/1565) is deprecated and no longer provides its code execution sandbox.
+[NeMo Gym #7400](https://github.com/NVIDIA-NeMo/Gym/pull/7400) removed the `ns_tools` and `math_formal_lean` environments that used it.
+With this version of Gym, rows for either environment cause training setup to fail.
+
+The Bash example below uses `jq` to skip those rows in your local data before the split.
+This changes the training mix. The last 100 remaining rows of each blend form the validation set.
+Keep `filter_removed=true` with the recipes in this repository: they no longer load either server, so these rows fail setup on any Gym version. Set it to `false` only for a recipe that still lists both servers' config paths, on a Gym version that still provides them.
+
+Use `<name>.train.jsonl` for `TRAIN_PATH` and `<name>.val.jsonl` for `VAL_PATH`.
 
 ```bash
-cd "$DATA_DIR"
-for name in rlvr1 rlvr2 ifbench rlhf reasoning swe mopd; do
-  head -n -100 "$name.jsonl" > "$name.train.jsonl"
-  tail -n 100   "$name.jsonl" > "$name.val.jsonl"
-done
+(
+  set -e
+  filter_removed=true
+  cd "$DATA_DIR"
+  tmp=$(mktemp .split.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  for name in rlvr1 rlvr2 ifbench rlhf reasoning swe mopd; do
+    f="$name.jsonl"
+    if [[ $filter_removed == true && ( $name == rlvr[12] || $name == mopd ) ]]; then
+      jq -Rr 'select(fromjson | .agent_ref.name |
+        . != "ns_tools_simple_agent" and . != "math_formal_lean_refinement_agent")' "$f" > "$tmp"
+      f="$tmp"
+    fi
+    head -n -100 "$f" > "$name.train.jsonl"
+    tail -n 100 "$f" > "$name.val.jsonl"
+  done
+)
 ```
 
 By electing to use the external datasets you are responsible for confirming their licenses are fit for your intended use.
@@ -126,7 +148,7 @@ cd RL
 
 ## Build the sandbox container
 
-Several [Gym](https://github.com/NVIDIA-NeMo/Gym) environments used during training (notably `ns_tools` for stateful Python execution with math verification, and `math_formal_lean` for Lean4 proof verification) rely on a sandbox container. Build it from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+The launch scripts start a NeMo-Skills sandbox container next to the training job and require `SANDBOX_CONTAINER`. Build it from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/b620e79aa395076efb529aff9d137c5d033bd64e/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git
@@ -390,7 +412,7 @@ This is the teacher referred to as `NRL_CHAT_TEACHER1` / `NRL_RLHF_TEACHER` in t
 
 ### Reasoning Teacher
 
-General reasoning teacher. The training data subsamples an RLVR blend, where every prompt is graded by the `equivalence_llm_judge` agent (LLM-judge equivalence over freeform short answers). The output checkpoint serves the `code_gen`, `ns_tools`, `math_with_judge`, `equivalence_llm_judge`, and `mcqa` agent slots in MOPD — one checkpoint, many roles.
+General reasoning teacher. The training data subsamples an RLVR blend, where every prompt is graded by the `equivalence_llm_judge` agent (LLM-judge equivalence over freeform short answers). The output checkpoint serves the `code_gen`, `math_with_judge`, `equivalence_llm_judge`, and `mcqa` agent slots in MOPD — one checkpoint, many roles.
 
 **Config:** `examples/nemo_gym/nemotron-3-ultra/reasoning_teacher.yaml`
 - TP=8, EP=32, CP=8, PP=1 (half the expert parallelism of Student RLVR)
@@ -547,7 +569,7 @@ Multi-Teacher On-Policy Distillation. The Student RLVR output is the student; ea
 | `general` | Student RLVR output | `lc_judge_simple_agent`, fallback for unset slots below |
 | `rlhf` | RLHF Teacher | `genrm_simple_agent`, `genrm_simple_agent_reasoning_off` |
 | `ifbench` | IFBench Teacher | `instruction_following_simple_agent`, `abstention_simple_agent`, `multichallenge_simple_agent` |
-| `reasoning` | Reasoning Teacher | `math_with_judge_simple_agent`, `equivalence_llm_judge_simple_agent`, `mcqa_simple_agent`, `ns_tools_simple_agent`, `code_gen_simple_agent` |
+| `reasoning` | Reasoning Teacher | `math_with_judge_simple_agent`, `equivalence_llm_judge_simple_agent`, `mcqa_simple_agent`, `code_gen_simple_agent` |
 | `swe` | SWE Teacher | all `swe_pivot_*`, `terminal_multi_harness_{opencode,agent006,codex}`, `droid_pivot_*`, `structured_outputs_v3_simple_agent`, `freeform_formatting_simple_agent`, `citation_format_simple_agent` |
 
 ### Launch

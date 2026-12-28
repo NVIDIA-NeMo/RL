@@ -130,6 +130,13 @@ def destroy_distributed_state():
 
 def main():
     """Main entry point."""
+    # Megatron-core's restricted DCP metadata unpickler rejects the pathlib classes
+    # Python 3.13 pickles; this script never imports nemo_rl, which installs the fix.
+    from nemo_rl.models.megatron.dcp_metadata import (
+        install_dcp_metadata_allowlist_patch,
+    )
+
+    install_dcp_metadata_allowlist_patch()
     args = parse_args()
 
     with open(args.config, "r") as f:

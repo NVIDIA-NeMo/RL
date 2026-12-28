@@ -24,6 +24,7 @@ property that matters: "no group has landed" is the symptom, whatever the cause.
 """
 
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -63,6 +64,7 @@ def _make_controller(
     stall_timeout_s: float,
     stall_action: str = "warn",
     gym_subprocess_check: bool = False,
+    gym_unhealthy_threshold: int = 1,
     env_handles=None,
     train_steps: int = 0,
     max_num_steps: int = 100,
@@ -79,6 +81,7 @@ def _make_controller(
             stall_timeout_s=stall_timeout_s,
             stall_action=stall_action,
             gym_subprocess_check=gym_subprocess_check,
+            gym_unhealthy_threshold=gym_unhealthy_threshold,
         ),
         generation_fleet_health=SimpleNamespace(
             probe_timeout_s=1.0, probe_interval_s=probe_interval_s
@@ -91,6 +94,7 @@ def _make_controller(
     ctrl._rollout_manager = SimpleNamespace(stats=stats)
     ctrl._inflight_rollouts = inflight
     ctrl._train_steps = train_steps
+    ctrl._validation_completed_prompts = 0
     ctrl._logger = _RecordingLogger()
     ctrl._env_handles = env_handles if env_handles is not None else {}
     # These tests cover stall detection, not fleet health or gym routing.
@@ -147,6 +151,52 @@ async def _run_probe_ticks(ctrl, ticks: int):
 
 
 class TestStallDetection:
+    @pytest.mark.parametrize("step", [0, 1])
+    def test_stalled_startup_or_final_validation_can_abort(self, step):
+        async def run():
+            ctrl = _make_controller(
+                stats=RolloutStats(),
+                inflight=0,
+                stall_timeout_s=0.0,
+                stall_action="abort",
+                train_steps=step,
+                max_num_steps=1,
+            )
+            pending = asyncio.Event()
+            ctrl._run_validation = pending.wait
+            validation = asyncio.create_task(ctrl._validate_current_step())
+            try:
+                with pytest.raises(RolloutStall):
+                    await asyncio.wait_for(ctrl._stall_watchdog_pump(), timeout=1)
+            finally:
+                validation.cancel()
+                await asyncio.gather(validation, return_exceptions=True)
+            assert not ctrl._validation_in_progress
+
+        asyncio.run(run())
+
+    def test_completed_validation_prompts_reset_idle_time(self):
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=0.0,
+            stall_action="abort",
+            train_steps=1,
+            max_num_steps=1,
+        )
+        ctrl._validation_in_progress = True
+        log_metrics = ctrl._logger.log_metrics
+
+        def log_and_complete_prompt(*args, **kwargs):
+            log_metrics(*args, **kwargs)
+            ctrl._validation_completed_prompts += 1
+
+        ctrl._logger.log_metrics = log_and_complete_prompt
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert len(ctrl._logger.metrics) >= 5
+        assert all(m["rollout/idle_s"] == 0 for m in ctrl._logger.metrics)
+
     def test_no_stall_is_reported_while_groups_keep_landing(self):
         stats = RolloutStats()
 
@@ -742,7 +792,7 @@ class TestEnvHealthCheck:
         )
         problems = asyncio.run(ctrl._check_env_health(timeout_s=5.0))
         assert len(problems) == 1, problems
-        assert "instance 'nemo_gym' reported unhealthy" in problems[0]
+        assert "instance 'nemo_gym' reported unhealthy" in problems["nemo_gym"]
 
     def test_the_check_can_be_disabled(self):
         class _Handle:
@@ -793,6 +843,172 @@ class TestEnvHealthCheck:
             RuntimeError, match="'nemo_gym' instance 'search' reported unhealthy"
         ):
             asyncio.run(_run_full_ticks(ctrl, 2))
+
+
+class TestEnvHealthThreshold:
+    """``gym_unhealthy_threshold`` failed checks in a row of one actor end an ``abort`` run."""
+
+    @staticmethod
+    def _scripted(outcomes: list[bool]) -> tuple[SimpleNamespace, list[bool]]:
+        """Build a NeMo-Gym handle whose checks pass (True) or fail (False) in order.
+
+        The last outcome repeats once the list is used up. The second return value
+        records the outcome of every check that was made.
+        """
+        made: list[bool] = []
+
+        def _check():
+            healthy = outcomes[min(len(made), len(outcomes) - 1)]
+            made.append(healthy)
+            return _completed() if healthy else _failed(RuntimeError("subprocess died"))
+
+        return SimpleNamespace(health_check=SimpleNamespace(remote=_check)), made
+
+    @staticmethod
+    def _aborting(handle: object, **kwargs):
+        """Build a controller under ``stall_action="abort"`` that checks ``handle``."""
+        return _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={"nemo_gym": handle},
+            **kwargs,
+        )
+
+    def test_failed_checks_below_the_threshold_only_warn(self, capsys):
+        handle, made = self._scripted([False, False, True])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        # Must complete its ticks rather than blowing up.
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert made[:3] == [False, False, True]
+        out = capsys.readouterr().out
+        for count in (1, 2):
+            assert (
+                f"(consecutive failed checks: {count}, "
+                "run ends at gym_unhealthy_threshold=3)"
+            ) in out
+        # Both failed checks print a warning that names the actor and the reason.
+        named = out.count(
+            "WARNING: environment health -- environment 'nemo_gym' instance "
+            "'nemo_gym' reported unhealthy: subprocess died ("
+        )
+        assert named == 2, out
+
+    def test_the_run_ends_at_the_threshold(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        assert made == [False, False, False]
+
+    def test_a_passing_check_resets_the_count(self):
+        """The run ends at two failures in a row, not at the second failure overall."""
+        handle, made = self._scripted([False, True, False, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=2)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 6))
+
+        assert made == [False, True, False, False]
+
+    def test_a_passing_check_sets_the_count_to_zero(self):
+        """After a passing check the run needs the full threshold of failed checks again."""
+        handle, made = self._scripted([False, False, True, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 8))
+
+        assert made == [False, False, True, False, False, False]
+
+    def test_actors_that_fail_in_one_tick_count_once(self):
+        """Two actors that fail in the same tick each add one to their own count."""
+        tools, tools_made = self._scripted([False])
+        search, search_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=2,
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 4))
+
+        # Each actor failed in both ticks, so each count reached 2 at the second tick.
+        assert tools_made == [False, False]
+        assert search_made == [False, False]
+
+    def test_actors_that_fail_in_turn_do_not_add_up(self):
+        """Each actor needs its own failed checks in a row to end the run."""
+        tools, tools_made = self._scripted([False, True] * 10)
+        search, search_made = self._scripted([True, False] * 10)
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        asyncio.run(_run_full_ticks(ctrl, 10))
+
+        assert len(tools_made) >= 10 and len(search_made) >= 10
+
+    def test_each_count_follows_its_own_actors_problem(self):
+        """The error states each failing actor's own count after that actor's problem."""
+        search, search_made = self._scripted([True, True, False])
+        tools, tools_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"search": [search], "tools": [tools]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        # tools reaches the threshold at the third tick, the first failed check of search.
+        assert tools_made == [False, False, False]
+        assert search_made == [True, True, False]
+        error = str(raised.value)
+        assert (
+            "instance 'search' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 1, gym_unhealthy_threshold=3)"
+        ) in error
+        assert (
+            "instance 'tools' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+        ) in error
+
+    def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=1)
+
+        with pytest.raises(RuntimeError, match="environment health check failed"):
+            asyncio.run(_run_full_ticks(ctrl, 3))
+
+        assert made == [False]
 
 
 def _completed(_value=None):

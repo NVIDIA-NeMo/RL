@@ -158,6 +158,9 @@ def test_the_pool_renders_and_answers_with_the_checkpoints_template_and_parsers(
 
     # Turns end on <|im_end|>, which the splice in the frontend cuts at.
     assert tokenizer.convert_tokens_to_ids("<|im_end|>") in info["turn_end_token_ids"]
+    from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
+
+    assert info["thinking_markers"] == thinking_marker_ids(tokenizer)
     assert info["max_model_len"] == MAX_MODEL_LEN
     # The call, and the history up to its last assistant turn the splice cuts against.
     assert rendered.template_token_ids == _template_ids(

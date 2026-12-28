@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import pprint
 import tempfile
-from collections.abc import Iterable
+import weakref
+from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -391,6 +393,70 @@ def test_update_moe_gate_bias_noop_when_unsupported():
     AutomodelPolicyWorkerImpl._update_moe_gate_bias_if_supported(worker)
 
 
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("num_rows", [1, 2, 3])
+def test_score_returns_one_score_per_row_including_single_row(monkeypatch, num_rows):
+    """score() keeps the batch dim, even for the one-row batches SingleController sends.
+
+    The real ScorePostProcessor already squeezes the reward head's size-1 dim; a
+    second squeeze in score() turned a one-row batch into a 0-d tensor.
+    """
+    micro_batch_size = 2
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.pipeline = None
+    worker.cfg = {"batch_size": micro_batch_size}
+    worker.model = _FakeTrainableModel()
+    worker.dp_mesh = MagicMock()
+    worker.device_mesh = MagicMock()
+    worker.cp_size = 1
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.sampling_params = None
+    worker._autocast_context = contextlib.nullcontext
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(BatchedDataDict, "to", lambda self, _device: self)
+    monkeypatch.setattr(worker_mod, "check_sequence_dim", lambda _data: (1, 4))
+    # One microbatch per micro_batch_size rows; each carries its rows' ids.
+    row_ids = torch.arange(num_rows)
+    microbatches = [
+        SimpleNamespace(processed_inputs=row_ids[start : start + micro_batch_size])
+        for start in range(0, num_rows, micro_batch_size)
+    ]
+    monkeypatch.setattr(
+        worker_mod,
+        "get_microbatch_iterator",
+        lambda *args, **kwargs: (iter(microbatches), len(microbatches)),
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "prepare_model_forward",
+        lambda _model, ids, **kwargs: SimpleNamespace(
+            model_context_factory=contextlib.nullcontext, ids=ids
+        ),
+    )
+
+    def forward(*, prepared, post_processing_fn, **kwargs):
+        # A reward head emits [rows, 1]; score each row with its id.
+        logits = prepared.ids.to(torch.float32).unsqueeze(-1)
+        return post_processing_fn(logits), {}, None
+
+    monkeypatch.setattr(worker_mod, "forward_with_post_processing_fn", forward)
+
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.ones(num_rows, 4, dtype=torch.long),
+            "input_lengths": torch.full((num_rows,), 4),
+        }
+    )
+    out = AutomodelPolicyWorkerImpl.score(worker, data)
+
+    assert out["scores"].shape == (num_rows,)
+    assert out["scores"].dtype == torch.float32
+    assert out["scores"].tolist() == row_ids.to(torch.float32).tolist()
+
+
 @pytest.fixture
 def two_gpu_virtual_cluster():
     cluster_name = "test"
@@ -689,6 +755,24 @@ class TestMaybeAdaptTensorToHF:
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 class TestAutomodelParamsGenerator:
     """Tests for the automodel_params_generator helper function."""
+
+    def test_refit_excludes_module_extra_state(self) -> None:
+        class LinearWithExtraState(nn.Linear):
+            def get_extra_state(self) -> torch.Tensor:
+                return torch.empty(0, dtype=torch.uint8)
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = nn.Sequential(LinearWithExtraState(2, 2, bias=False))
+        worker.model.register_buffer("keep_extra_state", torch.ones(1))
+        worker.draft_model = None
+        worker.dtype = torch.bfloat16
+        worker._weight_exporter = None
+        worker.lora_enabled = False
+
+        metadata = worker.prepare_refit_info()
+        payload = dict(worker._refit_params_generator())
+        assert payload.keys() == {"0.weight", "keep_extra_state"}
+        assert metadata == {k: (v.shape, v.dtype) for k, v in payload.items()}
 
     def test_simple_model_yields_adapted_tensors(self):
         """Test that generator yields correct (name, tensor) pairs for a simple model."""
@@ -1175,6 +1259,148 @@ class TestAutomodelLoraParamsGenerator:
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+class TestAutomodelSglangDistributedRefit:
+    """Contract tests for AutomodelPolicyWorkerImpl.update_weights_to_sglang_distributed."""
+
+    @staticmethod
+    def _make_worker(*, rank: int, cpu_offload: bool = False):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.rank = rank
+        worker.cpu_offload = cpu_offload
+        worker.model = nn.Linear(2, 2, bias=False)
+        worker.dtype = torch.bfloat16
+        worker.draft_model = None
+        worker._weight_exporter = None
+        return worker
+
+    def test_non_rank0_drains_collectives_without_retaining_weights(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pending = MagicMock()
+        pending.wait.return_value = torch.ones(2, dtype=torch.bfloat16)
+
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            assert include_draft is False
+            weight = torch.ones(2, dtype=torch.bfloat16)
+            previous_weight = weakref.ref(weight)
+            yield "first", weight
+            del weight
+            assert previous_weight() is None
+            yield "second", pending
+
+        follower = self._make_worker(rank=1)
+        follower._iter_refit_params = fake_iter_params
+        broadcast_mock = MagicMock()
+        monkeypatch.setattr(
+            worker_mod, "broadcast_hf_buckets_via_distributed_impl", broadcast_mock
+        )
+        follower.update_weights_to_sglang_distributed(
+            rollout_engines=[MagicMock()],
+            rollout_engine_lock=MagicMock(),
+            buffer_size_bytes=1024,
+            sglang_quantization_cfg={"scheme": "bf16"},
+        )
+        pending.wait.assert_called_once_with()
+        broadcast_mock.assert_not_called()
+
+    def test_rank0_broadcasts_versioned_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            assert include_draft is False
+            yield "first", torch.ones(2, 2, dtype=torch.bfloat16)
+            yield "second", torch.ones(2, 2, dtype=torch.bfloat16)
+
+        leader = self._make_worker(rank=0)
+        leader._iter_refit_params = fake_iter_params
+        group = MagicMock(name="sglang_nccl_group")
+        leader._refit_transport_state("sglang_dist").update(
+            {"group_name": "nemo_rl_sglang", "group": group}
+        )
+        broadcast_mock = MagicMock()
+        monkeypatch.setattr(
+            worker_mod, "broadcast_hf_buckets_via_distributed_impl", broadcast_mock
+        )
+        engine = MagicMock()
+        lock = MagicMock()
+        for expected_version in (1, 2):
+            leader.update_weights_to_sglang_distributed(
+                rollout_engines=[engine],
+                rollout_engine_lock=lock,
+                buffer_size_bytes=8,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
+            broadcast = broadcast_mock.call_args.kwargs
+            assert broadcast["weight_version"] == expected_version
+            assert broadcast["group_name"] == "nemo_rl_sglang"
+            assert broadcast["model_update_group"] is group
+            buckets = broadcast["bucket_iterator"]
+            assert [[name for name, _ in bucket] for bucket in buckets] == [
+                ["first"],
+                ["second"],
+            ]
+
+    def test_cpu_offload_restores_model_to_cpu_on_failure(self, monkeypatch):
+        worker = self._make_worker(rank=0, cpu_offload=True)
+        worker._refit_transport_state("sglang_dist").update(
+            {"group_name": "nemo_rl_sglang", "group": MagicMock()}
+        )
+        worker._iter_refit_params = lambda *, include_draft: iter(
+            [("w", torch.ones(2, dtype=torch.bfloat16))]
+        )
+        moves: list[str] = []
+        worker.move_to_cuda = lambda m: (moves.append("cuda"), m)[1]
+        worker.move_to_cpu = lambda m: (moves.append("cpu"), m)[1]
+        monkeypatch.setattr(
+            worker_mod,
+            "broadcast_hf_buckets_via_distributed_impl",
+            MagicMock(side_effect=RuntimeError("boom")),
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[MagicMock()],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
+        assert moves == ["cuda", "cpu"]
+
+    def test_validation_guards_fail_fast(self):
+        worker = self._make_worker(rank=0)
+        with pytest.raises(ValueError, match="does not match"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                target_precision="bf16",
+                sglang_quantization_cfg={"scheme": "fp8"},
+            )
+        with pytest.raises(ValueError, match="only supports BF16"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                target_precision="fp8",
+                sglang_quantization_cfg={"scheme": "fp8"},
+            )
+        with pytest.raises(
+            RuntimeError, match="connect_sglang_rollout_engines_distributed"
+        ):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 def test_prepare_refit_info_preserves_fp32_router_correction_bias():
     """Refit metadata must match the FP32 router-bias payload dtype."""
 
@@ -1240,6 +1466,45 @@ def test_refit_ssm_a_log_precision_and_metadata(source_dtype: torch.dtype) -> No
     # dt_bias follows the inference model dtype; its contract differs from A_log.
     assert metadata["linear_attn.dt_bias"][1] == torch.bfloat16
     assert payload["linear_attn.dt_bias"].dtype == torch.bfloat16
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize(
+    "leaf_name",
+    ["hc_attn_base", "hc_attn_scale", "hc_ffn_base", "hc_ffn_scale"],
+)
+def test_refit_mhc_hyperconnection_fp32_precision_and_metadata(leaf_name: str) -> None:
+    """Metadata and payload must preserve FP32 mHC hyper-connection parameters."""
+    model = nn.Module()
+    model.layer = nn.Module()
+    setattr(
+        model.layer,
+        leaf_name,
+        nn.Parameter(torch.tensor([0.123456, 0.876543, 1.000123], dtype=torch.float32)),
+    )
+    model.layer.ordinary = nn.Parameter(
+        torch.tensor([0.123456, 0.876543], dtype=torch.float32)
+    )
+
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker.pipeline = None
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+    metadata = worker.prepare_refit_info()
+    payload = dict(automodel_params_generator(model, worker.dtype))
+
+    fqn = f"layer.{leaf_name}"
+    source_param = getattr(model.layer, leaf_name)
+    assert metadata[fqn] == (torch.Size([3]), torch.float32)
+    assert payload[fqn].dtype == torch.float32
+    torch.testing.assert_close(payload[fqn], source_param, rtol=0, atol=0)
+    assert not torch.equal(payload[fqn], source_param.bfloat16().float())
+    assert metadata["layer.ordinary"][1] == torch.bfloat16
+    assert payload["layer.ordinary"].dtype == torch.bfloat16
 
 
 @pytest.mark.automodel

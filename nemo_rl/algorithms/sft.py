@@ -18,7 +18,7 @@ import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from functools import partial
-from typing import TYPE_CHECKING, Any, Mapping, Optional, cast
+from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 import numpy as np
 import torch
@@ -50,7 +50,7 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
     prepare_segment_topology,
 )
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import PolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -207,14 +207,6 @@ def _validate_direct_megatron_sft_setup(
         raise ValueError(
             "Direct Megatron-LM prepacked SFT requires the Megatron backend"
         )
-    if "draft" in policy_config and policy_config["draft"]["enabled"]:
-        raise NotImplementedError(
-            "Direct Megatron-LM prepacked SFT does not support draft training"
-        )
-    if policy_config["dynamic_batching"]["enabled"]:
-        raise ValueError(
-            "Direct Megatron-LM prepacked SFT requires dynamic batching to be disabled"
-        )
     if direct_train and policy_config["train_micro_batch_size"] != 1:
         raise ValueError(
             "Direct Megatron-LM prepacked SFT requires policy.train_micro_batch_size=1"
@@ -223,54 +215,10 @@ def _validate_direct_megatron_sft_setup(
         raise ValueError(
             "Direct Megatron-LM prepacked SFT requires sft.val_micro_batch_size=1"
         )
-    if "router_replay" in policy_config and policy_config["router_replay"]["enabled"]:
-        raise NotImplementedError(
-            "Direct Megatron-LM prepacked SFT does not support router replay"
-        )
-    if master_config.sft.only_unmask_final:
-        raise ValueError(
-            "sft.only_unmask_final=true is not supported with direct "
-            "Megatron-LM prepacked SFT because its assistant-token loss masks "
-            "were materialized during offline packing. Set "
-            "sft.only_unmask_final=false or use the online SFT data path."
-        )
 
-    if "sequence_packing" in policy_config and policy_config["sequence_packing"].get(
-        "fuse_loss", False
-    ):
-        raise ValueError(
-            "Direct Megatron-LM prepacked SFT does not support "
-            "policy.sequence_packing.fuse_loss=true"
-        )
-
-    if type(loss_fn) is not NLLLossFn or loss_fn.use_fused_linear_logprobs:
+    if type(loss_fn) is not NLLLossFn:
         raise TypeError(
-            "Direct Megatron-LM prepacked SFT requires the standard NLLLossFn "
-            "with use_fused_linear_logprobs=false."
-        )
-
-
-def _validate_automodel_pipeline_sft_setup(master_config: MasterConfig) -> None:
-    """Reject SFT settings a pipeline-parallel Automodel policy cannot run.
-
-    Pipeline stage buffers are sized for policy.train_micro_batch_size, so
-    validation must run microbatches of the same size.
-    """
-    policy_config = master_config.policy
-    automodel_cfg = policy_config.get("automodel_cfg")
-    if automodel_cfg is None or not automodel_cfg["enabled"]:
-        return
-    if cast(AutomodelConfig, automodel_cfg)["pipeline_parallel_size"] == 1:
-        return
-    if (
-        master_config.sft.val_micro_batch_size
-        != policy_config["train_micro_batch_size"]
-    ):
-        raise ValueError(
-            "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
-            "sft.val_micro_batch_size to equal policy.train_micro_batch_size; got "
-            f"{master_config.sft.val_micro_batch_size} and "
-            f"{policy_config['train_micro_batch_size']}."
+            "Direct Megatron-LM prepacked SFT requires the standard NLLLossFn."
         )
 
 
@@ -313,11 +261,6 @@ def setup(
         Tuple of policy, cluster, dataloader, tokenizer, loss_fn, math_env, master_config, logger
     """
     set_seed(master_config.sft.seed)
-    if master_config.sft.defer_async_checkpoint_finalize:
-        raise ValueError(
-            "sft.defer_async_checkpoint_finalize is only supported by SFT v2. "
-            "Set it to false, or run SFT v2 (examples/run_sft_v2.py)."
-        )
 
     # Extract individual configs for easier access
     policy_config = master_config.policy
@@ -346,7 +289,6 @@ def setup(
         val_dataset,
         loss_fn,
     )
-    _validate_automodel_pipeline_sft_setup(master_config)
 
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
@@ -369,32 +311,29 @@ def setup(
     # ==========================
     #           Data
     # ==========================
-    if data_config.get("backend") == "energon":
-        raise ValueError("Energon SFT is not supported yet.")
-    else:
-        if train_dataset is None:
-            raise ValueError("The Hugging Face SFT backend requires a train dataset.")
-        sft_collate_fn = _build_sft_collate_fn(policy_config)
-        train_dataloader = StatefulDataLoader(
-            train_dataset,
-            batch_size=policy_config["train_global_batch_size"],
-            shuffle=data_config["shuffle"],
+    if train_dataset is None:
+        raise ValueError("The Hugging Face SFT backend requires a train dataset.")
+    sft_collate_fn = _build_sft_collate_fn(policy_config)
+    train_dataloader = StatefulDataLoader(
+        train_dataset,
+        batch_size=policy_config["train_global_batch_size"],
+        shuffle=data_config["shuffle"],
+        collate_fn=sft_collate_fn,
+        drop_last=True,
+        num_workers=data_config["num_workers"],
+    )
+
+    if val_dataset is not None:
+        val_dataloader = StatefulDataLoader(
+            val_dataset,
+            batch_size=sft_config.val_global_batch_size,
+            shuffle=False,
             collate_fn=sft_collate_fn,
-            drop_last=True,
+            drop_last=False,
             num_workers=data_config["num_workers"],
         )
-
-        if val_dataset is not None:
-            val_dataloader = StatefulDataLoader(
-                val_dataset,
-                batch_size=sft_config.val_global_batch_size,
-                shuffle=False,
-                collate_fn=sft_collate_fn,
-                drop_last=False,
-                num_workers=data_config["num_workers"],
-            )
-        else:
-            val_dataloader = None
+    else:
+        val_dataloader = None
 
     if last_checkpoint_path is not None:
         load_dataloader_state(train_dataloader, last_checkpoint_path, data_config)

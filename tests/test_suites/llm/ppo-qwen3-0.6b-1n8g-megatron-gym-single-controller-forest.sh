@@ -63,7 +63,7 @@ rm -rf $CKPT_DIR
 
 for run_spec in "run1 2" "run2 4"; do
     read -r run steps <<< "$run_spec"
-    uv run examples/run_grpo_single_controller.py \
+    uv run examples/run_single_controller.py \
         --config $CONFIG_PATH \
         ppo.max_num_steps=$steps \
         logger.log_dir=$LOG_DIR/$run \

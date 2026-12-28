@@ -14,6 +14,8 @@
 
 import asyncio
 import contextlib
+import contextvars
+import gc
 import importlib.util
 import inspect
 import json
@@ -44,6 +46,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted
@@ -68,7 +72,6 @@ from nemo_rl.models.generation.vllm import (
 from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
     normalize_nvfp4_pertoken_policy_config,
-    normalize_vllm_refit_config,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     CUT_REPLY_MARGIN_S,
@@ -80,15 +83,24 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
     VllmGenerationWorkerImpl,
     _context_capped_max_new_tokens,
+    _engine_defaults_kept_from_vllm_033,
     _resolve_enable_prefix_caching,
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
+    _apply_engine_start_settings,
     _AsyncLLMHTTPClient,
+    _tune_actor_interpreter,
 )
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_generation,
+    check_single_controller_generation,
+    single_controller_config,
+)
 
 model_name = "Qwen/Qwen3-0.6B"
 # Define basic vLLM test config
@@ -126,6 +138,7 @@ basic_vllm_test_config: VllmConfig = {
         "load_format": "auto",
         "enforce_eager": "False",
         "kv_cache_dtype": "auto",
+        "discard_weights_on_sleep": False,
     },
     "colocated": {
         "enabled": True,
@@ -136,6 +149,110 @@ basic_vllm_test_config: VllmConfig = {
     },
     "vllm_kwargs": {},
 }
+
+
+def test_sync_sleep_uses_requested_sleep_level():
+    worker = VllmGenerationWorkerImpl.__new__(VllmGenerationWorkerImpl)
+    worker.cfg = {"vllm_cfg": {"async_engine": False}}
+    worker.llm = MagicMock()
+    worker.llm.llm_engine.engine_core.engine_core.batch_queue = []
+
+    worker.sleep(sleep_level=2)
+
+    worker.llm.sleep.assert_called_once_with(level=2)
+
+
+@pytest.mark.asyncio
+async def test_async_sleep_uses_requested_sleep_level():
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.cfg = {"vllm_cfg": {"async_engine": True}}
+    worker.llm = MagicMock()
+    worker.llm.reset_prefix_cache = AsyncMock()
+    worker.llm.reset_mm_cache = AsyncMock()
+    worker.llm.sleep = AsyncMock()
+
+    await worker.sleep_async(sleep_level=2)
+
+    worker.llm.sleep.assert_awaited_once_with(level=2)
+
+
+@pytest.mark.parametrize(
+    ("discard_weights", "expected_sleep_level"),
+    [
+        (False, 1),
+        (True, 2),
+    ],
+)
+def test_finish_generation_uses_requested_sleep_level(
+    monkeypatch: pytest.MonkeyPatch,
+    discard_weights: bool,
+    expected_sleep_level: int,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": True},
+        "vllm_cfg": {"async_engine": False},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=discard_weights)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        "sleep",
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+        sleep_level=expected_sleep_level,
+    )
+
+
+@pytest.mark.parametrize(
+    ("async_engine", "expected_method"),
+    [(False, "reset_prefix_cache"), (True, "reset_prefix_cache_async")],
+)
+def test_finish_generation_never_sends_sleep_level_to_non_colocated_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    async_engine: bool,
+    expected_method: str,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": False},
+        "vllm_cfg": {"async_engine": async_engine},
+        "vllm_kwargs": {},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=True)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        expected_method,
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+    )
+
+
+def test_finish_generation_selects_level_two_for_async_colocated_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": True},
+        "vllm_cfg": {"async_engine": True},
+        "vllm_kwargs": {},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=True)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        "sleep_async",
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+        sleep_level=2,
+    )
 
 
 def _make_nvfp4_pertoken_generation_config() -> VllmConfig:
@@ -152,22 +269,26 @@ def _deep_update(target: dict, update: dict) -> None:
             target[key] = value
 
 
-def test_normalize_vllm_refit_config_validates_nvfp4_pertoken_schema_first():
-    """Direct refit normalization must not accept a typoed per-token config."""
+def test_generation_validates_nvfp4_pertoken_schema_first():
+    """Generation validation must not accept a typoed per-token config."""
     with pytest.raises(ValidationError, match="unknown_key"):
-        normalize_vllm_refit_config(
+        check_generation(
             {
+                "backend": "vllm",
+                "vllm_cfg": {},
                 "nvfp4_pertoken_rollout": {"enabled": True, "unknown_key": 1},
                 "refit_transport": None,
             }
         )
 
 
-def test_normalize_vllm_refit_config_rejects_nvfp4_with_explicit_transport():
-    """Direct normalization must enforce the per-token null-transport contract."""
+def test_generation_rejects_nvfp4_with_explicit_transport():
+    """Generation validation must enforce the per-token null-transport contract."""
     with pytest.raises(ValueError, match="refit_transport=null"):
-        normalize_vllm_refit_config(
+        check_generation(
             {
+                "backend": "vllm",
+                "vllm_cfg": {},
                 "nvfp4_pertoken_rollout": {"enabled": True},
                 "refit_transport": "nixl",
             }
@@ -278,6 +399,77 @@ basic_automodel_test_config: PolicyConfig = {
 }
 
 
+def test_tune_actor_interpreter_applies_gil_and_gc_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    monkeypatch.setattr(sys, "setswitchinterval", lambda s: calls.append(("si", s)))
+    monkeypatch.setattr(gc, "set_threshold", lambda *t: calls.append(("th", t)))
+    monkeypatch.setattr(gc, "collect", lambda: calls.append(("collect",)))
+    monkeypatch.setattr(gc, "freeze", lambda: calls.append(("freeze",)))
+
+    _tune_actor_interpreter(
+        {
+            "actor_gil_switch_interval_ms": 0.5,
+            "actor_gc_threshold": [50000, 50, 100],
+            "actor_gc_freeze": True,
+        }
+    )
+
+    assert calls == [
+        ("si", 0.0005),
+        ("th", (50000, 50, 100)),
+        ("collect",),
+        ("freeze",),
+    ]
+
+
+def test_tune_actor_interpreter_leaves_defaults_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for module, name in (
+        (sys, "setswitchinterval"),
+        (gc, "set_threshold"),
+        (gc, "freeze"),
+    ):
+        monkeypatch.setattr(module, name, MagicMock(side_effect=AssertionError(name)))
+
+    _tune_actor_interpreter(
+        {
+            "actor_gil_switch_interval_ms": None,
+            "actor_gc_threshold": None,
+            "actor_gc_freeze": False,
+        }
+    )
+    _tune_actor_interpreter({})
+
+
+@pytest.mark.parametrize("budget_ms", [20, None])
+def test_apply_engine_start_settings_installs_yield_and_tunes_interpreter(
+    monkeypatch: pytest.MonkeyPatch, budget_ms: float | None
+) -> None:
+    install_yield = MagicMock()
+    tune_interpreter = MagicMock()
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.patches.install_output_loop_yield",
+        install_yield,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async._tune_actor_interpreter",
+        tune_interpreter,
+    )
+    engine = object()
+    vllm_cfg = {"output_loop_yield_budget_ms": budget_ms}
+
+    _apply_engine_start_settings(engine, vllm_cfg)
+
+    if budget_ms is None:
+        install_yield.assert_not_called()
+    else:
+        install_yield.assert_called_once_with(engine, reader_budget_s=0.02)
+    tune_interpreter.assert_called_once_with(vllm_cfg)
+
+
 @pytest.mark.vllm
 def test_prepare_refit_info_skips_missing_metadata():
     generation = VllmGeneration.__new__(VllmGeneration)
@@ -325,6 +517,110 @@ def test_prepare_refit_info_uses_live_leaders_and_unions_prequant_names():
         state_dict_info=state_dict_info
     )
     ray_get.assert_called_once_with(["first", "second"])
+
+
+def test_vllm_generation_rejects_discard_for_non_colocated_workers() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["colocated"]["enabled"] = False
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    with pytest.raises(ValueError, match="has no effect"):
+        check_generation(config)
+
+
+@pytest.mark.parametrize("method", ["deepseek_mtp", "mtp", "eagle3", "ngram"])
+def test_vllm_generation_rejects_discard_for_unsupported_speculation(
+    method: str,
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+
+    with pytest.raises(
+        ValueError, match="this speculative decoding method and policy refit"
+    ):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+@pytest.mark.parametrize("full_draft_refit", [False, None], ids=["partial", "unset"])
+def test_vllm_generation_rejects_discard_for_partial_draft_refit(
+    pipeline_parallel_size: int,
+    full_draft_refit: bool | None,
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"].update(
+        async_engine=True,
+        pipeline_parallel_size=pipeline_parallel_size,
+        discard_weights_on_sleep=True,
+    )
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "eagle3",
+        "num_speculative_tokens": 5,
+    }
+    config["_draft_weights_from_refit"] = True
+    if full_draft_refit is not None:
+        config["_draft_full_refit"] = full_draft_refit
+    cluster = MagicMock()
+    cluster.world_size.return_value = pipeline_parallel_size
+
+    with (
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.get_actor_python_env",
+            side_effect=AssertionError("Partial draft refit reached worker setup"),
+        ) as actor_env,
+        pytest.raises(
+            ValueError, match="this speculative decoding method and policy refit"
+        ),
+    ):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+    actor_env.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["eagle3", "dspark", "dflash"])
+def test_full_draft_refit_allows_weight_discard(method: str) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    generation.cfg["_draft_weights_from_refit"] = True
+    generation.cfg["_draft_full_refit"] = True
+
+    assert not generation._speculation_blocks_weight_discard()
+
+
+@pytest.mark.parametrize("method", ["deepseek_mtp", "mtp"])
+@pytest.mark.parametrize("weights_from_refit", [False, True])
+def test_mtp_discard_uses_mtp_refit_coverage(
+    method: str,
+    weights_from_refit: bool,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    generation.cfg["_mtp_weights_from_refit"] = weights_from_refit
+
+    assert generation._speculation_blocks_weight_discard() is not weights_from_refit
+
+
+def test_disabled_speculation_has_no_static_drafter_weights() -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": "eagle3",
+        "num_speculative_tokens": 0,
+    }
+    assert not generation._speculation_blocks_weight_discard()
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
@@ -406,6 +702,53 @@ def test_vllm_generation_leaves_shared_gpu_metrics_to_training_workers(
         VllmGeneration(cluster, config)
 
     assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
+
+
+@pytest.mark.parametrize(
+    ("recipe_env", "expected"), [({}, "0"), ({"TORCH_DIST_USE_NCCL2": "1"}, "1")]
+)
+def test_vllm_generation_defaults_torch_dist_use_nccl2_off(recipe_env, expected):
+    """torch stays on the classic NCCL backend unless the recipe sets the variable."""
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["env_vars"] = recipe_env
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        patch.object(
+            VllmGeneration, "_get_tied_worker_bundle_indices", return_value=[(0, [0])]
+        ),
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["env_vars"]["TORCH_DIST_USE_NCCL2"] == expected
+
+
+def test_vllm_generation_accepts_null_env_vars():
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["env_vars"] = None
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["env_vars"] == {"TORCH_DIST_USE_NCCL2": "0"}
 
 
 _VLLM_QUANT_WORKERS = {
@@ -557,10 +900,19 @@ def test_generation_config_rejects_worker_extension_for_other_backends(
 ) -> None:
     config = deepcopy(basic_vllm_test_config)
     config["backend"] = backend
+    config.update(
+        colocated={"enabled": False},
+        mcore_generation_config={},
+        trtllm_cfg={"async_engine": True},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
+    )
     config["worker_extension_cls_fqn"] = "tests.extensions.CustomGenerationWorker"
 
-    with pytest.raises(ValueError, match="only supported by the vLLM backend"):
-        configure_generation_config(config, MagicMock())
+    with pytest.raises(
+        ValueError,
+        match=rf"generation\.worker_extension_cls_fqn is not supported when using the {backend} backend",
+    ):
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "megatron", "trtllm"])
@@ -571,12 +923,16 @@ def test_generation_config_allows_no_worker_extension(
 ) -> None:
     config = deepcopy(basic_vllm_test_config)
     config["backend"] = backend
-    if backend == "trtllm":
-        config["trtllm_cfg"] = {}
+    config.update(
+        colocated={"enabled": False},
+        mcore_generation_config={},
+        trtllm_cfg={"async_engine": True},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
+    )
     if include_null:
         config["worker_extension_cls_fqn"] = None
 
-    configure_generation_config(config, MagicMock())
+    check_generation(config, megatron_cfg={"enabled": True})
 
 
 def test_generation_config_allows_vllm_worker_extension() -> None:
@@ -584,6 +940,7 @@ def test_generation_config_allows_vllm_worker_extension() -> None:
     extension_fqn = "tests.extensions.CustomGenerationWorker"
     config["worker_extension_cls_fqn"] = extension_fqn
 
+    check_generation(config)
     configured = configure_generation_config(config, MagicMock())
 
     assert configured["worker_extension_cls_fqn"] == extension_fqn
@@ -919,16 +1276,16 @@ def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeyp
     assert loaded == ["last:register"]
 
 
-@pytest.mark.parametrize(
-    "worker_cls", [VllmGenerationWorkerImpl, VllmAsyncGenerationWorkerImpl]
-)
 @pytest.mark.parametrize("value", [True, False])
-def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(worker_cls, value):
-    """NeMo RL sets ray_workers_use_nsight from NRL_NSYS_WORKER_PATTERNS; config may not."""
-    worker = worker_cls.__new__(worker_cls)
-    worker.cfg = {"vllm_kwargs": {"ray_workers_use_nsight": value}}
+def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(value):
     with pytest.raises(ValueError, match="ray_workers_use_nsight is not supported"):
-        worker_cls._load_model.__wrapped__(worker, None, 0)
+        check_generation(
+            {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "vllm_kwargs": {"ray_workers_use_nsight": value},
+            }
+        )
 
 
 @pytest.mark.asyncio
@@ -1336,6 +1693,18 @@ def test_resolve_enable_prefix_caching_uses_cuda_capability_for_auto(monkeypatch
     assert _resolve_enable_prefix_caching({}) is False
 
 
+def test_engine_defaults_kept_from_vllm_033():
+    assert _engine_defaults_kept_from_vllm_033({}) == {
+        "enable_extensible_kv_cache": False,
+        "numa_bind": False,
+    }
+
+
+def test_engine_defaults_kept_from_vllm_033_yield_to_user_vllm_kwargs():
+    user = {"numa_bind": True, "enable_extensible_kv_cache": True}
+    assert _engine_defaults_kept_from_vllm_033(user) == {}
+
+
 basic_lora_test_config: LoRAConfig = {
     "enabled": False,
     "target_modules": [],
@@ -1615,7 +1984,9 @@ def test_vllm_async_http_server_loads_reasoning_parser_plugin(monkeypatch):
             },
         },
     }
-    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
+    worker.llm = MagicMock(
+        model_config="model-config", renderer=types.SimpleNamespace(tokenizer=None)
+    )
     worker._http_engine_client = worker.llm
     model_config = MagicMock(served_model_name="served-model", model="model-path")
     worker.llm_async_engine_args = MagicMock()
@@ -1691,7 +2062,9 @@ def _setup_fake_vllm_app(
         "val_top_k": None,
         "vllm_cfg": {},
     }
-    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
+    worker.llm = MagicMock(
+        model_config="model-config", renderer=types.SimpleNamespace(tokenizer=None)
+    )
     worker._http_engine_client = worker.llm
     from nemo_rl.models.generation.prefix_recovery import (
         CaptureRegistry,
@@ -1703,6 +2076,9 @@ def _setup_fake_vllm_app(
     worker._generation_cut_peer_urls = []
     worker._capture_top_logprobs = 0
     worker._cut_routes_dtype = None
+    worker._capture_media = False
+    worker._capture_read_executor = ThreadPoolExecutor(max_workers=1)
+    worker._capture_write_executor = ThreadPoolExecutor(max_workers=1)
     worker.token_capture = None
     worker.llm_async_engine_args = MagicMock()
     worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
@@ -2626,10 +3002,47 @@ async def test_chat_completion_cancelled_on_client_disconnect(monkeypatch, logpr
         await asyncio.gather(task, return_exceptions=True)
 
 
+def test_capture_io_without_pools_runs_on_the_default_executor() -> None:
+    """A worker built without _init_token_capture_state still runs capture I/O."""
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+
+    async def run() -> tuple[int, str]:
+        return await worker._run_capture_io(
+            worker._capture_read_executor,
+            lambda a, b: (a + b, threading.current_thread().name),
+            1,
+            2,
+        )
+
+    total, thread_name = asyncio.run(run())
+    assert total == 3
+    assert not thread_name.startswith("nrl-capture-")
+
+
+def test_capture_io_on_a_pool_keeps_the_callers_contextvars() -> None:
+    """Capture I/O sees the request's contextvars, as asyncio.to_thread did."""
+    var = contextvars.ContextVar("capture_io_probe", default=None)
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nrl-capture-write")
+
+    async def run() -> tuple[str | None, str]:
+        var.set("call-1")
+        return await worker._run_capture_io(
+            pool, lambda: (var.get(), threading.current_thread().name)
+        )
+
+    try:
+        value, thread_name = asyncio.run(run())
+    finally:
+        pool.shutdown()
+    assert value == "call-1"
+    assert thread_name.startswith("nrl-capture-write")
+
+
 def test_chat_disconnect_releases_capture_queued_for_finalization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A disconnect releases capture when the executor has not started staging."""
+    """A disconnect releases capture when the write pool has not started staging."""
     worker, serving_chat, chat_handler = _setup_fake_vllm_chat_handler(monkeypatch)
     response_type = sys.modules[
         "vllm.entrypoints.openai.chat_completion.protocol"
@@ -2647,9 +3060,7 @@ def test_chat_disconnect_releases_capture_queued_for_finalization(
     token_capture, call = _track_request_capture(worker, request)
 
     async def exercise() -> None:
-        # Use a separate loop so its executor cannot affect other async tests.
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         busy = asyncio.Event()
         release = threading.Event()
 
@@ -2657,13 +3068,13 @@ def test_chat_disconnect_releases_capture_queued_for_finalization(
             loop.call_soon_threadsafe(busy.set)
             release.wait()
 
-        blocker = loop.run_in_executor(None, occupy_executor)
+        blocker = loop.run_in_executor(worker._capture_write_executor, occupy_executor)
         task = None
         try:
             await asyncio.wait_for(busy.wait(), 5)
             task = asyncio.create_task(chat_handler(request, MagicMock()))
             # The serving stub completes synchronously; the handler's first
-            # suspension queues real asyncio.to_thread work behind the blocker.
+            # suspension queues the staging write behind the blocker.
             await asyncio.sleep(0)
             serving_chat.create_chat_completion.assert_awaited_once()
             assert not task.done()
@@ -2842,60 +3253,74 @@ def test_nano_v3_reasoning_parser_swaps_reasoning_when_thinking_disabled(
 
 
 @pytest.mark.parametrize("filters", [{"top_p": 0.9, "top_k": 20}, {"top_k": 20}])
-def test_configure_generation_config_requires_processed_logprobs_for_filtering(
+def test_generation_requires_processed_logprobs_for_filtering(
     filters: dict,
 ) -> None:
     """The trainer replays the filters, so vLLM must report filtered logprobs."""
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config.update(filters)
 
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
-        configure_generation_config(deepcopy(vllm_config), tokenizer)
+        check_generation(vllm_config)
     # Evaluation has no trainer to match.
-    configure_generation_config(deepcopy(vllm_config), tokenizer, is_eval=True)
+    check_generation(vllm_config, is_eval=True)
 
     vllm_config["vllm_kwargs"]["logprobs_mode"] = "processed_logprobs"
-    configure_generation_config(deepcopy(vllm_config), tokenizer)
+    check_generation(vllm_config)
     # vllm_cfg overrides vllm_kwargs when building the engine.
     vllm_config["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
-        configure_generation_config(deepcopy(vllm_config), tokenizer)
+        check_generation(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION]
+)
+def test_legacy_generation_rejects_unused_top_logprobs(entrypoint):
+    generation = deepcopy(basic_vllm_test_config)
+    generation["top_logprobs"] = 4
+    config = GenerationTestConfig(policy={"generation": generation})
+    with pytest.raises(ValueError, match="top_logprobs > 0"):
+        unsupported.check_generation(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "megatron"])
-def test_configure_generation_config_requires_top_k_for_top_p_replay(
+def test_generation_requires_top_k_for_top_p_replay(
     backend: str,
 ) -> None:
     """Top-p alone is fine when the trainer recomputes it; replay needs top_k to bound S_q."""
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
     config = deepcopy(basic_vllm_test_config)
+    config["mcore_generation_config"] = {}
+    config["colocated"]["enabled"] = False
     config.update(backend=backend, top_p=0.9, top_k=None, top_logprobs=20)
     config["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
-    configure_generation_config(deepcopy(config), tokenizer)
+    check_generation(config, megatron_cfg={"enabled": True})
 
     # Replay itself needs vLLM (see the test below).
     config.update(backend="vllm", sampler_replay=SamplerReplayConfig(enabled=True))
     with pytest.raises(ValueError, match="top_p < 1 requires .*top_k"):
-        configure_generation_config(deepcopy(config), tokenizer)
+        check_generation(config)
 
 
 @pytest.mark.parametrize("backend", ["sglang", "megatron", "trtllm", "dynamo"])
-def test_configure_generation_config_sampler_replay_requires_vllm(
+def test_generation_sampler_replay_requires_vllm(
     backend: str,
 ) -> None:
     """Only vLLM captures the sampler head; say so before asking for top_k/top_logprobs."""
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
     config = deepcopy(basic_vllm_test_config)
     config.update(
         backend=backend,
+        colocated={"enabled": False},
+        mcore_generation_config={},
+        trtllm_cfg={"async_engine": True, "logprobs_mode": "processed_logprobs"},
+        sglang_cfg={"quantization": {"scheme": "bf16"}},
         sampler_replay=SamplerReplayConfig(enabled=True),
         top_k=None,
         top_p=0.9,
         top_logprobs=0,
     )
-    with pytest.raises(ValueError, match="requires the vllm generation backend"):
-        configure_generation_config(deepcopy(config), tokenizer)
+    with pytest.raises(ValueError, match="use the vLLM generation backend"):
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize(
@@ -2922,18 +3347,15 @@ def test_sampler_replay_enabled_reads_a_dict_or_a_validated_model(
         ({"top_k": 20, "top_p": 0.9, "top_logprobs": 0}, "captured sampler head"),
     ],
 )
-def test_configure_generation_config_checks_sampler_support_replay(
-    overrides: dict, match: str
-) -> None:
+def test_generation_checks_sampler_support_replay(overrides: dict, match: str) -> None:
     """Replaying S_q needs filtered sampling and the captured top-K head."""
-    tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
     config = deepcopy(basic_vllm_test_config)
     config["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
     config.update(sampler_replay=SamplerReplayConfig(enabled=True), **overrides)
     with pytest.raises(ValueError, match=match):
-        configure_generation_config(deepcopy(config), tokenizer)
+        check_generation(config)
     config.update(top_k=20, top_p=0.9, top_logprobs=20)
-    configure_generation_config(config, tokenizer)
+    check_generation(config)
 
 
 def test_configure_generation_config_uses_real_startup_weights_without_draft_refit():
@@ -3076,36 +3498,27 @@ def test_nvfp4_pertoken_rejects_incompatible_generation_modes(mutation, message)
     config = _make_nvfp4_pertoken_generation_config()
     config.update(mutation)
     with pytest.raises(ValueError, match=message):
-        configure_generation_config(
-            config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-        )
+        check_generation(config)
 
 
 def test_nvfp4_pertoken_accepts_non_colocated_rollout():
     """Non-colocated rollout refits through the collective native reload path."""
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, {"colocated": {"enabled": False}})
-    configure_generation_config(
-        config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-    )
+    check_generation(config)
 
 
 def test_nvfp4_pertoken_rejects_standalone_eval():
     """Per-token rollout requires a refit before generation and cannot evaluate alone."""
     with pytest.raises(ValueError, match="standalone evaluation"):
-        configure_generation_config(
-            _make_nvfp4_pertoken_generation_config(),
-            MagicMock(pad_token_id=0, eos_token_id=1),
-            is_eval=True,
-        )
+        check_generation(_make_nvfp4_pertoken_generation_config(), is_eval=True)
 
 
 @pytest.mark.parametrize(
     "mutation",
     [
-        {"vllm_cfg": {"pipeline_parallel_size": 2}},
         {"vllm_cfg": {"expert_parallel_size": 2}},
-        {"vllm_cfg": {"kv_cache_dtype": "fp8"}},
+        {"vllm_cfg": {"kv_cache_dtype": "fp8", "precision": "fp8"}},
         {"vllm_cfg": {"precision": "fp8"}},
     ],
 )
@@ -3114,9 +3527,7 @@ def test_nvfp4_pertoken_rejects_unsupported_topology(mutation):
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, mutation)
     with pytest.raises(ValueError, match="nvfp4_pertoken_rollout"):
-        configure_generation_config(
-            config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-        )
+        check_generation(config)
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
@@ -3129,19 +3540,23 @@ def test_nvfp4_pertoken_validation_accepts_vllm_tensor_parallelism(
     config["vllm_cfg"].update(
         tensor_parallel_size=tensor_parallel_size, async_engine=async_engine
     )
-    configure_generation_config(
-        config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-    )
+    check_generation(config)
 
 
-@pytest.mark.parametrize("async_engine", [False, True])
-def test_nvfp4_pertoken_rejects_pipeline_parallel_refit(async_engine: bool) -> None:
+@pytest.mark.parametrize(
+    "async_engine, message",
+    [
+        (False, "async_engine must be set to True"),
+        (True, "nvfp4_pertoken_rollout.*pipeline"),
+    ],
+)
+def test_nvfp4_pertoken_rejects_pipeline_parallel_refit(
+    async_engine: bool, message: str
+) -> None:
     config = _make_nvfp4_pertoken_generation_config()
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=async_engine)
-    with pytest.raises(ValueError, match="does not support vLLM PP>1.*refit"):
-        configure_generation_config(
-            config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
-        )
+    with pytest.raises(ValueError, match=message):
+        check_generation(config)
 
 
 @pytest.mark.parametrize("rollout", [None, {"enabled": False}])
@@ -3152,6 +3567,7 @@ def test_disabled_nvfp4_preserves_async_pipeline_parallelism(
     if rollout is not None:
         config["nvfp4_pertoken_rollout"] = rollout
     config["vllm_cfg"].update(pipeline_parallel_size=2, async_engine=True)
+    check_generation(config)
     configure_generation_config(
         config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
     )
@@ -3405,13 +3821,14 @@ def test_engine_ignores_model_sampling_defaults_unless_vllm_kwargs_sets_them(
     assert llm_kwargs["generation_config"] == expected
 
 
-def test_main_worker_rejects_custom_worker_extension():
-    from nemo_rl.models.generation.vllm import vllm_worker
-
+def test_vllm_rejects_custom_worker_extension():
     with pytest.raises(ValueError, match="worker_extension_cls is not supported"):
-        vllm_worker._validate_worker_extension_cls(
-            {"worker_extension_cls": "pkg.CustomExtension"},
-            "pkg.NemoInternalExtension",
+        check_generation(
+            {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "vllm_kwargs": {"worker_extension_cls": "pkg.CustomExtension"},
+            }
         )
 
 
@@ -3468,46 +3885,36 @@ def test_configure_generation_config_keeps_real_quant_export_on_gpu(
     assert configured["colocated"]["enabled"] is colocated
 
 
-def test_configure_generation_config_rejects_missing_real_quant_export_placement() -> (
-    None
-):
+def test_generation_rejects_missing_real_quant_export_placement() -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
 
     with pytest.raises(ValueError, match="must be a boolean"):
-        configure_generation_config(
-            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-        )
+        check_generation(vllm_config)
 
 
-def test_configure_generation_config_rejects_non_boolean_real_quant_export() -> None:
+def test_generation_rejects_non_boolean_real_quant_export() -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = "false"
 
     with pytest.raises(ValueError, match="must be a boolean"):
-        configure_generation_config(
-            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-        )
+        check_generation(vllm_config)
 
 
-def test_configure_generation_config_rejects_gpu_export_without_colocated_config() -> (
-    None
-):
+def test_generation_rejects_gpu_export_without_colocated_config() -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
     del vllm_config["colocated"]
 
     with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
-        configure_generation_config(
-            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-        )
+        check_generation(vllm_config)
 
 
 @pytest.mark.parametrize("colocated", [True, False])
 @pytest.mark.parametrize("refit_transport", ["vllm_zmq_sparse", "nixl", "nccl_reshard"])
-def test_configure_generation_config_rejects_gpu_export_for_explicit_refit_transport(
+def test_generation_rejects_gpu_export_for_explicit_refit_transport(
     refit_transport: str,
     colocated: bool,
 ) -> None:
@@ -3518,9 +3925,7 @@ def test_configure_generation_config_rejects_gpu_export_for_explicit_refit_trans
     vllm_config["colocated"]["enabled"] = colocated
 
     with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
-        configure_generation_config(
-            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-        )
+        check_generation(vllm_config)
 
 
 @pytest.mark.parametrize("method", ["deepseek_mtp", "mtp"])
@@ -3818,19 +4223,36 @@ def test_vllm_generation_rejects_partial_vllm_dp_group(
 @pytest.mark.parametrize(
     ("config_updates", "error_match"),
     [
-        ({"colocated.enabled": True}, "not supported yet.*colocated"),
-        ({"refit_transport": "nccl_reshard"}, "explicitly unsupported.*nccl_reshard"),
+        ({"colocated": {"enabled": True}}, "colocated vLLM refit"),
+        ({"refit_transport": "nccl_reshard"}, "nccl_reshard"),
         (
             {"refit_transport": "nixl"},
-            "not supported yet.*update_weights_from_checkpoint_engine",
+            "checkpoint-engine refit",
         ),
         (
-            {"refit_transport": "custom.module:Engine"},
-            "not supported yet.*update_weights_from_checkpoint_engine",
+            {
+                "refit_transport": "custom.module:Engine",
+                "refit_cfg": {"custom.module:Engine": {}},
+            },
+            "checkpoint-engine refit",
         ),
         ({"refit_transport": "vllm_s3_sparse"}, "refit_transport"),
         ({"refit_transport": "vllm_zmq_sparse"}, "refit_transport"),
-        ({"quant_cfg": "NVFP4_DEFAULT_CFG"}, "explicitly unsupported.*quant_cfg"),
+        ({"quant_cfg": "NVFP4_DEFAULT_CFG"}, "quant_cfg"),
+    ],
+)
+def test_generation_rejects_unsupported_reload_refit(config_updates, error_match):
+    config = deepcopy(basic_vllm_test_config)
+    config["colocated"]["enabled"] = False
+    config["vllm_cfg"]["refit_with_reload_api"] = True
+    config.update(config_updates)
+    with pytest.raises(ValueError, match=error_match):
+        check_generation(config)
+
+
+@pytest.mark.parametrize(
+    ("config_updates", "error_match"),
+    [
         ({"_draft_weights_from_refit": True}, "policy.draft.enabled=true"),
         (
             {
@@ -3870,34 +4292,25 @@ def test_vllm_generation_rejects_unsupported_reload_refit_config(
         VllmGeneration(DummyCluster(), vllm_config)
 
 
-def test_vllm_validate_settings_rejects_unsupported_reload_refit_config():
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["colocated"]["enabled"] = True
-    vllm_config["vllm_cfg"]["refit_with_reload_api"] = True
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
-
-    with pytest.raises(AssertionError, match="not supported yet.*colocated"):
-        VllmGeneration.validate_settings(master_config)
-
-
-def test_vllm_validate_settings_accepts_default_non_colocated_reload_refit():
+def test_vllm_accepts_default_non_colocated_reload_refit():
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["colocated"]["enabled"] = False
     vllm_config["refit_transport"] = None
     vllm_config["vllm_cfg"]["refit_with_reload_api"] = True
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
 
-def test_vllm_validate_settings_accepts_missing_vllm_cfg_as_refit_disabled():
+def test_vllm_rejects_missing_vllm_cfg_on_single_controller():
     vllm_config = {
         "backend": "vllm",
         "colocated": {"enabled": False, "resources": {}},
     }
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    with pytest.raises(ValueError, match="requires generation.vllm_cfg"):
+        check_single_controller_generation(master_config)
 
 
 def _dynamo_master_config(
@@ -3908,14 +4321,12 @@ def _dynamo_master_config(
     vllm_config["vllm_cfg"]["async_engine"] = True
     vllm_config["vllm_cfg"]["expose_http_server"] = True
     vllm_config["vllm_cfg"]["skip_tokenizer_init"] = skip_tokenizer_init
-    return types.SimpleNamespace(
-        env={"should_use_nemo_gym": gym},
-        policy={"generation": vllm_config},
-        async_rl=types.SimpleNamespace(
-            generation_router=types.SimpleNamespace(enabled=router),
-            generation_fleet_health=types.SimpleNamespace(enabled=fleet_health),
-        ),
-    )
+    vllm_config["colocated"]["enabled"] = False
+    config = single_controller_config({"generation": vllm_config})
+    config.env["should_use_nemo_gym"] = gym
+    config.async_rl.generation_router.enabled = router
+    config.async_rl.generation_fleet_health.enabled = fleet_health
+    return config
 
 
 @pytest.mark.parametrize(
@@ -3923,7 +4334,22 @@ def _dynamo_master_config(
     [
         ({}, None),
         ({"router": True}, "each of which routes to the whole fleet"),
-        ({"fleet_health": True}, "Disable fleet health"),
+        ({"fleet_health": True}, "generation_fleet_health.enabled.*dynamo=true"),
+    ],
+)
+def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
+    master_config = _dynamo_master_config(**settings)
+    if error is None:
+        check_single_controller_generation(master_config)
+        return
+    with pytest.raises(ValueError, match=error):
+        check_single_controller_generation(master_config)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"gym": True, "skip_tokenizer_init": False}, None),
         # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
         ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
         ({"skip_tokenizer_init": True}, None),
@@ -5087,8 +5513,11 @@ def test_vllm_http_server(cluster, tokenizer):
         d.pop("ec_transfer_params", None)
         # vLLM 0.29 added `completion_tokens_details` to UsageInfo.
         d.get("usage", {}).pop("completion_tokens_details", None)
+        # Since vLLM 0.34, `prompt_tokens_details` and `annotations` are omitted
+        # when they are None.
+        d.get("usage", {}).pop("prompt_tokens_details", None)
         message = d["choices"][0]["message"]
-        for key in ("reasoning", "reasoning_content"):
+        for key in ("reasoning", "reasoning_content", "annotations"):
             message.pop(key, None)
         message.pop("generation_log_probs", None)
 
@@ -6376,9 +6805,18 @@ def test_vllm_megatron_weight_update_memory(cluster, tokenizer):
         peak_allocated = max(peak_allocated, status["peak_memory_allocated_mb"])
         peak_reserved = max(peak_reserved, status["peak_memory_reserved_mb"])
 
-    # Check memory stats - should be minimal after refit
-    assert current_allocated <= 0.1, "Memory should be minimal after refit completed"
-    assert current_reserved <= 2.1, "Memory should be minimal after refit completed"
+    # Check memory stats - should be minimal after refit. Transformer Engine 2.22+
+    # keeps one cuBLAS workspace (32 MiB + 1 KiB on Hopper and newer) allocated for
+    # the life of the process, so allow that much. The allocator reserves it as a
+    # 34 MiB segment (large blocks round up to 2 MiB).
+    te_cublas_workspace_mb = (32 * 1024 * 1024 + 1024) / (1024 * 1024)
+    te_cublas_workspace_reserved_mb = 34
+    assert current_allocated <= te_cublas_workspace_mb + 0.1, (
+        f"Memory should be minimal after refit completed, got {current_allocated} MB"
+    )
+    assert current_reserved <= te_cublas_workspace_reserved_mb + 2.1, (
+        f"Memory should be minimal after refit completed, got {current_reserved} MB"
+    )
 
     # Memory thresholds for Qwen2.5-0.5B model on 2 GPUs with Megatron
     assert peak_allocated < 6000, (

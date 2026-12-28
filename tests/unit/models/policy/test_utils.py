@@ -14,9 +14,11 @@
 
 import multiprocessing
 import os
+import subprocess
 import sys
 import time
 import traceback
+import types
 import unittest.mock
 import warnings
 import weakref
@@ -33,6 +35,7 @@ from nemo_rl.models.policy.utils import (
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     make_empty_cache_best_effort_under_expandable_segments,
     rebuild_cuda_tensor_from_ipc,
     stream_weights_via_ipc_zmq_impl,
@@ -125,6 +128,83 @@ class TestGetMegatronCheckpointDir:
                 f"Using default megatron checkpoint dir: {expected_dir}" in captured.out
             )
             assert result == expected_dir
+
+
+def _git(*args, cwd):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _git_repo_with_commit(path):
+    path.mkdir(parents=True, exist_ok=True)
+    _git("init", "-q", cwd=path)
+    (path / "README").write_text("x\n")
+    _git("add", "README", cwd=path)
+    _git("commit", "-q", "-m", "init", cwd=path)
+    return _git("rev-parse", "HEAD", cwd=path)[:7]
+
+
+def _fake_bridge(monkeypatch, repo, version="0.9.0+outer12"):
+    """Lay out <repo>/src/megatron/bridge and point find_spec at it.
+
+    Importing the package fails, so the tag must read package_info.py on its own.
+    The version carries a commit suffix, as Bridge's own package_info adds one from
+    whatever repo encloses it.
+    """
+    bridge_dir = repo / "src" / "megatron" / "bridge"
+    bridge_dir.mkdir(parents=True)
+    (bridge_dir / "__init__.py").write_text("raise ImportError('must not import')\n")
+    (bridge_dir / "package_info.py").write_text(f"__version__ = {version!r}\n")
+    monkeypatch.delitem(sys.modules, "megatron.bridge", raising=False)
+    monkeypatch.delenv("NO_VCS_VERSION", raising=False)
+    monkeypatch.setattr(
+        "importlib.util.find_spec",
+        lambda name: types.SimpleNamespace(submodule_search_locations=[str(bridge_dir)])
+        if name == "megatron.bridge"
+        else None,
+    )
+
+
+def test_megatron_conversion_cache_tag_uses_bridge_commit_in_bridge_checkout(
+    monkeypatch, tmp_path
+):
+    """A Bridge checkout with its own .git is keyed by Bridge's commit."""
+    repo = tmp_path / "Megatron-Bridge"
+    sha = _git_repo_with_commit(repo)
+    _fake_bridge(monkeypatch, repo)
+
+    assert get_megatron_conversion_cache_tag() == f"mbridge_0.9.0_{sha}"
+
+
+def test_megatron_conversion_cache_tag_ignores_enclosing_repo_commit(
+    monkeypatch, tmp_path
+):
+    """Without Bridge's own .git (a code snapshot), the tag is the release alone."""
+    outer = tmp_path / "nemo-rl"
+    _git_repo_with_commit(outer)
+    _fake_bridge(monkeypatch, outer / "code_snapshots" / "exp" / "Megatron-Bridge")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0"
+
+
+def test_megatron_conversion_cache_tag_honors_no_vcs_version(monkeypatch, tmp_path):
+    repo = tmp_path / "Megatron-Bridge"
+    _git_repo_with_commit(repo)
+    _fake_bridge(monkeypatch, repo)
+    monkeypatch.setenv("NO_VCS_VERSION", "1")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0"
+
+
+def test_megatron_conversion_cache_tag_keeps_pre_release(monkeypatch, tmp_path):
+    _fake_bridge(monkeypatch, tmp_path / "Megatron-Bridge", version="0.9.0rc1")
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0rc1"
 
 
 class _FakeIpcSocket:

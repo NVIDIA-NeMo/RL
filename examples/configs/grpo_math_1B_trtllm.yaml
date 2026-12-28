@@ -9,6 +9,7 @@ policy:
       moe_expert_parallel_size: null
       max_model_len: ${policy.max_total_sequence_length}
       precision: ${policy.precision}
+      logprobs_mode: processed_logprobs
       async_engine: true
       gpu_memory_utilization: 0.6
       max_batch_size: 256

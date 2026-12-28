@@ -78,10 +78,9 @@ def validate_real_quant_policy_config(policy_config: PolicyConfig) -> None:
 
 
 def prepare_real_quant_generation_config(
-    policy: Any, generation_config: VllmConfig
+    generation_config: VllmConfig, quantization_config: dict[str, Any]
 ) -> None:
     """Inject the policy-produced canonical ModelOpt config into vLLM config."""
-    quantization_config = policy.get_real_quantization_config()
     hf_overrides = generation_config.setdefault("vllm_kwargs", {}).setdefault(
         "hf_overrides", {}
     )

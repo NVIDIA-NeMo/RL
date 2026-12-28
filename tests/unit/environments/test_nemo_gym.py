@@ -2154,6 +2154,49 @@ def test_nemo_gym_dedup_keeps_authoritative_changed_seed_media(
         )
 
 
+@pytest.mark.parametrize("capture", [False, True])
+def test_validation_skips_training_postprocess_without_trainable_tokens(capture):
+    async def check():
+        row = {
+            "_rowidx": 0,
+            "agent_ref": {"name": "test_agent"},
+            "responses_create_params": {"input": []},
+        }
+        scored = {
+            "reward": 1.0,
+            "response": {
+                "output": [{"type": "message", "content": [{"text": "scored"}]}]
+            },
+        }
+
+        async def response():
+            return row, scored
+
+        gym_class = NemoGym.__ray_metadata__.modified_class
+        env = SimpleNamespace(
+            cfg={},
+            _require_spinup=lambda: None,
+            _tokenizer=object(),
+            _forest_training=False,
+            _token_capture_enabled=capture,
+            _skipped_capture_result=gym_class._skipped_capture_result,
+            rch=SimpleNamespace(run_examples=lambda **_: [response()]),
+            head_server_config=object(),
+        )
+        results = [
+            item
+            async for item in gym_class._stream_rollouts(
+                env, [row], "validation", skip_postprocess=True
+            )
+        ]
+        _, _, result, _ = results[0]
+        assert result["message_log"] == []
+        assert result["receipt"] is None
+        assert result["full_result"] == scored
+
+    asyncio.run(check())
+
+
 def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
     video_path = tmp_path / "clip with spaces.mp4"
     video_path.write_bytes(b"video")

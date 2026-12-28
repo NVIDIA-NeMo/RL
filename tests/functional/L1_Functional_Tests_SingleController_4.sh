@@ -43,6 +43,8 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_con
 # Periodic native-TQ snapshot while a streamed step owns only part of its
 # rollout batch, followed by SIGKILL and rollback to the durable trainer anchor.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_streaming_recovery.sh
+# Native (non-Gym) rollouts rewarded by a reward-model env on its own GPU.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_rm_env_single_controller.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then

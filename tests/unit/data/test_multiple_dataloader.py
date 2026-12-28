@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from textwrap import dedent
+
 import pytest
+from ray import cloudpickle
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.data.dataloader import MultipleDataloaderWrapper
@@ -65,6 +72,72 @@ def test_multiple_dataloader(dataloaders):
         iter_count += 1
         if iter_count == 2:
             break
+
+
+def test_multiple_dataloader_unpickles_outside_repository(
+    dataloaders: dict[str, StatefulDataLoader], tmp_path: Path
+) -> None:
+    wrapped = MultipleDataloaderWrapper(
+        expected_num_prompts=2,
+        data_config={
+            "custom_dataloader": "examples.custom_dataloader.custom_dataloader.example_custom_dataloader_with_chosen_task"
+        },
+        dataloaders=dataloaders,
+        defer_iterator_creation=True,
+    )
+    wrapped.set_records({"chosen_task": ["dataloader2"], "expected_num_prompts": 2})
+    project_root = Path(__file__).absolute().parents[3]
+    worker = dedent("""\
+        import sys
+
+        from ray import cloudpickle
+
+        project_root = sys.argv[1]
+        # Expose the checkout's package without making the examples importable.
+        sys.path.insert(0, project_root)
+        import nemo_rl.data.dataloader
+        sys.path[:] = [entry for entry in sys.path if entry != project_root]
+        assert not any(name == "examples" or name.startswith("examples.") for name in sys.modules)
+
+        payload = sys.stdin.buffer.read()
+        wrapped = cloudpickle.loads(payload)
+        assert wrapped.data_iterators is None
+        assert cloudpickle.loads(payload).data_iterators is None
+        assert sys.path.count(project_root) == 1
+        assert [message[0]["content"] for message in next(wrapped)["message_log"]] == ["2", "3"]
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", worker, str(project_root)],
+        cwd=tmp_path,
+        input=cloudpickle.dumps(wrapped),
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+
+
+def test_custom_callback_must_handle_source_exhaustion(
+    dataloaders: dict[str, StatefulDataLoader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def take_from_first_source(
+        data_iterators: dict[str, Iterator],
+        _dataloaders: dict[str, StatefulDataLoader],
+    ) -> tuple[dict, dict[str, Iterator]]:
+        return next(data_iterators["dataloader1"]), data_iterators
+
+    wrapped = MultipleDataloaderWrapper(
+        expected_num_prompts=2,
+        data_config={
+            "custom_dataloader": "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+        },
+        dataloaders=dataloaders,
+        defer_iterator_creation=True,
+    )
+    monkeypatch.setattr(wrapped, "custom_dataloader_func", take_from_first_source)
+    assert len(next(wrapped)["message_log"]) == 2
+    with pytest.raises(RuntimeError, match="custom_dataloader raised StopIteration"):
+        next(wrapped)
 
 
 def test_multiple_dataloader_with_records(dataloaders):

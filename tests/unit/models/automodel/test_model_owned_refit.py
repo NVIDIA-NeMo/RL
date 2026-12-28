@@ -1,0 +1,130 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CPU refit of a small owner-sharded Qwen3.8-Flash-Next embedding."""
+
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import pytest
+
+pytest.importorskip("nemo_automodel")
+
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.qwen3_8_flash_next.config import (
+    Qwen3_8_FlashNextTextConfig,
+)
+from nemo_automodel.components.models.qwen3_8_flash_next.engram import (
+    Qwen3_8_FlashNextEngramTableConfig,
+)
+from nemo_automodel.components.models.qwen3_8_flash_next.state_dict_adapter import (
+    Qwen3_8_FlashNextStateDictAdapter,
+)
+from nemo_automodel.components.moe.config import MoEConfig
+from torch import nn
+from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
+    checkpoint_wrapper,
+)
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import DTensor
+
+from nemo_rl.models.policy.workers.automodel_policy_worker import (
+    AutomodelPolicyWorkerImpl,
+    automodel_params_generator,
+)
+
+pytestmark = pytest.mark.automodel
+
+
+def _check_model_owned_refit(rank: int, init_method: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=init_method,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        table = Qwen3_8_FlashNextEngramTableConfig(
+            num_embeddings=8, embedding_dim=3
+        ).build(process_group=dist.group.WORLD, dtype=torch.float32)
+        table.parallelize_weight(init_device_mesh("cpu", (2,)))
+        layer = nn.Module()
+        layer.ple = nn.Module()
+        layer.ple.ple_embedding = nn.Module()
+        layer.ple.ple_embedding.ngram_embedding = table
+        model = nn.Module()
+        # The adapter skips MTP, but named_parameters() would deduplicate the real PLE key.
+        model.mtp = table
+        model.model = nn.Module()
+        model.model.language_model = nn.Module()
+        model.model.language_model.layers = nn.ModuleList([checkpoint_wrapper(layer)])
+        model.state_dict_adapter = Qwen3_8_FlashNextStateDictAdapter(
+            config=Qwen3_8_FlashNextTextConfig(ple_layer_ids=[1], split_ngram_parts=4),
+            moe_config=Mock(spec=MoEConfig),
+            backend=BackendConfig(linear="torch", attn="sdpa", rms_norm="torch"),
+            engram_table=table,
+        )
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.draft_model = None
+        worker.lora_enabled = False
+
+        prefix = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
+        expected_names = [f"{prefix}.shard_{i}.weight" for i in range(4)]
+        with patch.object(
+            DTensor, "full_tensor", side_effect=AssertionError("full_tensor")
+        ):
+            info = worker.prepare_refit_info()
+            assert list(info) == expected_names
+            for step in range(2):
+                weights = torch.arange(24, dtype=torch.float32).view(8, 3) + 24 * step
+                with torch.no_grad():
+                    table.weight.to_local().copy_(weights.chunk(2)[rank])
+                streamed = list(automodel_params_generator(model, worker.dtype))
+                assert [name for name, _ in streamed] == expected_names
+                for (name, view), expected in zip(
+                    streamed, weights.chunk(4), strict=True
+                ):
+                    assert info[name] == (view.shape, view.dtype)
+                    assert view.is_contiguous() and not view.requires_grad
+                    torch.testing.assert_close(view, expected.bfloat16())
+
+        model.state_dict_adapter = Mock()
+        model.state_dict_adapter.convert_single_tensor_to_hf.return_value = [
+            ("duplicate.weight", table.weight.to_local())
+        ]
+        with pytest.raises(ValueError, match="Duplicate model-owned HF refit key"):
+            worker.prepare_refit_info()
+        with pytest.raises(ValueError, match="Duplicate model-owned HF refit key"):
+            list(automodel_params_generator(model, worker.dtype))
+
+        model.state_dict_adapter = None
+        with pytest.raises(TypeError, match="rank-local tensors"):
+            list(automodel_params_generator(model, worker.dtype))
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is required")
+def test_model_owned_refit(tmp_path: Path) -> None:
+    mp.spawn(
+        _check_model_owned_refit, args=(f"file://{tmp_path / 'rendezvous'}",), nprocs=2
+    )

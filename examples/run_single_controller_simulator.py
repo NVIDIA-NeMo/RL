@@ -25,7 +25,7 @@ consumes each batch without training on it and the weight version advances
 without moving any weights.
 
 Takes two YAML files: ``--config`` is an SC recipe, loaded as
-run_grpo_single_controller.py loads it, and ``--simulator-config`` holds what
+run_single_controller.py loads it, and ``--simulator-config`` holds what
 the stand-ins do (examples/configs/simulator/rollout_only.yaml). Hydra-style
 overrides apply to the recipe, or to the simulator config when prefixed with
 ``simulator.``.

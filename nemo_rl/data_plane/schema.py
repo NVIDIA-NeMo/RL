@@ -100,6 +100,11 @@ DP_TRAIN_FIELDS = (
     "sample_mask",
 )
 
+# Per-token training-forward logprobs a loss can return for the training-data
+# dump. Named here so the codec packs the column jagged; other per-token loss
+# outputs are stored padded.
+CURR_LOGPROBS = "curr_logprobs"
+
 # Full-vocabulary MOPD teacher payload columns; exactly one is written per run,
 # selected by ``on_policy_distillation.full.teacher_payload``. Both are jagged-
 # packed per-token ``[N, S, D]``, with ``D`` the hidden size or vocabulary size.

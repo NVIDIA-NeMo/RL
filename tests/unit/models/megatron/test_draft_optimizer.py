@@ -31,6 +31,9 @@ from megatron.core.optimizer_param_scheduler import (
 )
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.models.megatron.draft.optimizer import (
     DraftOptimizerConfigOverrideProvider,
     build_draft_optimizer_override_provider,
@@ -95,7 +98,6 @@ def _linear_scheduler(optimizer: torch.optim.Optimizer) -> OptimizerParamSchedul
         {"lr": 0.0},
         {"lr": -1.0},
         {"lr": 1.0e-5, "min_lr": -1.0e-6},
-        {"lr": 1.0e-5, "min_lr": 2.0e-5},
         {"lr": 1.0e-5, "weight_decay": -0.1},
         {"lr": 1.0e-5, "learning_rate": 2.0e-5},
     ],
@@ -105,6 +107,17 @@ def test_draft_optimizer_config_rejects_invalid_values(
 ) -> None:
     with pytest.raises(ValidationError):
         DraftOptimizerConfig(**config)
+
+
+def test_draft_min_lr_cannot_exceed_lr():
+    draft = Eagle3DraftConfig(
+        enabled=True, optimizer=DraftOptimizerConfig(lr=1.0e-5, min_lr=2.0e-5)
+    )
+    config = MasterConfig.model_construct(
+        policy={"megatron_cfg": {"enabled": True}, "draft": draft}
+    )
+    with pytest.raises(ValueError, match="draft.optimizer.min_lr must not exceed lr"):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_draft_optimizer_override_is_opt_in() -> None:
@@ -200,15 +213,12 @@ def test_draft_optimizer_provider_rejects_incompatible_inherited_min_lr() -> Non
 def test_draft_optimizer_provider_rejects_explicit_min_lr_above_lr() -> None:
     """The non-inherited branch of the same guard.
 
-    `DraftOptimizerConfig` already rejects `min_lr > lr` at validation, so this
-    state is only reachable if that validator is bypassed; `model_construct`
-    reproduces it so the defensive branch stays covered and does not claim the
-    floor was inherited when the user set it themselves.
+    Bypass startup validation to exercise the provider's error for an explicit floor.
     """
     parameter = torch.nn.Parameter(torch.ones(1))
     parameter.grad_norm_group = DRAFT_GRAD_NORM_GROUP
     provider = DraftOptimizerConfigOverrideProvider(
-        DraftOptimizerConfig.model_construct(lr=1.0e-5, min_lr=2.0e-5)
+        DraftOptimizerConfig(lr=1.0e-5, min_lr=2.0e-5)
     )
 
     with pytest.raises(ValueError, match="draft optimizer lr") as excinfo:

@@ -1105,6 +1105,7 @@ def get_cp_sharded_next_token_logprobs(
     input_ids: torch.Tensor,
     cp_sharder: Any,
     *,
+    vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     chunk_size: Optional[int] = None,
     sampling_params: Optional[TrainingSamplingParams] = None,
 ) -> torch.Tensor:
@@ -1121,6 +1122,8 @@ def get_cp_sharded_next_token_logprobs(
         input_ids: Canonical (unsharded, unpadded) token IDs, ``[B, S]``.
         cp_sharder: The ``ContextParallelSharder`` that sharded this forward's
             model batch, i.e. the owner of the layout ``logits`` was produced in.
+        vocab_parallel_group: Optional singleton TP group for chunked training
+            with a full local vocabulary. DTensor logits use their own TP mesh.
         chunk_size: Optional sequence chunk size for the vocab-parallel kernels.
         sampling_params: Optional top-k/top-p filtering configuration.
 
@@ -1135,7 +1138,7 @@ def get_cp_sharded_next_token_logprobs(
         vocab_start_index = tp_rank * vocab_per_rank
         vocab_end_index = (tp_rank + 1) * vocab_per_rank
     else:
-        tp_group = None
+        tp_group = vocab_parallel_group
         local_logits = logits
         vocab_start_index = 0
         vocab_end_index = int(local_logits.shape[-1])
@@ -1832,8 +1835,9 @@ def get_next_token_logprobs_from_logits(
     """Compute token log-probabilities from logits, handling parallel and non-parallel cases.
 
     This function handles four cases:
-    1. Vocab parallel (Megatron-style): uses from_parallel_logits_to_logprobs
-    2. Automodel with context parallel: uses get_cp_sharded_next_token_logprobs
+    1. Automodel with context parallel: the sharder owns the token layout even
+       when a singleton vocabulary group is supplied for chunking.
+    2. Vocab parallel (Megatron-style): uses from_parallel_logits_to_logprobs
     3. Automodel without context parallel: uses get_logprobs_from_vocab_parallel_logits
     4. Non-parallel: applies top-k/top-p filtering, log_softmax, and gather
 
@@ -1863,7 +1867,17 @@ def get_next_token_logprobs_from_logits(
     if not keeps_logits_dtype:
         next_token_logits = next_token_logits.to(torch.float32)
 
-    if vocab_parallel_group is not None:
+    if cp_sharder is not None:
+        logprobs = get_cp_sharded_next_token_logprobs(
+            next_token_logits,
+            input_ids,
+            cp_sharder,
+            vocab_parallel_group=vocab_parallel_group,
+            chunk_size=chunk_size,
+            sampling_params=sampling_params,
+        )
+
+    elif vocab_parallel_group is not None:
         assert vocab_parallel_rank is not None, (
             "vocab_parallel_rank must be provided when vocab_parallel_group is provided"
         )
@@ -1880,15 +1894,6 @@ def get_next_token_logprobs_from_logits(
         )
         # slice off to the correct length to remove potential CP padding
         logprobs = logprobs[:, : input_ids.shape[1] - 1]
-
-    elif cp_sharder is not None:
-        logprobs = get_cp_sharded_next_token_logprobs(
-            next_token_logits,
-            input_ids,
-            cp_sharder,
-            chunk_size=chunk_size,
-            sampling_params=sampling_params,
-        )
 
     elif isinstance(next_token_logits, torch.distributed.tensor.DTensor):
         logprobs = get_logprobs_from_vocab_parallel_logits(
