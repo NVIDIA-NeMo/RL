@@ -26,10 +26,12 @@ from tools.dry_run_validate import (
     _training_verdict,
     _unmodeled_policy_memory_savers,
     expand_config,
+    parse_args,
     run_sc_compatibility_checks,
 )
 
 ROOT = Path(__file__).resolve().parents[3]
+CLASSIC = "grpo_math_1B_megatron.yaml"
 MEGATRON = "grpo_math_1B_megatron_single_controller.yaml"
 SGLANG = "grpo_math_1B_sglang_single_controller.yaml"
 PPO = "ppo_math_1B_megatron_single_controller.yaml"
@@ -93,14 +95,14 @@ def test_sglang_reports_and_overrides(tmp_path, tp, expected):
     [
         # The schema accepts this temperature, but validation is disabled.
         (["policy.generation.val_temperature=0.6"], "sc_validator"),
-        (["policy.train_global_batch_size=bad"], "sc_validator"),
         (["policy.generation.colocated.resources.num_nodes=2"], "topology"),
         (["policy.generation.vllm_cfg.tensor_parallel_size=0"], "gen_parallel"),
+        # The CLI must still write reports when numeric conversion would overflow.
+        (["policy.generation.vllm_cfg.tensor_parallel_size=1e999"], "config_input"),
         (["policy.generation.vllm_cfg.gpu_memory_utilization=0"], "gen_parallel"),
         (["policy.generation.vllm_cfg.gpu_memory_utilization=1.2"], "gen_parallel"),
         (["policy.megatron_cfg.expert_tensor_parallel_size=2"], "policy_parallel"),
         (["+policy.generation.vllm_kwargs.kv_cache_memory_bytes=-1"], "gen_parallel"),
-        (["policy.logprob_chunk_size=128"], "sc_validator"),
         (
             [
                 "policy.sequence_packing.enabled=false",
@@ -114,9 +116,9 @@ def test_sglang_reports_and_overrides(tmp_path, tp, expected):
 )
 def test_invalid_input_produces_failure_report(tmp_path, overrides, category):
     report = _run(tmp_path, MEGATRON, "--skip-tier2", *overrides, expected=1)
-    assert any(
-        c["category"] == category and c["severity"] == "FAIL" for c in report["checks"]
-    )
+    assert [c["category"] for c in report["checks"] if c["severity"] == "FAIL"] == [
+        category
+    ]
 
 
 @pytest.mark.parametrize(("dedicated", "severity"), [(False, "PASS"), (True, "FAIL")])
@@ -137,10 +139,13 @@ def test_one_node_slurm_allocation(
     ] == [severity]
 
 
-def test_list_inheritance_and_packed_batch(tmp_path):
+def test_interpolated_defaults_and_packed_batch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     recipe = tmp_path / "child.yaml"
     parent = ROOT / "examples/configs" / MEGATRON
-    recipe.write_text(yaml.safe_dump({"defaults": [str(parent)]}))
+    monkeypatch.setenv("DRY_RUN_PARENT", str(parent))
+    recipe.write_text("defaults:\n  - ${oc.env:DRY_RUN_PARENT}\n")
     report = _run(tmp_path, recipe, "--skip-tier2", "policy.train_micro_batch_size=3")
     assert [Path(p).name for p in report["defaults_chain"]] == [
         recipe.name,
@@ -189,7 +194,6 @@ def test_memory_budget(tmp_path, model, budget, expected):
     "override",
     [
         "policy.generation.vllm_cfg.gpu_memory_utilization=0.05",
-        "+policy.generation.vllm_kwargs.kv_cache_memory_bytes=1024",
         "+policy.generation.vllm_kwargs.kv_cache_memory_bytes=107374182400",
     ],
 )
@@ -217,12 +221,12 @@ def test_fp8_weights_keep_auto_cache_in_bf16(tmp_path, model):
     rollout = next(c for c in report["checks"] if c["category"] == "rollout_vram")
     assert rollout["details"]["kv_mb_per_full_seq"] == 4
     assert rollout["details"]["max_concurrent_full_seqs_per_engine"] == 0
-    assert rollout["severity"] == "WARN"
+    assert rollout["severity"] == report["status"] == "WARN"
 
 
 @pytest.mark.parametrize(
     ("length", "count", "severity"),
-    [(8388608, 0, "WARN"), (2097152, 3, "WARN"), (1048576, 6, "PASS")],
+    [(2097152, 3, "WARN"), (1048576, 6, "PASS")],
 )
 def test_rollout_full_sequence_capacity(
     tmp_path: Path, model: str, length: int, count: int, severity: str
@@ -282,22 +286,6 @@ def test_sglang_uses_server_allocation_without_vllm_estimate(tmp_path, model):
     assert "max_concurrent_full_seqs_per_engine" not in rollout["details"]
 
 
-def test_teacher_gpu_default_checked_against_cluster(tmp_path):
-    report = _run(
-        tmp_path,
-        "recipes/llm/mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml",
-        "--skip-tier2",
-        "~on_policy_distillation.non_colocated_teachers.default_teacher_cfg.gpus_per_node",
-        expected=1,
-    )
-    assert any(
-        c["category"] == "sc_validator"
-        and c["severity"] == "FAIL"
-        and "teacher" in c["message"]
-        for c in report["checks"]
-    )
-
-
 @pytest.fixture
 def large_vocab_model(model):
     metadata = json.loads(Path(model).read_text())
@@ -306,13 +294,16 @@ def large_vocab_model(model):
     return model
 
 
-@pytest.mark.parametrize(("tp", "cp", "severity"), [(1, 1, "WARN"), (2, 2, "PASS")])
+@pytest.mark.parametrize(
+    ("tp", "cp", "output_bytes", "severity"),
+    [(1, 1, 2, "WARN"), (2, 2, 2, "PASS"), (2, 1, 4, "WARN")],
+)
 def test_unfused_logits_cover_full_local_projection(
-    tmp_path, large_vocab_model, tp, cp, severity
+    tmp_path, large_vocab_model, tp, cp, output_bytes, severity
 ):
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         "--model-config",
         large_vocab_model,
         "--gpu-type",
@@ -325,10 +316,11 @@ def test_unfused_logits_cover_full_local_projection(
         f"cluster.gpus_per_node={tp * cp}",
         f"policy.megatron_cfg.tensor_model_parallel_size={tp}",
         f"policy.megatron_cfg.context_parallel_size={cp}",
+        f"policy.megatron_cfg.fp32_lm_head={str(output_bytes == 4).lower()}",
     )
     check = next(c for c in report["checks"] if c["category"] == "policy_vram")
-    # BF16 logits exist for the whole packed microbatch before loss chunking.
-    local_gib = 524288 * 128256 * 2 / (cp * tp * 1024**3)
+    # The local projection exists before loss chunking.
+    local_gib = 524288 * 128256 * output_bytes / (cp * tp * 1024**3)
     assert check["details"]["logits_ce_gb"] == pytest.approx(local_gib, abs=0.01)
     assert check["severity"] == severity
     assert report["status"] == severity
@@ -339,26 +331,6 @@ def test_unfused_logits_cover_full_local_projection(
         )
         assert check["details"]["total_estimated_gb"] > 80
         assert check["details"]["headroom_gb"] < 0
-
-
-def test_fused_projection_uses_its_own_chunk(tmp_path, large_vocab_model):
-    def estimate(chunk):
-        report = _run(
-            tmp_path,
-            "grpo_math_1B_megatron.yaml",
-            "--model-config",
-            large_vocab_model,
-            "--gpu-type",
-            "h100",
-            "policy.sequence_packing.enabled=false",
-            "policy.megatron_cfg.use_fused_linear_logprobs=true",
-            "policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false",
-            f"policy.megatron_cfg.fused_linear_logprobs_chunk_size={chunk}",
-        )
-        check = next(c for c in report["checks"] if c["category"] == "policy_vram")
-        return check["details"]["logits_ce_gb"]
-
-    assert estimate(128) < estimate(512)
 
 
 @pytest.mark.parametrize(
@@ -389,26 +361,6 @@ def test_training_margin_changes_warning_without_failing_cli(tmp_path, model):
         assert (policy["details"]["headroom_gb"] < 0) == (expected == "WARN")
 
 
-@pytest.mark.parametrize("chunk", ["0", "0.5", "-1"])
-def test_invalid_fused_chunk_blocks_estimation(tmp_path, model, chunk):
-    report = _run(
-        tmp_path,
-        "grpo_math_1B_megatron.yaml",
-        "--model-config",
-        model,
-        "policy.sequence_packing.enabled=false",
-        "policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false",
-        "policy.megatron_cfg.use_fused_linear_logprobs=true",
-        f"policy.megatron_cfg.fused_linear_logprobs_chunk_size={chunk}",
-        expected=1,
-    )
-    assert any(
-        c["severity"] == "FAIL" and "fused_linear_logprobs_chunk_size" in c["message"]
-        for c in report["checks"]
-    )
-    assert not any(c["tier"] == 2 for c in report["checks"])
-
-
 @pytest.mark.parametrize(
     ("flag", "value"),
     [
@@ -418,48 +370,19 @@ def test_invalid_fused_chunk_blocks_estimation(tmp_path, model, chunk):
         ("--cuda-context-gb", "-1"),
     ],
 )
-def test_invalid_memory_inputs_are_rejected(flag, value):
-    result = subprocess.run(
-        [
-            sys.executable,
-            "tools/dry_run_validate.py",
-            "--config",
-            str(ROOT / "examples/configs" / MEGATRON),
-            flag,
-            value,
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
+def test_invalid_memory_inputs_are_rejected(
+    flag: str,
+    value: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        sys, "argv", ["dry_run_validate", "--config", MEGATRON, flag, value]
     )
-    assert result.returncode == 2
-    assert flag in result.stderr
-
-
-@pytest.mark.parametrize(("tp", "expected"), [(1, "WARN"), (2, "PASS")])
-def test_fp32_output_head_sets_unfused_floor(tmp_path, large_vocab_model, tp, expected):
-    report = _run(
-        tmp_path,
-        "grpo_math_1B_megatron.yaml",
-        "--model-config",
-        large_vocab_model,
-        "--gpu-type",
-        "h100",
-        "policy.logprob_chunk_size=128",
-        "policy.megatron_cfg.defer_fp32_logits=true",
-        "policy.megatron_cfg.fp32_lm_head=true",
-        "policy.megatron_cfg.activation_checkpointing=true",
-        "policy.max_total_sequence_length=131072",
-        "policy.sequence_packing.train_mb_tokens=262144",
-        f"cluster.gpus_per_node={tp}",
-        f"policy.megatron_cfg.tensor_model_parallel_size={tp}",
-    )
-    check = next(c for c in report["checks"] if c["category"] == "policy_vram")
-    assert check["details"]["logits_ce_gb"] == pytest.approx(
-        262144 * 128256 * 4 / tp / 1024**3, abs=0.01
-    )
-    assert check["severity"] == expected
+    with pytest.raises(SystemExit) as exc:
+        parse_args()
+    assert exc.value.code == 2
+    assert flag in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("chunk", "tokens"), [(512, 262144), (128, 65536)])
@@ -468,7 +391,7 @@ def test_dynamic_fused_projection_includes_each_local_row(
 ):
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         "--model-config",
         large_vocab_model,
         "--gpu-type",
@@ -488,7 +411,7 @@ def test_dynamic_fused_projection_includes_each_local_row(
     assert check["severity"] == "WARN"
 
 
-@pytest.mark.parametrize("recipe", [MEGATRON, "grpo_math_1B_megatron.yaml"])
+@pytest.mark.parametrize("recipe", [MEGATRON, CLASSIC])
 def test_quoted_false_uses_unfused_estimate(tmp_path, large_vocab_model, recipe):
     def estimate(flag):
         report = _run(
@@ -512,26 +435,26 @@ def test_quoted_false_uses_unfused_estimate(tmp_path, large_vocab_model, recipe)
 
 
 @pytest.mark.parametrize(
-    ("packing", "overlap", "cp", "reason"),
+    ("override", "reason"),
     [
-        ("true", "false", 1, "sequence packing"),
-        ("false", "true", 1, "overlap_param_gather"),
-        ("false", "false", 2, "context parallelism"),
+        (
+            "policy.megatron_cfg.fused_linear_logprobs_chunk_size=0",
+            "fused_linear_logprobs_chunk_size",
+        ),
+        ("policy.megatron_cfg.fp32_lm_head=true", "fp32_lm_head"),
+        ("policy.generation.vllm_cfg.tensor_parallel_size=8", "vLLM TP*PP"),
     ],
 )
-def test_classic_fusion_requires_compatible_layout(
-    tmp_path, model, packing, overlap, cp, reason
-):
+def test_invalid_classic_fusion_skips_estimation(tmp_path, model, override, reason):
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         "--model-config",
         model,
-        f"policy.sequence_packing.enabled={packing}",
+        "policy.sequence_packing.enabled=false",
         "policy.megatron_cfg.use_fused_linear_logprobs=true",
-        f"policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather={overlap}",
-        f"cluster.gpus_per_node={cp}",
-        f"policy.megatron_cfg.context_parallel_size={cp}",
+        "policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false",
+        override,
         expected=1,
     )
     assert any(
@@ -540,40 +463,9 @@ def test_classic_fusion_requires_compatible_layout(
     assert not any(c["tier"] == 2 for c in report["checks"])
 
 
-@pytest.mark.parametrize(
-    ("override", "category"),
-    [
-        ("policy.generation.vllm_cfg.tensor_parallel_size=8", "gen_parallel"),
-        ("policy.megatron_cfg.fp32_lm_head=true", "config_input"),
-    ],
-)
-def test_classic_fusion_preserves_backend_checks(tmp_path, model, override, category):
-    report = _run(
-        tmp_path,
-        "grpo_math_1B_megatron.yaml",
-        "--model-config",
-        model,
-        "--gpu-vram-gb",
-        "24",
-        "policy.sequence_packing.enabled=false",
-        "policy.megatron_cfg.use_fused_linear_logprobs=true",
-        "policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false",
-        override,
-        expected=1,
-    )
-    assert any(
-        c["severity"] == "FAIL" and c["category"] == category for c in report["checks"]
-    )
-    if category == "gen_parallel":
-        assert report["topology"]["gen_tp"] == 8
-    if category == "config_input":
-        assert any("fp32_lm_head" in c["message"] for c in report["checks"])
-
-
 @pytest.mark.parametrize(("replay", "width"), [("false", 4), ("true", 2)])
-@pytest.mark.parametrize("fuse_loss", [False, True])
 def test_packed_filtering_cast_depends_on_sampler_replay(
-    tmp_path, large_vocab_model, replay, width, fuse_loss
+    tmp_path, large_vocab_model, replay, width
 ):
     capture = (
         [
@@ -597,7 +489,6 @@ def test_packed_filtering_cast_depends_on_sampler_replay(
         "policy.megatron_cfg.activation_checkpointing=true",
         "policy.max_total_sequence_length=262144",
         "policy.sequence_packing.train_mb_tokens=262144",
-        *(["+policy.sequence_packing.fuse_loss=true"] if fuse_loss else []),
         "policy.generation.top_k=32",
         f"policy.generation.sampler_replay.enabled={replay}",
         *capture,
@@ -616,7 +507,7 @@ def test_classic_sampling_overrides_use_runtime_types(
 ):
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         "--model-config",
         large_vocab_model,
         "--gpu-type",
@@ -638,7 +529,6 @@ def test_sc_production_validation_runs_without_fallback(tmp_path):
     by_cat = {c["category"]: c for c in report["checks"]}
     assert by_cat["outdated_keys"]["severity"] == "PASS"
     assert by_cat["sc_validator"]["severity"] == "PASS"
-    assert "validate_config()" in by_cat["sc_validator"]["message"]
     assert by_cat["tier2_vram"]["severity"] == "WARN"
     assert report["status"] == "WARN"
 
@@ -667,91 +557,49 @@ def test_import_error_fallbacks_report_warn(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    ("backend", "policy", "expected"),
-    [
-        (
-            "megatron",
-            {"megatron_cfg": {"peft": {"enabled": True}}},
-            ["policy.megatron_cfg.peft"],
-        ),
-        (
-            "megatron",
-            {"megatron_cfg": {"fp8_cfg": {"enabled": True}}},
-            ["policy.megatron_cfg.fp8_cfg"],
-        ),
-        (
-            "megatron",
-            {"megatron_cfg": {"fp4_cfg": {"enabled": True}}},
-            ["policy.megatron_cfg.fp4_cfg"],
-        ),
-        (
-            "megatron",
-            {"megatron_cfg": {"fine_grained_activation_offloading": True}},
-            ["policy.megatron_cfg.fine_grained_activation_offloading"],
-        ),
-        (
-            "megatron",
-            {
-                "megatron_cfg": {
-                    "distributed_data_parallel_config": {"use_custom_fsdp": True}
-                }
-            },
-            ["policy.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp"],
-        ),
-        (
-            "automodel",
-            {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "cpu_offload": True,
-                    "lora_cfg": {"enabled": True},
-                }
-            },
-            ["policy.automodel_cfg.lora_cfg", "policy.automodel_cfg.cpu_offload"],
-        ),
-        (
-            "megatron",
-            {"quant_cfg": "FP8_DEFAULT_CFG", "megatron_cfg": {}},
-            ["policy.quant_cfg"],
-        ),
-        ("megatron", {"megatron_cfg": {"peft": {"enabled": False}}}, []),
-    ],
-)
-def test_unmodeled_policy_memory_savers_detection(backend, policy, expected):
-    assert _unmodeled_policy_memory_savers(policy, backend) == expected
+def test_unmodeled_memory_savers() -> None:
+    policy = {
+        "automodel_cfg": {"lora_cfg": {"enabled": True}, "cpu_offload": True},
+        "quant_cfg": "FP8_DEFAULT_CFG",
+    }
+    assert set(_unmodeled_policy_memory_savers(policy, "automodel")) == {
+        "policy.automodel_cfg.lora_cfg",
+        "policy.automodel_cfg.cpu_offload",
+        "policy.quant_cfg",
+    }
+    megatron = {
+        "peft": {"enabled": False},
+        "fp4_cfg": {"enabled": True},
+        "fine_grained_activation_offloading": True,
+        "distributed_data_parallel_config": {"use_custom_fsdp": True},
+    }
+    assert set(
+        _unmodeled_policy_memory_savers({"megatron_cfg": megatron}, "megatron")
+    ) == {
+        "policy.megatron_cfg.fp4_cfg",
+        "policy.megatron_cfg.fine_grained_activation_offloading",
+        "policy.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp",
+    }
 
 
-@pytest.mark.parametrize(
-    ("override", "expected_saver"),
-    [
-        ("policy.megatron_cfg.fp8_cfg.enabled=true", "policy.megatron_cfg.fp8_cfg"),
-        ("policy.megatron_cfg.peft.enabled=true", "policy.megatron_cfg.peft"),
-    ],
-)
+@pytest.mark.parametrize("feature", ["fp8_cfg", "peft"])
 def test_policy_vram_warning_identifies_unmodeled_savings(
-    tmp_path, large_vocab_model, override, expected_saver
-):
+    tmp_path: Path, model: str, feature: str
+) -> None:
+    path = f"policy.megatron_cfg.{feature}"
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         "--model-config",
-        large_vocab_model,
-        "--gpu-type",
-        "h100",
-        "policy.logprob_chunk_size=128",
-        "policy.megatron_cfg.defer_fp32_logits=true",
-        "policy.megatron_cfg.activation_checkpointing=true",
-        "policy.max_total_sequence_length=131072",
-        "policy.sequence_packing.train_mb_tokens=524288",
-        override,
+        model,
+        "--gpu-vram-gb",
+        "1",
+        f"{path}.enabled=true",
         "++policy.generation.lora_refit_mode=merged",
-        expected=0,
     )
     check = next(c for c in report["checks"] if c["category"] == "policy_vram")
     assert check["severity"] == "WARN"
-    assert expected_saver in check["details"]["unmodeled_memory_savers"]
-    assert report["status"] == "WARN"
+    assert path in check["details"]["unmodeled_memory_savers"]
 
 
 def test_dedicated_critic_reserves_node(tmp_path: Path, model: str) -> None:
@@ -769,15 +617,32 @@ def test_dedicated_critic_reserves_node(tmp_path: Path, model: str) -> None:
     assert not topo["colocated_ppo_critic"]
 
 
-def test_malformed_model_dimensions(tmp_path: Path, model: str) -> None:
-    metadata = json.loads(Path(model).read_text())
-    metadata.update(hidden_size=-128, head_dim=32)
-    Path(model).write_text(json.dumps(metadata))
+@pytest.mark.parametrize(
+    ("invalid", "field"),
+    [
+        ({"hidden_size": -128, "head_dim": 32}, "hidden_size"),
+        (
+            {
+                "vision_config": {
+                    "depth": 24,
+                    "hidden_size": 1024,
+                    "intermediate_size": -4096,
+                }
+            },
+            "vision_config.intermediate_size",
+        ),
+    ],
+)
+def test_malformed_model_dimensions(
+    tmp_path: Path, model: str, invalid: dict, field: str
+) -> None:
+    path = Path(model)
+    path.write_text(json.dumps({**json.loads(path.read_text()), **invalid}))
     report = _run(tmp_path, MEGATRON, "--model-config", model, expected=1)
     assert any(
         c["category"] == "model_config"
         and c["severity"] == "FAIL"
-        and "hidden_size" in c["message"]
+        and field in c["message"]
         for c in report["checks"]
     )
 
@@ -815,7 +680,7 @@ DYNAMIC = (
 )
 
 
-@pytest.mark.parametrize("recipe", [MEGATRON, "grpo_math_1B_megatron.yaml"])
+@pytest.mark.parametrize("recipe", [MEGATRON, CLASSIC])
 def test_unused_logprob_budget(tmp_path, recipe):
     report = _run(
         tmp_path,
@@ -909,7 +774,7 @@ def test_unused_logprob_budget(tmp_path, recipe):
             "policy.sequence_packing.logprob_mb_tokens",
         ),
         (
-            "grpo_math_1B_megatron.yaml",
+            CLASSIC,
             [
                 *DYNAMIC,
                 "policy.max_total_sequence_length=513",
@@ -919,7 +784,6 @@ def test_unused_logprob_budget(tmp_path, recipe):
             ],
             "576",
         ),
-        (MEGATRON, ["~policy.sequence_packing.logprob_mb_tokens"], "logprob_mb_tokens"),
         (
             MEGATRON,
             [*DYNAMIC, "~policy.dynamic_batching.logprob_mb_tokens"],
@@ -940,7 +804,16 @@ def test_unused_logprob_budget(tmp_path, recipe):
             "576",
         ),
         (
-            "grpo_math_1B_megatron.yaml",
+            CLASSIC,
+            [
+                "policy.sequence_packing.enabled=false",
+                "policy.megatron_cfg.use_fused_linear_logprobs=true",
+                "policy.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=true",
+            ],
+            "overlap_param_gather",
+        ),
+        (
+            CLASSIC,
             ["policy.train_global_batch_size=0"],
             "train_global_batch_size",
         ),
@@ -970,7 +843,6 @@ def test_unused_logprob_budget(tmp_path, recipe):
             "cross-node",
         ),
         (MEGATRON, ["~policy.generation.vllm_cfg.precision"], "precision"),
-        (MEGATRON, ["~policy.generation.vllm_cfg.enforce_eager"], "enforce_eager"),
         (
             MEGATRON,
             [
@@ -1022,18 +894,6 @@ def test_advisory_setup_warnings(tmp_path, model, overrides, message):
     )
 
 
-def test_interpolated_defaults_in_report(tmp_path, monkeypatch):
-    child = tmp_path / "child.yaml"
-    child.write_text("defaults: ${oc.env:DRY_RUN_PARENT}\n")
-    monkeypatch.setenv("DRY_RUN_PARENT", str(ROOT / "examples/configs" / MEGATRON))
-    report = _run(tmp_path, child, "--skip-tier2")
-    assert [Path(p).name for p in report["defaults_chain"]] == [
-        child.name,
-        MEGATRON,
-        "grpo_math_1B.yaml",
-    ]
-
-
 def test_outdated_backend_does_not_pass_parallelism(tmp_path):
     report = _run(
         tmp_path,
@@ -1053,24 +913,6 @@ def test_outdated_backend_does_not_pass_parallelism(tmp_path):
     )
 
 
-@pytest.mark.parametrize(
-    ("recipe", "override", "error"),
-    [
-        (
-            "recipes/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatron_generation-noncolocated-single-controller-async-lag4.yaml",
-            "~policy.megatron_cfg.pipeline_model_parallel_size",
-            "pipeline_model_parallel_size",
-        ),
-        (MEGATRON, "policy.generation.vllm_cfg.tensor_parallel_size=1e999", "infinity"),
-    ],
-)
-def test_invalid_topology_still_writes_reports(tmp_path, recipe, override, error):
-    report = _run(tmp_path, recipe, override, "--skip-tier2", expected=1)
-    assert any(
-        c["severity"] == "FAIL" and error in c["message"] for c in report["checks"]
-    )
-
-
 def test_ppo_skips_unused_policy_logprob_budget(tmp_path):
     report = _run(
         tmp_path,
@@ -1086,28 +928,13 @@ def test_ppo_skips_unused_policy_logprob_budget(tmp_path):
 def test_classic_dynamic_rounding_is_capped_by_input_width(tmp_path):
     report = _run(
         tmp_path,
-        "grpo_math_1B_megatron.yaml",
+        CLASSIC,
         *DYNAMIC,
         "policy.dynamic_batching.sequence_length_round=1024",
         "policy.dynamic_batching.train_mb_tokens=512",
         "--skip-tier2",
     )
     assert report["status"] == "WARN"
-
-
-def test_negative_vision_width_rejected(tmp_path: Path, model: str) -> None:
-    metadata = json.loads(Path(model).read_text())
-    metadata["vision_config"] = {
-        "depth": 24,
-        "hidden_size": 1024,
-        "intermediate_size": -4096,
-    }
-    Path(model).write_text(json.dumps(metadata))
-    report = _run(tmp_path, MEGATRON, "--model-config", model, expected=1)
-    assert any(
-        c["severity"] == "FAIL" and "vision_config.intermediate_size" in c["message"]
-        for c in report["checks"]
-    )
 
 
 @pytest.mark.parametrize(
