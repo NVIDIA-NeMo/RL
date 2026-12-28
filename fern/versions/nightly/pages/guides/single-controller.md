@@ -81,7 +81,7 @@ See the [AutoModel full-batch design](/design-docs/automodel-single-controller-f
 
 ### AutoModel sequence packing
 
-Sequence packing groups text samples by token budget within each full-batch or streaming dispatch. It applies to policy training and policy/reference logprobs. Use full-parameter BF16 GRPO with TP=CP=PP=1. Disable dynamic batching, dynamic sampling, router replay, MoE auxiliary loss and expert bias updates. Native Qwen3.5 dense and MoE use Transformer Engine attention with fused RoPE disabled to preserve sample boundaries.
+Sequence packing groups text samples by token budget within each full-batch or streaming dispatch. It applies to policy training and policy/reference logprobs. Use full-parameter BF16 GRPO with TP=CP=PP=1. Disable dynamic batching, dynamic sampling, router replay, MoE auxiliary loss and expert bias updates. Native Qwen3 MoE and native Qwen3-Next do not support packing. Native Qwen3.5 dense and MoE use Transformer Engine attention with fused RoPE disabled to preserve sample boundaries.
 
 | Setting | Effect |
 | --- | --- |
@@ -89,7 +89,7 @@ Sequence packing groups text samples by token budget within each full-batch or s
 | `policy.sequence_packing.train_mb_tokens` | Token budget for forming each training pack. |
 | `policy.sequence_packing.logprob_mb_tokens` | Independent token budget for each policy or reference logprob pack. |
 
-Dense models process the valid tokens in each pack. With expert parallelism, workers align each microbatch to the largest corresponding planned pack across ranks. HybridEP rounds that width up to a multiple of 64. For example, a 6,101-token maximum requires 6,144 slots with 64-token alignment, even with an 8,960-token budget. Allow memory for rounding when choosing a budget.
+Dense models process the valid tokens in each pack. With expert parallelism, workers align each microbatch to the largest corresponding planned pack across ranks. HybridEP rounds that width up to a multiple of both 64 and the combine chunk size (`NUM_OF_TOKENS_PER_CHUNK_COMBINE_API`, default 64). For example, a 6,101-token maximum requires 6,144 slots with 64-token alignment, even with an 8,960-token budget. Allow memory for rounding when choosing a budget.
 
 ### AutoModel LoRA
 
@@ -754,7 +754,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 
 ### Training-time validation
 
-The AutoModel SC exemplar inherits validation every 10 training steps and uses the training dataset's validation split. Set `grpo.val_period: 0` to disable periodic validation.
+The AutoModel SC exemplar inherits validation every 10 training steps and uses the training dataset's validation split. For training-only datasets without a validation split, set `grpo.val_period: 0` and keep `val_at_start` and `val_at_end` disabled.
 
 Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows use the environment reward and response text, skipping token capture and training postprocessing. Validation pauses training rollout dispatch and waits for in-flight rollouts, adding wall-clock time on validation steps. For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
 

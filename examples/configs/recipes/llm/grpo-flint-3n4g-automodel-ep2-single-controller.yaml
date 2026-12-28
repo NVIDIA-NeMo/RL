@@ -3,6 +3,7 @@
 
 defaults: ../../grpo_math_1B_automodel_single_controller.yaml
 grpo:
+  val_period: 0
   max_num_steps: 100
   num_generations_per_prompt: 8
   use_leave_one_out_baseline: false
