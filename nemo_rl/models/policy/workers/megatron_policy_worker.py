@@ -94,18 +94,16 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
     MegatronGenerationRefitMixin,
     _configure_inference_optimized_layer_spec,
 )
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
+    NvFp4PerTokenRolloutConfig,
     parse_nvfp4_pertoken_rollout,
 )
+from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     convert_calibration_to_vllm_format,
     get_hf_attention_prefixes,
     get_vllm_qkv_scale_names,
-)
-from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
-    NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
-    NvFp4PerTokenRolloutConfig,
 )
 from nemo_rl.models.megatron.common import (
     clear_transient_megatron_caches,
@@ -3871,7 +3869,7 @@ class MegatronPolicyWorkerImpl(
         generation_cfg = self.cfg.get("generation")
         if not generation_cfg or generation_cfg.get("backend") != "vllm":
             return None
-        return parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
+        return parse_nvfp4_pertoken_rollout(generation_cfg)
 
     def maybe_init_zmq(self) -> None:
         """Allow extra time for the first quantized refit and kernel autotune."""

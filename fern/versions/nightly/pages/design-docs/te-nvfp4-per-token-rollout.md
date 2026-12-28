@@ -1,5 +1,5 @@
 ---
-title: "End-to-End W4A4 NVFP4 with Per-Token vLLM Rollout"
+title: "End-to-End W4A4 NVFP4 with Per-Token Rollout"
 ---
 ## Overview
 
@@ -10,6 +10,8 @@ The feature is designed around a reusable training-to-rollout contract: policy w
 The model keeps BF16 master parameters and FP32 optimizer states. Attention, routers, shared experts, embeddings, normalization layers, and selected boundary layers remain in BF16. The policy backward pass currently uses TE's dequantized path.
 
 After every policy update, NeMo RL exports the updated BF16 weights to each vLLM engine, colocated or not. The rollout workers quantize routed-expert weights while vLLM's native `reload_weights` API consumes the checkpoint-format stream before the next rollout. Training remains unaware of the rollout representation.
+
+The [experimental SGLang path](#experimental-sglang-rollout) shares the training settings and BF16 refit contract. The validation and performance results on this page cover vLLM.
 
 ## How It Works
 
@@ -102,6 +104,89 @@ The recipe trains on 4 nodes and serves rollouts from the other 4. Validation is
 The recipe is on-policy (`in_order`, zero lookahead). `in_order` with lookahead 1 and `windowed` with staleness 1 were also run; `ready_first` and `weight_fifo` were not. In-flight rollouts pause across each quantized refit.
 Checkpoint save and resume have not been run on SingleController (the test scripts turn checkpointing off), and neither has vLLM TP>1.
 
+### Experimental SGLang rollout
+
+SingleController can use SGLang on separate rollout GPUs. This path still needs end-to-end Blackwell validation. Use the same BF16 policy, TE recipe, Megatron boundaries and `policy.generation.nvfp4_pertoken_rollout` block as for vLLM. Keep `refit_transport: null` and `sglang_cfg.quantization.scheme: bf16`. The latter describes the tensors on the wire. Start from a BF16 gated MoE checkpoint with separate gate, up and down projections. Use PP, EP and DP of one per engine. The expert intermediate size must be divisible by 128 per TP rank. Legacy GRPO and colocated SGLang refit are unsupported.
+
+The [pinned SGLang engine](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/nvfp4_online.py#L68-L102) sets `use_per_token_activation=True` internally for `--quantization nvfp4_online`. FlashInfer computes the activation scales per token on SM100/SM103. No calibration artifact or extra activation flag is needed.
+
+- With no BF16 boundaries, the default runner is `--moe-runner-backend flashinfer_trtllm`.
+- With BF16 boundaries, leave `moe_runner_backend` unset or use `flashinfer_trtllm_routed`. Both runners pack BF16 expert weights into a block layout. Only the [routed variant restores the checkpoint shape](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/unquant.py#L443-L483) on this pin. Using the plain runner for mixed precision would require extending that SGLang restore hook to both variants. The [routed FP4 kernel receives the per-token scales](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/moe/moe_runner/flashinfer_trtllm.py#L1044-L1064).
+- The driver translates the normalized layer patterns into comma-separated dotted names in each engine's `SGLANG_FP4_IGNORED_LAYERS`. The [matcher](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/utils.py#L48-L59) respects path components, so `layers.1` leaves `layers.10` eligible. SGLang merges these with any checkpoint exclusions. Avoid checkpoints with extra exclusions.
+
+#### Refit and CUDA graphs
+
+SingleController pauses generation, invalidates KV state, opens one `begin_weight_update` session and broadcasts HF-named BF16 buckets over SGLang's NCCL group. Both [`update_weights_from_distributed` and default `update_weights_from_tensor`](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/model_executor/model_runner_components/weight_updater.py#L252-L305) call the model loader. Direct tensor loading bypasses it. The [online loader](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/nvfp4_online.py#L350-L474) pairs W1 and W3 across buckets for a shared expert scale, handles W2 independently and writes packed weights, block scales and per-tensor scales.
+
+After every rank finishes, one `end_weight_update` [recomputes the alphas](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/quantization/modelopt_quant.py#L2207-L2236) and [prepares kernel layouts and `g1_scale_c`](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/moe/moe_runner/flashinfer_trtllm.py#L579-L596). A bucket update alone leaves these derived tensors stale. Finalizing each bucket would shuffle previously packed weights again. [In-place copies](https://github.com/sgl-project/sglang/blob/3003d70f680d41c59d1b7acbf65cb47795dfd19e/python/sglang/srt/layers/utils/common.py#L58-L71) preserve graph addresses only for unchanged shapes and dtypes.
+
+Use complete, fixed-layout refits. The pin retains unmatched gate/up shards without checking for missing projections at session end. Supporting partial streams would require SGLang to track expert coverage per session and reject or clear incomplete pairs before finalization. Restart the job on a refit error. NeMo RL leaves failed online updates paused to prevent serving mixed versions.
+
+#### GB200 validation
+
+Use eight nodes with four Blackwell GPUs each and the locked SGLang environment. Four nodes train and four serve 16 TP1 engines. Save this overlay as `.cache/sglang-nvfp4.yaml` from the repository root. It inherits the Qwen3-30B-A3B recipe's TE settings, two leading and four trailing BF16 layers, and zero lookahead.
+
+```yaml
+defaults: ../examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
+async_rl:
+  generation_fleet_health:
+    refit_timeout_s: null
+policy:
+  router_replay:
+    enabled: false
+  generation:
+    backend: sglang
+    sglang_cfg:
+      quantization:
+        scheme: bf16
+      dtype: bfloat16
+      context_length: ${policy.max_total_sequence_length}
+      tp_size: 1
+      dp_size: 1
+      pp_size: 1
+      ep_size: 1
+      random_seed: 42
+      mem_fraction_static: 0.6
+      skip_server_warmup: true
+      cuda_graph_backend_prefill: disabled
+      disable_cuda_graph: false
+      sglang_server_config:
+        needs_offload: false
+        cpu_weight_backup: false
+        sglang_server_concurrency: 1024
+        pause_generation_mode: retract
+        num_gpus: 16
+        num_gpus_per_engine: 1
+      sglang_router_config:
+        use_external_router: false
+        retry_max_retries: 5
+        cb_failure_threshold: 10
+      sglang_fault_tolerance_config:
+        use_fault_tolerance: false
+grpo:
+  max_num_steps: 4
+checkpointing:
+  enabled: false
+logger:
+  wandb_enabled: false
+  log_dir: logs/sglang-nvfp4-smoke
+```
+
+Run each command on a fresh fleet. The first run keeps the same TE training policy with BF16 rollout. The next two exercise online NVFP4 with eager execution and with decode graphs.
+
+```bash
+cfg=.cache/sglang-nvfp4.yaml
+uv run examples/run_single_controller.py --config "$cfg" \
+  policy.generation.nvfp4_pertoken_rollout.enabled=false logger.log_dir=logs/sglang-bf16
+uv run examples/run_single_controller.py --config "$cfg" \
+  policy.generation.sglang_cfg.disable_cuda_graph=true logger.log_dir=logs/sglang-nvfp4-eager
+uv run examples/run_single_controller.py --config "$cfg" logger.log_dir=logs/sglang-nvfp4-graphs
+```
+
+1. Confirm layers 0, 1 and 44–47 remain BF16 on both sides. Check that all 42 interior expert layers use the online FP4 method. Inspect the initial refit and at least two subsequent policy versions. Verify one begin/end pair per version across multiple BF16 buckets and no generation before finalization.
+2. On a debug engine, record tensor shapes, dtypes, `data_ptr()` and values after graph capture and after each finalization. Include `w13_weight`, `w2_weight`, their `_scale` and `_scale_2` tensors, `g1_alphas`, `g1_alphas_up`, `g2_alphas` and `g1_scale_c`. Replay a fixed BF16 export with one expert's gate/up and down maxima doubled, splitting gate and up across buckets. Check the expected scale changes against a fresh load of that export. Require stable graph addresses, restored BF16 boundaries and unchanged unrelated experts.
+3. On identical weights and fixed prompts, compare greedy decode and token log probabilities against eager execution after each refit. Confirm graph replay in a CUDA trace. Check all four training steps for finite losses and log probabilities, valid samples and no stale-cache responses. Repeat once with `policy.megatron_cfg.first_last_layers_bf16=false` to cover the plain runner.
+
 <span id="nemotron-3-5-lightning"></span>
 
 ## Nemotron 3.5 Lightning
@@ -130,7 +215,7 @@ The validation recipe is `grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken
 
 ## Current Limitations
 
-The end-to-end contract is intended to support additional W4A4 per-token MoE models, but this release has the following enforced or validated boundaries:
+The following limits apply to vLLM. See [experimental SGLang rollout](#experimental-sglang-rollout) for its placement, model and refit requirements.
 
 | Area | Current limitation |
 |---|---|

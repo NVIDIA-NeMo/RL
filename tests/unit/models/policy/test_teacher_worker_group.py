@@ -446,9 +446,10 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
         },
     ],
 )
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
 def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
-    monkeypatch, teacher_overrides
-):
+    monkeypatch, teacher_overrides, backend: str
+) -> None:
     """A BF16 teacher clears inherited per-token NVFP4 settings unless overridden."""
     import nemo_rl.distributed.worker_groups as worker_groups
     from nemo_rl.models.policy.teacher_worker_group import (
@@ -477,7 +478,7 @@ def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
     policy_config = {
         "model_name": "/ckpt/student",
         "generation": {
-            "backend": "vllm",
+            "backend": backend,
             "max_new_tokens": 16,
             "nvfp4_pertoken_rollout": {"enabled": True},
         },
@@ -512,8 +513,8 @@ def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
         teacher_index=0,
     )
 
-    assert captured["cfg"]["generation"] == {"backend": "vllm", "max_new_tokens": 16}
-    assert teacher.cfg["generation"] == {"backend": "vllm", "max_new_tokens": 16}
+    assert captured["cfg"]["generation"] == {"backend": backend, "max_new_tokens": 16}
+    assert teacher.cfg["generation"] == {"backend": backend, "max_new_tokens": 16}
     if teacher_overrides:
         assert (
             captured["cfg"]["megatron_cfg"]["fp4_cfg"] == teacher_overrides["fp4_cfg"]

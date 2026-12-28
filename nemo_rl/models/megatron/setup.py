@@ -81,11 +81,8 @@ from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
     parse_nvfp4_pertoken_rollout,
-)
-from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     resolve_boundary_ignore_patterns,
 )
 from nemo_rl.models.megatron import ckpt_parallel_read
@@ -1720,8 +1717,9 @@ def _apply_precision_config(
 
     generation_cfg = config.get("generation")
     per_token_rollout = (
-        parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
-        if generation_cfg is not None and generation_cfg.get("backend") == "vllm"
+        parse_nvfp4_pertoken_rollout(generation_cfg)
+        if generation_cfg is not None
+        and generation_cfg.get("backend") in ("vllm", "sglang")
         else None
     )
     if fp8_cfg is not None and fp8_on:
@@ -1768,6 +1766,10 @@ def _apply_precision_config(
         num_hidden_layers = getattr(
             model_cfg, "num_layers", getattr(model_cfg, "num_hidden_layers", None)
         )
+        if num_hidden_layers is None:
+            raise ValueError(
+                "NVFP4 boundary verification requires the Megatron layer count"
+            )
         # Unconditional parity check against the instantiated MCore config.
         # The driver owns the derivation; this side only verifies that what the
         # rollout actually received is the boundary the trainer will use. An

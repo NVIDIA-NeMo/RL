@@ -39,8 +39,8 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -459,6 +459,48 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    colocated = generation.get("colocated")
+
+    if parse_nvfp4_pertoken_rollout(generation) is not None:
+        feature = "policy.generation.nvfp4_pertoken_rollout"
+        if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+            raise_unsupported_feature(
+                feature=feature,
+                condition="running SGLang outside SingleController",
+                suggestion="use examples/run_single_controller.py with non-colocated SGLang generation.",
+            )
+        if not colocated or colocated.get("enabled") is not False:
+            raise_unsupported_feature(
+                feature=feature,
+                condition="using colocated SGLang generation",
+                suggestion="set policy.generation.colocated.enabled=false for distributed BF16 refit.",
+            )
+        if (
+            sglang.get("pp_size", 1) != 1
+            or sglang.get("ep_size", 1) != 1
+            or sglang.get("dp_size", 1) != 1
+        ):
+            raise_unsupported_feature(
+                feature=feature,
+                condition="using SGLang pipeline, expert or data parallelism within one engine",
+                suggestion="set sglang_cfg.pp_size=1, ep_size=1 and dp_size=1.",
+            )
+        if (
+            sglang.get("enable_lora")
+            or sglang.get("lora_paths")
+            or sglang.get("torchao_config")
+        ):
+            raise_unsupported_feature(
+                feature=feature,
+                condition="loading adapters or an additional TorchAO quantizer in SGLang",
+                suggestion="use full BF16 model weights without adapters or TorchAO.",
+            )
+        if generation.get("sglang_kwargs"):
+            raise_unsupported_feature(
+                feature=feature,
+                condition="supplying extra SGLang server overrides",
+                suggestion="remove sglang_kwargs and configure the engine through sglang_cfg.",
+            )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor
@@ -660,6 +702,17 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     automodel_enabled = is_automodel_enabled(automodel)
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+
+    # online quantization backends
+    if (
+        backend not in ("vllm", "sglang")
+        and parse_nvfp4_pertoken_rollout(generation) is not None
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.nvfp4_pertoken_rollout",
+            condition=f"using the {backend} generation backend",
+            suggestion="use vllm or non-colocated SingleController sglang.",
+        )
 
     # dispatch checks
     if dynamo:

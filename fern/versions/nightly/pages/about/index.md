@@ -194,7 +194,7 @@ Run quantized GRPO and distillation with NVIDIA ModelOpt.
 
 <Card title="End-to-End NVFP4 Training" href="/design-docs/te-nvfp4-per-token-rollout">
 
-Run W4A4 policy training and per-token vLLM rollout on NVIDIA Blackwell GPUs.
+Run W4A4 policy training with per-token vLLM or experimental SGLang rollout on NVIDIA Blackwell GPUs.
 </Card>
 
 <Card title="Docker Containers" href="/containers/docker">

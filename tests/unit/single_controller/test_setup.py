@@ -1609,6 +1609,48 @@ class TestSetup:
         for factory in ("_build_clusters", "_build_generation", "_build_trainer"):
             patched_factories[factory].assert_not_called()
 
+    def test_sglang_nvfp4_boundaries_reach_both_factories(
+        self, patched_factories: dict[str, Any]
+    ) -> None:
+        mc = _make_master_config(backend="sglang", megatron_enabled=True)
+        mc.policy["model_name"] = "test-moe"
+        mc.policy["megatron_cfg"].update(
+            first_last_layers_bf16=True,
+            num_layers_at_start_in_bf16=1,
+            num_layers_at_end_in_bf16=2,
+        )
+        mc.policy["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
+        observed = {}
+
+        def capture(name: str) -> Callable:
+            def build(*args: Any, **kwargs: Any) -> Any:
+                config = (
+                    kwargs["master_config"] if "master_config" in kwargs else args[1]
+                )
+                observed[name] = copy.deepcopy(
+                    config.policy["generation"]["nvfp4_pertoken_rollout"]
+                )
+                return patched_factories[name].return_value
+
+            return build
+
+        for name in ("_build_generation", "_build_trainer"):
+            patched_factories[name].side_effect = capture(name)
+        with (
+            patch(
+                "transformers.AutoConfig.from_pretrained",
+                return_value=SimpleNamespace(num_experts=8, num_hidden_layers=12),
+            ),
+            pytest.warns(UserWarning, match="SGLang per-token NVFP4"),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        expected = {
+            "enabled": True,
+            "additional_ignore": [f"*.layers.{i}.mlp.experts*" for i in (0, 10, 11)],
+        }
+        assert observed == {"_build_trainer": expected, "_build_generation": expected}
+
     def test_materializes_native_lora_before_build_factories(self, patched_factories):
         mc = _make_master_config()
         mc.policy.update(

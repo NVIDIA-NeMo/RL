@@ -37,11 +37,11 @@ from nemo_rl.config.utils import (
 )
 from nemo_rl.models import policy as policy_schema
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.trtllm.config import (
     resolve_role_overrides,
     role_engine_config,
 )
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -472,7 +472,7 @@ def _check_nvfp4_rollout(
     ):
         return
 
-    if parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation)) is None:
+    if parse_nvfp4_pertoken_rollout(generation) is None:
         return
 
     # resolve config

@@ -46,10 +46,7 @@ from nemo_rl.distributed.batched_data_dict import (
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-    parse_nvfp4_pertoken_rollout,
-)
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 
@@ -215,11 +212,7 @@ class TeacherWorkerGroup:
         # teacher keeps its own precision unless it explicitly overrides FP4.
         generation_cfg = cfg.get("generation")
         if generation_cfg is not None:
-            if (
-                generation_cfg.get("backend", "vllm") == "vllm"
-                and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
-                is not None
-            ):
+            if parse_nvfp4_pertoken_rollout(generation_cfg) is not None:
                 for fp4_key in ("fp4_cfg", "te_precision_config_file"):
                     if fp4_key not in teacher_cfg.megatron_cfg_overrides:
                         cfg["megatron_cfg"].pop(fp4_key, None)

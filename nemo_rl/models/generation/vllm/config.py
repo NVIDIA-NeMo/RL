@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import copy
-import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
@@ -27,17 +26,25 @@ from pydantic import (
 )
 
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
-from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
-    get_num_routed_experts,
+from nemo_rl.models.generation.interfaces import GenerationConfig
+
+# Preserve the vLLM config imports used by legacy entry points and workers.
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS as NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
+)
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    NvFp4PerTokenRolloutConfig,
+)
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    normalize_nvfp4_pertoken_policy_config as normalize_nvfp4_pertoken_policy_config,
+)
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    parse_nvfp4_pertoken_rollout as parse_nvfp4_pertoken_rollout,
+)
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    validate_nvfp4_pertoken_model as validate_nvfp4_pertoken_model,
 )
 from nemo_rl.models.generation.vllm.lora_utils import LoraRefitMode
-from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
-    MCORE_DEFAULT_NUM_LAYERS_AT_END_IN_BF16,
-    MCORE_DEFAULT_NUM_LAYERS_AT_START_IN_BF16,
-    NvFp4PerTokenRolloutConfig,
-    resolve_boundary_ignore_patterns,
-)
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
@@ -485,123 +492,6 @@ def materialize_vllm_video_config(
     # VideoMediaIO otherwise defaults to 32 independently of the policy-side
     # frame count. Materializing the value here makes a mismatch impossible.
     video_media_io_kwargs["num_frames"] = video_config.num_frames
-
-
-# Entry points with end-to-end coverage for the per-token NVFP4 rollout.
-# Every other entry point shares the same Megatron training worker and vLLM
-# refit path, so the mode is expected to work there, but is unvalidated.
-NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo", "single_controller"})
-
-
-def parse_nvfp4_pertoken_rollout(
-    config: VllmConfig,
-) -> NvFp4PerTokenRolloutConfig | None:
-    """Parse the optional per-token rollout block under its strict schema."""
-    raw = config.get("nvfp4_pertoken_rollout")
-    if raw is None:
-        return None
-    parsed = NvFp4PerTokenRolloutConfig.model_validate(raw)
-    return parsed if parsed.enabled else None
-
-
-def normalize_nvfp4_pertoken_policy_config(
-    policy_config: Mapping[str, Any],
-    *,
-    entry_point: str = "grpo",
-) -> None:
-    """Derive rollout BF16 exclusions from the policy's Megatron boundary.
-
-    This runs on the driver before generation workers are created so trainer
-    and rollout actors receive one normalized precision contract.
-
-    ``entry_point`` names the calling algorithm so an unvalidated one warns
-    instead of appearing supported; see
-    ``NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS``.
-    """
-    generation_config = policy_config.get("generation") or {}
-    if generation_config.get("backend") != "vllm":
-        return
-    rollout = parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_config))
-    if rollout is None:
-        return
-    if entry_point not in NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS:
-        warnings.warn(
-            "generation.nvfp4_pertoken_rollout has end-to-end coverage on "
-            f"{sorted(NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS)} only. {entry_point} "
-            "reuses the same Megatron training worker and vLLM refit path, so the "
-            "mode is expected to work, but it has not been validated there.",
-            UserWarning,
-            stacklevel=2,
-        )
-
-    from transformers import AutoConfig
-
-    model_name = policy_config.get("model_name")
-    if not model_name:
-        raise ValueError(
-            "NVFP4 per-token boundary resolution requires policy.model_name"
-        )
-    overrides = policy_config.get("hf_config_overrides") or {}
-    hf_config = AutoConfig.from_pretrained(
-        model_name, trust_remote_code=True, **overrides
-    )
-    text_config = getattr(hf_config, "text_config", None)
-    num_hidden_layers = overrides.get("num_hidden_layers")
-    if num_hidden_layers is None:
-        num_hidden_layers = getattr(hf_config, "num_hidden_layers", None)
-    if num_hidden_layers is None and text_config is not None:
-        num_hidden_layers = getattr(text_config, "num_hidden_layers", None)
-    if num_hidden_layers is None:
-        raise ValueError(
-            "NVFP4 per-token boundary resolution requires num_hidden_layers "
-            "in the HF config"
-        )
-
-    megatron_cfg = policy_config.get("megatron_cfg") or {}
-    first_last_layers_bf16 = bool(megatron_cfg.get("first_last_layers_bf16", False))
-    num_start = int(
-        megatron_cfg.get(
-            "num_layers_at_start_in_bf16",
-            MCORE_DEFAULT_NUM_LAYERS_AT_START_IN_BF16,
-        )
-        or 0
-    )
-    num_end = int(
-        megatron_cfg.get(
-            "num_layers_at_end_in_bf16",
-            MCORE_DEFAULT_NUM_LAYERS_AT_END_IN_BF16,
-        )
-        or 0
-    )
-    raw_rollout = generation_config.setdefault("nvfp4_pertoken_rollout", {})
-    # A user-written value is only cross-checked; the Megatron boundary below
-    # is what the rollout ends up using.
-    expected_ignore = (
-        rollout.additional_ignore if "additional_ignore" in raw_rollout else None
-    )
-    resolved = resolve_boundary_ignore_patterns(
-        num_hidden_layers=int(num_hidden_layers),
-        first_last_layers_bf16=first_last_layers_bf16,
-        num_layers_at_start_in_bf16=num_start,
-        num_layers_at_end_in_bf16=num_end,
-        expected_additional_ignore=expected_ignore,
-    )
-    raw_rollout["additional_ignore"] = resolved
-    print(
-        "[nvfp4_pertoken] derived rollout BF16 decoder layers from Megatron: "
-        f"{resolved}",
-        flush=True,
-    )
-
-
-def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
-    """Preflight the model before vLLM performs constructed-model validation."""
-    if get_num_routed_experts(hf_config) is None:
-        architectures = getattr(hf_config, "architectures", []) or []
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires a model with routed "
-            f"experts; no routed-expert count was found for {architectures or 'the HF config'}."
-        )
 
 
 def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:

@@ -55,6 +55,7 @@ from typing import Any, Optional
 
 import ray
 
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
@@ -157,10 +158,12 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
             self._generation.clear_updatable_num_new_engines()
 
         pause_mode = self._generation.pause_generation_mode
-        # Each acquired state gets its own guard: anything that raises between
-        # pausing and the transfer -- invalidate_kv_cache or begin_weight_update
-        # -- must still resume generation, or every engine stays paused for the
-        # rest of the run with no error pointing at why.
+        # An incomplete online update leaves a mixture of checkpoint and
+        # kernel layouts. Keep those engines paused until the job is restarted.
+        online = parse_nvfp4_pertoken_rollout(self._generation.sglang_cfg) is not None
+        resume = not online
+        buckets_complete = False
+        self._stale = True
         try:
             self._generation.pause_generation(mode=pause_mode)
             if not self._generation.invalidate_kv_cache():
@@ -179,14 +182,16 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
                         sglang_quantization_cfg=sglang_quantization_cfg,
                     )
                 )
+                buckets_complete = True
             finally:
-                # Only closes a session that actually opened: if
-                # begin_weight_update raised, this inner block never ran.
-                self._generation.end_weight_update()
+                # Finalization reshuffles the whole model and refreshes scales
+                # used by captured graphs. A partial NVFP4 stream is unsafe.
+                if buckets_complete or not online:
+                    self._generation.end_weight_update()
+            resume = True
         finally:
-            # Resume on every path, so a failed refit leaves the engine usable
-            # instead of wedged in the update state.
-            self._generation.continue_generation()
+            if resume:
+                self._generation.continue_generation()
 
     def _timed_refit(self, timer: Optional[Timer]) -> None:
         timer_context = (

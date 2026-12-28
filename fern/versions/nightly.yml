@@ -443,7 +443,7 @@ navigation:
     - page: ModelOpt Real-Quant Refit Architecture
       path: ./nightly/pages/design-docs/modelopt-real-quant-architecture.md
       slug: modelopt-real-quant-architecture
-    - page: End-to-End W4A4 NVFP4 with Per-Token vLLM Rollout
+    - page: End-to-End W4A4 NVFP4 with Per-Token Rollout
       path: ./nightly/pages/design-docs/te-nvfp4-per-token-rollout.md
       slug: te-nvfp4-per-token-rollout
     - page: NCCL Reshard Refit (Experimental)

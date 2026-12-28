@@ -40,6 +40,7 @@ from nemo_rl.models.generation.disagg_layout import (
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.interfaces import DisaggConfig
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
     resolve_role_overrides,
@@ -53,7 +54,6 @@ from nemo_rl.models.generation.vllm.config import (
     VllmCheckpointEnginePluginConfig,
     VllmRefitConfig,
     VllmRefitSelector,
-    parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
 
@@ -223,19 +223,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # per-token nvfp4 rollout
     if rollout is not None:
-        # quantization
-        if generation.get("quant_cfg") is not None or generation.get("real_quant"):
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout is mutually exclusive with "
-                "generation.quant_cfg and generation.real_quant"
-            )
-
-        # refit transport
-        if transport is not None:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires refit_transport=null"
-            )
-
         # kv cache
         if vllm.get("kv_cache_dtype") != "auto":
             raise ValueError(
@@ -576,13 +563,17 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         reject_role_layouts_without_dynamo(generation)
 
 
-def _check_sglang(generation: GenerationConfig) -> None:
+def _check_sglang(config: BaseModel) -> None:
     """Check SGLang generation prerequisites."""
+    generation = cast("SGLangConfig", get_generation_config(config))
     if generation.get("sglang_cfg") is None:
         raise ValueError("SGLang generation requires generation.sglang_cfg.")
 
     # resolve config
-    sglang = cast("SGLangConfig", generation)["sglang_cfg"]
+    sglang = generation["sglang_cfg"]
+    policy = get_policy_config(config)
+    megatron = policy.get("megatron_cfg") if policy else None
+    runner = sglang.get("moe_runner_backend")
     router = sglang.get("sglang_router_config") or {}
     quantization = sglang.get("quantization")
     quantization_scheme = quantization.get("scheme") if quantization else None
@@ -592,6 +583,77 @@ def _check_sglang(generation: GenerationConfig) -> None:
         raise ValueError(
             f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
         )
+
+    if parse_nvfp4_pertoken_rollout(generation) is not None:
+        if sglang.get("dtype") not in (None, "bfloat16"):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires SGLang dtype=bfloat16"
+            )
+        if sglang.get("kv_cache_dtype") not in (None, "auto"):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
+            )
+        if (
+            policy
+            and sglang.get("model_path") is not None
+            and sglang["model_path"] != policy.get("model_name")
+        ):
+            raise ValueError(
+                "SGLang nvfp4_online derives BF16 boundaries from policy.model_name. "
+                "Remove the conflicting sglang_cfg.model_path."
+            )
+        # SGLang loads the source checkpoint directly, without policy HF overrides.
+        overrides = policy.get("hf_config_overrides") if policy else None
+        if overrides and any(
+            key in overrides
+            for key in (
+                "num_hidden_layers",
+                "hidden_size",
+                "moe_intermediate_size",
+                "num_experts",
+                "num_local_experts",
+                "n_routed_experts",
+                "text_config",
+            )
+        ):
+            raise ValueError(
+                "SGLang nvfp4_online requires the original checkpoint layout. "
+                "Remove structural policy.hf_config_overrides."
+            )
+        if runner not in (
+            None,
+            "auto",
+            "flashinfer_trtllm",
+            "flashinfer_trtllm_routed",
+        ):
+            raise ValueError(
+                "SGLang nvfp4_online requires moe_runner_backend=auto, flashinfer_trtllm or flashinfer_trtllm_routed"
+            )
+        # Only the routed runner restores the BF16 expert shapes for refit.
+        # MCore defaults each omitted boundary count to one.
+        if (
+            runner == "flashinfer_trtllm"
+            and is_megatron_enabled(megatron)
+            and megatron.get("first_last_layers_bf16")
+            and (
+                megatron.get("num_layers_at_start_in_bf16") != 0
+                or megatron.get("num_layers_at_end_in_bf16") != 0
+            )
+        ):
+            raise ValueError(
+                "BF16 boundary layers require moe_runner_backend=auto or "
+                "flashinfer_trtllm_routed for SGLang nvfp4_online refit."
+            )
+        if quantization and set(quantization) != {"scheme"}:
+            raise ValueError(
+                "Use generation.nvfp4_pertoken_rollout for NVFP4 and keep "
+                "sglang_cfg.quantization limited to scheme=bf16."
+            )
+        server = sglang.get("sglang_server_config") or {}
+        if server.get("pause_generation_mode") == "in_place":
+            raise ValueError(
+                "SGLang nvfp4_online refit requires pause_generation_mode=retract or abort"
+            )
 
     # managed router retry budgets
     if not router.get("use_external_router"):
@@ -893,13 +955,28 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     else:
         path = "policy.generation"
 
+    # Both per-token engines consume the default BF16 refit stream.
+    if parse_nvfp4_pertoken_rollout(generation) is not None:
+        # quantization
+        if generation.get("quant_cfg") is not None or generation.get("real_quant"):
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout is mutually exclusive with "
+                "generation.quant_cfg and generation.real_quant"
+            )
+
+        # refit transport
+        if transport is not None:
+            raise ValueError(
+                "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+            )
+
     # dispatch checks
     if dynamo:
         _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":
-        _check_sglang(generation)
+        _check_sglang(config)
     elif backend == "trtllm":
         _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
