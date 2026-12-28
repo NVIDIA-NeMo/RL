@@ -32,7 +32,6 @@ policy:
     backend: megatron
     refit_transport: mcore
     colocated:
-      enabled: true
       resources:
         gpus_per_node: ${cluster.gpus_per_node}
         num_nodes: 1
