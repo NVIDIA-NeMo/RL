@@ -912,6 +912,25 @@ def test_get_first_index_that_differs():
     assert get_first_index_that_differs("hello world", "hello") == 5
     assert get_first_index_that_differs("hi1", "hello2") == 1
     assert get_first_index_that_differs("hello2", "hi1") == 1
+    assert get_first_index_that_differs("", "hello") == 0
+    assert get_first_index_that_differs("héllo𝄞", "héllo𝄢") == 5
+
+
+def test_get_first_index_that_differs_does_not_walk_long_texts():
+    class Unwalkable(str):
+        def __iter__(self):
+            raise AssertionError("read one character at a time")
+
+    text = "ab\n<|" * 60_000
+    for position in (0, 1, 150_000, len(text) - 1):
+        changed = text[:position] + "X" + text[position + 1 :]
+        assert (
+            get_first_index_that_differs(Unwalkable(text), Unwalkable(changed))
+            == position
+        )
+    assert get_first_index_that_differs(
+        Unwalkable(text), Unwalkable(text + "tail")
+    ) == len(text)
 
 
 def test_message_log_to_flat_messages_with_packed_images() -> None:
