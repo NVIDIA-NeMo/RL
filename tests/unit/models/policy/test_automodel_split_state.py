@@ -662,6 +662,26 @@ def test_dispatch_requires_begin(worker):
         dispatch(worker)
 
 
+@pytest.mark.parametrize("aux,bias", [(0.01, 0.0), (0.0, 0.001)])
+def test_packed_router_rejection(worker, aux, bias):
+    gate = _real_gate()
+    gate.aux_loss_coeff, gate.bias_update_factor = aux, bias
+    worker.model.add_module("gate", gate)
+    with pytest.raises(ValueError, match="zero MoE router auxiliary"):
+        worker.configure_sequence_packing()
+
+
+def test_sequence_packing_rejects_native_qwen3_moe(worker):
+    from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+    model = Qwen3MoeForCausalLM.__new__(Qwen3MoeForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(model_type="qwen3_moe")
+    worker.model = model
+    with pytest.raises(ValueError, match="unsupported for native Qwen3 MoE"):
+        worker.configure_sequence_packing()
+
+
 def test_sequence_packing_rejects_native_qwen3_next(worker: Any) -> None:
     from nemo_automodel.components.models.qwen3_next.model import Qwen3NextForCausalLM
 
@@ -771,6 +791,18 @@ def partial_batch(worker: Any, *, masked: bool = False) -> None:
     )
     batch.to = lambda *args: batch
     worker.train_microbatch(batch)
+
+
+def test_packed_finish_counts_filtered_rows(worker, monkeypatch):
+    worker.enable_seq_packing = True
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda tensor, **kw: tensor.mul_(2)
+    )
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    monkeypatch.setattr(worker, "_is_replica_leader", lambda: True)
+    worker.finish_train_step_presharded(skipped_rows=2)
+    assert worker.scheduler.last_epoch == 1
 
 
 @pytest.mark.parametrize(

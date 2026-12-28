@@ -42,6 +42,7 @@ import ray
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
+from nemo_rl.config.utils import is_automodel_enabled
 from nemo_rl.data_plane import (
     KVBatchMeta,
     build_data_plane_client,
@@ -647,13 +648,22 @@ class TQPolicy(TQDriverMixin, Policy):
         # accumulate in their open-step state until finish_train_step).
         self.worker_group.get_all_worker_results(futures)
 
-    def finish_train_step(self) -> dict[str, Any]:
+    def finish_train_step(self, *, skipped_rows: int = 0) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
 
         Aggregates per-rank step results into one training-step output dict.
         """
+        # Only packed AutoModel workers validate the logical row count at commit.
+        kwargs = {}
+        if (
+            skipped_rows
+            and is_automodel_enabled(self.cfg.get("automodel_cfg"))
+            and self.cfg["sequence_packing"]["enabled"]
+        ):
+            kwargs["skipped_rows"] = skipped_rows
         futures = self.worker_group.run_all_workers_single_data(
             "finish_train_step_presharded",
+            **kwargs,
             **trace_context_kwargs(),
         )
         results = ray.get(futures)

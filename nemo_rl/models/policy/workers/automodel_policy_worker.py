@@ -1546,18 +1546,20 @@ class AutomodelPolicyWorkerImpl(
             dtype=self.dtype,
         )
 
-    def finish_train_step(self) -> dict[str, Any]:
+    def finish_train_step(self, *, skipped_rows: int = 0) -> dict[str, Any]:
         """Commit one update; a failed commit requires checkpoint recovery."""
         state = self._train_step_state
         if state is None or state.failed or state.num_chunks == 0:
             raise RuntimeError(
                 "finish requires a successfully completed dispatch and no failure"
             )
-        if self.enable_seq_packing and state.global_rows != state.gbs:
+        if self.enable_seq_packing and (
+            skipped_rows < 0 or state.global_rows + skipped_rows != state.gbs
+        ):
             state.failed = True
             raise RuntimeError(
                 "AutoModel SC packing requires a complete train batch before "
-                f"the optimizer update; received {state.global_rows} of "
+                f"the optimizer update; received {state.global_rows} and skipped {skipped_rows} of "
                 f"{state.gbs} samples. Abort this step."
             )
         if state.deferred_normalization:
