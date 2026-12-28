@@ -218,7 +218,7 @@ def test_failed_venv_build_is_retried_and_releases_placement_group(
     assert make_pg.call_count == build.call_count == remove_pg.call_count == 2
 
 
-@pytest.mark.parametrize("uv_frozen", [None, "", "0", "1", "TRUE", " on "])
+@pytest.mark.parametrize("uv_frozen", [None, "", "0", "1", "TRUE", " on ", "yes"])
 def test_shell_uv_lock_flag_matches_python(
     monkeypatch: pytest.MonkeyPatch, uv_frozen: str | None
 ) -> None:
