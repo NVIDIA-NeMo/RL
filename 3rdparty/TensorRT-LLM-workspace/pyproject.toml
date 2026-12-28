@@ -20,7 +20,7 @@
 #   - build / ninja / meson / patchelf  → build-time only, not runtime deps
 #   - cuda-core              → included in cuda-python>=13
 #   - graphviz / polygraphy / mcp  → optional dev/test tools
-#   - mooncake-transfer-engine-cuda13==0.3.14 → nemorl base pins 0.3.13.post1
+#   - mooncake-transfer-engine-cuda13==0.3.14 → pinned by the nemorl base
 #   - PyNvVideoCodec>=2.2.0  → royalty-sensitive FFmpeg codecs; stripped from
 #                              requirements.txt by tools/build-custom-trtllm.sh
 #                              and excluded via root override-dependencies.
