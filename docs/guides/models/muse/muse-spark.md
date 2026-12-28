@@ -166,6 +166,9 @@ so that refitted (unfolded) router weights are scaled correctly. Without it, the
 router weights end up `sqrt(32)` times too large after the first refit, and the
 generation KL error rises from about `1e-3` to about `0.25`.
 
+With BF16 experts on Blackwell (vLLM's unquantized FlashInfer TRT-LLM MoE backend), NeMo RL also restores the router scaling and the residual connections' cached coefficients after each refit. No configuration is needed.
+To confirm that the router scaling was applied, look for `refit: router output multiplier folded into <N> gate weights [gen]` in the log, printed once per vLLM worker and refit.
+
 ## GB200 Async Configuration
 
 [`grpo-muse-spark-816b-48n4g-async.yaml`](../../../../exp/grpo-muse-spark-816b-48n4g-async.yaml)
