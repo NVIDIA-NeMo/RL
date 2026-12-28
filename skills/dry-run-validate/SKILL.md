@@ -44,7 +44,7 @@ Read the text and JSON reports first. If expansion failed, report NO-GO with the
 
 Read `$OUT_DIR/report.json` (or `$OUT_DIR/report.txt`):
 - **Blocking checks** — Invalid configuration, impossible resource layouts and malformed model metadata still produce **NO-GO**. Estimated memory use alone never blocks a launch.
-- **Rollout memory** — Report **GO WITH WARNINGS** if the estimated weights and runtime exceed the vLLM pool, an explicit cache may exceed GPU capacity, or the cache may hold fewer than four full sequences. Check actual cache allocation and concurrency on the target GPU.
+- **Rollout memory** — Report **GO WITH WARNINGS** if automatic sizing leaves no space for cache, if an explicit cache plus weights and runtime may exceed GPU capacity, or if the cache may hold fewer than four full sequences. Check actual allocation and concurrency on the target GPU.
 - **Training memory** — Treat `policy_vram` as an order-of-magnitude estimate at the configured token budget. Use the reported severity, which compares the unrounded peak including CUDA context against per-GPU capacity. The existing `--safety-margin` reserves a fraction of capacity (default 0.10). Report the estimated peak, capacity and headroom after the margin.
 
 | Estimated training peak | Policy check | Verdict if no other issue applies |

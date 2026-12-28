@@ -461,6 +461,13 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     sglang = generation["sglang_cfg"]
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        server = sglang.get("sglang_server_config") or {}
+        if server.get("pause_generation_mode") == "in_place":
+            raise_unsupported_feature(
+                feature="pause_generation_mode='in_place'",
+                condition="refitting SGLang weights in SingleController",
+                suggestion="set pause_generation_mode='retract' to invalidate old KV entries.",
+            )
         # rollout health monitor
         fault_tolerance = SGLangFaultToleranceConfig.model_validate(
             sglang.get("sglang_fault_tolerance_config", {})

@@ -93,14 +93,14 @@ def test_sglang_reports_and_overrides(tmp_path, tp, expected):
     [
         # The schema accepts this temperature, but validation is disabled.
         (["policy.generation.val_temperature=0.6"], "sc_validator"),
-        (["policy.train_global_batch_size=bad"], "config_input"),
+        (["policy.train_global_batch_size=bad"], "sc_validator"),
         (["policy.generation.colocated.resources.num_nodes=2"], "topology"),
         (["policy.generation.vllm_cfg.tensor_parallel_size=0"], "gen_parallel"),
         (["policy.generation.vllm_cfg.gpu_memory_utilization=0"], "gen_parallel"),
         (["policy.generation.vllm_cfg.gpu_memory_utilization=1.2"], "gen_parallel"),
         (["policy.megatron_cfg.expert_tensor_parallel_size=2"], "policy_parallel"),
         (["+policy.generation.vllm_kwargs.kv_cache_memory_bytes=-1"], "gen_parallel"),
-        (["policy.logprob_chunk_size=128"], "policy_parallel"),
+        (["policy.logprob_chunk_size=128"], "sc_validator"),
         (
             [
                 "policy.sequence_packing.enabled=false",
@@ -291,7 +291,7 @@ def test_teacher_gpu_default_checked_against_cluster(tmp_path):
         expected=1,
     )
     assert any(
-        c["category"] == "topology"
+        c["category"] == "sc_validator"
         and c["severity"] == "FAIL"
         and "teacher" in c["message"]
         for c in report["checks"]
@@ -833,6 +833,55 @@ def test_unused_logprob_budget(tmp_path, recipe):
     ("recipe", "overrides", "expected_message"),
     [
         (
+            "grpo_math_1B_megatron_generation_colocated_single_controller.yaml",
+            [
+                "++policy.generation.mcore_generation_config.tensor_model_parallel_size=8"
+            ],
+            "Megatron inference TP*PP=8",
+        ),
+        (
+            "ppo_math_1B_megatron.yaml",
+            ["value.megatron_cfg.tensor_model_parallel_size=2"],
+            "does not divide training GPUs",
+        ),
+        (
+            "recipes/llm/mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml",
+            [
+                "on_policy_distillation.non_colocated_teachers.default_teacher_cfg.tensor_model_parallel_size=8"
+            ],
+            "must divide 4 GPUs",
+        ),
+        (
+            "grpo_rm_1B_megatron_single_controller.yaml",
+            ["env.reward_model.automodel_cfg.tensor_parallel_size=2"],
+            "Reward model TP * CP * PP",
+        ),
+        (
+            SGLANG,
+            [
+                "policy.generation.sglang_cfg.sglang_server_config.pause_generation_mode=in_place"
+            ],
+            "pause_generation_mode",
+        ),
+        (
+            MEGATRON,
+            [
+                "policy.generation.vllm_cfg.precision=fp8",
+                "~policy.generation.vllm_cfg.kv_cache_dtype",
+            ],
+            "kv_cache_dtype",
+        ),
+        (
+            MEGATRON,
+            ["+policy.generation.vllm_kwargs.gpu_memory_utilization=0.05"],
+            "only in vllm_cfg",
+        ),
+        (
+            MEGATRON,
+            ["policy.generation.vllm_cfg.tensor_parallel_size=1.5"],
+            "must be an integer",
+        ),
+        (
             PPO,
             [
                 "value.dynamic_batching.enabled=true",
@@ -1097,3 +1146,46 @@ def test_critic_budget_uses_padded_rollout_length(
         )
     else:
         assert report["status"] == "WARN"
+
+
+@pytest.mark.parametrize("budget", [32, 64])
+def test_packing_budget_must_fit_one_aligned_row(tmp_path: Path, budget: int) -> None:
+    report = _run(
+        tmp_path,
+        MEGATRON,
+        "--skip-tier2",
+        "policy.make_sequence_length_divisible_by=64",
+        f"policy.sequence_packing.train_mb_tokens={budget}",
+        expected=int(budget < 64),
+    )
+    if budget < 64:
+        assert any(
+            c["severity"] == "FAIL" and "must be at least 64" in c["message"]
+            for c in report["checks"]
+        )
+    else:
+        assert report["status"] == "WARN"
+
+
+@pytest.mark.parametrize("ignore", [False, True])
+def test_tp_accuracy_check_respects_launcher_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ignore: bool
+) -> None:
+    if ignore:
+        monkeypatch.setenv("NRL_IGNORE_TP_ACCURACY_CHECK", "1")
+    else:
+        monkeypatch.delenv("NRL_IGNORE_TP_ACCURACY_CHECK", raising=False)
+    report = _run(
+        tmp_path,
+        MEGATRON,
+        "--skip-tier2",
+        "cluster.gpus_per_node=8",
+        "policy.generation.colocated.resources.gpus_per_node=4",
+        "policy.megatron_cfg.tensor_model_parallel_size=4",
+        "policy.logprob_batch_size=8",
+        expected=int(not ignore),
+    )
+    assert any(
+        c["severity"] == "FAIL" and "logprob_batch_size" in c["message"]
+        for c in report["checks"]
+    ) == (not ignore)

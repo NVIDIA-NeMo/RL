@@ -73,6 +73,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     vllm = generation["vllm_cfg"]
+    if vllm.get("precision") == "fp8" and not vllm.get("kv_cache_dtype"):
+        raise ValueError(
+            "For FP8 weights, set vllm_cfg.kv_cache_dtype explicitly, e.g. auto."
+        )
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     rollout = parse_nvfp4_pertoken_rollout(generation)
     is_mx = vllm.get("is_mx")
@@ -81,6 +85,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
     transport = generation.get("refit_transport")
     vllm_kwargs = generation.get("vllm_kwargs") or {}
+    for key in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "gpu_memory_utilization",
+        "enforce_eager",
+        "max_model_len",
+    ):
+        if key in vllm_kwargs:
+            raise ValueError(f"Set {key} only in vllm_cfg, not in vllm_kwargs.")
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     async_engine = uses_async_rollouts(config, generation)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)

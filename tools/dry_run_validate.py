@@ -625,6 +625,14 @@ def run_sc_compatibility_checks(
             master = validate_config(
                 cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
             )
+            from nemo_rl.models.generation.vllm.config import (
+                materialize_vllm_video_config,
+            )
+
+            materialize_vllm_video_config(
+                cast(dict[str, Any], master.policy),
+                cast(dict[str, Any], master.data),
+            )
             validate_single_controller_config(master)
         for notice in notices:
             _add(results, 1, "sc_validator", "WARN", str(notice.message))
@@ -945,9 +953,23 @@ def _check_gen_parallelism(
                 "vLLM max_model_len must be positive.",
             )
             return
-        vtp = int(vcfg["tensor_parallel_size"])
-        vpp = int(vcfg["pipeline_parallel_size"])
-        vep = int(vcfg["expert_parallel_size"])
+        from pydantic import StrictInt, TypeAdapter
+
+        degree = TypeAdapter(StrictInt)
+        sizes = (
+            "tensor_parallel_size",
+            "pipeline_parallel_size",
+            "expert_parallel_size",
+        )
+        for key in sizes:
+            try:
+                degree.validate_python(vcfg[key])
+            except ValueError as exc:
+                raise ValueError(
+                    f"vllm_cfg.{key} must be an integer, got {vcfg[key]!r}. "
+                    "Fractions and infinity are invalid."
+                ) from exc
+        vtp, vpp, vep = (vcfg[key] for key in sizes)
         if any(size <= 0 for size in (vtp, vpp, vep)):
             _add(
                 results,
@@ -1055,7 +1077,23 @@ def _check_gen_parallelism(
     elif topo.generation_backend == "sglang":
         scfg = gen.get("sglang_cfg") or {}
         server = scfg.get("sglang_server_config") or {}
-        missing = [key for key in ("tp_size", "pp_size") if scfg.get(key) is None]
+        from nemo_rl.models.generation.sglang.config import SGLangServerConfig
+
+        required = (
+            "tp_size",
+            "pp_size",
+            "dp_size",
+            "ep_size",
+            "random_seed",
+            "skip_server_warmup",
+            "sglang_fault_tolerance_config",
+        )
+        missing = [key for key in required if scfg.get(key) is None]
+        if "context_length" not in scfg:
+            missing.append("context_length")
+        for key in sorted(SGLangServerConfig.__required_keys__):
+            if server.get(key) is None:
+                missing.append(f"sglang_server_config.{key}")
         engine_size = server.get("num_gpus_per_engine")
         if missing or engine_size is None:
             if engine_size is None:
@@ -1072,6 +1110,8 @@ def _check_gen_parallelism(
         gpus_per_engine = int(engine_size)
         spp = int(scfg["pp_size"])
         topo.gen_tp, topo.gen_pp = stp, spp
+        if scfg.get("ep_size") is not None:
+            topo.gen_ep = int(scfg["ep_size"])
         # SGLang currently supports one pipeline stage with one GPU per TP rank.
         if stp <= 0 or spp != 1 or gpus_per_engine != stp:
             _add(
@@ -1106,6 +1146,18 @@ def _check_gen_parallelism(
                 f"SGLang needs a positive multiple of {gpus_per_engine} GPUs within {inf_gpus} available, got {server_gpus}.",
             )
             return
+        # A cross-node SGLang engine uses every GPU allocated on each node.
+        per_node = topo.inference_gpus_per_node
+        if gpus_per_engine > per_node and gpus_per_engine % per_node:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                f"SGLang GPUs/engine ({gpus_per_engine}) must be a multiple of "
+                f"inference GPUs per node ({per_node}) when spanning nodes.",
+            )
+            return
         topo.gen_num_engines = server_gpus // gpus_per_engine
         _add(
             results,
@@ -1136,13 +1188,31 @@ def _check_token_budgets(
 ) -> None:
     """Check the microbatch limits consumed by each active train or forward pass."""
     dynamic = _deep_get(model, "dynamic_batching", "enabled", default=False)
-    if not dynamic and not _deep_get(
-        model, "sequence_packing", "enabled", default=False
-    ):
+    if "sequence_packing" not in model:
+        raise ValueError(
+            f"Set {role}.sequence_packing.enabled=false to disable packing."
+        )
+    if not dynamic and not model["sequence_packing"]["enabled"]:
         return
     mode = "dynamic_batching" if dynamic else "sequence_packing"
     settings = model[mode]
     minimum = 1
+    if not dynamic:
+        # Even the shortest nonempty row occupies one padding multiple.
+        if role == "policy":
+            minimum = int(model["make_sequence_length_divisible_by"])
+        else:
+            backend = _detect_policy_backend(model)
+            if backend == "megatron":
+                layout = model["megatron_cfg"]
+                tp = int(layout["tensor_model_parallel_size"])
+            else:
+                layout = model["automodel_cfg"]
+                tp = int(layout["tensor_parallel_size"])
+            cp = int(layout["context_parallel_size"])
+            minimum = tp * (2 * cp if cp > 1 else 1)
+        if minimum <= 0:
+            raise ValueError(f"{role} packing alignment must be positive.")
     if dynamic:
         rounding = int(settings.get("sequence_length_round") or 0)
         if rounding <= 0:
@@ -1425,6 +1495,15 @@ def check_topology_and_parallelism(
                 )
                 return None, results
         else:
+            if (
+                teacher_nodes
+                and not _is_single_controller_config(cfg)
+                and inference_gpus_per_node != gpus_per_node
+            ):
+                raise ValueError(
+                    "Classic GRPO with separate teachers needs full inference nodes. "
+                    f"Set policy.generation.colocated.resources.gpus_per_node={gpus_per_node}."
+                )
             train_nodes = policy_nodes - inference_nodes
             train_gpus_per_node = student_gpus_per_node
             if train_nodes <= 0:
@@ -1492,23 +1571,42 @@ def check_topology_and_parallelism(
                 )
     _check_policy_parallelism(policy, topo, results)
     if gen_backend == "vllm":
-        from nemo_rl.models.generation.vllm.config import merge_vllm_hf_overrides
-
-        # Startup merges in place. Preserve the expanded recipe for the report.
-        merge_vllm_hf_overrides(dict(gen.get("vllm_kwargs") or {}), policy)
+        try:
+            from nemo_rl.models.generation.vllm.config import merge_vllm_hf_overrides
+        except ImportError as exc:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "WARN",
+                f"Skipped vLLM override checks because a dependency is missing ({exc}).",
+            )
+        else:
+            # Startup merges in place. Preserve the expanded recipe for the report.
+            merge_vllm_hf_overrides(dict(gen.get("vllm_kwargs") or {}), policy)
     _check_gen_parallelism(gen, topo, results)
-    if gen_backend == "megatron" and not colocated:
+    if gen_backend == "megatron":
         from nemo_rl.models.generation.dynamo.config import dynamo_enabled
-        from nemo_rl.models.generation.megatron.config import (
-            merged_inference_megatron_cfg,
+        from nemo_rl.models.generation.megatron.megatron_generation import (
+            MegatronGeneration,
         )
 
         if not dynamo_enabled(gen):
-            # A separate inference policy can override the trainer's parallel sizes.
-            layout = merged_inference_megatron_cfg(cast("PolicyConfig", policy))
+            layout = MegatronGeneration.effective_megatron_cfg(
+                cast("PolicyConfig", policy)
+            )
             topo.gen_tp = layout["tensor_model_parallel_size"]
             topo.gen_pp = layout["pipeline_model_parallel_size"]
+            topo.gen_ep = layout["expert_model_parallel_size"]
             width = topo.gen_tp * topo.gen_pp
+            # Expert groups tile the same ranks independently of dense groups.
+            etp = layout["expert_tensor_parallel_size"]
+            expert_width = etp * topo.gen_ep * topo.gen_pp
+            if expert_width <= 0 or topo.inference_total_gpus % expert_width:
+                raise ValueError(
+                    f"Megatron inference ETP*EP*PP={expert_width} must divide "
+                    f"{topo.inference_total_gpus} GPUs."
+                )
             if width <= 0 or topo.inference_total_gpus % width:
                 _add(
                     results,
@@ -1534,20 +1632,38 @@ def check_external_paths(cfg: dict[str, Any]) -> list[CheckResult]:
     """Check local dataset paths and the YAML files used by NeMo Gym."""
     results: list[CheckResult] = []
     if _deep_get(cfg, "env", "should_use_nemo_gym", default=False):
-        paths = _deep_get(cfg, "env", "nemo_gym", "config_paths") or []
-        if isinstance(paths, str):
-            paths = [paths]
+        from pydantic import TypeAdapter
+
+        from nemo_rl.environments.nemo_gym_shards import parse_shard_plan
+
+        gym = _deep_get(cfg, "env", "nemo_gym") or {}
+        plan = parse_shard_plan(gym)
+        if plan is None:
+            paths = TypeAdapter(list[str]).validate_python(
+                gym.get("config_paths") or []
+            )
+        else:
+            paths = [p for shard in plan.shards for p in shard.config_paths]
         gym_root = REPO_ROOT / "3rdparty" / "Gym-workspace" / "Gym"
+        # Gym searches user-supplied component roots before local files.
+        extras = os.environ.get("NEMO_GYM_EXTRA_ROOTS", "").split(os.pathsep)
+        roots = [Path(root) for root in extras if root] + [Path.cwd(), gym_root]
         missing, bad_yaml = [], []
         for p in paths:
-            found = next(
-                (c for c in (Path(p), REPO_ROOT / p, gym_root / p) if c.exists()), None
-            )
+            found = next((root / p for root in roots if (root / p).is_file()), None)
             if found is None:
                 missing.append(p)
             else:
                 try:
-                    yaml.safe_load(found.read_text(encoding="utf-8"))
+                    document = yaml.safe_load(found.read_text(encoding="utf-8"))
+                    if isinstance(document, dict) and document.get("config_paths"):
+                        _add(
+                            results,
+                            1,
+                            "nemo_gym_paths",
+                            "WARN",
+                            f"Nested Gym config paths in {p} were not checked.",
+                        )
                 except Exception as exc:
                     bad_yaml.append(f"{p}: {exc}")
         if missing:
@@ -1691,13 +1807,14 @@ def parse_model_arch(config_json_path: Path) -> ModelArch:
         or tcfg.get("n_routed_experts")
         or 0
     )
-    top_k = int(
-        tcfg.get("num_experts_per_tok")
-        or tcfg.get("num_selected_experts")
-        or (1 if num_experts > 0 else 0)
-    )
+    # Preserve explicit zeros so the dimension checks below can reject them.
+    routing = tcfg.get("num_experts_per_tok")
+    if routing is None:
+        routing = tcfg.get("num_selected_experts")
+    top_k = int(routing if routing is not None else int(num_experts > 0))
     inter = int(tcfg.get("intermediate_size", hidden * 4))
-    moe_inter = int(tcfg.get("moe_intermediate_size") or inter)
+    moe_width = tcfg.get("moe_intermediate_size")
+    moe_inter = int(inter if moe_width is None else moe_width)
     shared_inter = int(tcfg.get("shared_expert_intermediate_size", 0) or 0)
 
     if inter <= 0 or moe_inter <= 0 or shared_inter < 0:
@@ -2419,6 +2536,20 @@ def main() -> int:
     slurm_gpus = allocation_count(
         args.slurm_gpus_per_node, "GPUS_PER_NODE", "SLURM_GPUS_ON_NODE"
     )
+    # ray.sub defaults to eight GPUs per node independently of Slurm's count.
+    if (
+        args.slurm_gpus_per_node is None
+        and not os.environ.get("GPUS_PER_NODE")
+        and slurm_gpus is not None
+        and slurm_gpus != 8
+    ):
+        _add(
+            all_results,
+            1,
+            "slurm_alloc",
+            "WARN",
+            f"If launching with ray.sub, set GPUS_PER_NODE={slurm_gpus} explicitly.",
+        )
     head_env = os.environ.get("DEDICATED_RAY_HEAD") or "0"
     dedicated_ray_head = args.dedicated_ray_head or head_env == "1"
     if head_env not in {"0", "1"}:
@@ -2432,7 +2563,9 @@ def main() -> int:
     topo: Optional[TopologySummary] = None
     arch: Optional[ModelArch] = None
 
-    if cfg is not None:
+    if cfg is not None and not any(
+        c.category == "outdated_keys" and c.severity == "FAIL" for c in all_results
+    ):
         runtime_cfg = cfg
         try:
             master = run_sc_compatibility_checks(cfg, all_results)
@@ -2446,13 +2579,32 @@ def main() -> int:
                     from nemo_rl.algorithms.opd import _opd_cfg
 
                     runtime_cfg["on_policy_distillation"] = _opd_cfg(master)
-            elif not _is_single_controller_config(cfg) and (
-                _is_ppo(cfg) or cfg.get("grpo") is not None
-            ):
-                validated = _validated_classic_config(cfg)
+            elif not _is_single_controller_config(cfg):
+                if not _is_ppo(cfg) and cfg.get("grpo") is None:
+                    raise ValueError("Expected a GRPO or PPO configuration.")
+                with (
+                    contextlib.redirect_stdout(sys.stderr),
+                    warnings.catch_warnings(record=True) as notices,
+                ):
+                    warnings.simplefilter("always", UserWarning)
+                    validated = _validated_classic_config(cfg)
+                for notice in notices:
+                    _add(
+                        all_results, 1, "classic_validator", "WARN", str(notice.message)
+                    )
                 runtime_cfg = {**cfg, "policy": validated.policy}
+                if not _is_ppo(cfg):
+                    from nemo_rl.algorithms.opd import _opd_cfg
+
+                    runtime_cfg["on_policy_distillation"] = _opd_cfg(validated)
             # Classic PPO always runs a separate pass. With incomplete validation,
             # the existing warning covers checks whose active passes are unknown.
+            if validated is not None:
+                from nemo_rl.config.utils import get_algo_config
+
+                # The launcher uses the schema defaults even when YAML omits them.
+                algo_key = "ppo" if _is_ppo(cfg) else "grpo"
+                runtime_cfg[algo_key] = dict(get_algo_config(validated))
             logprobs_required = validated is not None
             if validated is not None and (master is not None or not _is_ppo(cfg)):
                 from nemo_rl.config.utils import (
@@ -2473,17 +2625,57 @@ def main() -> int:
                     skip_policy_logprob(validated.loss_fn, algo)
                     and skip_reference_logprob(validated.loss_fn, algo)
                 )
-            topo, topo_results = check_topology_and_parallelism(
-                runtime_cfg,
-                slurm_nodes,
-                slurm_gpus,
-                dedicated_ray_head,
-                logprobs_required=logprobs_required,
-                validated_automodel=master is not None
-                and _detect_policy_backend(master.policy) == "automodel",
-            )
+            topo_results: list[CheckResult] = []
+            if not any(
+                r.category == "sc_validator" and r.severity == "FAIL"
+                for r in all_results
+            ):
+                topo, topo_results = check_topology_and_parallelism(
+                    runtime_cfg,
+                    slurm_nodes,
+                    slurm_gpus,
+                    dedicated_ray_head,
+                    logprobs_required=logprobs_required,
+                    validated_automodel=master is not None
+                    and _detect_policy_backend(master.policy) == "automodel",
+                )
             all_results.extend(topo_results)
+            if validated is not None and topo is not None:
+                # Classic GRPO and PPO set the bypass when forcing an on-policy ratio.
+                bypass = bool(os.environ.get("NRL_IGNORE_TP_ACCURACY_CHECK"))
+                if master is None:
+                    bypass |= validated.loss_fn.force_on_policy_ratio
+                policy = validated.policy
+                if (
+                    not bypass
+                    and topo.policy_tp >= 4
+                    and "logprob_batch_size" in policy
+                    and policy["logprob_batch_size"] != policy["train_micro_batch_size"]
+                ):
+                    raise ValueError(
+                        "At TP >= 4, match policy.logprob_batch_size to "
+                        "policy.train_micro_batch_size."
+                    )
             all_results.extend(check_external_paths(cfg))
+            if master is None and validated is not None and _is_ppo(cfg) and topo:
+                # Classic PPO always places the critic on the training cluster.
+                value = cast("PpoMaster", validated).value
+                critic = replace(
+                    topo, policy_backend=_detect_policy_backend(value), policy_dp=None
+                )
+                value_checks: list[CheckResult] = []
+                _check_policy_parallelism(value, critic, value_checks)
+                for check in value_checks:
+                    if check.severity == "FAIL":
+                        _add(all_results, 1, "value_parallel", "FAIL", check.message)
+                _check_token_budgets(
+                    value,
+                    "value",
+                    all_results,
+                    single_controller=False,
+                    rollout_length=validated.policy["max_total_sequence_length"],
+                    logprobs_required=True,
+                )
             if master is not None and topo is not None and topo.policy_dp:
                 value_dp = None
                 if master.ppo is not None and master.value is not None:
@@ -2553,11 +2745,18 @@ def main() -> int:
                             )
                     except ValueError as exc:
                         _add(all_results, 1, "batch_alignment", "FAIL", str(exc))
+        except ImportError as exc:
+            _add(
+                all_results,
+                1,
+                "validation",
+                "WARN",
+                f"Validation incomplete due to a missing dependency ({exc}).",
+            )
         except (
             TypeError,
             ValueError,
             AttributeError,
-            ImportError,
             KeyError,
             OverflowError,
         ) as exc:
@@ -2635,6 +2834,14 @@ def main() -> int:
                             args.cuda_context_gb,
                             args.safety_margin,
                         )
+                    )
+                except ImportError as exc:
+                    _add(
+                        all_results,
+                        2,
+                        "tier2_vram",
+                        "WARN",
+                        f"Memory estimates incomplete due to a missing dependency ({exc}).",
                     )
                 except Exception as exc:
                     _add(
