@@ -495,7 +495,7 @@ explicit = true
 managed = true
 # Same uv everywhere: uv.lock is written and checked by one version, the one the image installs
 # (UV_VERSION in docker/Dockerfile*). Bump them together and relock in the same PR.
-required-version = "==0.13.7"
+required-version = "==0.13.6"
 environments = [
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'",
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'aarch64'",

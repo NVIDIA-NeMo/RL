@@ -102,10 +102,10 @@ NeMo RL requires one exact uv version, set by `required-version` in `pyproject.t
 
 Quick install of that version:
 ```sh
-curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.6/install.sh | sh
 ```
 
-If you installed uv with pip instead, use `pip install uv==0.13.7`.
+If you installed uv with pip instead, use `pip install uv==0.13.6`.
 
 ## Create Virtual Environment
 
