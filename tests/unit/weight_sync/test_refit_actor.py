@@ -21,7 +21,6 @@ import pytest
 import ray
 from ray import cloudpickle
 
-from nemo_rl.weight_sync.factory import validate_refit_actor_transport
 from nemo_rl.weight_sync.refit_actor import (
     RemoteWeightSynchronizer,
     _disarm_synchronizer,
@@ -137,42 +136,6 @@ def test_restarted_shard_handle_reaches_actor(remote):
     generation.worker_group.workers[1] = "w1-restarted"
     result = proxy.sync_weights()
     assert result["workers"] == ["w0", "w1-restarted"]
-
-
-@pytest.mark.parametrize(
-    ("backend", "refit_transport"),
-    [("vllm", None), ("vllm", "nccl_reshard"), ("trtllm", None)],
-)
-def test_nccl_transports_are_accepted(backend, refit_transport):
-    validate_refit_actor_transport(
-        generation_backend=backend, colocated=False, refit_transport=refit_transport
-    )
-
-
-@pytest.mark.parametrize(
-    ("backend", "refit_transport"),
-    [
-        ("vllm", "nixl"),
-        ("vllm", "vllm_zmq_sparse"),
-        ("megatron", None),
-        ("megatron", "mcore"),
-        ("sglang", None),
-    ],
-)
-def test_non_nccl_transports_are_rejected(backend, refit_transport):
-    with pytest.raises(ValueError, match="NCCL refit transports"):
-        validate_refit_actor_transport(
-            generation_backend=backend,
-            colocated=False,
-            refit_transport=refit_transport,
-        )
-
-
-def test_colocated_generation_is_rejected():
-    with pytest.raises(ValueError, match="non-colocated"):
-        validate_refit_actor_transport(
-            generation_backend="vllm", colocated=True, refit_transport=None
-        )
 
 
 def _kill_and_wait(actor):

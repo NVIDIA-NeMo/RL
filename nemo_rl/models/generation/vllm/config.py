@@ -15,7 +15,7 @@
 import copy
 import warnings
 from collections.abc import Mapping
-from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
 from pydantic import (
     BaseModel,
@@ -26,7 +26,6 @@ from pydantic import (
     PositiveInt,
 )
 
-from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
@@ -39,7 +38,6 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NvFp4PerTokenRolloutConfig,
     resolve_boundary_ignore_patterns,
 )
-from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
@@ -208,11 +206,8 @@ class VllmSpecificArgs(TypedDict):
     refit_with_reload_api: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
-
-
-# Read by the removed Nemotron-H fp32 LM-head source patch. Rejected in configs
-# so recipes that still set it fail instead of silently running a bf16 head.
-LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR = "NRL_VLLM_FP32_LM_HEAD"
+    pow2_weight_scaling_factors: NotRequired[bool]
+    pow2_activation_scaling_factors: NotRequired[bool]
 
 
 def vllm_fp32_lm_head_enabled(
@@ -396,179 +391,12 @@ def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
     return logprobs_mode
 
 
-def resolve_vllm_kv_cache_dtype(vllm_cfg: VllmSpecificArgs) -> str:
-    """Return the selected cache format and validate dynamic FP8 precision."""
-    kv_cache_dtype = vllm_cfg["kv_cache_dtype"]
-    if kv_cache_dtype == "fp8_per_token_head" and vllm_cfg.get("precision") != "fp8":
-        raise ValueError("fp8_per_token_head requires precision='fp8'")
-    return kv_cache_dtype
-
-
-def validate_vllm_quantization_config(config: VllmConfig) -> None:
-    """Reject quantization options that would otherwise be silently ignored."""
-    vllm_cfg = config.get("vllm_cfg")
-    if vllm_cfg is None:
-        return
-    if vllm_cfg.get("kv_cache_dtype") == "fp8_per_token_head":
-        resolve_vllm_kv_cache_dtype(vllm_cfg)
-        if config.get("real_quant"):
-            raise ValueError("fp8_per_token_head does not support real_quant")
-        vllm_kwargs = config.get("vllm_kwargs") or {}
-        attention_config = vllm_kwargs.get("attention_config") or {}
-        for backend in (
-            vllm_kwargs.get("attention_backend"),
-            attention_config.get("backend"),
-        ):
-            if backend is not None and backend != "TRITON_ATTN":
-                raise ValueError(
-                    "kv_cache_dtype='fp8_per_token_head' requires TRITON_ATTN; "
-                    "set vllm_kwargs.attention_backend or "
-                    "vllm_kwargs.attention_config.backend to 'TRITON_ATTN'. "
-                    f"Got {backend!r}."
-                )
-    refit_prequantize = vllm_cfg.get("refit_prequantize")
-    if refit_prequantize is not None and not isinstance(refit_prequantize, bool):
-        raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize must be a boolean."
-        )
-    if refit_prequantize and not (
-        vllm_cfg.get("precision") == "fp8" and vllm_cfg.get("is_mx") is True
-    ):
-        raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize requires "
-            "precision='fp8' and is_mx=true."
-        )
-    if refit_prequantize and config.get("refit_transport") == "nccl_reshard":
-        raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
-            "nccl_reshard; that transport owns its weight-format conversion."
-        )
-    if refit_prequantize and vllm_cfg.get("refit_with_reload_api"):
-        raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
-            "refit_with_reload_api; prequantized refit uses receiver scale names "
-            "that are not accepted by vLLM's native reload path."
-        )
-
-
-def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
-    """Reject async-actor options that would otherwise be silently ignored."""
-    vllm_cfg = config.get("vllm_cfg")
-    if vllm_cfg is None:
-        return
-    api_server_count = vllm_cfg.get("http_api_server_count", 1)
-    if api_server_count < 1:
-        raise ValueError("http_api_server_count must be a positive integer")
-    if api_server_count > 1:
-        if not (vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")):
-            raise ValueError(
-                "Multiple API servers require async_engine=true and expose_http_server=true"
-            )
-        if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
-            raise ValueError("Multiple HTTP API servers do not support sparse refit")
-        vllm_kwargs = config.get("vllm_kwargs") or {}
-        data_parallel_size = vllm_kwargs.get("data_parallel_size")
-        tp_size = vllm_cfg.get("tensor_parallel_size")
-        ep_size = vllm_cfg.get("expert_parallel_size")
-        if (
-            (data_parallel_size is not None and data_parallel_size != 1)
-            or vllm_kwargs.get("data_parallel_backend") == "ray"
-            or (
-                tp_size is not None
-                and ep_size is not None
-                and resolve_vllm_dp_size(tp_size, ep_size) != 1
-            )
-        ):
-            raise ValueError(
-                "Multiple HTTP API servers require local vLLM DP=1 and "
-                "data_parallel_backend other than 'ray'"
-            )
-    if vllm_cfg.get("flat_logprobs") and not (
-        vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")
-    ):
-        raise ValueError(
-            "policy.generation.vllm_cfg.flat_logprobs only applies to requests "
-            "through the async engine's HTTP server; it requires async_engine: true "
-            "and expose_http_server: true."
-        )
-    scheduling_policy = (config.get("vllm_kwargs") or {}).get("scheduling_policy")
-    if vllm_cfg.get("prioritize_later_turns") and scheduling_policy != "priority":
-        raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns requires "
-            "policy.generation.vllm_kwargs.scheduling_policy='priority', which "
-            f"NeMo-Gym setup sets; got {scheduling_policy!r}."
-        )
-    aging_s = vllm_cfg.get("turn_priority_aging_s")
-    if aging_s is not None:
-        if not vllm_cfg.get("prioritize_later_turns"):
-            raise ValueError(
-                "policy.generation.vllm_cfg.turn_priority_aging_s ages the turn "
-                "priorities of prioritize_later_turns, which is not set. Set "
-                "prioritize_later_turns: true or unset turn_priority_aging_s."
-            )
-        if aging_s <= 0:
-            raise ValueError(
-                "policy.generation.vllm_cfg.turn_priority_aging_s must be positive, "
-                f"got {aging_s}."
-            )
-    if vllm_cfg.get("packed_capture_logprobs") and not vllm_cfg.get("flat_logprobs"):
-        raise ValueError(
-            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
-            f"flat_logprobs: true, got {vllm_cfg.get('flat_logprobs')!r}"
-        )
-    budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
-    if budget_ms is not None:
-        if not vllm_cfg.get("async_engine"):
-            raise ValueError(
-                "policy.generation.vllm_cfg.output_loop_yield_budget_ms requires "
-                "async_engine: true."
-            )
-        if budget_ms <= 0:
-            raise ValueError(
-                "policy.generation.vllm_cfg.output_loop_yield_budget_ms must be "
-                f"positive (or null to disable), got {budget_ms}."
-            )
-    interval_ms = vllm_cfg.get("actor_gil_switch_interval_ms")
-    threshold = vllm_cfg.get("actor_gc_threshold")
-    for key, set_ in (
-        ("actor_gil_switch_interval_ms", interval_ms is not None),
-        ("actor_gc_freeze", bool(vllm_cfg.get("actor_gc_freeze"))),
-        ("actor_gc_threshold", threshold is not None),
-    ):
-        if set_ and not vllm_cfg.get("async_engine"):
-            raise ValueError(
-                f"policy.generation.vllm_cfg.{key} requires async_engine: true."
-            )
-    if interval_ms is not None and interval_ms <= 0:
-        raise ValueError(
-            "policy.generation.vllm_cfg.actor_gil_switch_interval_ms must be "
-            f"positive (or null for Python's default), got {interval_ms}."
-        )
-    if threshold is not None and (
-        len(threshold) != 3
-        or any(
-            not isinstance(x, int) or isinstance(x, bool) or x < 0 for x in threshold
-        )
-    ):
-        raise ValueError(
-            "policy.generation.vllm_cfg.actor_gc_threshold must be three "
-            f"non-negative integers [gen0, gen1, gen2] (or null), got {threshold}."
-        )
-
-
 def enable_vllm_turn_priority(config: VllmConfig) -> None:
     """Serve vLLM with the priority scheduling policy for ``prioritize_later_turns``.
 
     NeMo-Gym setup calls this; Gym's policy model server sends the priorities.
     """
     vllm_kwargs = config.setdefault("vllm_kwargs", {})
-    if vllm_kwargs.get("scheduling_policy") not in (None, "priority"):
-        raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns runs vLLM with "
-            "scheduling_policy='priority', but policy.generation.vllm_kwargs."
-            f"scheduling_policy is {vllm_kwargs['scheduling_policy']!r}. Remove "
-            "vllm_kwargs.scheduling_policy, or set prioritize_later_turns to false."
-        )
     vllm_kwargs["scheduling_policy"] = "priority"
 
 
@@ -766,54 +594,6 @@ def normalize_nvfp4_pertoken_policy_config(
     )
 
 
-def validate_nvfp4_pertoken_generation(
-    config: VllmConfig, *, is_eval: bool
-) -> NvFp4PerTokenRolloutConfig | None:
-    """Reject topology and rollout combinations unsupported by per-token NVFP4."""
-    rollout = parse_nvfp4_pertoken_rollout(config)
-    if rollout is None:
-        return None
-    if is_eval:
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout does not support standalone evaluation"
-        )
-    if config.get("quant_cfg") is not None or config.get("real_quant"):
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout is mutually exclusive with "
-            "generation.quant_cfg and generation.real_quant"
-        )
-    if config.get("refit_transport") is not None:
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires refit_transport=null"
-        )
-    vllm_cfg = config["vllm_cfg"]
-    if vllm_cfg["pipeline_parallel_size"] > 1:
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "
-            "a stage that owns quantized layers rejects another stage's expert "
-            "weights during refit. Set generation.vllm_cfg.pipeline_parallel_size=1."
-        )
-    if vllm_cfg.get("expert_parallel_size") != 1:
-        raise ValueError("generation.nvfp4_pertoken_rollout requires vLLM EP=1")
-    if vllm_cfg.get("kv_cache_dtype") != "auto":
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
-        )
-    if vllm_cfg.get("precision") != "bfloat16":
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
-        )
-    speculative_config = (config.get("vllm_kwargs") or {}).get("speculative_config")
-    if speculative_config and not (
-        isinstance(speculative_config, dict)
-        and speculative_config.get("num_speculative_tokens") == 0
-    ):
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout does not support speculative decoding"
-        )
-    return rollout
-
-
 def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
     """Preflight the model before vLLM performs constructed-model validation."""
     if get_num_routed_experts(hf_config) is None:
@@ -824,89 +604,10 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
         )
 
 
-NATIVE_MXFP8_LINEAR_KERNELS = {
-    "flashinfer_cutedsl": "FlashInferCutedslMxfp8LinearKernel",
-    "flashinfer_trtllm": "FlashInferTrtllmMxfp8LinearKernel",
-}
-
-
-def _requested_linear_backend(config: VllmConfig) -> str | None:
-    vllm_kwargs = config.get("vllm_kwargs") or {}
-    kernel_config = vllm_kwargs.get("kernel_config") or {}
-    backend = vllm_kwargs.get("linear_backend")
-    if isinstance(backend, str):
-        backend = backend.lower().replace("-", "_")
-    if backend in (None, "auto") and isinstance(kernel_config, Mapping):
-        backend = kernel_config.get("linear_backend") or backend
-    return backend.lower().replace("-", "_") if isinstance(backend, str) else None
-
-
-def _reject_native_mxfp8_linear_refit_transport(
-    config: VllmConfig, transport: str
-) -> None:
-    """Reject native MXFP8 linear kernels on refit transports that bypass reload."""
-    vllm_cfg = config.get("vllm_cfg") or {}
-    if not (vllm_cfg.get("precision") == "fp8" and vllm_cfg.get("is_mx") is True):
-        return
-    linear_backend = _requested_linear_backend(config)
-    if linear_backend not in NATIVE_MXFP8_LINEAR_KERNELS:
-        return
-    raise ValueError(
-        f"refit_transport={transport!r} does not support native MXFP8 linear "
-        f"kernels (linear_backend={linear_backend!r}). Use refit_transport=null "
-        "(collective/IPC) or a non-native linear_backend."
-    )
-
-
 def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
-    """Validate the selected refit transport and resolve its scoped defaults."""
-    validate_vllm_quantization_config(config)
-    rollout = parse_nvfp4_pertoken_rollout(config)
-    if cast(dict[str, Any], config).get("checkpoint_engine") is not None:
-        raise ValueError(
-            "policy.generation.checkpoint_engine was replaced by "
-            "policy.generation.refit_transport='nixl' and "
-            "policy.generation.refit_cfg.nixl."
-        )
-    transport = config.get("refit_transport")
-    if rollout is not None and transport is not None:
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires refit_transport=null"
-        )
-    if transport is None:
+    """Resolve transport-scoped defaults for downstream refit consumers."""
+    if config.get("refit_transport") in (None, "nccl_reshard"):
         return None
-    _reject_native_mxfp8_linear_refit_transport(config, transport)
-    if transport == "nccl_reshard":
-        # nccl_reshard doesn't takes refit_cfg.
-        return None
-    if transport not in get_args(VllmRefitSelector) and ":" not in transport:
-        raise ValueError(
-            f"Unknown vLLM refit transport {transport!r}: expected null, "
-            "'nccl_reshard', 'vllm_s3_sparse', 'vllm_zmq_sparse', 'nixl', or a "
-            "'module:ClassName' checkpoint-engine path."
-        )
-    # The encoder-cache reset is implemented only on the collective/IPC and
-    # nccl_reshard async refit paths (both returned above). Fail loudly rather
-    # than let other transports silently keep stale multimodal encoder outputs
-    # across weight updates. Some callers re-validate partial generation
-    # configs (e.g. worker-side NIXL setup), so vllm_cfg may be absent here.
-    vllm_cfg = config.get("vllm_cfg")
-    if vllm_cfg and vllm_cfg.get("reset_encoder_cache_after_weight_update"):
-        raise ValueError(
-            "vllm_cfg.reset_encoder_cache_after_weight_update is not supported "
-            f"with refit_transport={transport!r}: this transport's refit path "
-            "does not reset the multimodal encoder cache, so stale multimodal "
-            "embeddings would silently survive weight updates. Supported "
-            "transports: null (collective/IPC) and 'nccl_reshard'."
-        )
-    refit_config = VllmRefitConfig.model_validate(config.get("refit_cfg") or {})
-    if ":" in transport:
-        plugin_config = (refit_config.model_extra or {}).get(transport)
-        if plugin_config is None:
-            raise ValueError(
-                f"Custom checkpoint-engine transport {transport!r} requires "
-                f"policy.generation.refit_cfg[{transport!r}]."
-            )
-        VllmCheckpointEnginePluginConfig.model_validate(plugin_config)
-    config["refit_cfg"] = refit_config
-    return refit_config
+    refit = VllmRefitConfig.model_validate(config.get("refit_cfg") or {})
+    config["refit_cfg"] = refit
+    return refit

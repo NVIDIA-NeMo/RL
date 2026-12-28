@@ -24,10 +24,13 @@ AutoModel supports text GRPO on dense and MoE models with full-parameter trainin
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
+Packing, CPU offload, HSDP, draft training, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
+
+Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
 
@@ -179,7 +182,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
     This reload API path has the same limitations described in [Weight Refit](/guides/refit#vllm-reload-api).
 
-3. **One RL step = one training batch.** The batch a step trains on is the whole step (see `validate_single_controller_config` in [nemo_rl/algorithms/single_controller_utils/config.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/single_controller_utils/config.py)). A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently; the exemplar defaults the critic count to `${ppo.ppo_epochs}`.
+3. **One RL step = one training batch.** [`validate_config`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/config/validation/__init__.py) checks at startup that the training batch covers the entire step. A GRPO step is also one optimizer step. A PPO step applies `ppo.ppo_epochs` actor updates and `ppo.critic_ppo_epochs` critic updates over that same batch. Both counts must be at least 1 and can be configured independently. The exemplar defaults the critic count to `${ppo.ppo_epochs}`.
 
     ```python
     num_prompts_per_step * num_generations_per_prompt == policy.train_global_batch_size
@@ -697,7 +700,8 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 The SC path is still under active development. Feature gaps are tracked in [issue #2625](https://github.com/NVIDIA-NeMo/RL/issues/2625). Notable items:
 
 - Multimodal/VLM PPO is supported with vLLM generation and Megatron policy/value workers for Qwen2.5-VL-style wrappers. The critic must use the same VLM as the policy. The validated path uses TP=2, PP=1, CP=1, and no sequence packing; wrappers that self-pack or slice context-parallel inputs are not yet supported by the value worker. See the [multimodal PPO guide](/guides/ppo#multimodal-ppo).
-- Multimodal/VLM GRPO is supported with Megatron generation. Set `policy.is_vlm: true`; see the [CLEVR Single-Controller recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml).
+- For multimodal/VLM GRPO, set `policy.is_vlm: true` and leave `grpo.deduplicate_multimodal_data` disabled. SingleController stores media per completion.
+  Use [AutoModel full-batch training](#automodel-full-batch-baseline) with disaggregated async vLLM or use Megatron generation as shown in the [CLEVR Single-Controller recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-8n4g-megatron-single-controller-async.v1.yaml).
 - NeMo-Gym token capture also supports Omni dynamic-resolution images and native video rollouts with async vLLM generation and a Megatron learner, and with Megatron Inference generation through the same media columns and finalizer (the expanded-prefix splicing that backend adds is described in [Token-capture ledger](/design-docs/token-capture-ledger#multimodal-rollouts-on-megatron-inference)).
   With `token_capture.enabled: true` and the VLM processor configured, workers capture the processed media used for inference together with each call's token delta.
   RL hands the owned tensors (`imgs`, `imgs_sizes`, and optional `num_frames`) to Gym's `complete_call_from_response` as opaque attachments, and the TQ sink writes them in the same `put` as the token columns, so `staged` coordinates acknowledge tokens and pixels together and a failed write is `capture_failed` at call time. Tensors keep their native shapes and dtypes on the wire; two per-row flags (`media_present`, `media_has_frames`) mark which rows carry pixels and whether they are video. Media-enabled staging partitions carry these columns on every row; text-only runs register and read none of them.
@@ -727,7 +731,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM: non-colocated only (`trtllm_cfg.async_engine: true`) with Megatron policy workers only (AutoModel is not supported); colocated inference, fleet health/shard restart, refit deadline, VLM token capture, `top_logprobs` with `token_capture`, router replay, and generation router are not supported.
-- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
+- [Training-time validation](#training-time-validation) is supported for GRPO with direct, non-colocated vLLM (native environments or NeMo Gym) or non-colocated SGLang (native environments).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration requires `source_min < source_max`.
@@ -746,10 +750,13 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | Setting | Behavior |
 | --- | --- |
 | `grpo.val_at_start`, `grpo.val_period`, `grpo.val_start_at`, `grpo.val_at_end` | Evaluate at step zero, on absolute multiples of the period at or above the start step, or at the final step. |
-| `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, evaluation batch size, and completions per prompt. |
+| `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, number of prompts loaded per DataLoader batch, and completions per prompt. |
+| `async_rl.max_inflight_val_prompts` | Limit concurrent validation prompts across all batches. Set a positive integer or leave it at `null` to inherit `async_rl.max_inflight_prompts`. Training concurrency stays unchanged. |
 | `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
 | `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+
+If training samples eight completions per prompt and validation samples one, the same prompt limit gives validation one eighth as many concurrent completions. For example, set `async_rl.max_inflight_prompts=8` and `async_rl.max_inflight_val_prompts=120` to allow up to 120 validation prompts at once, even with `grpo.val_batch_size=32`. As soon as a slot opens, validation can start the next prompt even if earlier batches are still running. Size the limit for the generation and environment capacity, accounting for `grpo.val_num_generations_per_prompt` completions per prompt.
 
 Periodic and final validation require a sampler other than `queue_recycle`, whose completed queue may need trainer consumption before in-flight rollouts can finish.
 Validation logs its metrics under `validation/` and writes completion records to `val_data_step{N}.jsonl`.

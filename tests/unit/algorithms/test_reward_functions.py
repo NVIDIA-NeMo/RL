@@ -24,6 +24,7 @@ from nemo_rl.algorithms.grpo import (
     add_grpo_token_loss_masks_and_generation_logprobs,
     scale_rewards,
 )
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
@@ -31,23 +32,23 @@ from nemo_rl.algorithms.reward_functions import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
 
-def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
-    algo = algorithm_type(reward_scaling=scaling)
+def _check_rewards(algo: GRPOConfig | PPOConfig) -> None:
     config = MasterConfig.model_construct(
-        grpo=algo if algorithm_type is GRPOConfig else None,
-        ppo=algo if algorithm_type is PPOConfig else None,
-        policy={
-            "megatron_cfg": {"enabled": True},
-            "generation": {"backend": "vllm", "vllm_cfg": {}},
-        },
+        grpo=algo if isinstance(algo, GRPOConfig) else None,
+        ppo=algo if isinstance(algo, PPOConfig) else None,
+        loss_fn=ClippedPGLossConfig(),
     )
-    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_common(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def _check_reward_shaping(**settings) -> None:
+    _check_rewards(GRPOConfig(reward_shaping=RewardShapingConfig(**settings)))
 
 
 class TestRewardScalingValidation:
@@ -62,7 +63,7 @@ class TestRewardScalingValidation:
         config = RewardScalingConfig(
             enabled=True, target_min=target_min, target_max=target_max
         )
-        _check_reward_scaling(config)
+        _check_rewards(GRPOConfig(reward_scaling=config))
         assert (config.target_min, config.target_max) == (target_min, target_max)
 
     @pytest.mark.parametrize(("source_min", "source_max"), [(1.0, 1.0), (1.0, 0.0)])
@@ -70,9 +71,11 @@ class TestRewardScalingValidation:
         self, source_min: float, source_max: float
     ) -> None:
         with pytest.raises(ValueError, match="reward_scaling.source_min"):
-            _check_reward_scaling(
-                RewardScalingConfig(
-                    enabled=True, source_min=source_min, source_max=source_max
+            _check_rewards(
+                GRPOConfig(
+                    reward_scaling=RewardScalingConfig(
+                        enabled=True, source_min=source_min, source_max=source_max
+                    )
                 )
             )
 
@@ -82,7 +85,7 @@ class TestRewardScalingValidation:
             source_min=1.0,
             source_max=1.0,
         )
-        _check_reward_scaling(config)
+        _check_rewards(GRPOConfig(reward_scaling=config))
         assert not config.enabled
 
     @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
@@ -99,8 +102,10 @@ class TestRewardScalingValidation:
         bounds: dict[str, float],
     ) -> None:
         with pytest.raises(ValueError, match="reward_scaling"):
-            _check_reward_scaling(
-                RewardScalingConfig(enabled=True, **bounds), algorithm_type
+            _check_rewards(
+                algorithm_type(
+                    reward_scaling=RewardScalingConfig(enabled=True, **bounds)
+                )
             )
 
 
@@ -111,7 +116,7 @@ class TestRewardShapingValidation:
     def test_warns_when_the_buffer_covers_the_response_length(
         self, max_response_length: int, recwarn: pytest.WarningsRecorder
     ) -> None:
-        RewardShapingConfig(
+        _check_reward_shaping(
             enabled=True,
             overlong_buffer_length=512,
             overlong_buffer_penalty=1,
@@ -127,74 +132,71 @@ class TestRewardShapingValidation:
             assert "reward_shaping.overlong_buffer_length=512" in message
 
     def test_accepts_a_zero_overlong_penalty(self) -> None:
-        RewardShapingConfig(
+        _check_reward_shaping(
             enabled=True,
             overlong_buffer_length=512,
             overlong_buffer_penalty=0,
             max_response_length=4096,
         )
 
-    @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+    @pytest.mark.parametrize("enabled", [False, True])
     @pytest.mark.parametrize(
-        ("buffer_length", "penalty", "max_length", "coef"),
+        ("field", "value"),
         [
-            (None, 1.0, 4096, None),
-            (512, None, 4096, None),
-            (512, 1.0, None, None),
-            (0, 1.0, 4096, None),
-            (-1, 1.0, 4096, None),
-            (512, -1.0, 4096, None),
-            (512, math.nan, 4096, None),
-            (512, math.inf, 4096, None),
-            (512, -math.inf, 4096, None),
-            (512, 1.0, 4096, -0.1),
-            (512, 1.0, 4096, 1.1),
+            ("overlong_buffer_length", 0),
+            ("overlong_buffer_length", -1),
+            ("overlong_buffer_penalty", -1.0),
+            ("overlong_buffer_penalty", math.nan),
+            ("overlong_buffer_penalty", -math.inf),
+            ("overlong_buffer_penalty", math.inf),
+            ("stop_properly_penalty_coef", -0.1),
+            ("stop_properly_penalty_coef", 1.1),
         ],
     )
-    def test_algorithm_reports_the_invalid_shaping_field(
-        self,
-        algorithm_type: type[GRPOConfig] | type[PPOConfig],
-        buffer_length: int | None,
-        penalty: float | None,
-        max_length: int | None,
-        coef: float | None,
-    ) -> None:
-        # Revalidate an existing model too, including settings mutated after loading.
-        shaping = RewardShapingConfig.model_construct(
-            enabled=True,
-            overlong_buffer_length=buffer_length,
-            overlong_buffer_penalty=penalty,
-            max_response_length=max_length,
-            stop_properly_penalty_coef=coef,
-        )
+    def test_rejects_invalid_shaping_field(self, enabled, field, value) -> None:
+        settings = {field: value}
         with pytest.raises(ValidationError) as error:
-            algorithm_type(reward_shaping=shaping)
-        assert error.value.errors()[0]["loc"] == ("reward_shaping",)
+            RewardShapingConfig(enabled=enabled, **settings)
+        assert error.value.errors()[0]["loc"] == (field,)
+
+    @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
+    @pytest.mark.parametrize(
+        "missing",
+        ["overlong_buffer_length", "overlong_buffer_penalty", "max_response_length"],
+    )
+    def test_overlong_shaping_requires_all_settings(
+        self, algorithm_type, missing
+    ) -> None:
+        settings = {
+            "enabled": True,
+            "overlong_buffer_length": 512,
+            "overlong_buffer_penalty": 1.0,
+            "max_response_length": 4096,
+        }
+        del settings[missing]
+        shaping = RewardShapingConfig(**settings)
+        with pytest.raises(ValueError, match=missing):
+            _check_rewards(algorithm_type(reward_shaping=shaping))
 
     @pytest.mark.parametrize("coef", [0.0, 0.5, 1.0])
-    def test_truncation_mode_accepts_ignored_invalid_dapo_settings(
+    def test_truncation_mode_skips_overlong_checks(
         self, coef: float, recwarn: pytest.WarningsRecorder
     ) -> None:
-        RewardShapingConfig(
+        _check_reward_shaping(
             enabled=True,
             stop_properly_penalty_coef=coef,
-            overlong_buffer_length=0,
-            overlong_buffer_penalty=math.nan,
-            max_response_length=-1,
+            overlong_buffer_length=512,
+            max_response_length=256,
         )
         assert not recwarn
 
-    def test_disabled_shaping_accepts_ignored_invalid_settings(
-        self, recwarn: pytest.WarningsRecorder
-    ) -> None:
-        RewardShapingConfig(
-            enabled=False,
-            overlong_buffer_length=0,
-            overlong_buffer_penalty=math.inf,
-            max_response_length=-1,
-            stop_properly_penalty_coef=-1.0,
-        )
-        assert not recwarn
+    def test_disabled_shaping_defaults_to_unset_fields(self) -> None:
+        shaping = RewardShapingConfig()
+        assert not shaping.enabled
+        assert shaping.overlong_buffer_length is None
+        assert shaping.overlong_buffer_penalty is None
+        assert shaping.stop_properly_penalty_coef is None
+        _check_rewards(GRPOConfig(reward_shaping=shaping))
 
 
 def test_reward_scaling_disabled():
@@ -432,35 +434,6 @@ def test_reward_shaping_disabled_does_not_save_unshaped_reward():
     assert "unshaped_total_reward" not in result_batch
 
 
-def test_reward_shaping_missing_config_values():
-    """Test that missing required DAPO config values raise ValueError."""
-    batch = create_mock_batch_with_responses(
-        num_samples=1, response_lengths=[20], initial_rewards=[1.0]
-    )
-
-    config = RewardShapingConfig(
-        enabled=False,
-        overlong_buffer_penalty=0.1,
-        max_response_length=25,
-    )
-    config.enabled = True
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-    config.overlong_buffer_length = 5
-    config.overlong_buffer_penalty = None
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-    config.overlong_buffer_penalty = 0.1
-    config.max_response_length = None
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-
 def test_reward_shaping_missing_assistant_response():
     """Test that missing assistant response raises assertion error."""
     # Create a batch with only user messages (no assistant responses)
@@ -646,25 +619,13 @@ def test_stop_properly_penalty_boundary_coefs():
     assert torch.allclose(result["total_reward"], torch.tensor([1.0, 0.5]), atol=1e-6)
 
 
-def test_stop_properly_penalty_error_cases():
-    """Test error handling for invalid coef and missing truncated field."""
+def test_stop_properly_penalty_requires_truncated_field():
     batch = create_mock_batch_with_responses(
         num_samples=2, response_lengths=[10, 20], initial_rewards=[1.0, 0.5]
     )
 
-    # Missing truncated field
     config = RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.5)
     with pytest.raises(AssertionError, match="truncated field not found"):
-        apply_reward_shaping(batch, config)
-
-    # Invalid coef values
-    batch["truncated"] = torch.tensor([False, True])
-    config.stop_properly_penalty_coef = -0.1
-    with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
-        apply_reward_shaping(batch, config)
-
-    config.stop_properly_penalty_coef = 1.5
-    with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
         apply_reward_shaping(batch, config)
 
 
@@ -753,13 +714,13 @@ def test_stop_properly_alone_still_ignores_the_overlong_settings(capsys):
 
 @pytest.mark.parametrize(
     ("buffer_length", "penalty", "max_length"),
-    [(None, 1.0, 4096), (512, None, 4096), (512, 1.0, None), (0, 1.0, 4096)],
+    [(None, 1.0, 4096), (512, None, 4096), (512, 1.0, None)],
 )
 def test_combine_stop_properly_and_overlong_validates_the_overlong_settings(
     buffer_length: int | None, penalty: float | None, max_length: int | None
 ):
-    with pytest.raises(ValidationError):
-        RewardShapingConfig(
+    with pytest.raises(ValueError, match="overlong|unset"):
+        _check_reward_shaping(
             enabled=True,
             overlong_buffer_length=buffer_length,
             overlong_buffer_penalty=penalty,
@@ -770,8 +731,8 @@ def test_combine_stop_properly_and_overlong_validates_the_overlong_settings(
 
 
 def test_combine_flag_without_stop_properly_coef_is_rejected():
-    with pytest.raises(ValidationError, match="needs stop_properly_penalty_coef"):
-        RewardShapingConfig(
+    with pytest.raises(ValueError, match="needs stop_properly_penalty_coef"):
+        _check_reward_shaping(
             enabled=True,
             overlong_buffer_length=512,
             overlong_buffer_penalty=1.0,
@@ -781,8 +742,8 @@ def test_combine_flag_without_stop_properly_coef_is_rejected():
 
 
 def test_clamp_flag_ignored_by_truncation_mode_is_rejected():
-    with pytest.raises(ValidationError, match="has no effect"):
-        RewardShapingConfig(
+    with pytest.raises(ValueError, match="has no effect"):
+        _check_reward_shaping(
             enabled=True,
             overlong_buffer_length=512,
             overlong_buffer_penalty=1.0,
@@ -793,8 +754,8 @@ def test_clamp_flag_ignored_by_truncation_mode_is_rejected():
 
 
 def test_combine_mode_error_does_not_suggest_the_truncation_penalty():
-    with pytest.raises(ValidationError) as error:
-        RewardShapingConfig(
+    with pytest.raises(ValueError, match="overlong|unset") as error:
+        _check_reward_shaping(
             enabled=True,
             stop_properly_penalty_coef=0.5,
             combine_stop_properly_and_overlong=True,

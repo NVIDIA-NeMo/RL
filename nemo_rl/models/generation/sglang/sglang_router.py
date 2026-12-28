@@ -33,15 +33,6 @@ from nemo_rl.utils.venvs import make_actor_runtime_env
 logger = logging.getLogger(__name__)
 
 
-def _validate_router_retry_options(router_cfg: SGLangRouterConfig) -> None:
-    """Reject invalid managed-router attempt and circuit-breaker budgets."""
-    for key in ("retry_max_retries", "cb_failure_threshold"):
-        if key in router_cfg:
-            value = router_cfg[key]
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{key} must be a positive integer, got {value!r}")
-
-
 def run_router(args):
     from sglang_router.launch_router import launch_router
 
@@ -58,7 +49,6 @@ class RouterActor:
     """
 
     def init(self, router_cfg: SGLangRouterConfig) -> tuple[str, int]:
-        _validate_router_retry_options(router_cfg)
         from sglang_router.launch_router import RouterArgs
 
         router_ip = _wrap_ipv6(get_host_info()[1])
@@ -134,7 +124,6 @@ def _start_router(
         )
         return router_cfg["sglang_router_ip"], router_cfg["sglang_router_port"], None
 
-    _validate_router_retry_options(router_cfg)
     router_actor = RouterActor.options(
         runtime_env=make_actor_runtime_env(
             "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"

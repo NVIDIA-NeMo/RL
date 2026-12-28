@@ -63,7 +63,13 @@ from nemo_rl.algorithms.utils import (
     print_performance_metrics,
     set_seed,
 )
-from nemo_rl.config.utils import get_inference_resources, get_required_env_names
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import (
+    get_inference_resources,
+    get_reward_model_config,
+    get_reward_model_reservation,
+    uses_reward_model,
+)
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
 from nemo_rl.data.dataloader import CyclingDataLoader
@@ -342,7 +348,6 @@ def setup(
     policy_config = master_config.policy
     value_config = master_config.value
     generation_config = master_config.policy["generation"]
-    env_configs = master_config.env
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     ppo_config = master_config.ppo
     data_config = master_config.data
@@ -431,28 +436,20 @@ def setup(
     backend = generation_config["backend"]
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
 
-    reward_model_enabled = "reward_model" in get_required_env_names(data_config)
     segment_size = cluster_config.segment_size
 
-    total_nodes = cluster_config.num_nodes
-    if reward_model_enabled:
-        rm_resource = env_configs["reward_model"]["resources"]
-        rm_nodes = rm_resource["num_nodes"]
-        rm_gpus_per_node = rm_resource["gpus_per_node"]
-    else:
-        rm_nodes = 0
-        rm_gpus_per_node = 0
-
-    if total_nodes == 1:
-        policy_nodes = total_nodes
-    else:
-        policy_nodes = total_nodes - rm_nodes
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.PPO)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(
+        reward_model, cluster_config.num_nodes
+    )
+    policy_nodes = cluster_config.num_nodes - rm_nodes
 
     if colocated_inference:
-        if total_nodes == 1:
-            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
-        else:
-            policy_gpus_per_node = cluster_config.gpus_per_node
+        policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
 
         cluster = RayVirtualCluster(
             name="ppo_policy_cluster",
@@ -472,13 +469,12 @@ def setup(
         train_nodes = policy_nodes
 
         inference_nodes, inference_gpus_per_node = get_inference_resources(
-            generation_config, policy_nodes
+            generation_config
         )
         shared_node_inference = policy_nodes == 1
 
         if shared_node_inference:
-            reward_gpus_to_subtract = rm_gpus_per_node if total_nodes == 1 else 0
-            train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
+            train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
         else:
             train_nodes -= inference_nodes
 

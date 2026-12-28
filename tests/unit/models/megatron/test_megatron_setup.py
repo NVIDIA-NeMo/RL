@@ -39,6 +39,26 @@ import pytest
 import torch
 import yaml
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
+from nemo_rl.models.policy import Fp4Config
+from tests.unit.models.generation.config_validation import GenerationTestConfig
+
+
+def _check_megatron_policy(config):
+    config["megatron_cfg"]["enabled"] = True
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
+
+
 # The BF16 decoder-layer boundary a 48-layer model with 2 start / 4 end layers
 # resolves to. The driver derives this and writes it into the rollout config;
 # the Megatron worker verifies against it.
@@ -806,21 +826,12 @@ class TestApplyModelOverrides:
             _merge_model_overrides(model_cfg, overrides)
 
     def test_rejects_first_class_megatron_config_conflict(self):
-        """A first-class field cannot also be supplied through model_overrides."""
-        from nemo_rl.models.megatron.setup import (
-            _validate_model_override_conflicts,
-        )
-
         with pytest.raises(
             ValueError,
-            match=(
-                "policy.megatron_cfg.model_overrides.tensor_model_parallel_size "
-                "conflicts with policy.megatron_cfg.tensor_model_parallel_size"
-            ),
+            match="policy.megatron_cfg.model_overrides.tensor_model_parallel_size conflicts with policy.megatron_cfg.tensor_model_parallel_size",
         ):
-            _validate_model_override_conflicts(
-                {"model_overrides": {"tensor_model_parallel_size": 2}},
-                {"tensor_model_parallel_size": 2},
+            _check_megatron_policy(
+                {"megatron_cfg": {"model_overrides": {"tensor_model_parallel_size": 2}}}
             )
 
 
@@ -853,26 +864,13 @@ class TestApplyParallelismConfig:
         assert model_cfg.context_parallel_size == 1
 
     def test_context_parallel_requires_sequence_packing(self):
-        """Test that context parallelism > 1 requires sequence packing."""
-        from nemo_rl.models.megatron.setup import _apply_parallelism_config
-
-        model_cfg = MagicMock()
-        config = {
-            "megatron_cfg": {
-                "tensor_model_parallel_size": 1,
-                "pipeline_model_parallel_size": 1,
-                "num_layers_in_first_pipeline_stage": None,
-                "num_layers_in_last_pipeline_stage": None,
-                "sequence_parallel": False,
-                "context_parallel_size": 2,
-            },
-            "sequence_packing": {"enabled": False},
-        }
-
-        with pytest.raises(AssertionError) as exc_info:
-            _apply_parallelism_config(model_cfg, config)
-
-        assert "Sequence Packing must be enabled" in str(exc_info.value)
+        with pytest.raises(ValueError, match="policy.sequence_packing.enabled=true"):
+            _check_megatron_policy(
+                {
+                    "megatron_cfg": {"context_parallel_size": 2},
+                    "sequence_packing": {"enabled": False},
+                }
+            )
 
     def test_context_parallel_with_sequence_packing(self):
         """Test context parallelism with sequence packing enabled."""
@@ -1220,58 +1218,6 @@ class TestApplyMoeConfig:
 
         megatron_cfg.validate.assert_called_once_with()
         assert model_cfg.moe_hybridep_pad_uneven_dispatch_inputs is True
-
-    def test_hybridep_input_prepadding_requires_flex_dispatcher(self, monkeypatch):
-        from nemo_rl.models.megatron.setup import _apply_moe_config
-
-        monkeypatch.setenv("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", "8")
-        monkeypatch.setenv("USE_MNNVL", "0")
-        model_cfg = SimpleNamespace(
-            moe_hybridep_pad_uneven_dispatch_inputs=True,
-        )
-        config = self._base_moe_cfg(
-            expert_model_parallel_size=8,
-            moe_token_dispatcher_type="alltoall",
-            moe_flex_dispatcher_backend="hybridep",
-            moe_hybridep_prepad_packed_inputs=True,
-            pipeline_model_parallel_size=1,
-            mtp_num_layers=0,
-        )
-        config["sequence_packing"] = {"enabled": True}
-
-        with pytest.raises(ValueError, match="flex token dispatcher"):
-            _apply_moe_config(model_cfg, config)
-
-    @pytest.mark.parametrize(
-        ("overrides", "message"),
-        [
-            ({"pipeline_model_parallel_size": 8}, "pipeline parallel size 1"),
-            ({"mtp_num_layers": 1}, "MTP disabled"),
-        ],
-    )
-    def test_hybridep_input_prepadding_rejects_unsupported_layouts(
-        self, monkeypatch, overrides, message
-    ):
-        from nemo_rl.models.megatron.setup import _apply_moe_config
-
-        monkeypatch.setenv("NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN", "8")
-        monkeypatch.setenv("USE_MNNVL", "0")
-        model_cfg = SimpleNamespace(
-            moe_hybridep_pad_uneven_dispatch_inputs=True,
-        )
-        megatron_overrides = {
-            "expert_model_parallel_size": 8,
-            "moe_flex_dispatcher_backend": "hybridep",
-            "moe_hybridep_prepad_packed_inputs": True,
-            "pipeline_model_parallel_size": 1,
-            "mtp_num_layers": 0,
-            **overrides,
-        }
-        config = self._base_moe_cfg(**megatron_overrides)
-        config["sequence_packing"] = {"enabled": True}
-
-        with pytest.raises(ValueError, match=message):
-            _apply_moe_config(model_cfg, config)
 
     def test_non_hybridep_preserves_uneven_dispatch_padding_default(self):
         from nemo_rl.models.megatron.setup import _apply_moe_config
@@ -2023,11 +1969,12 @@ class TestApplyPrecisionConfig:
 
     def test_fp4_param_rejects_generation_refit(self):
         """Reject FP4 parameter storage when generation requires weight refit."""
-        from nemo_rl.models.megatron.setup import _apply_precision_config
 
         config = {
             "generation": {"backend": "vllm"},
             "megatron_cfg": {
+                "enabled": True,
+                "pipeline_model_parallel_size": 1,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2037,8 +1984,12 @@ class TestApplyPrecisionConfig:
             },
         }
 
-        with pytest.raises(ValueError, match="no FP4 parameter-and-scale export path"):
-            _apply_precision_config(SimpleNamespace(), config, torch.bfloat16)
+        with pytest.raises(
+            ValueError, match="fp4_param=true.*generation is configured"
+        ):
+            check_policy_support(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     def test_fp4_param_allows_training_without_refit(self):
         """Allow FP4 parameter storage when no generation refit is configured."""
@@ -2061,39 +2012,20 @@ class TestApplyPrecisionConfig:
         assert model_cfg.fp4_param is True
 
     def test_fp8_and_fp4_are_mutually_exclusive(self):
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         with pytest.raises(ValueError, match="cannot both"):
-            _apply_precision_config(
-                SimpleNamespace(),
+            _check_megatron_policy(
                 {
                     "megatron_cfg": {
-                        "pipeline_dtype": "bfloat16",
-                        "fp8_cfg": {
-                            "enabled": True,
-                            "fp8": "e4m3",
-                            "fp8_recipe": "default",
-                            "fp8_param": False,
-                        },
-                        "fp4_cfg": {"enabled": True},
+                        "fp8_cfg": {"enabled": True},
+                        "fp4_cfg": Fp4Config(enabled=True, fp4="e2m1"),
                     }
-                },
-                torch.bfloat16,
+                }
             )
 
     def test_fp4_requires_format_when_enabled(self):
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
-        with pytest.raises(KeyError, match="'fp4'"):
-            _apply_precision_config(
-                SimpleNamespace(),
-                {
-                    "megatron_cfg": {
-                        "pipeline_dtype": "bfloat16",
-                        "fp4_cfg": {"enabled": True},
-                    }
-                },
-                torch.bfloat16,
+        with pytest.raises(ValueError, match="fp4_cfg.fp4"):
+            _check_megatron_policy(
+                {"megatron_cfg": {"fp4_cfg": Fp4Config(enabled=True)}}
             )
 
     def test_fp4_rejects_unknown_fields(self):
@@ -2142,8 +2074,6 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_validated_training_contract(self, policy_update):
         from pathlib import Path
 
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         config = {
             "precision": "bfloat16",
             "generation": {
@@ -2151,6 +2081,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2180,7 +2111,9 @@ class TestApplyPrecisionConfig:
                     config["megatron_cfg"][key] = value
 
         with pytest.raises(ValueError, match="requires policy.precision"):
-            _apply_precision_config(_nvfp4_model_config(), config, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     @patch("nemo_rl.models.megatron.setup.load_quantization_recipe")
     def test_nvfp4_pertoken_accepts_complete_training_contract(self, mock_load_recipe):
@@ -2249,6 +2182,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {"enabled": True, "fp4": "e2m1"},
                 "te_precision_config_file": str(recipe_path),
@@ -2274,14 +2208,14 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_each_env_variable(
         self, nvfp4_policy: dict[str, Any], variable: str, value: str | None
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         env_vars = nvfp4_policy["megatron_cfg"]["env_vars"]
         expected = env_vars.pop(variable)
         if value is not None:
             env_vars[variable] = value
         with pytest.raises(ValueError, match="invalid env values") as exc_info:
-            _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+            )
         message = str(exc_info.value)
         assert f"{variable}={expected}" in message
         assert f"invalid env values: {{{variable!r}: {value!r}}}" in message
@@ -2292,13 +2226,13 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_stochastic_rounding_flag_is_optional(
         self, nvfp4_policy: dict[str, Any]
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         assert (
             "NVTE_NVFP4_DISABLE_STOCHASTIC_ROUNDING"
             not in nvfp4_policy["megatron_cfg"]["env_vars"]
         )
-        _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+        check_cross_section(
+            GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+        )
 
     @pytest.mark.parametrize("evaluation", [False, True])
     def test_nvfp4_pertoken_accepts_arbitrary_recipe_keys(
@@ -2807,57 +2741,29 @@ class TestApplyPerformanceConfig:
         assert model_cfg.fine_grained_activation_offloading is False
         assert model_cfg.offload_modules == []
 
-    @pytest.mark.parametrize(
-        "offload_modules",
-        [[], None, "moe_act", 42],
-        ids=["empty_list", "none", "string", "int"],
-    )
+    @pytest.mark.parametrize("offload_modules", [[], None, "moe_act", 42])
     def test_fine_grained_activation_offloading_invalid_modules_raises(
         self, offload_modules
     ):
-        """offload_modules must be a non-empty list when feature is enabled."""
-        from nemo_rl.models.megatron.setup import _apply_performance_config
-
-        model_cfg = MagicMock()
-        model_cfg.gated_linear_unit = True
-        config = {
-            "megatron_cfg": {
-                "activation_checkpointing": False,
-                "apply_rope_fusion": False,
-                "bias_activation_fusion": False,
-                "gradient_accumulation_fusion": False,
-                "use_fused_weighted_squared_relu": False,
-                "fine_grained_activation_offloading": True,
-                "offload_modules": offload_modules,
-            }
-        }
-
         with pytest.raises(
             ValueError, match="offload_modules must be a non-empty list"
         ):
-            _apply_performance_config(model_cfg, config)
+            _check_megatron_policy(
+                {
+                    "megatron_cfg": {
+                        "fine_grained_activation_offloading": True,
+                        "offload_modules": offload_modules,
+                    }
+                }
+            )
 
     def test_fine_grained_activation_offloading_missing_modules_raises(self):
-        """When enabled but offload_modules key is absent, defaults to None → raises."""
-        from nemo_rl.models.megatron.setup import _apply_performance_config
-
-        model_cfg = MagicMock()
-        model_cfg.gated_linear_unit = True
-        config = {
-            "megatron_cfg": {
-                "activation_checkpointing": False,
-                "apply_rope_fusion": False,
-                "bias_activation_fusion": False,
-                "gradient_accumulation_fusion": False,
-                "use_fused_weighted_squared_relu": False,
-                "fine_grained_activation_offloading": True,
-            }
-        }
-
         with pytest.raises(
             ValueError, match="offload_modules must be a non-empty list"
         ):
-            _apply_performance_config(model_cfg, config)
+            _check_megatron_policy(
+                {"megatron_cfg": {"fine_grained_activation_offloading": True}}
+            )
 
     @pytest.mark.parametrize(
         "offload_module",
@@ -2973,13 +2879,11 @@ class TestApplyPerformanceConfig:
 
 @pytest.mark.mcore
 class TestValidateOptimizerConfig:
-    """Tests for _validate_optimizer_config function."""
+    """Megatron optimizer requirements."""
 
     @pytest.mark.parametrize("optimizer", ["adam", "sgd"])
     def test_cpu_offload_accepts_fractional_offload(self, optimizer):
         """Supported optimizers delegate fractional offload to MCore."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -2992,13 +2896,11 @@ class TestValidateOptimizerConfig:
             }
         }
 
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize("fraction", [-0.1, 0.0, 1.1])
     def test_cpu_offload_rejects_invalid_fraction(self, fraction):
         """Enabled CPU offload requires a fraction in the interval (0, 1]."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3010,12 +2912,10 @@ class TestValidateOptimizerConfig:
         }
 
         with pytest.raises(ValueError, match=r"0 < optimizer_offload_fraction <= 1"):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     def test_cpu_offload_with_full_fraction(self):
         """Test that CPU offload works with full fraction."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3029,12 +2929,10 @@ class TestValidateOptimizerConfig:
         }
 
         # Should not raise
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_cpu_offload_requires_distributed_optimizer(self):
         """CPU offload is unsupported by the non-distributed BF16 wrapper."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3050,15 +2948,13 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="optimizer_cpu_offload=True requires use_distributed_optimizer=True",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     @pytest.mark.parametrize("optimizer", ["lion", "muon"])
     def test_cpu_offload_rejects_optimizers_without_hybrid_device_support(
         self, optimizer
     ):
         """Pinned MCore only constructs HybridDeviceOptimizer for Adam and SGD."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3075,12 +2971,10 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="optimizer_cpu_offload=True requires optimizer to be adam or sgd",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
     def test_no_cpu_offload(self):
         """Test configuration without CPU offload."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3092,12 +2986,10 @@ class TestValidateOptimizerConfig:
         }
 
         # Should not raise
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_missing_transfer_overlap_uses_disabled_default(self):
         """Older configs may omit the newly exposed transfer-overlap setting."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3108,12 +3000,10 @@ class TestValidateOptimizerConfig:
             }
         }
 
-        _validate_optimizer_config(config)
+        _check_megatron_policy(config)
 
     def test_transfer_overlap_requires_cpu_offload(self):
         """Transfer overlap is invalid when CPU offload is disabled."""
-        from nemo_rl.models.megatron.setup import _validate_optimizer_config
-
         config = {
             "megatron_cfg": {
                 "optimizer": {
@@ -3128,17 +3018,15 @@ class TestValidateOptimizerConfig:
             ValueError,
             match="overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True",
         ):
-            _validate_optimizer_config(config)
+            _check_megatron_policy(config)
 
 
 @pytest.mark.mcore
 class TestValidateChunkingConfig:
-    """Tests for _validate_chunking_config function."""
+    """Megatron chunking requirements."""
 
     def test_logprob_chunk_requires_defer_fp32_logits(self):
         """Test that logprob chunking requires defer_fp32_logits=True."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": 1024,
             "megatron_cfg": {
@@ -3146,15 +3034,13 @@ class TestValidateChunkingConfig:
             },
         }
 
-        with pytest.raises(AssertionError) as exc_info:
-            _validate_chunking_config(config)
+        with pytest.raises(ValueError) as exc_info:
+            _check_megatron_policy(config)
 
         assert "defer_fp32_logits must be True" in str(exc_info.value)
 
     def test_logprob_chunk_with_defer_fp32_logits(self):
         """Test that logprob chunking works with defer_fp32_logits=True."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": 1024,
             "megatron_cfg": {
@@ -3163,7 +3049,7 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize(
         "logprob_chunk_size",
@@ -3172,8 +3058,6 @@ class TestValidateChunkingConfig:
     )
     def test_no_chunking_skips_validation(self, logprob_chunk_size):
         """Test that validation is skipped when chunking is disabled."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "logprob_chunk_size": logprob_chunk_size,
             "megatron_cfg": {
@@ -3182,12 +3066,10 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     def test_missing_logprob_chunk_size(self):
         """Test that missing logprob_chunk_size is handled."""
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = {
             "megatron_cfg": {
                 "defer_fp32_logits": False,
@@ -3195,7 +3077,7 @@ class TestValidateChunkingConfig:
         }
 
         # Should not raise
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @staticmethod
     def _reuse_config(**overrides):
@@ -3208,9 +3090,7 @@ class TestValidateChunkingConfig:
         return config
 
     def test_logits_storage_reuse_with_fused_chunked_packing(self):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
-        _validate_chunking_config(self._reuse_config())
+        _check_megatron_policy(self._reuse_config())
 
     @pytest.mark.parametrize(
         "overrides",
@@ -3224,18 +3104,14 @@ class TestValidateChunkingConfig:
         ids=["no-chunk", "zero-chunk", "no-packing", "unfused", "fuse-unset"],
     )
     def test_logits_storage_reuse_rejects_paths_that_ignore_it(self, overrides):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(**overrides)
         with pytest.raises(ValueError, match="reuse_logits_storage=true requires"):
-            _validate_chunking_config(config)
+            _check_megatron_policy(config)
 
     def test_logits_storage_reuse_off_skips_its_checks(self):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(sequence_packing={"enabled": False})
         config["megatron_cfg"]["reuse_logits_storage"] = False
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize(
         "generation",
@@ -3243,22 +3119,18 @@ class TestValidateChunkingConfig:
         ids=["top-k", "top-p"],
     )
     def test_logits_storage_reuse_rejects_training_filtering(self, generation):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(generation=generation)
         with pytest.raises(ValueError, match="top-k/top-p filtering"):
-            _validate_chunking_config(config)
+            _check_megatron_policy(config)
 
         # Filtering alone is fine when the reuse is off.
         config["megatron_cfg"]["reuse_logits_storage"] = False
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
     @pytest.mark.parametrize("top_k", [None, -1], ids=["none", "negative"])
     def test_logits_storage_reuse_with_unfiltered_generation(self, top_k):
-        from nemo_rl.models.megatron.setup import _validate_chunking_config
-
         config = self._reuse_config(generation={"top_k": top_k, "top_p": 1.0})
-        _validate_chunking_config(config)
+        _check_megatron_policy(config)
 
 
 @pytest.mark.mcore
@@ -4066,32 +3938,14 @@ class TestValidateAndSetConfig:
     """Tests for validate_and_set_config function."""
 
     def test_reward_model_not_supported(self):
-        """Test that reward models are not supported."""
-        from nemo_rl.models.megatron.setup import validate_and_set_config
-
-        config = {
+        policy = {
             "reward_model_cfg": {"enabled": True},
-            "precision": "bfloat16",
-            "megatron_cfg": {
-                "optimizer": {
-                    "optimizer_cpu_offload": False,
-                },
-            },
-            "offload_optimizer_for_logprob": False,
-            "offload_optimizer_for_refit": True,
+            "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
         }
-
-        with pytest.raises(NotImplementedError) as exc_info:
-            validate_and_set_config(
-                config=config,
-                rank=0,
-                hf_model_name="test-model",
-                pretrained_path="/path/to/model",
-                weights_path=None,
-                optimizer_path=None,
+        with pytest.raises(ValueError, match="reward model training is not supported"):
+            check_policy_support(
+                MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.RM
             )
-
-        assert "Reward models are not yet supported" in str(exc_info.value)
 
     @pytest.mark.parametrize(
         ("backend", "colocated", "expected_cumem"),
@@ -4299,8 +4153,6 @@ class TestSetupModelConfig:
         "nemo_rl.models.megatron.setup._create_megatron_config",
         "nemo_rl.models.megatron.setup._validate_training_config",
         "nemo_rl.models.megatron.setup._create_checkpoint_config",
-        "nemo_rl.models.megatron.setup._validate_chunking_config",
-        "nemo_rl.models.megatron.setup._validate_optimizer_config",
         "nemo_rl.models.megatron.setup._validate_dtype_config",
         "nemo_rl.models.megatron.setup._apply_performance_config",
         "nemo_rl.models.megatron.setup._apply_precision_config",
@@ -6413,44 +6265,10 @@ class TestPeftWarmStart:
         ]
 
     def test_restore_from_without_peft_enabled_raises(self):
-        """restore_from with PEFT disabled must fail loudly, not silently no-op."""
-        import nemo_rl.models.megatron.setup as setup_mod
-
-        mock_state = MagicMock()
-        mock_state.start_time = 0.0
-
-        megatron_cfg = MagicMock()
-        megatron_cfg.ft = None
-        megatron_cfg.model.vocab_size = 32000
-        megatron_cfg.model.make_vocab_size_divisible_by = 128
-        megatron_cfg.model.tensor_model_parallel_size = 1
-
-        policy_cfg = {
-            "megatron_cfg": {
-                "peft": {"enabled": False, "restore_from": "/donor"},
-            }
-        }
-
-        with (
-            patch.object(setup_mod, "GlobalState", return_value=mock_state),
-            patch.object(setup_mod, "_patch_bridge_signal_handler_for_worker_threads"),
-            patch.object(setup_mod, "initialize_megatron"),
-            patch.object(setup_mod, "set_jit_fusion_options"),
-            patch.object(setup_mod, "init_checkpointing_context"),
-            patch.object(setup_mod, "build_tokenizer"),
-            patch("torch.distributed.barrier"),
-            patch("torch.distributed.all_reduce"),
-            patch("torch.tensor") as mock_tensor,
-        ):
-            mock_tensor_instance = MagicMock()
-            mock_tensor_instance.item.return_value = 0.0
-            mock_tensor.return_value = mock_tensor_instance
-
-            with pytest.raises(ValueError, match="peft.restore_from is set"):
-                setup_mod.setup_model_and_optimizer(
-                    policy_cfg=policy_cfg,
-                    megatron_cfg=megatron_cfg,
-                )
+        with pytest.raises(ValueError, match="peft.restore_from is set"):
+            _check_megatron_policy(
+                {"megatron_cfg": {"peft": {"enabled": False, "restore_from": "/donor"}}}
+            )
 
     def test_bridge_peft_resume_filters_adapters_and_loads_non_strict(self):
         """Exercise both Bridge behaviors required by the warm-start hook."""
