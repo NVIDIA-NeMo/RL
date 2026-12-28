@@ -16,8 +16,9 @@
 # Rebuild the Go c-shared library bundled in mooncake-transfer-engine wheels
 # (libetcd_wrapper.so) with a patched Go toolchain and patched dependencies.
 #
-# Why: the upstream wheels ship libetcd_wrapper.so compiled with an older Go
-# toolchain and etcd/grpc/x-net/x-text versions that carry known CVEs. The library
+# Why: upstream wheels up to 0.3.13.post1 ship libetcd_wrapper.so compiled with an
+# older Go toolchain and etcd/grpc/x-net/x-text versions that carry known CVEs.
+# 0.3.14 ships the versions pinned below, so for it the rebuild changes no version. The library
 # is a tiny standalone Go module (mooncake-common/etcd/ in the Mooncake repo), so
 # rather than rebuild the whole wheel this script rebuilds only that module from the
 # matching upstream source tag and overwrites every installed copy in place.
@@ -29,8 +30,8 @@
 #   all pick up the patched file through the shared inode, whereas patching in a
 #   later layer would make overlayfs copy every path up separately.
 #
-# TODO: delete this script once upstream Mooncake wheels ship with these (or newer)
-# versions.
+# TODO(#5937): drop the rebuild and keep only the license step; the pinned 0.3.14
+# wheel already ships these versions.
 set -euo pipefail
 # Without this a failure inside a $(...) command substitution would not abort the script.
 shopt -s inherit_errexit
