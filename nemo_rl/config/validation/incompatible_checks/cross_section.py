@@ -233,6 +233,25 @@ def _check_resources(
                     f"Teacher {teacher.alias!r} needs positive resources and "
                     f"TP * PP * CP ({tp} * {pp} * {cp}) must divide {world} GPUs."
                 )
+            # Teacher workers inherit the student's ETP unless an override replaces it.
+            policy = get_policy_config(config) or {}
+            megatron = policy.get("megatron_cfg") or {}
+            overrides = teacher.megatron_cfg_overrides
+            ep = overrides.get(
+                "expert_model_parallel_size", teacher.expert_model_parallel_size
+            )
+            etp = overrides.get(
+                "expert_tensor_parallel_size",
+                megatron.get("expert_tensor_parallel_size"),
+            )
+            if etp is None:
+                etp = overrides.get("tensor_model_parallel_size", tp)
+            expert_pp = overrides.get("pipeline_model_parallel_size", pp)
+            if min(ep, etp, expert_pp) <= 0 or world % (etp * ep * expert_pp):
+                raise ValueError(
+                    f"Teacher {teacher.alias!r} needs positive expert parallel sizes and "
+                    f"ETP * EP * PP ({etp} * {ep} * {expert_pp}) must divide {world} GPUs."
+                )
             policy_nodes -= teacher.num_nodes
 
         # training nodes

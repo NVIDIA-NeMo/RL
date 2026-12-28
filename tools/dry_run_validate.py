@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import glob
 import importlib.abc
 import importlib.machinery
@@ -70,6 +71,7 @@ if TYPE_CHECKING:
     )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
+    from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
 Severity = Literal["PASS", "INFO", "WARN", "FAIL"]
@@ -220,9 +222,9 @@ def _is_ppo(cfg: dict[str, Any]) -> bool:
 
 
 def _is_single_controller_config(cfg: dict[str, Any]) -> bool:
-    return ("async_rl" in cfg) or bool(
-        _deep_get(cfg, "data_plane", "enabled", default=False)
-    )
+    # The entry point requires async_rl. Classic recipes also carry data_plane,
+    # whose enabled flag is still an unparsed YAML value here.
+    return "async_rl" in cfg
 
 
 def _detect_local_gpu_vram_gb() -> Optional[float]:
@@ -591,6 +593,32 @@ def _ensure_dry_run_import_stubs() -> None:
         sys.meta_path.append(finder)
 
 
+def _configure_preflight_generation(master: MasterConfig | GrpoMaster) -> None:
+    """Apply the launcher defaults to the runtime copy before validating placement."""
+    # Gym exposes the server only after vLLM resolves its tokenizer setting.
+    generation = master.policy["generation"]
+    if generation["backend"] == "vllm":
+        from nemo_rl.models.generation import (
+            configure_generation_backend,
+            draft_full_refit_enabled,
+        )
+        from nemo_rl.models.policy.draft_config import draft_refit_enabled
+
+        megatron = master.policy.get("megatron_cfg") or {}
+        configure_generation_backend(
+            generation,
+            has_refit_draft_weights=draft_refit_enabled(master.policy.get("draft")),
+            trains_mtp=bool(megatron.get("enabled") and megatron.get("mtp_num_layers")),
+            draft_full_refit=draft_full_refit_enabled(
+                cast(dict[str, Any], master.policy)
+            ),
+        )
+    if master.env.get("should_use_nemo_gym"):
+        from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
+
+        setup_nemo_gym_config(master, tokenizer=None)
+
+
 def run_sc_compatibility_checks(
     cfg: dict[str, Any], results: list[CheckResult]
 ) -> MasterConfig | None:
@@ -623,7 +651,9 @@ def run_sc_compatibility_checks(
         ):
             warnings.simplefilter("always", UserWarning)
             master = validate_config(
-                cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+                copy.deepcopy(cfg),
+                entrypoint=EntryPoint.SINGLE_CONTROLLER,
+                config_type=MasterConfig,
             )
             from nemo_rl.models.generation.vllm.config import (
                 materialize_vllm_video_config,
@@ -633,7 +663,14 @@ def run_sc_compatibility_checks(
                 cast(dict[str, Any], master.policy),
                 cast(dict[str, Any], master.data),
             )
+            _configure_preflight_generation(master)
             validate_single_controller_config(master)
+            if master.policy["generation"]["backend"] == "vllm":
+                from nemo_rl.models.generation.vllm.vllm_generation import (
+                    VllmGeneration,
+                )
+
+                VllmGeneration.validate_settings(master)
         for notice in notices:
             _add(results, 1, "sc_validator", "WARN", str(notice.message))
         _add(
@@ -750,11 +787,20 @@ def _validated_classic_config(cfg: dict[str, Any]) -> GrpoMaster | PpoMaster:
         return validate_config(cfg, entrypoint=EntryPoint.PPO, config_type=PpoMaster)
     from nemo_rl.algorithms.grpo import MasterConfig as GrpoMaster
 
-    return validate_config(cfg, entrypoint=EntryPoint.GRPO, config_type=GrpoMaster)
+    grpo = validate_config(
+        copy.deepcopy(cfg), entrypoint=EntryPoint.GRPO, config_type=GrpoMaster
+    )
+    if grpo.env.get("should_use_nemo_gym"):
+        _configure_preflight_generation(grpo)
+    return grpo
 
 
 def _check_policy_parallelism(
-    policy: Mapping[str, Any], topo: TopologySummary, results: list[CheckResult]
+    policy: Mapping[str, Any],
+    topo: TopologySummary,
+    results: list[CheckResult],
+    *,
+    role: str = "policy",
 ) -> None:
     backend = topo.policy_backend
     if backend == "megatron":
@@ -767,7 +813,7 @@ def _check_policy_parallelism(
                 1,
                 "policy_parallel",
                 "FAIL",
-                "Megatron logprob chunking requires policy.megatron_cfg.defer_fp32_logits=true.",
+                f"Megatron logprob chunking requires {role}.megatron_cfg.defer_fp32_logits=true.",
             )
         if (
             pcfg.get("use_fused_linear_logprobs")
@@ -778,7 +824,7 @@ def _check_policy_parallelism(
                 1,
                 "policy_parallel",
                 "FAIL",
-                "Megatron fused linear logprobs require policy.megatron_cfg.context_parallel_size=1.",
+                f"Megatron fused linear logprobs require {role}.megatron_cfg.context_parallel_size=1.",
             )
         if (
             pcfg.get("use_fused_linear_logprobs")
@@ -789,7 +835,7 @@ def _check_policy_parallelism(
                 1,
                 "policy_parallel",
                 "FAIL",
-                "Set policy.megatron_cfg.fused_linear_logprobs_chunk_size to a positive integer. "
+                f"Set {role}.megatron_cfg.fused_linear_logprobs_chunk_size to a positive integer. "
                 f"Got {pcfg.get('fused_linear_logprobs_chunk_size')!r}.",
             )
         tp = int(pcfg.get("tensor_model_parallel_size", 1))
@@ -817,7 +863,7 @@ def _check_policy_parallelism(
             1,
             "policy_parallel",
             "FAIL",
-            "Policy parallel sizes must be positive.",
+            f"{role} parallel sizes must be positive.",
         )
         return
     topo.policy_tp, topo.policy_pp, topo.policy_cp = tp, pp, cp
@@ -842,7 +888,7 @@ def _check_policy_parallelism(
                     "policy_parallel",
                     "FAIL",
                     "AutoModel CPU offload requires more than one training GPU. "
-                    "Set policy.automodel_cfg.cpu_offload=false.",
+                    f"Set {role}.automodel_cfg.cpu_offload=false.",
                 )
                 return
             replicas = int(pcfg.get("dp_replicate_size", 1))
@@ -1106,14 +1152,26 @@ def _check_gen_parallelism(
                 f"Missing policy.generation.sglang_cfg settings: {', '.join(missing)}.",
             )
             return
-        stp = int(scfg["tp_size"])
-        gpus_per_engine = int(engine_size)
-        spp = int(scfg["pp_size"])
-        topo.gen_tp, topo.gen_pp = stp, spp
-        if scfg.get("ep_size") is not None:
-            topo.gen_ep = int(scfg["ep_size"])
+        from pydantic import PositiveInt, TypeAdapter
+
+        # The launcher uses these values directly for list sizes and rank assignment.
+        size = TypeAdapter(PositiveInt)
+        for section, keys in (
+            (scfg, ("tp_size", "pp_size", "dp_size", "ep_size")),
+            (server, ("num_gpus", "num_gpus_per_engine")),
+        ):
+            for key in keys:
+                try:
+                    size.validate_python(section.get(key), strict=True)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"SGLang {key} must be a positive integer."
+                    ) from exc
+        stp, spp = scfg["tp_size"], scfg["pp_size"]
+        gpus_per_engine = engine_size
+        topo.gen_tp, topo.gen_pp, topo.gen_ep = stp, spp, scfg["ep_size"]
         # SGLang currently supports one pipeline stage with one GPU per TP rank.
-        if stp <= 0 or spp != 1 or gpus_per_engine != stp:
+        if spp != 1 or gpus_per_engine != stp:
             _add(
                 results,
                 1,
@@ -1131,13 +1189,8 @@ def _check_gen_parallelism(
                 f"SGLang GPUs/engine ({gpus_per_engine}, tp_size={stp}) exceeds inference GPUs ({inf_gpus}).",
             )
             return
-        server_gpus = _deep_get(scfg, "sglang_server_config", "num_gpus")
-        if (
-            server_gpus is None
-            or server_gpus <= 0
-            or server_gpus > inf_gpus
-            or server_gpus % gpus_per_engine
-        ):
+        server_gpus = server["num_gpus"]
+        if server_gpus > inf_gpus or server_gpus % gpus_per_engine:
             _add(
                 results,
                 1,
@@ -1290,7 +1343,11 @@ def _check_batch_alignment(
     dyn_batch = bool(_deep_get(policy, "dynamic_batching", "enabled", default=False))
     algo = (cfg.get("ppo") if _is_ppo(cfg) else cfg.get("grpo")) or {}
     prompts = int(algo.get("num_prompts_per_step", 0) or 0)
-    gens = int(algo.get("num_generations_per_prompt", 1) or 1)
+    gens = int(algo.get("num_generations_per_prompt", 1))
+    if min(prompts, gens) <= 0:
+        raise ValueError(
+            "num_prompts_per_step and num_generations_per_prompt must be positive."
+        )
     step_samples = prompts * gens
 
     # Forest pads physical rows to the policy and critic execution multiple.
@@ -1335,12 +1392,28 @@ def _check_batch_alignment(
             "PASS",
             f"Batch alignment valid: global_batch_size={gbs}, policy_dp={topo.policy_dp}, mbs={mbs}{extra}",
         )
-    if step_samples > 0 and step_samples % gbs != 0:
+    if step_samples % gbs:
+        # Classic GRPO shards a whole rollout step into complete global batches.
+        collecting = _deep_get(cfg, "env", "should_use_nemo_gym") and _deep_get(
+            cfg, "env", "nemo_gym", "is_trajectory_collection"
+        )
+        epochs = algo.get("max_num_epochs")
+        async_cfg = algo.get("async_grpo")
+        classic_grpo = (
+            not _is_single_controller_config(cfg)
+            and not _is_ppo(cfg)
+            and not collecting
+            and (
+                epochs is None
+                or epochs > 0
+                or (async_cfg is not None and async_cfg.enabled)
+            )
+        )
         _add(
             results,
             1,
             "batch_alignment",
-            "WARN",
+            "FAIL" if classic_grpo else "WARN",
             f"Step rollout samples ({prompts}*{gens}={step_samples}) is not a multiple of train_global_batch_size={gbs}.",
         )
 
@@ -1655,7 +1728,9 @@ def check_external_paths(cfg: dict[str, Any]) -> list[CheckResult]:
                 missing.append(p)
             else:
                 try:
-                    document = yaml.safe_load(found.read_text(encoding="utf-8"))
+                    document = OmegaConf.to_container(
+                        OmegaConf.load(found), resolve=False
+                    )
                     if isinstance(document, dict) and document.get("config_paths"):
                         _add(
                             results,
@@ -2112,7 +2187,7 @@ def _critic_peak(
         topo, policy_backend=_detect_policy_backend(value), policy_dp=None
     )
     checks: list[CheckResult] = []
-    _check_policy_parallelism(value, critic_topo, checks)
+    _check_policy_parallelism(value, critic_topo, checks, role="value")
     if not critic_topo.policy_dp or any(check.severity == "FAIL" for check in checks):
         return None
     critic = _training_memory(value, critic_topo, arch, value_head=True)
@@ -2625,6 +2700,23 @@ def main() -> int:
                     skip_policy_logprob(validated.loss_fn, algo)
                     and skip_reference_logprob(validated.loss_fn, algo)
                 )
+                # FP8 KV calibration uses the forward token budget even when both
+                # log-probability passes are skipped.
+                from nemo_rl.config import EntryPoint
+                from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+                from nemo_rl.config.utils import is_async_grpo_enabled
+
+                generation = validated.policy["generation"]
+                async_grpo = master is None and is_async_grpo_enabled(
+                    validated, entrypoint=EntryPoint.GRPO
+                )
+                if (
+                    not async_grpo
+                    and generation["backend"] == "vllm"
+                    and cast("VllmConfig", generation)["vllm_cfg"].get("kv_cache_dtype")
+                    in REFITTABLE_FP8_KV_CACHE_DTYPES
+                ):
+                    logprobs_required = True
             topo_results: list[CheckResult] = []
             if not any(
                 r.category == "sc_validator" and r.severity == "FAIL"
@@ -2664,7 +2756,7 @@ def main() -> int:
                     topo, policy_backend=_detect_policy_backend(value), policy_dp=None
                 )
                 value_checks: list[CheckResult] = []
-                _check_policy_parallelism(value, critic, value_checks)
+                _check_policy_parallelism(value, critic, value_checks, role="value")
                 for check in value_checks:
                     if check.severity == "FAIL":
                         _add(all_results, 1, "value_parallel", "FAIL", check.message)
@@ -2690,7 +2782,9 @@ def main() -> int:
                         policy_dp=None,
                     )
                     checks: list[CheckResult] = []
-                    _check_policy_parallelism(master.value, critic, checks)
+                    _check_policy_parallelism(
+                        master.value, critic, checks, role="value"
+                    )
                     for check in checks:
                         if check.severity == "FAIL":
                             _add(

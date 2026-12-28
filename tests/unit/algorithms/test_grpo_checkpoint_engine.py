@@ -45,7 +45,7 @@ def test_native_mxfp8_linear_backend_rejected_on_non_native_refit_transports():
 
     def _config(transport, vllm_kwargs, is_mx=True):
         generation = {
-            "vllm_cfg": {"precision": "fp8", "is_mx": is_mx},
+            "vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "auto", "is_mx": is_mx},
             "vllm_kwargs": vllm_kwargs,
             "refit_transport": transport,
         }

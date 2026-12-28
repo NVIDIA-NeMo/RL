@@ -533,6 +533,70 @@ def test_sc_production_validation_runs_without_fallback(tmp_path):
     assert report["status"] == "WARN"
 
 
+def test_classic_skips_step_divisibility_without_training(tmp_path: Path) -> None:
+    report = _run(
+        tmp_path,
+        CLASSIC,
+        "grpo.num_prompts_per_step=33",
+        "grpo.max_num_epochs=0",
+        "--skip-tier2",
+    )
+    assert any(
+        c["category"] == "batch_alignment" and c["severity"] == "WARN"
+        for c in report["checks"]
+    )
+
+
+def test_classic_quoted_false_stays_classic(tmp_path: Path) -> None:
+    report = _run(
+        tmp_path, "grpo_math_1B.yaml", 'data_plane.enabled="false"', "--skip-tier2"
+    )
+    assert any(
+        c["category"] == "sc_validator" and c["severity"] == "INFO"
+        for c in report["checks"]
+    )
+
+
+def test_gym_rejects_duplicate_keys(tmp_path: Path) -> None:
+    gym = tmp_path / "duplicate.yaml"
+    gym.write_text("answer: 1\nanswer: 2\n")
+    report = _run(
+        tmp_path,
+        MEGATRON,
+        "+env.should_use_nemo_gym=true",
+        "+policy.generation.vllm_cfg.expose_http_server=true",
+        f"+env.nemo_gym.config_paths=[{gym}]",
+        "--skip-tier2",
+        expected=1,
+    )
+    assert any(
+        c["category"] == "nemo_gym_paths" and "duplicate key" in c["message"]
+        for c in report["checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        "recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller.yaml",
+        "recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml",
+    ],
+)
+def test_gym_enables_async_after_expansion(tmp_path: Path, recipe: str) -> None:
+    report = _run(
+        tmp_path,
+        recipe,
+        "~policy.generation.vllm_cfg.async_engine",
+        "--skip-tier2",
+    )
+    assert any(
+        c["category"] == "gen_parallel" and c["severity"] == "PASS"
+        for c in report["checks"]
+    )
+    expanded = yaml.safe_load((tmp_path / "expanded_config.yaml").read_text())
+    assert "async_engine" not in expanded["policy"]["generation"]["vllm_cfg"]
+
+
 def test_import_error_fallbacks_report_warn(monkeypatch):
     monkeypatch.setattr(
         "tools.dry_run_validate._ensure_dry_run_import_stubs", lambda: None
@@ -717,6 +781,20 @@ def test_unused_logprob_budget(tmp_path, recipe):
             "must divide 4 GPUs",
         ),
         (
+            "recipes/llm/mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml",
+            [
+                "++on_policy_distillation.non_colocated_teachers.default_teacher_cfg.megatron_cfg_overrides.expert_tensor_parallel_size=8"
+            ],
+            "ETP * EP * PP",
+        ),
+        (
+            "recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml",
+            [
+                "on_policy_distillation.non_colocated_teachers.default_teacher_cfg.tensor_model_parallel_size=16"
+            ],
+            "must divide 8 GPUs",
+        ),
+        (
             "grpo_rm_1B_megatron_single_controller.yaml",
             ["env.reward_model.automodel_cfg.tensor_parallel_size=2"],
             "Reward model TP * CP * PP",
@@ -843,6 +921,73 @@ def test_unused_logprob_budget(tmp_path, recipe):
             "cross-node",
         ),
         (MEGATRON, ["~policy.generation.vllm_cfg.precision"], "precision"),
+        (
+            MEGATRON,
+            ["policy.generation.vllm_kwargs=null"],
+            "vllm_kwargs or set it to a mapping",
+        ),
+        (
+            "grpo_math_1B_sglang.yaml",
+            [
+                "policy.generation.sglang_cfg.sglang_server_config.pause_generation_mode=in_place"
+            ],
+            "pause_generation_mode",
+        ),
+        (
+            SGLANG,
+            ['policy.generation.sglang_cfg.tp_size="1"'],
+            "tp_size must be a positive integer",
+        ),
+        (
+            CLASSIC,
+            ["grpo.num_generations_per_prompt=0"],
+            "num_generations_per_prompt must be positive",
+        ),
+        (CLASSIC, ["policy.generation.backend=unsupported"], "unsupported generation"),
+        (
+            "ppo_math_1B.yaml",
+            ["value.automodel_cfg.cpu_offload=true", "cluster.gpus_per_node=1"],
+            "value.automodel_cfg.cpu_offload=false",
+        ),
+        (
+            SGLANG,
+            [
+                "policy.generation.sglang_cfg.sglang_router_config.use_external_router=true"
+            ],
+            "sglang_router_ip",
+        ),
+        (
+            "grpo_math_1B_dynamo_single_controller.yaml",
+            ["+env.should_use_nemo_gym=true"],
+            "skip_tokenizer_init=true",
+        ),
+        (
+            MEGATRON,
+            [
+                "policy.generation.vllm_cfg.precision=fp8",
+                "policy.generation.vllm_cfg.kv_cache_dtype=fp8",
+                "++loss_fn.force_on_policy_ratio=true",
+                "loss_fn.reference_policy_kl_penalty=0",
+                "~policy.sequence_packing.logprob_mb_tokens",
+            ],
+            "policy.sequence_packing.logprob_mb_tokens",
+        ),
+        (
+            "recipes/llm/grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async.yaml",
+            ["grpo.num_prompts_per_step=33", "grpo.num_generations_per_prompt=3"],
+            "Step rollout samples (33*3=99)",
+        ),
+        (CLASSIC, ["grpo.num_prompts_per_step=33"], "Step rollout samples (33*16=528)"),
+        (
+            MEGATRON,
+            ["+policy.generation.vllm_kwargs.dtype=bfloat16"],
+            "vllm_kwargs.dtype",
+        ),
+        (
+            SGLANG,
+            ["policy.generation.sglang_cfg.ep_size=0"],
+            "ep_size must be a positive integer",
+        ),
         (
             MEGATRON,
             [

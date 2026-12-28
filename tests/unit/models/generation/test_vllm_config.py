@@ -139,6 +139,7 @@ def test_fp8_per_token_head_preserves_backend(kwargs: dict) -> None:
         {
             "vllm_cfg": {
                 "precision": "fp8",
+                "kv_cache_dtype": "auto",
                 "is_mx": False,
                 "refit_prequantize": True,
             }
@@ -146,6 +147,7 @@ def test_fp8_per_token_head_preserves_backend(kwargs: dict) -> None:
         {
             "vllm_cfg": {
                 "precision": "fp8",
+                "kv_cache_dtype": "auto",
                 "refit_prequantize": True,
             }
         },
@@ -173,6 +175,7 @@ def test_refit_prequantize_must_be_boolean() -> None:
         {
             "vllm_cfg": {
                 "precision": "fp8",
+                "kv_cache_dtype": "auto",
                 "is_mx": True,
                 "refit_prequantize": "false",
             }
@@ -189,6 +192,7 @@ def test_refit_prequantize_accepts_mxfp8() -> None:
         {
             "vllm_cfg": {
                 "precision": "fp8",
+                "kv_cache_dtype": "auto",
                 "is_mx": True,
                 "refit_prequantize": True,
             }
@@ -204,6 +208,7 @@ def test_refit_prequantize_rejects_nccl_reshard() -> None:
         "refit_transport": "nccl_reshard",
         "vllm_cfg": {
             "precision": "fp8",
+            "kv_cache_dtype": "auto",
             "is_mx": True,
             "refit_prequantize": True,
         },
@@ -223,6 +228,7 @@ def test_refit_prequantize_rejects_native_reload() -> None:
         "backend": "vllm",
         "vllm_cfg": {
             "precision": "fp8",
+            "kv_cache_dtype": "auto",
             "is_mx": True,
             "refit_prequantize": True,
             "refit_with_reload_api": True,
@@ -406,7 +412,7 @@ def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> N
     [
         {},
         {"scheduling_policy": "priority"},
-        {"scheduling_policy": "priority", "seed": 3},
+        {"scheduling_policy": "priority", "max_num_seqs": 3},
     ],
 )
 def test_turn_priority_serves_the_priority_scheduling_policy(vllm_kwargs: dict) -> None:
