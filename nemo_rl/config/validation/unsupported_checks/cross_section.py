@@ -63,25 +63,9 @@ def _check_validation_sampling(
     backend = generation["backend"]
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
-    # native singlecontroller validation supports validation sampling
-    if (
-        entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and not enable_nemo_gym
-        and (
-            backend == "megatron"
-            or (
-                backend in ("vllm", "sglang")
-                and not generation["colocated"]["enabled"]
-                and not generation.get("dynamo")
-            )
-        )
-    ):
-        return
-
-    # backend, should_use_nemo_gym
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend == "megatron":
         # The Megatron HTTP server uses one top-k default for all Gym calls.
-        if generation["val_top_k"] != generation["top_k"]:
+        if enable_nemo_gym and generation["val_top_k"] != generation["top_k"]:
             raise_unsupported_feature(
                 feature="generation.val_top_k overrides",
                 condition=(
@@ -90,14 +74,28 @@ def _check_validation_sampling(
                 ),
                 suggestion="set val_top_k to match top_k.",
             )
-    elif backend not in ("vllm", "trtllm") or not enable_nemo_gym:
+        return
+
+    # native singlecontroller validation supports validation sampling
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and backend in ("vllm", "sglang")
+        and not generation["colocated"]["enabled"]
+        and not generation.get("dynamo")
+        and not enable_nemo_gym
+    ):
+        return
+
+    # backend, should_use_nemo_gym
+    if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
         raise_unsupported_feature(
             feature="validation sampling overrides without vLLM or TRT-LLM NeMo-Gym rollouts",
             suggestion="match validation sampling parameters to training or use vLLM or TRT-LLM NeMo-Gym rollouts.",
         )
 
-    # vLLM and TRT-LLM use temperature and top_p to select the top_k profile.
-    elif not any(
+    # val_top_k
+    # Gym servers use temperature and top_p to select the top_k profile.
+    if not any(
         val_key in generation and generation.get(val_key) != generation.get(key)
         for val_key, key in (
             ("val_temperature", "temperature"),

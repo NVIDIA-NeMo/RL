@@ -484,7 +484,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     sampler = async_rl.sampler
     failure = async_rl.rollout_failure
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
-    validation_enabled = is_validation_enabled(algo)
 
     # dedicated critic
     if value and value.get("dedicated") and not megatron_enabled:
@@ -643,17 +642,27 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # validation
+    # Megatron GRPO handles validation on both dedicated and shared GPUs.
+    megatron_validation = (
+        grpo is not None and backend == "megatron" and not generation.get("dynamo")
+    )
+    validation_enabled = is_validation_enabled(algo) and not megatron_validation
     if validation_enabled and (
         grpo is None
-        or backend not in ("vllm", "sglang", "megatron")
+        or backend not in ("vllm", "sglang")
         or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
-        or (backend != "megatron" and generation["colocated"]["enabled"])
+        or generation["colocated"]["enabled"]
         or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated vLLM or SGLang, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use GRPO with direct, non-colocated vLLM, Megatron generation, or non-colocated SGLang with native environments.",
+            condition=(
+                f"using {section.upper()} with backend={backend!r}, "
+                f"colocated={generation['colocated']['enabled']}, "
+                f"Dynamo={bool(generation.get('dynamo'))}, "
+                f"NeMo Gym={bool(config.env.get('should_use_nemo_gym'))}"
+            ),
+            suggestion="use direct non-colocated vLLM with native environments, or for GRPO use non-colocated SGLang with native environments.",
         )
 
     # token capture
