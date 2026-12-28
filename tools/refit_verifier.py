@@ -74,6 +74,7 @@ from typing import Any, Callable, cast
 import ray
 import torch
 from omegaconf import OmegaConf
+from pydantic import BaseModel
 from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, refit_policy_generation
@@ -93,6 +94,12 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
+
+
+class RefitVerifierConfig(BaseModel):
+    """The verifier builds a partial policy from CLI flags without a GRPO recipe."""
+
+    policy: dict[str, Any]
 
 
 def parse_args():
@@ -319,7 +326,12 @@ def setup_configs(args, tokenizer):
     # Configure vLLM with tokenizer
     vllm_config = configure_generation_config(vllm_config, tokenizer)
 
-    return megatron_config, vllm_config
+    config = validate_config(
+        {"policy": {**megatron_config, "generation": vllm_config}},
+        entrypoint=EntryPoint.NONE,
+        config_type=RefitVerifierConfig,
+    )
+    return megatron_config, config.policy["generation"]
 
 
 def setup_clusters_and_policies(args, megatron_config, vllm_config, tokenizer):
@@ -814,9 +826,6 @@ def main_vllm():
     # Parse command line arguments
     args = parse_args()
 
-    # Initialize Ray
-    ray.init()
-
     # Setup tokenizer
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
     if tokenizer.pad_token_id is None:
@@ -826,6 +835,7 @@ def main_vllm():
     megatron_config, vllm_config = setup_configs(args, tokenizer)
 
     # Setup clusters and policies
+    ray.init()
     megatron_cluster, policy, vllm_inference_policy = setup_clusters_and_policies(
         args, megatron_config, vllm_config, tokenizer
     )

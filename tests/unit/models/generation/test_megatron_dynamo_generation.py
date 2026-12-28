@@ -30,8 +30,8 @@ from ray.exceptions import GetTimeoutError, RayActorError
 
 import nemo_rl.models.generation.megatron.dynamo_generation as generation_module
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, dynamo_enabled
+from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     role_overrides,
@@ -725,7 +725,7 @@ def test_engine_config_builds_a_plain_engine_of_its_own_width(role):
 
     assert not dynamo_enabled(engine_config["generation"])
     assert dynamo_enabled(shared["generation"])
-    assert resolve_generation_class(engine_config["generation"]) is MegatronGeneration
+    assert megatron_generation_cls(engine_config["generation"]) is MegatronGeneration
     assert MegatronGeneration.nvlink_domain_span(engine_config) == engine_width(
         shared, role
     )
