@@ -65,5 +65,9 @@ uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 uv run tests/check_metrics.py $JSON_METRICS \
     'median(data["train/gen_kl_error"]) < 1.3'
 
+# Grade known-right and known-wrong math_with_judge and code_gen answers in OpenSandbox.
+uv run --extra nemo_gym --group test pytest tests/unit/environments/test_nemo_gym_rollout.py \
+    --nemo-gym-only -k "math_with_judge or code_gen"
+
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"

@@ -14,6 +14,7 @@
 
 import json
 import math
+import os
 from copy import deepcopy
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,10 +47,18 @@ _CASES_PATH = Path(__file__).parent / "nemo_gym_test_data/l0_rollout_acceptance.
 _POLICY_MODEL_CONFIG = (
     "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"
 )
-# math_with_judge and code_gen grade in a no-network sandbox, which GitHub CI cannot provide,
-# so no GitHub CI test checks their rewards.
+_SANDBOX_PROVIDER_CONFIG = (
+    "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
+)
+# Cases marked requires_sandbox grade in a no-network sandbox. They run where OpenSandbox is
+# configured (the nanov3 Gym nightly tests) and are skipped elsewhere, GitHub CI included.
+_SANDBOX_AVAILABLE = all(
+    os.environ.get(name) for name in ("OPENSANDBOX_API_KEY", "CODE_GEN_SANDBOX_IMAGE")
+)
 _REQUIRED_L0_CASES = {
+    "code_gen",
     "equivalence_llm_judge",
+    "math_with_judge",
     "mcqa",
     "single_step_tool_use_with_argument_comparison",
     "structured_outputs_v4",
@@ -67,6 +76,26 @@ _GENERATION_CONFIG = {
     "stop_token_ids": None,
     "stop_strings": None,
 }
+_CODE_GEN_COMPLETION = """```python
+import sys
+
+values = iter(map(int, sys.stdin.buffer.read().split()))
+test_count = next(values)
+answers = []
+for _ in range(test_count):
+    n = next(values)
+    positions = [0] * (n + 1)
+    for index in range(n):
+        positions[next(values)] = index
+    left = right = positions[1]
+    bits = []
+    for value in range(1, n + 1):
+        left = min(left, positions[value])
+        right = max(right, positions[value])
+        bits.append("1" if right - left + 1 == value else "0")
+    answers.append("".join(bits))
+sys.stdout.write("\\n".join(answers))
+```"""
 _TOOL_CALL_ARGUMENTS = '{"event_id": "SHOW24", "section": "Medical Zone"}'
 _TOOL_CALL_GENERATION = (
     '{"name":"check_seat_availability","arguments":'
@@ -225,7 +254,11 @@ class _ScriptedOpenAIHandler(BaseHTTPRequestHandler):
                 "content": _EQUIVALENCE_JUDGE_COMPLETION,
             }, _EQUIVALENCE_JUDGE_COMPLETION
         if _REJECTED_ROLLOUT_MARKER in serialized_body:
-            if "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
+            if "1000 digit numbers" in serialized_body:
+                content = r"\boxed{999999}"
+            elif "python programming language only" in serialized_body:
+                content = "```python\nprint(0)\n```"
+            elif "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
                 content = "I cannot call the requested tool."
             elif "cystic fibrosis" in serialized_body:
                 content = r"\boxed{A}"
@@ -240,6 +273,14 @@ class _ScriptedOpenAIHandler(BaseHTTPRequestHandler):
                     "L0 rejected policy received an unrecognized prompt"
                 )
             return {"role": "assistant", "content": content}, content
+        if "1000 digit numbers" in serialized_body:
+            content = r"\boxed{32}"
+            return {"role": "assistant", "content": content}, content
+        if "python programming language only" in serialized_body:
+            return {
+                "role": "assistant",
+                "content": _CODE_GEN_COMPLETION,
+            }, _CODE_GEN_COMPLETION
         if "SHOW24" in serialized_body and "Medical Zone" in serialized_body:
             message, _ = _tool_call_message(
                 "check_seat_availability",
@@ -493,7 +534,13 @@ def scripted_openai_base_url():
 @pytest.fixture(scope="module")
 def l0_nemo_gym(scripted_openai_base_url):
     """Start all acceptance environments in one real Gym actor."""
-    config_paths = [_POLICY_MODEL_CONFIG] + [case["config_path"] for case in _L0_CASES]
+    config_paths = [_POLICY_MODEL_CONFIG] + [
+        case["config_path"]
+        for case in _L0_CASES
+        if _SANDBOX_AVAILABLE or not case.get("requires_sandbox")
+    ]
+    if _SANDBOX_AVAILABLE:
+        config_paths.append(_SANDBOX_PROVIDER_CONFIG)
     tokenizer = ByT5Tokenizer()
     env = spinup_nemo_gym_actor(
         {
@@ -525,7 +572,20 @@ def l0_nemo_gym(scripted_openai_base_url):
 
 @pytest.mark.nemo_gym
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("case", _L0_CASES, ids=[case["name"] for case in _L0_CASES])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            case,
+            id=case["name"],
+            marks=pytest.mark.skipif(
+                bool(case.get("requires_sandbox")) and not _SANDBOX_AVAILABLE,
+                reason="needs OPENSANDBOX_API_KEY and CODE_GEN_SANDBOX_IMAGE",
+            ),
+        )
+        for case in _L0_CASES
+    ],
+)
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
 def test_l0_gym_environments_roll_out_through_nemo_rl(l0_nemo_gym, case, accepted):
     """A pinned Gym example must preserve its contract across the NeMo RL boundary."""
