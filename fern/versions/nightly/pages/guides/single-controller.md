@@ -10,6 +10,14 @@ The Single-Controller (SC) path is an alternative async GRPO and PPO runtime tha
 
 ## Configure the Single-Controller Path
 
+Before allocating GPUs, run the CPU validator from the repository root with the same Hydra overrides you plan to use for training.
+
+```bash
+./tools/dry_run_validate.py --config examples/configs/grpo_math_1B_megatron_single_controller.yaml --gpu-type h100 --output-dir ./preflight
+```
+
+Review `report.txt`, `report.json` and, after successful expansion, `expanded_config.yaml` in the output directory. Pass `--model-config` with a local Hugging Face config file if the model is uncached. Failed checks return a nonzero exit code. Estimated training or rollout memory pressure only warns and leaves the exit code at zero when all other checks pass.
+
 The SC path is launched via a dedicated entrypoint:
 
 ```bash

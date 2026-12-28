@@ -40,6 +40,7 @@ import os
 import subprocess
 import sys
 import types
+import warnings
 from collections.abc import Mapping, MutableSequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -54,12 +55,14 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from nemo_rl.utils.config import (  # noqa: E402
-    load_config,
+    load_config_with_inheritance,
     parse_hydra_overrides,
     register_omegaconf_resolvers,
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.grpo import MasterConfig as GrpoMaster
+    from nemo_rl.algorithms.ppo import MasterConfig as PpoMaster
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.environments.reward_model_environment import (
@@ -235,34 +238,6 @@ def _detect_local_gpu_vram_gb() -> Optional[float]:
         return None
 
 
-def _trace_defaults_chain(config_path: Path) -> list[str]:
-    """Follow top-level `defaults:` links so downstream audits see inheritance."""
-    from nemo_rl.utils.config import resolve_path
-
-    chain: list[str] = []
-    seen: set[Path] = set()
-
-    def visit(path: Path) -> None:
-        cur = path.resolve()
-        if cur in seen or not cur.exists():
-            return
-        seen.add(cur)
-        chain.append(
-            str(cur.relative_to(REPO_ROOT) if cur.is_relative_to(REPO_ROOT) else cur)
-        )
-        try:
-            data = yaml.safe_load(cur.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, yaml.YAMLError):
-            return
-        parents = data.get("defaults") if isinstance(data, dict) else None
-        for parent in parents if isinstance(parents, list) else [parents]:
-            if isinstance(parent, str):
-                visit(Path(resolve_path(cur.parent, parent)))
-
-    visit(config_path)
-    return chain
-
-
 def _non_colocated_teacher_nodes(
     cfg: dict[str, Any], gpus_per_node: int, results: list[CheckResult]
 ) -> int:
@@ -297,7 +272,10 @@ def _dedicated_value_nodes(cfg: dict[str, Any]) -> int:
     val = cfg.get("value")
     if not isinstance(val, dict) or not val.get("dedicated"):
         return 0
-    return int(_deep_get(val, "resources", "num_nodes", default=0) or 0)
+    resources = val.get("resources")
+    if isinstance(resources, BaseModel):
+        return int(resources.model_dump()["num_nodes"] or 0)
+    return int((resources or {}).get("num_nodes") or 0)
 
 
 def _reward_model_reservation(
@@ -375,12 +353,6 @@ def _detect_policy_backend(policy: Mapping[str, Any]) -> str:
         return "megatron"
     if _deep_get(policy, "automodel_cfg", "enabled", default=False):
         return "automodel"
-    if _deep_get(policy, "dtensor_cfg", "enabled", default=False):
-        return (
-            "automodel"
-            if _deep_get(policy, "dtensor_cfg", "automodel_kwargs") is not None
-            else "dtensor"
-        )
     return "unknown"
 
 
@@ -399,9 +371,14 @@ def expand_config(
         _add(results, 1, "config_load", "FAIL", f"Config file not found: {config_path}")
         return None, [], results
 
-    defaults_chain = _trace_defaults_chain(resolved_path)
+    paths: list[Path] = []
+    defaults_chain: list[str] = []
     try:
-        cfg = load_config(str(resolved_path))
+        cfg = load_config_with_inheritance(resolved_path, loaded_paths=paths)
+        defaults_chain = [
+            str(path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path)
+            for path in dict.fromkeys(paths)
+        ]
         if overrides:
             cfg = parse_hydra_overrides(cfg, overrides)
         resolved = OmegaConf.to_container(cfg, resolve=True)
@@ -639,12 +616,18 @@ def run_sc_compatibility_checks(
         )
         from nemo_rl.config import EntryPoint, validate_config
 
-        master = validate_config(
-            cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
-        )
         # Keep production diagnostics out of JSON and YAML on stdout.
-        with contextlib.redirect_stdout(sys.stderr):
+        with (
+            contextlib.redirect_stdout(sys.stderr),
+            warnings.catch_warnings(record=True) as notices,
+        ):
+            warnings.simplefilter("always", UserWarning)
+            master = validate_config(
+                cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+            )
             validate_single_controller_config(master)
+        for notice in notices:
+            _add(results, 1, "sc_validator", "WARN", str(notice.message))
         _add(
             results,
             1,
@@ -692,7 +675,7 @@ def run_sc_compatibility_checks(
     policy = cfg.get("policy") or {}
     enabled = [
         b
-        for b in ("megatron_cfg", "automodel_cfg", "dtensor_cfg")
+        for b in ("megatron_cfg", "automodel_cfg")
         if bool(_deep_get(policy, b, "enabled", default=False))
     ]
     if len(enabled) > 1:
@@ -709,7 +692,7 @@ def run_sc_compatibility_checks(
             1,
             "sc_compat",
             "FAIL",
-            "No policy backend enabled (`policy.megatron_cfg.enabled`, `policy.automodel_cfg.enabled`, or `policy.dtensor_cfg.enabled`).",
+            "No policy backend enabled (`policy.megatron_cfg.enabled` or `policy.automodel_cfg.enabled`).",
         )
 
     gen = policy.get("generation") or {}
@@ -749,21 +732,17 @@ def run_sc_compatibility_checks(
     return None
 
 
-def _validated_classic_policy(cfg: dict[str, Any]) -> PolicyConfig:
+def _validated_classic_config(cfg: dict[str, Any]) -> GrpoMaster | PpoMaster:
     """Use the classic entry point to validate and normalize the training policy."""
     from nemo_rl.config import EntryPoint, validate_config
 
     if _is_ppo(cfg):
         from nemo_rl.algorithms.ppo import MasterConfig as PpoMaster
 
-        return validate_config(
-            cfg, entrypoint=EntryPoint.PPO, config_type=PpoMaster
-        ).policy
+        return validate_config(cfg, entrypoint=EntryPoint.PPO, config_type=PpoMaster)
     from nemo_rl.algorithms.grpo import MasterConfig as GrpoMaster
 
-    return validate_config(
-        cfg, entrypoint=EntryPoint.GRPO, config_type=GrpoMaster
-    ).policy
+    return validate_config(cfg, entrypoint=EntryPoint.GRPO, config_type=GrpoMaster)
 
 
 def _check_policy_parallelism(
@@ -812,12 +791,8 @@ def _check_policy_parallelism(
         etp_raw = pcfg.get("expert_tensor_parallel_size")
         etp = int(etp_raw) if etp_raw is not None else tp
         label = "Megatron"
-    elif backend in ("dtensor", "automodel"):
-        key = (
-            "automodel_cfg"
-            if _deep_get(policy, "automodel_cfg", "enabled", default=False)
-            else "dtensor_cfg"
-        )
+    elif backend == "automodel":
+        key = "automodel_cfg"
         pcfg = policy.get(key) or {}
         tp = int(pcfg.get("tensor_parallel_size", 1))
         pp = int(pcfg.get("pipeline_parallel_size", 1))
@@ -852,6 +827,16 @@ def _check_policy_parallelism(
     else:
         topo.policy_dp = topo.train_total_gpus // mp
         if backend == "automodel":
+            if topo.train_total_gpus == 1 and pcfg.get("cpu_offload"):
+                _add(
+                    results,
+                    1,
+                    "policy_parallel",
+                    "FAIL",
+                    "AutoModel CPU offload requires more than one training GPU. "
+                    "Set policy.automodel_cfg.cpu_offload=false.",
+                )
+                return
             replicas = int(pcfg.get("dp_replicate_size", 1))
             if replicas != 1 and (
                 replicas <= 0 or replicas >= topo.policy_dp or topo.policy_dp % replicas
@@ -894,14 +879,6 @@ def _check_policy_parallelism(
                 "FAIL",
                 f"Automodel EP*PP={ep * pp} does not divide training GPUs ({topo.train_total_gpus}).",
             )
-        elif backend == "dtensor" and topo.train_total_gpus % ep != 0:
-            _add(
-                results,
-                1,
-                "policy_parallel",
-                "FAIL",
-                f"{label} EP={ep} does not divide training GPUs ({topo.train_total_gpus}).",
-            )
 
     if backend == "megatron" and tp > topo.train_gpus_per_node:
         _add(
@@ -925,6 +902,9 @@ def _check_gen_parallelism(
             "expert_parallel_size",
             "gpu_memory_utilization",
             "max_model_len",
+            "precision",
+            "enforce_eager",
+            "async_engine",
         )
         missing = [name for name in required if name not in vcfg]
         if missing:
@@ -987,6 +967,11 @@ def _check_gen_parallelism(
                 "FAIL",
                 f"vLLM TP*PP ({vtp}*{vpp}={vmp}) does not divide inference GPUs ({inf_gpus}).",
             )
+        elif vmp <= topo.inference_gpus_per_node and topo.inference_gpus_per_node % vmp:
+            # Only engines wider than one node use a unified placement group.
+            raise ValueError(
+                f"vLLM TP*PP={vmp} must divide the {topo.inference_gpus_per_node} inference GPUs per node."
+            )
         elif vep > 1 and (vep % vtp or inf_gpus % (vep * vpp)):
             _add(
                 results,
@@ -1043,6 +1028,21 @@ def _check_gen_parallelism(
             else tp,
             backend_cfg_key="trtllm_cfg",
         )
+        per_node = topo.inference_gpus_per_node
+        if max(widths) > per_node:
+            if topo.colocated:
+                raise ValueError(
+                    "TRT-LLM cross-node engines require non-colocated generation."
+                )
+        else:
+            # Node-local placement assigns engines in replica order.
+            used = 0
+            for width in widths:
+                if used + width > per_node:
+                    raise ValueError(
+                        f"TRT-LLM engine widths {widths} cannot tile {per_node} GPUs per node."
+                    )
+                used = (used + width) % per_node
         topo.gen_tp = tp
         topo.gen_num_engines = len(roles)
         _add(
@@ -1124,6 +1124,59 @@ def _check_gen_parallelism(
             )
 
 
+def _check_token_budgets(
+    model: Mapping[str, Any],
+    role: str,
+    results: list[CheckResult],
+    *,
+    single_controller: bool,
+    rollout_length: int,
+    logprobs_required: bool,
+    validated_automodel: bool = False,
+) -> None:
+    """Check the microbatch limits consumed by each active train or forward pass."""
+    dynamic = _deep_get(model, "dynamic_batching", "enabled", default=False)
+    if not dynamic and not _deep_get(
+        model, "sequence_packing", "enabled", default=False
+    ):
+        return
+    mode = "dynamic_batching" if dynamic else "sequence_packing"
+    settings = model[mode]
+    minimum = 1
+    if dynamic:
+        rounding = int(settings.get("sequence_length_round") or 0)
+        if rounding <= 0:
+            raise ValueError(
+                f"{role}.{mode}.sequence_length_round must be positive, got {rounding}."
+            )
+        if not validated_automodel:
+            length = rollout_length
+            minimum = max(1, (length + rounding - 1) // rounding * rounding)
+            if not single_controller:
+                # Classic batching caps padding at the already aligned input width.
+                alignment = int(model.get("make_sequence_length_divisible_by", 1))
+                if alignment <= 0:
+                    raise ValueError(
+                        f"{role}.make_sequence_length_divisible_by must be positive."
+                    )
+                width = (length + alignment - 1) // alignment * alignment
+                minimum = max(1, min(minimum, width))
+
+    keys = ["train_mb_tokens"]
+    if logprobs_required:
+        keys.append("logprob_mb_tokens")
+    for key in keys:
+        budget = int(settings.get(key) or 0)
+        if budget < minimum:
+            _add(
+                results,
+                1,
+                "dynamic_batching" if dynamic else "batch_alignment",
+                "FAIL",
+                f"{role}.{mode}.{key}={budget} must be at least {minimum} tokens.",
+            )
+
+
 def _check_batch_alignment(
     cfg: dict[str, Any],
     policy: dict[str, Any],
@@ -1131,11 +1184,21 @@ def _check_batch_alignment(
     results: list[CheckResult],
     *,
     validated_automodel: bool = False,
+    logprobs_required: bool = True,
 ) -> None:
     if topo.policy_dp is None:
         return
     gbs = int(policy.get("train_global_batch_size", 0) or 0)
     mbs = int(policy.get("train_micro_batch_size", 1))
+    if gbs <= 0:
+        _add(
+            results,
+            1,
+            "batch_alignment",
+            "FAIL",
+            f"Set policy.train_global_batch_size to a positive integer, got {gbs}.",
+        )
+        return
     if mbs <= 0:
         _add(
             results,
@@ -1145,15 +1208,15 @@ def _check_batch_alignment(
             "Training microbatch size must be positive.",
         )
         return
-    packing = policy.get("sequence_packing") or {}
-    if packing.get("enabled") and (packing.get("train_mb_tokens") or 0) <= 0:
-        _add(
-            results,
-            1,
-            "batch_alignment",
-            "FAIL",
-            "Set policy.sequence_packing.train_mb_tokens to a positive token count.",
-        )
+    _check_token_budgets(
+        policy,
+        "policy",
+        results,
+        single_controller=_is_single_controller_config(cfg),
+        rollout_length=int(policy.get("max_total_sequence_length") or 0),
+        logprobs_required=logprobs_required,
+        validated_automodel=validated_automodel,
+    )
     dyn_batch = bool(_deep_get(policy, "dynamic_batching", "enabled", default=False))
     algo = (cfg.get("ppo") if _is_ppo(cfg) else cfg.get("grpo")) or {}
     prompts = int(algo.get("num_prompts_per_step", 0) or 0)
@@ -1172,60 +1235,44 @@ def _check_batch_alignment(
             )
         return
 
-    if gbs > 0:
-        variable_batch = dyn_batch or bool(
-            _deep_get(policy, "sequence_packing", "enabled", default=False)
+    variable_batch = dyn_batch or bool(
+        _deep_get(policy, "sequence_packing", "enabled", default=False)
+    )
+    denom = topo.policy_dp if variable_batch else (topo.policy_dp * mbs)
+    if gbs % denom != 0:
+        denom_name = (
+            "policy_dp" if variable_batch else "policy_dp * train_micro_batch_size"
         )
-        denom = topo.policy_dp if variable_batch else (topo.policy_dp * mbs)
-        if gbs % denom != 0:
-            denom_name = (
-                "policy_dp" if variable_batch else "policy_dp * train_micro_batch_size"
-            )
-            _add(
-                results,
-                1,
-                "batch_alignment",
-                "FAIL",
-                f"train_global_batch_size={gbs} is not divisible by {denom_name} "
-                f"({denom}, policy_dp={topo.policy_dp}, mbs={mbs}).",
-            )
-        else:
-            grad_accum = gbs // (topo.policy_dp * mbs) if not variable_batch else None
-            extra = (
-                f", grad_accum={grad_accum}"
-                if grad_accum
-                else " (dynamic batching or sequence packing)"
-            )
-            _add(
-                results,
-                1,
-                "batch_alignment",
-                "PASS",
-                f"Batch alignment valid: global_batch_size={gbs}, policy_dp={topo.policy_dp}, mbs={mbs}{extra}",
-            )
-        if step_samples > 0 and step_samples % gbs != 0:
-            _add(
-                results,
-                1,
-                "batch_alignment",
-                "WARN",
-                f"Step rollout samples ({prompts}*{gens}={step_samples}) is not a multiple of train_global_batch_size={gbs}.",
-            )
-
-    if dyn_batch and not validated_automodel:
-        max_seq = int(policy.get("max_total_sequence_length", 0) or 0)
-        dyn_cfg = policy.get("dynamic_batching") or {}
-        for tok_key in ("train_mb_tokens", "logprob_mb_tokens"):
-            tok_val = int(dyn_cfg.get(tok_key, 0) or 0)
-            if dyn_cfg.get(tok_key) is not None and max_seq > 0 and tok_val < max_seq:
-                _add(
-                    results,
-                    1,
-                    "dynamic_batching",
-                    "FAIL",
-                    f"policy.dynamic_batching.{tok_key}={tok_val} is smaller than "
-                    f"policy.max_total_sequence_length={max_seq}; full-length sequences cannot pack.",
-                )
+        _add(
+            results,
+            1,
+            "batch_alignment",
+            "FAIL",
+            f"train_global_batch_size={gbs} is not divisible by {denom_name} "
+            f"({denom}, policy_dp={topo.policy_dp}, mbs={mbs}).",
+        )
+    else:
+        grad_accum = gbs // (topo.policy_dp * mbs) if not variable_batch else None
+        extra = (
+            f", grad_accum={grad_accum}"
+            if grad_accum
+            else " (dynamic batching or sequence packing)"
+        )
+        _add(
+            results,
+            1,
+            "batch_alignment",
+            "PASS",
+            f"Batch alignment valid: global_batch_size={gbs}, policy_dp={topo.policy_dp}, mbs={mbs}{extra}",
+        )
+    if step_samples > 0 and step_samples % gbs != 0:
+        _add(
+            results,
+            1,
+            "batch_alignment",
+            "WARN",
+            f"Step rollout samples ({prompts}*{gens}={step_samples}) is not a multiple of train_global_batch_size={gbs}.",
+        )
 
 
 def check_topology_and_parallelism(
@@ -1235,6 +1282,7 @@ def check_topology_and_parallelism(
     dedicated_ray_head: bool,
     *,
     validated_automodel: bool = False,
+    logprobs_required: bool = True,
 ) -> tuple[Optional[TopologySummary], list[CheckResult]]:
     """Return the cluster split and checks for allocation, parallelism and batches."""
     results: list[CheckResult] = []
@@ -1428,7 +1476,26 @@ def check_topology_and_parallelism(
         + rm_note,
     )
 
+    segment = cluster.get("segment_size")
+    if _is_single_controller_config(cfg) and segment is not None:
+        segment = int(segment)
+        if segment <= 0:
+            raise ValueError("cluster.segment_size must be positive.")
+        for role, nodes in (("training", train_nodes), ("value", value_nodes)):
+            if nodes % segment:
+                _add(
+                    results,
+                    1,
+                    "topology",
+                    "WARN",
+                    f"{nodes} {role} nodes cannot form complete groups of cluster.segment_size={segment} on a topology-aware cluster.",
+                )
     _check_policy_parallelism(policy, topo, results)
+    if gen_backend == "vllm":
+        from nemo_rl.models.generation.vllm.config import merge_vllm_hf_overrides
+
+        # Startup merges in place. Preserve the expanded recipe for the report.
+        merge_vllm_hf_overrides(dict(gen.get("vllm_kwargs") or {}), policy)
     _check_gen_parallelism(gen, topo, results)
     if gen_backend == "megatron" and not colocated:
         from nemo_rl.models.generation.dynamo.config import dynamo_enabled
@@ -1453,7 +1520,12 @@ def check_topology_and_parallelism(
             else:
                 topo.gen_num_engines = topo.inference_total_gpus // width
     _check_batch_alignment(
-        cfg, policy, topo, results, validated_automodel=validated_automodel
+        cfg,
+        policy,
+        topo,
+        results,
+        validated_automodel=validated_automodel,
+        logprobs_required=logprobs_required,
     )
     return topo, results
 
@@ -1581,7 +1653,18 @@ def parse_model_arch(config_json_path: Path) -> ModelArch:
     hidden = int(tcfg["hidden_size"])
     num_heads = int(tcfg["num_attention_heads"])
     num_kv_heads = int(tcfg.get("num_key_value_heads", num_heads))
-    head_dim = int(tcfg.get("head_dim") or (hidden // num_heads))
+    for key, dimension in (
+        ("num_hidden_layers", num_layers),
+        ("hidden_size", hidden),
+        ("num_attention_heads", num_heads),
+        ("num_key_value_heads", num_kv_heads),
+    ):
+        if dimension <= 0:
+            raise ValueError(f"{key} must be positive, got {dimension}")
+    head_dim = tcfg.get("head_dim")
+    head_dim = hidden // num_heads if head_dim is None else int(head_dim)
+    if head_dim <= 0:
+        raise ValueError(f"head_dim must be positive, got {head_dim}")
     vocab = int(tcfg.get("vocab_size", 151936))
     if vocab <= 0:
         raise ValueError(f"vocab_size must be positive, got {vocab}")
@@ -1617,6 +1700,11 @@ def parse_model_arch(config_json_path: Path) -> ModelArch:
     moe_inter = int(tcfg.get("moe_intermediate_size") or inter)
     shared_inter = int(tcfg.get("shared_expert_intermediate_size", 0) or 0)
 
+    if inter <= 0 or moe_inter <= 0 or shared_inter < 0:
+        raise ValueError("Invalid intermediate size in model metadata")
+    if num_experts < 0 or (num_experts and not 1 <= top_k <= num_experts):
+        raise ValueError("Invalid expert count or routing width in model metadata")
+
     q_dim, kv_dim = num_heads * head_dim, num_kv_heads * head_dim
     attn_layer = hidden * (q_dim + 2 * kv_dim) + q_dim * hidden + 2 * hidden
     if num_experts > 0:
@@ -1633,6 +1721,18 @@ def parse_model_arch(config_json_path: Path) -> ModelArch:
     has_vision = isinstance(vision_cfg, dict) and bool(vision_cfg)
     vision_params = 0
     if has_vision:
+        for key in (
+            "depth",
+            "num_hidden_layers",
+            "hidden_size",
+            "intermediate_size",
+            "out_hidden_size",
+        ):
+            dimension = vision_cfg.get(key)
+            if dimension is not None and int(dimension) <= 0:
+                raise ValueError(
+                    f"vision_config.{key} must be positive, got {dimension}"
+                )
         vl = int(vision_cfg.get("depth") or vision_cfg.get("num_hidden_layers") or 0)
         vh = int(vision_cfg.get("hidden_size") or 0)
         vi = int(vision_cfg.get("intermediate_size") or (vh * 4))
@@ -1757,11 +1857,7 @@ def _training_memory(
         act_ckpt = bool(mcfg.get("activation_checkpointing", False))
     else:
         use_dist_opt, grad_bytes, opt_bpp = True, param_bytes, 12.0
-        acfg_key = (
-            "automodel_cfg"
-            if _deep_get(policy, "automodel_cfg", "enabled", default=False)
-            else "dtensor_cfg"
-        )
+        acfg_key = "automodel_cfg"
         seq_parallel = bool(
             _deep_get(policy, acfg_key, "sequence_parallel", default=False)
         )
@@ -1773,7 +1869,7 @@ def _training_memory(
     expert_mp = arch.expert_params / (etp * pp * ep) if arch.expert_params > 0 else 0.0
     edp = max(topo.train_total_gpus // max(pp * ep * etp, 1), 1)
 
-    sharded = topo.policy_backend in ("dtensor", "automodel")
+    sharded = topo.policy_backend == "automodel"
     dense_shards = dp * cp
     if topo.policy_backend == "automodel":
         # Context ranks shard the dense state together. Each replica owns a copy.
@@ -1866,6 +1962,14 @@ def _training_memory(
     logits_mult = 2.5 if megatron else 5.5
     vocab_per_rank = math.ceil(arch.vocab_size / tp)
     logits_gb = projected_tokens * vocab_per_rank * 4.0 * logits_mult / GIB
+    if topo.policy_backend == "automodel":
+        # AutoModel produces the local logits before loss chunking.
+        output_dtype = _deep_get(
+            policy, "automodel_cfg", "fsdp_output_dtype", default="float32"
+        )
+        logits_gb = max(
+            logits_gb, local_tokens * vocab_per_rank * _dtype_bytes(output_dtype) / GIB
+        )
     if megatron and not fused_linear:
         # The unfused projection materializes all local logits before the loss
         # slices them. The calibrated estimate can already include this storage.
@@ -1927,12 +2031,8 @@ def _unmodeled_policy_memory_savers(
             savers.append(
                 f"{prefix}.megatron_cfg.distributed_data_parallel_config.use_custom_fsdp"
             )
-    elif backend in ("automodel", "dtensor"):
-        cfg_key = (
-            "automodel_cfg"
-            if _deep_get(policy, "automodel_cfg", "enabled", default=False)
-            else "dtensor_cfg"
-        )
+    elif backend == "automodel":
+        cfg_key = "automodel_cfg"
         bcfg = policy.get(cfg_key) or {}
         if _deep_get(bcfg, "lora_cfg", "enabled", default=False):
             savers.append(f"{prefix}.{cfg_key}.lora_cfg")
@@ -2336,6 +2436,7 @@ def main() -> int:
         runtime_cfg = cfg
         try:
             master = run_sc_compatibility_checks(cfg, all_results)
+            validated: MasterConfig | GrpoMaster | PpoMaster | None = master
             if master is not None:
                 # Keep the expanded YAML intact while using the runtime's normalized flags.
                 runtime_cfg = {**cfg, "policy": master.policy}
@@ -2348,12 +2449,36 @@ def main() -> int:
             elif not _is_single_controller_config(cfg) and (
                 _is_ppo(cfg) or cfg.get("grpo") is not None
             ):
-                runtime_cfg = {**cfg, "policy": _validated_classic_policy(cfg)}
+                validated = _validated_classic_config(cfg)
+                runtime_cfg = {**cfg, "policy": validated.policy}
+            # Classic PPO always runs a separate pass. With incomplete validation,
+            # the existing warning covers checks whose active passes are unknown.
+            logprobs_required = validated is not None
+            if validated is not None and (master is not None or not _is_ppo(cfg)):
+                from nemo_rl.config.utils import (
+                    get_algo_config,
+                    skip_policy_logprob,
+                    skip_reference_logprob,
+                )
+
+                algo = get_algo_config(validated)
+                # During critic warmup, PPO cannot filter in the policy loss.
+                warmup = (
+                    master is not None
+                    and master.ppo is not None
+                    and master.ppo.policy_training_start_step > 0
+                    and master.loss_fn.seq_logprob_error_in_loss
+                )
+                logprobs_required = warmup or not (
+                    skip_policy_logprob(validated.loss_fn, algo)
+                    and skip_reference_logprob(validated.loss_fn, algo)
+                )
             topo, topo_results = check_topology_and_parallelism(
                 runtime_cfg,
                 slurm_nodes,
                 slurm_gpus,
                 dedicated_ray_head,
+                logprobs_required=logprobs_required,
                 validated_automodel=master is not None
                 and _detect_policy_backend(master.policy) == "automodel",
             )
@@ -2379,6 +2504,23 @@ def main() -> int:
                             _add(
                                 all_results, 1, "value_parallel", "FAIL", check.message
                             )
+                    # The critic consumes policy rollouts, extended by any privileged prefix.
+                    critic_length = master.policy["max_total_sequence_length"]
+                    privilege = master.value.get("privileged_value")
+                    if privilege is not None and privilege.enabled is True:
+                        from nemo_rl.algorithms.ppo_utils.privileged_value import (
+                            privilege_budget_tokens,
+                        )
+
+                        critic_length += privilege_budget_tokens(privilege)
+                    _check_token_budgets(
+                        master.value,
+                        "value",
+                        all_results,
+                        single_controller=True,
+                        rollout_length=critic_length,
+                        logprobs_required=True,
+                    )
                     value_dp = critic.policy_dp
                 from nemo_rl.algorithms.single_controller_utils.config import (
                     resolve_grpo_chunk_alignment,
@@ -2395,8 +2537,6 @@ def main() -> int:
                         resolve_ppo_chunk_alignment(master, topo.policy_dp, value_dp)
                 else:
                     try:
-                        import warnings
-
                         with warnings.catch_warnings(record=True) as notices:
                             warnings.simplefilter("always", UserWarning)
                             resolve_grpo_chunk_alignment(master, topo.policy_dp)
@@ -2413,7 +2553,14 @@ def main() -> int:
                             )
                     except ValueError as exc:
                         _add(all_results, 1, "batch_alignment", "FAIL", str(exc))
-        except (TypeError, ValueError, AttributeError, ImportError) as exc:
+        except (
+            TypeError,
+            ValueError,
+            AttributeError,
+            ImportError,
+            KeyError,
+            OverflowError,
+        ) as exc:
             _add(
                 all_results,
                 1,

@@ -752,3 +752,348 @@ def test_policy_vram_warning_identifies_unmodeled_savings(
     assert check["severity"] == "WARN"
     assert expected_saver in check["details"]["unmodeled_memory_savers"]
     assert report["status"] == "WARN"
+
+
+def test_dedicated_critic_reserves_node(tmp_path: Path, model: str) -> None:
+    report = _run(
+        tmp_path,
+        "recipes/llm/ppo-qwen2.5-1.5b-math-3n8g-megatron-dedicated-value.yaml",
+        "--model-config",
+        model,
+        "--gpu-type",
+        "h100",
+    )
+    topo = report["topology"]
+    assert topo["value_nodes"] == topo["train_nodes"] == 1
+    assert topo["policy_dp"] == 8
+    assert not topo["colocated_ppo_critic"]
+
+
+def test_malformed_model_dimensions(tmp_path: Path, model: str) -> None:
+    metadata = json.loads(Path(model).read_text())
+    metadata.update(hidden_size=-128, head_dim=32)
+    Path(model).write_text(json.dumps(metadata))
+    report = _run(tmp_path, MEGATRON, "--model-config", model, expected=1)
+    assert any(
+        c["category"] == "model_config"
+        and c["severity"] == "FAIL"
+        and "hidden_size" in c["message"]
+        for c in report["checks"]
+    )
+
+
+def test_reward_model_reserves_one_gpu(tmp_path: Path) -> None:
+    report = _run(
+        tmp_path, "grpo_rm_1B_megatron_single_controller.yaml", "--skip-tier2"
+    )
+    topo = report["topology"]
+    assert topo["reward_model_gpus_per_node"] == 1
+    assert topo["policy_dp"] == topo["train_total_gpus"] == 1
+
+
+def test_automodel_chunking_keeps_full_output(tmp_path, large_vocab_model):
+    report = _run(
+        tmp_path,
+        "grpo_math_1B_automodel_single_controller.yaml",
+        "policy.logprob_chunk_size=128",
+        "policy.train_micro_batch_size=32",
+        "policy.max_total_sequence_length=8192",
+        "++policy.automodel_cfg.fsdp_output_dtype=bfloat16",
+        "--gpu-type",
+        "a100-40",
+        "--model-config",
+        large_vocab_model,
+    )
+    check = next(c for c in report["checks"] if c["category"] == "policy_vram")
+    assert check["details"]["logits_ce_gb"] >= 62.62
+    assert check["severity"] == report["status"] == "WARN"
+
+
+DYNAMIC = (
+    "policy.sequence_packing.enabled=false",
+    "policy.dynamic_batching.enabled=true",
+)
+
+
+@pytest.mark.parametrize("recipe", [MEGATRON, "grpo_math_1B_megatron.yaml"])
+def test_unused_logprob_budget(tmp_path, recipe):
+    report = _run(
+        tmp_path,
+        recipe,
+        *DYNAMIC,
+        "policy.dynamic_batching.logprob_mb_tokens=1",
+        "++loss_fn.force_on_policy_ratio=true",
+        "loss_fn.reference_policy_kl_penalty=0",
+        "--skip-tier2",
+    )
+    assert report["status"] == "WARN"
+
+
+@pytest.mark.parametrize(
+    ("recipe", "overrides", "expected_message"),
+    [
+        (
+            PPO,
+            [
+                "value.dynamic_batching.enabled=true",
+                "~value.dynamic_batching.logprob_mb_tokens",
+            ],
+            "value.dynamic_batching.logprob_mb_tokens",
+        ),
+        (
+            PPO,
+            [
+                "value.dynamic_batching.enabled=true",
+                "value.dynamic_batching.sequence_length_round=0",
+            ],
+            "value.dynamic_batching.sequence_length_round",
+        ),
+        (
+            MEGATRON,
+            [
+                "token_capture.enabled=true",
+                "+env.should_use_nemo_gym=true",
+                "+policy.generation.vllm_cfg.expose_http_server=true",
+                "token_capture.forest.enabled=true",
+                "~policy.sequence_packing.logprob_mb_tokens",
+            ],
+            "policy.sequence_packing.logprob_mb_tokens",
+        ),
+        (
+            "grpo_math_1B_megatron.yaml",
+            [
+                *DYNAMIC,
+                "policy.max_total_sequence_length=513",
+                "policy.make_sequence_length_divisible_by=64",
+                "policy.dynamic_batching.sequence_length_round=64",
+                "policy.dynamic_batching.train_mb_tokens=513",
+            ],
+            "576",
+        ),
+        (MEGATRON, ["~policy.sequence_packing.logprob_mb_tokens"], "logprob_mb_tokens"),
+        (
+            MEGATRON,
+            [*DYNAMIC, "~policy.dynamic_batching.logprob_mb_tokens"],
+            "logprob_mb_tokens",
+        ),
+        (
+            MEGATRON,
+            [*DYNAMIC, "policy.dynamic_batching.sequence_length_round=0"],
+            "sequence_length_round",
+        ),
+        (
+            MEGATRON,
+            [
+                *DYNAMIC,
+                "policy.max_total_sequence_length=513",
+                "policy.dynamic_batching.train_mb_tokens=513",
+            ],
+            "576",
+        ),
+        (
+            "grpo_math_1B_megatron.yaml",
+            ["policy.train_global_batch_size=0"],
+            "train_global_batch_size",
+        ),
+        (
+            "grpo_math_1B.yaml",
+            ["policy.automodel_cfg.cpu_offload=true", "cluster.gpus_per_node=1"],
+            "cpu_offload",
+        ),
+        (
+            MEGATRON,
+            [
+                "cluster.num_nodes=3",
+                "cluster.gpus_per_node=4",
+                "policy.generation.colocated.resources.num_nodes=2",
+                "policy.generation.colocated.resources.gpus_per_node=3",
+                "policy.generation.vllm_cfg.tensor_parallel_size=2",
+            ],
+            "per node",
+        ),
+        (
+            "grpo_math_1B_trtllm.yaml",
+            [
+                "cluster.num_nodes=2",
+                "cluster.gpus_per_node=1",
+                "policy.generation.trtllm_cfg.tensor_parallel_size=2",
+            ],
+            "cross-node",
+        ),
+        (MEGATRON, ["~policy.generation.vllm_cfg.precision"], "precision"),
+        (MEGATRON, ["~policy.generation.vllm_cfg.enforce_eager"], "enforce_eager"),
+        (
+            MEGATRON,
+            [
+                "++policy.hf_config_overrides.rope_theta=500000",
+                "++policy.generation.vllm_kwargs.hf_overrides.rope_theta=1000000",
+            ],
+            "rope_theta",
+        ),
+    ],
+)
+def test_reject_unusable_settings(tmp_path, recipe, overrides, expected_message):
+    report = _run(tmp_path, recipe, *overrides, "--skip-tier2", expected=1)
+    assert any(
+        c["severity"] == "FAIL" and expected_message in c["message"]
+        for c in report["checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        (
+            [
+                "grpo.reward_shaping.enabled=true",
+                "grpo.reward_shaping.max_response_length=128",
+                "grpo.reward_shaping.overlong_buffer_length=128",
+            ],
+            "reward_shaping.max_response_length",
+        ),
+        (
+            [
+                "token_capture.enabled=true",
+                "+env.should_use_nemo_gym=true",
+                "+policy.generation.vllm_cfg.expose_http_server=true",
+                "++token_capture.num_reassembler_workers=1024",
+            ],
+            "num_reassembler_workers",
+        ),
+        (["cluster.num_nodes=2", "++cluster.segment_size=2"], "segment_size"),
+    ],
+)
+def test_advisory_setup_warnings(tmp_path, model, overrides, message):
+    report = _run(
+        tmp_path, MEGATRON, *overrides, "--model-config", model, "--gpu-type", "h100"
+    )
+    assert report["status"] == "WARN"
+    assert any(
+        c["severity"] == "WARN" and message in c["message"] for c in report["checks"]
+    )
+
+
+def test_interpolated_defaults_in_report(tmp_path, monkeypatch):
+    child = tmp_path / "child.yaml"
+    child.write_text("defaults: ${oc.env:DRY_RUN_PARENT}\n")
+    monkeypatch.setenv("DRY_RUN_PARENT", str(ROOT / "examples/configs" / MEGATRON))
+    report = _run(tmp_path, child, "--skip-tier2")
+    assert [Path(p).name for p in report["defaults_chain"]] == [
+        child.name,
+        MEGATRON,
+        "grpo_math_1B.yaml",
+    ]
+
+
+def test_outdated_backend_does_not_pass_parallelism(tmp_path):
+    report = _run(
+        tmp_path,
+        MEGATRON,
+        "--skip-tier2",
+        "policy.megatron_cfg.enabled=false",
+        "+policy.dtensor_cfg.enabled=true",
+        expected=1,
+    )
+    assert any(
+        c["category"] == "outdated_keys" and c["severity"] == "FAIL"
+        for c in report["checks"]
+    )
+    assert not any(
+        c["category"] == "policy_parallel" and c["severity"] == "PASS"
+        for c in report["checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("recipe", "override", "error"),
+    [
+        (
+            "recipes/llm/grpo-qwen2.5-math-1.5b-instruct-1n4g-megatron_generation-noncolocated-single-controller-async-lag4.yaml",
+            "~policy.megatron_cfg.pipeline_model_parallel_size",
+            "pipeline_model_parallel_size",
+        ),
+        (MEGATRON, "policy.generation.vllm_cfg.tensor_parallel_size=1e999", "infinity"),
+    ],
+)
+def test_invalid_topology_still_writes_reports(tmp_path, recipe, override, error):
+    report = _run(tmp_path, recipe, override, "--skip-tier2", expected=1)
+    assert any(
+        c["severity"] == "FAIL" and error in c["message"] for c in report["checks"]
+    )
+
+
+def test_ppo_skips_unused_policy_logprob_budget(tmp_path):
+    report = _run(
+        tmp_path,
+        PPO,
+        "--skip-tier2",
+        "ppo.ppo_epochs=1",
+        "loss_fn.force_on_policy_ratio=true",
+        "~policy.sequence_packing.logprob_mb_tokens",
+    )
+    assert report["status"] == "WARN"
+
+
+def test_classic_dynamic_rounding_is_capped_by_input_width(tmp_path):
+    report = _run(
+        tmp_path,
+        "grpo_math_1B_megatron.yaml",
+        *DYNAMIC,
+        "policy.dynamic_batching.sequence_length_round=1024",
+        "policy.dynamic_batching.train_mb_tokens=512",
+        "--skip-tier2",
+    )
+    assert report["status"] == "WARN"
+
+
+def test_negative_vision_width_rejected(tmp_path: Path, model: str) -> None:
+    metadata = json.loads(Path(model).read_text())
+    metadata["vision_config"] = {
+        "depth": 24,
+        "hidden_size": 1024,
+        "intermediate_size": -4096,
+    }
+    Path(model).write_text(json.dumps(metadata))
+    report = _run(tmp_path, MEGATRON, "--model-config", model, expected=1)
+    assert any(
+        c["severity"] == "FAIL" and "vision_config.intermediate_size" in c["message"]
+        for c in report["checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("value_limit", "budget", "privileged", "required"),
+    [
+        (32768, 16384, False, 16384),
+        (2048, 8192, False, 16384),
+        (32768, 16641, True, 16704),
+        (32768, 16704, True, 16704),
+    ],
+)
+def test_critic_budget_uses_padded_rollout_length(
+    tmp_path: Path, value_limit: int, budget: int, privileged: bool, required: int
+) -> None:
+    # The privileged prefix allows one token plus the template allowance.
+    report = _run(
+        tmp_path,
+        PPO,
+        "--skip-tier2",
+        "policy.max_total_sequence_length=16384",
+        f"value.max_total_sequence_length={value_limit}",
+        "value.dynamic_batching.enabled=true",
+        "value.dynamic_batching.sequence_length_round=64",
+        f"value.dynamic_batching.train_mb_tokens={budget}",
+        f"value.dynamic_batching.logprob_mb_tokens={budget}",
+        f"value.privileged_value.enabled={str(privileged).lower()}",
+        "value.privileged_value.max_total_tokens=1",
+        expected=int(budget < required),
+    )
+    if budget < required:
+        assert any(
+            c["severity"] == "FAIL"
+            and "value.dynamic_batching" in c["message"]
+            and str(required) in c["message"]
+            for c in report["checks"]
+        )
+    else:
+        assert report["status"] == "WARN"
