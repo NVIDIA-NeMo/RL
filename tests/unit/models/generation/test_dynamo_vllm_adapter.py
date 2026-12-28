@@ -99,8 +99,12 @@ def _logprob(value: float, rank: int = 1):
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
 def test_wire_logprobs_rejects_invalid_candidates(value):
-    with pytest.raises(RuntimeError, match="non-finite log-prob"):
-        vllm_adapter._wire_logprobs([{1: _logprob(-0.5), 2: _logprob(value, rank=2)}])
+    with pytest.raises(
+        RuntimeError, match="non-finite log-prob.*position 1 for candidate token 2"
+    ):
+        vllm_adapter._wire_logprobs(
+            [{3: _logprob(-0.1)}, {1: _logprob(-0.5), 2: _logprob(value, rank=2)}]
+        )
 
 
 def _completion(token_ids, finish_reason=None, index=0, routed_experts=None):

@@ -8254,6 +8254,30 @@ class TestValidateFunction:
         with pytest.raises(ValueError, match="val_top_k overrides"):
             check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+        # Gym omits top_k. Both direct and routed vLLM infer it after float32 rounding.
+        generation.update(val_temperature=1.00000001, val_top_p=0.99999999)
+        with pytest.raises(ValueError, match="float32 precision"):
+            check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        generation["val_top_p"] = 0.75
+        check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        ("temperature", "val_top_k"),
+        [(1.0, -1), (0.0, 5)],
+    )
+    def test_gym_sampling_precision_allows_equivalent_top_k(
+        self, sampling_config, temperature, val_top_k
+    ):
+        sampling_config.env["should_use_nemo_gym"] = True
+        sampling_config.policy["generation"].update(
+            temperature=temperature,
+            val_temperature=temperature,
+            top_k=None,
+            val_top_k=val_top_k,
+        )
+        check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
+
     def test_grpo_rejects_val_sampling_outside_gym(self, sampling_config):
         config = sampling_config
         config.policy["generation"].update(

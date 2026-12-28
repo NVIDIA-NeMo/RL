@@ -746,21 +746,28 @@ def _wire_logprobs(logprobs: Any) -> Optional[list[dict[str, list[Any]]]]:
     if logprobs is None:
         return None
 
-    def wire_value(value: float) -> float:
+    def wire_value(value: float, index: int, token_id: int) -> float:
         # Processed logprobs mask filtered candidates with -inf. Apply vLLM's
         # floor before Dynamo's JSON encoder turns these values into null.
         if value == -math.inf:
             return VLLM_LOGPROB_FLOOR
         if not math.isfinite(value):
-            raise RuntimeError(f"Generation produced a non-finite log-prob ({value})")
+            raise RuntimeError(
+                f"Generation produced a non-finite log-prob ({value}) "
+                f"at position {index} for candidate token {token_id}"
+            )
         return value
 
     return [
         {
-            str(token_id): [wire_value(entry.logprob), entry.rank, entry.decoded_token]
+            str(token_id): [
+                wire_value(entry.logprob, index, token_id),
+                entry.rank,
+                entry.decoded_token,
+            ]
             for token_id, entry in position.items()
         }
-        for position in logprobs
+        for index, position in enumerate(logprobs)
     ]
 
 

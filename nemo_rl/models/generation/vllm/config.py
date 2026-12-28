@@ -17,6 +17,7 @@ import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
+import numpy as np
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -41,6 +42,11 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
+
+
+def as_float32(value: float | None) -> float | None:
+    """Match Gym sampling profiles at the precision of Dynamo's wire format."""
+    return None if value is None else float(np.float32(value))
 
 
 # TODO(rohitrango): Move model-specific video fields behind ProcessorInterface.

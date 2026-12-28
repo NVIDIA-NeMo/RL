@@ -685,6 +685,9 @@ class _KitSpec:
 
 KITS = {
     "qwen3": _KitSpec(GENERATION),
+    "sampled_validation": _KitSpec(
+        {**GENERATION, "val_temperature": 0.25, "val_top_p": 0.75, "val_top_k": 5}
+    ),
     "turn_end_not_eos": _KitSpec(GENERATION, _turn_end_not_eos),
     # The template gets structured content parts instead of strings.
     "structured_content": _KitSpec(_generation(chat_template_content_format="openai")),
@@ -844,6 +847,11 @@ CASES = [
     # A plain call: the render and the reply's reasoning and tool parsers.
     _Case("plain"),
     _Case("validation", fields={"temperature": 0.0, "top_p": 1.0}),
+    _Case(
+        "sampled_validation",
+        fields={"temperature": 0.25, "top_p": 0.75},
+        kit="sampled_validation",
+    ),
     # No max_tokens: each path fills the budget the way vLLM's server does.
     _Case("no_max_tokens", fields={"max_tokens": None}),
     # Gym's echo of turn 1 without capture: the model's tokens replace the
@@ -1177,6 +1185,12 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
     _assert_same_sampling_params(dynamo_params, native_params)
     if case.id == "validation":
         assert (dynamo_params.temperature, dynamo_params.top_p) == (0.0, 1.0)
+    if case.id == "sampled_validation":
+        assert (
+            dynamo_params.temperature,
+            dynamo_params.top_p,
+            dynamo_params.top_k,
+        ) == (0.25, 0.75, 5)
     # ...and was told the same of the call's reasoning, read from its template.
     assert dynamo.reasoning_ended == native.reasoning_ended
     if case.reasoning_ended is not None:
