@@ -41,6 +41,20 @@ class _FoldingMoE(torch.nn.Module):
         self.moe_router.router_output_multiplier = None
 
 
+class _GatedResidual(torch.nn.Module):
+    """Mimics vLLM Muse Spark's residual connection, which caches its coefficients."""
+
+    def __init__(self):
+        super().__init__()
+        self.gate = torch.nn.Parameter(torch.zeros(2))
+        self.materialize_coefficients()
+
+    def materialize_coefficients(self):
+        beta = torch.sigmoid(self.gate.detach().float())
+        self.register_buffer("beta", beta, persistent=False)
+        self.register_buffer("alpha", torch.sqrt(1 - beta**2), persistent=False)
+
+
 def _model_config(**text_config):
     return SimpleNamespace(hf_text_config=SimpleNamespace(**text_config))
 
@@ -165,8 +179,8 @@ def test_unfold_skips_models_without_a_folded_gate():
 
 
 @pytest.mark.parametrize("transport", ["ipc", "collective"])
-def test_layerwise_weight_update_folds_the_refitted_gate(monkeypatch, transport):
-    """The native layerwise lifecycle leaves a refitted gate folded once."""
+def test_layerwise_weight_update_refreshes_derived_state(monkeypatch, transport):
+    """A layerwise refit folds the router gate once and refreshes residual coefficients."""
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
         UnquantizedMoeBackend,
     )
@@ -184,6 +198,8 @@ def test_layerwise_weight_update_folds_the_refitted_gate(monkeypatch, transport)
     model = torch.nn.Module()
     model.add_module("experts", experts)
     model.add_module("moe", moe)
+    residual = _GatedResidual()
+    model.add_module("residual", residual)
 
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
@@ -221,7 +237,11 @@ def test_layerwise_weight_update_folds_the_refitted_gate(monkeypatch, transport)
             assert moe.router_output_multiplier == MULTIPLIER  # armed for the reload
             with torch.no_grad():
                 moe.router.weight.copy_(RAW_GATE * scale)  # the refit's weight
+                residual.gate.fill_(scale)
             finalize()
         torch.testing.assert_close(moe.router.weight, RAW_GATE * scale * MULTIPLIER)
+        expected_beta = torch.sigmoid(torch.full((2,), scale))
+        torch.testing.assert_close(residual.beta, expected_beta)
+        torch.testing.assert_close(residual.alpha, torch.sqrt(1 - expected_beta**2))
         assert moe.router_output_multiplier is None
         assert moe.moe_router.router_output_multiplier is None

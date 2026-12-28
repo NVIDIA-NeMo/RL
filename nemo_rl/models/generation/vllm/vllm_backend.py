@@ -211,6 +211,25 @@ def _fold_router_output_multiplier(modules: Sequence[torch.nn.Module]) -> None:
         module.fold_router_output_multiplier()
 
 
+def _refresh_residual_gate_coefficients(model: torch.nn.Module) -> None:
+    """Recompute vLLM Muse Spark's cached residual coefficients after a layerwise reload.
+
+    Each gated residual connection caches ``alpha`` and ``beta``, derived from its
+    trainable ``gate`` weight, and its forward pass reads only the cache. vLLM
+    fills the cache in the same model-level ``process_weights_after_loading`` hook
+    that folds the router multiplier, which the layerwise finalizer (checked at
+    vLLM 0c81a03) does not run. Without this, a refit updates ``gate`` but
+    generation keeps the coefficients of the initial checkpoint.
+
+    Args:
+        model: The refitted vLLM model. Models without such connections are untouched.
+    """
+    for module in model.modules():
+        materialize = getattr(module, "materialize_coefficients", None)
+        if callable(materialize):
+            materialize()
+
+
 def _unquantized_flashinfer_trtllm_modules(
     model: torch.nn.Module,
 ) -> list[torch.nn.Module]:
@@ -1765,6 +1784,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
                     _fold_router_output_multiplier(unfolded_routers)
+                    _refresh_residual_gate_coefficients(model)
                     self._maybe_process_mtp_drafter_after_loading()
                 torch.cuda.synchronize()
                 if unfolded_routers:

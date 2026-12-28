@@ -174,6 +174,11 @@ vLLM revision. On that path NeMo RL undoes the fold before the reload and folds
 again after it, and each vLLM worker prints
 `refit: router output multiplier folded into <N> gate weights [gen]`.
 
+The same model-wide pass caches the residual connections' blend coefficients,
+which are computed from their trainable gate weights. NeMo RL recomputes them
+after a native layerwise refit, so generation does not keep using the
+coefficients of the initial checkpoint.
+
 ## GB200 Async Configuration
 
 [`grpo-muse-spark-816b-48n4g-async.yaml`](../../../../exp/grpo-muse-spark-816b-48n4g-async.yaml)
