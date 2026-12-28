@@ -574,6 +574,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
         print(f"MegatronValueWorker initialized on rank {self.rank}")
         self._maybe_enable_manual_gc()
+        self._freeze_gc_after_init()
 
     def configure_forest_router_padding(self) -> None:
         """Run the policy's Forest router checks; set the critic's padding mask flag."""
