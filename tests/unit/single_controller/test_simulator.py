@@ -271,6 +271,15 @@ def test_validate_rejects_checkpointing() -> None:
             },
             None,
         ),
+        (
+            {
+                "automodel_cfg": {
+                    "enabled": True,
+                    "lora_cfg": {"enabled": True, "restore_from": "/donor"},
+                }
+            },
+            None,
+        ),
     ],
 )
 def test_validate_rejects_trainer_side_initial_weights(
@@ -286,11 +295,16 @@ def test_validate_rejects_trainer_side_initial_weights(
         )
 
 
-def test_validate_accepts_megatron_recipe_without_initial_weights() -> None:
-    megatron = {"enabled": True, "peft": {"enabled": True, "restore_from": None}}
-    validate_simulator_config(
-        _master_config(policy_extra={"megatron_cfg": megatron}), SimulatorConfig()
-    )
+@pytest.mark.parametrize(
+    "backend,adapter", [("megatron_cfg", "peft"), ("automodel_cfg", "lora_cfg")]
+)
+def test_validate_accepts_recipe_without_initial_weights(
+    backend: str, adapter: str
+) -> None:
+    policy = {
+        backend: {"enabled": True, adapter: {"enabled": True, "restore_from": None}}
+    }
+    validate_simulator_config(_master_config(policy_extra=policy), SimulatorConfig())
 
 
 def test_validate_rejects_the_training_data_dump() -> None:

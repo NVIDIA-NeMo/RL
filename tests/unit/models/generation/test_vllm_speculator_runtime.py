@@ -17,8 +17,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from nemo_rl.config.utils import is_speculator_type
 from nemo_rl.models.generation.vllm.speculator_runtime import (
-    SPECULATOR_TYPES,
     DraftRuntimeAdapter,
     ModelUpdateCoverage,
     ModelUpdateManifest,
@@ -28,8 +28,14 @@ from nemo_rl.models.generation.vllm.speculator_runtime import (
 )
 
 
-def test_speculator_types_match_the_literal() -> None:
-    assert SPECULATOR_TYPES == ("eagle3", "dflash", "dspark")
+@pytest.mark.parametrize("method", ["eagle3", "dflash", "dspark"])
+def test_is_speculator_type_accepts_draft_methods(method: str) -> None:
+    assert is_speculator_type(method)
+
+
+@pytest.mark.parametrize("method", [None, "mtp"])
+def test_is_speculator_type_rejects_other_methods(method: str | None) -> None:
+    assert not is_speculator_type(method)
 
 
 def test_find_draft_model_skips_owner_attributes_without_a_model() -> None:

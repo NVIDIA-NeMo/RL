@@ -15,6 +15,7 @@
 
 from typing import Any
 
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.config.utils import get_policy_configs
 
 
@@ -81,6 +82,37 @@ def reject_outdated_dataset_config(config: dict[str, Any]) -> None:
         )
 
 
+_AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
+    {
+        "model_save_format",
+        "save_consolidated",
+        "single_rank_consolidation",
+        "consolidation_timeout_minutes",
+        "model_cache_dir",
+        "model_repo_id",
+        "is_peft",
+        "peft_config",
+        "is_async",
+    }
+)
+
+
+def reject_outdated_checkpoint_fields(config: dict[str, Any]) -> None:
+    """Reject Automodel options removed from top-level checkpointing."""
+    checkpointing = config.get("checkpointing")
+    if not isinstance(checkpointing, dict):
+        return
+    fields = sorted(_AUTOMODEL_ONLY_CHECKPOINT_FIELDS.intersection(checkpointing))
+    if fields:
+        raise ValueError(
+            f"Remove Automodel-only fields from checkpointing: {', '.join(fields)}. "
+            "Configure model_save_format, save_consolidated, single_rank_consolidation "
+            "and consolidation_timeout_minutes under policy.automodel_cfg "
+            "(and value.automodel_cfg for value models). The remaining fields "
+            "are managed internally."
+        )
+
+
 def reject_outdated_metric_name_format(config: dict[str, Any]) -> None:
     """Fail when checkpointing.metric_name still uses the bare-name format.
 
@@ -122,6 +154,11 @@ def reject_outdated_mcore_generation_keys(config: dict[str, Any]) -> None:
     mcore_generation = generation.get("mcore_generation_config")
     if not isinstance(mcore_generation, dict):
         return
+    if mcore_generation.get("async_engine") is not None:
+        raise ValueError(
+            "policy.generation.mcore_generation_config.async_engine was removed. "
+            "Megatron Inference always uses the async engine. Delete the key."
+        )
     removed = (
         (
             "offload_policy_before_refit",
@@ -364,14 +401,112 @@ def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
         )
 
 
-def check_outdated_config(config: dict[str, Any]) -> None:
-    """Fail fast on config the code no longer accepts, naming the migration to apply.
+def reject_outdated_checkpoint_engine(config: dict[str, Any]) -> None:
+    """Reject the former checkpoint-engine block before schema validation."""
+    policy = config.get("policy")
+    if not isinstance(policy, dict):
+        return
+    generation = policy.get("generation")
+    if not isinstance(generation, dict):
+        return
+    if generation.get("checkpoint_engine") is not None:
+        raise ValueError(
+            "policy.generation.checkpoint_engine was replaced by "
+            "policy.generation.refit_transport='nixl' and policy.generation.refit_cfg.nixl."
+        )
 
-    validate_config runs this before building the model. Schema validation rejects
-    a missing required key on its own terms, so a check that runs after it can
-    never explain a removal that changed such a key's shape. Add a check here when
-    a previously supported key is removed or its accepted shape changes. Spellings
-    or shapes introduced and replaced within the same unmerged PR need no check.
+
+def reject_outdated_vllm_fp32_lm_head(config: dict[str, Any]) -> None:
+    """Reject the old vLLM environment override before schema validation."""
+    policy = config.get("policy")
+    if not isinstance(policy, dict):
+        return
+    generation = policy.get("generation")
+    if not isinstance(generation, dict):
+        return
+    vllm = generation.get("vllm_cfg")
+    if not isinstance(vllm, dict):
+        return
+    env_vars = vllm.get("env_vars")
+    if isinstance(env_vars, dict) and LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
+        raise ValueError(
+            f"policy.generation.vllm_cfg.env_vars.{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read. "
+            "Set policy.generation.vllm_cfg.fp32_lm_head instead."
+        )
+
+
+def reject_outdated_async_rl_blocks(config: dict[str, Any]) -> None:
+    """Reject renamed watchdog, fleet health and router blocks."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+
+    renamed = {
+        "watchdog": "stall_watchdog",
+        "fleet_health": "generation_fleet_health",
+        "policy_router": "generation_router",
+    }
+    stale = [
+        f"  async_rl.{old} -> async_rl.{new}"
+        for old, new in renamed.items()
+        if async_rl.get(old) is not None
+    ]
+    if stale:
+        raise ValueError("async_rl blocks have been renamed:\n" + "\n".join(stale))
+
+
+def reject_outdated_rollout_timeouts(config: dict[str, Any]) -> None:
+    """Reject rollout timeouts that moved under rollout_failure."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+
+    moved = {
+        "rollout_timeout_s": "nemo_gym.rollout_timeout_s",
+        "generation_timeout_s": "native.generation_timeout_s",
+        "env_timeout_s": "native.env_timeout_s",
+    }
+    stale = [
+        f"  async_rl.{old} -> async_rl.rollout_failure.{new}"
+        for old, new in moved.items()
+        if async_rl.get(old) is not None
+    ]
+    if stale:
+        raise ValueError("async_rl timeout keys have moved:\n" + "\n".join(stale))
+
+
+def reject_outdated_rollout_failure_keys(config: dict[str, Any]) -> None:
+    """Reject renamed rollout failure settings."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+    failure = async_rl.get("rollout_failure")
+    if not isinstance(failure, dict):
+        return
+
+    renamed = {
+        "max_attempts_per_prompt": "max_infra_attempts_per_prompt",
+        "on_data_exhausted": "max_skipped_prompts (0 = the old 'fail_fast')",
+        "max_gym_row_attempts": "nemo_gym.max_row_attempts",
+    }
+    stale = [
+        f"  async_rl.rollout_failure.{old} -> async_rl.rollout_failure.{new}"
+        for old, new in renamed.items()
+        if failure.get(old) is not None
+    ]
+    if stale:
+        raise ValueError(
+            "async_rl.rollout_failure keys have been renamed:\n" + "\n".join(stale)
+        )
+
+
+def check_outdated_config(config: dict[str, Any]) -> None:
+    """Reject outdated settings in training YAML files and explain how to migrate.
+
+    validate_config runs this check only for training YAML files, before schema
+    validation can report a missing key without explaining the migration. Add a
+    check when a previously supported key is removed or its accepted shape changes.
+    Spellings or shapes introduced and replaced within the same unmerged PR need no check.
 
     Args:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.
@@ -379,6 +514,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_automodel_block(config)
     reject_outdated_teacher_projection_matrix_path(config)
     reject_outdated_dataset_config(config)
+    reject_outdated_checkpoint_fields(config)
     reject_outdated_metric_name_format(config)
     reject_outdated_mcore_generation_keys(config)
     reject_outdated_real_quant_ignore(config)
@@ -389,3 +525,8 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_rollout_recovery_granularity(config)
     reject_outdated_gdpo_reward_weights(config)
     reject_outdated_token_level_loss(config)
+    reject_outdated_checkpoint_engine(config)
+    reject_outdated_vllm_fp32_lm_head(config)
+    reject_outdated_async_rl_blocks(config)
+    reject_outdated_rollout_timeouts(config)
+    reject_outdated_rollout_failure_keys(config)
