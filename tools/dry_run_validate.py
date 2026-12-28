@@ -23,6 +23,7 @@ Tier 1: YAML + Hydra override expansion, SingleController compatibility checks,
         Slurm allocation checks, and static external path checks.
 Tier 2: Analytical per-GPU VRAM and KV-cache budget estimation from Hugging Face
         `config.json` (no weight loading), including CUDA context and margin.
+        Capacity estimates are advisory and cannot fail a dry run.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ import os
 import subprocess
 import sys
 import types
-from collections.abc import MutableSequence
+from collections.abc import Mapping, MutableSequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
@@ -60,6 +61,13 @@ from nemo_rl.utils.config import (  # noqa: E402
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+    from nemo_rl.data import DataConfig
+    from nemo_rl.environments.reward_model_environment import (
+        RewardModelEnvironmentConfig,
+    )
+    from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.generation.trtllm.config import TrtllmConfig
+    from nemo_rl.models.policy import PolicyConfig
 
 Severity = Literal["PASS", "INFO", "WARN", "FAIL"]
 GIB = float(1024**3)
@@ -95,6 +103,8 @@ DTYPE_BYTES: dict[str, float] = {
 
 @dataclass
 class CheckResult:
+    """Record the severity, message and supporting data for one validation check."""
+
     tier: int
     category: str
     severity: Severity
@@ -104,6 +114,8 @@ class CheckResult:
 
 @dataclass
 class TopologySummary:
+    """Describe the training and generation resources assigned to the recipe."""
+
     total_nodes: int
     gpus_per_node: int
     teacher_nodes: int
@@ -135,6 +147,8 @@ class TopologySummary:
 
 @dataclass
 class ModelArch:
+    """Store model dimensions and parameter estimates used for memory calculations."""
+
     source: str
     model_type: str
     num_layers: int
@@ -189,7 +203,7 @@ def _dtype_bytes(dtype_str: Optional[str], default: float = 2.0) -> float:
     return default
 
 
-def _deep_get(d: dict[str, Any], *keys: str, default: Any = None) -> Any:
+def _deep_get(d: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
     cur: Any = d
     for k in keys:
         if not isinstance(cur, dict) or k not in cur:
@@ -274,24 +288,7 @@ def _non_colocated_teacher_nodes(
                 )
         return sum(teacher.num_nodes for teacher in teachers)
 
-    # Legacy fallback for older grpo.opd / ppo.opd / opd layouts
-    legacy = (
-        _deep_get(cfg, "grpo", "opd") or _deep_get(cfg, "ppo", "opd") or cfg.get("opd")
-    )
-    if not isinstance(legacy, dict) or not legacy.get("enabled", False):
-        return 0
-    teachers = legacy.get("teachers") or {}
-    items = (
-        teachers.values()
-        if isinstance(teachers, dict)
-        else (teachers if isinstance(teachers, list) else ())
-    )
-    return sum(
-        int(_deep_get(t, "resources", "num_nodes", default=0) or 0)
-        for t in items
-        if isinstance(t, dict)
-        and not _deep_get(t, "colocated", "enabled", default=True)
-    )
+    return 0
 
 
 def _dedicated_value_nodes(cfg: dict[str, Any]) -> int:
@@ -312,7 +309,7 @@ def _reward_model_reservation(
     data_cfg = cfg.get("data") or {}
     from nemo_rl.config.utils import get_required_env_names
 
-    env_names = get_required_env_names(data_cfg)
+    env_names = get_required_env_names(cast("DataConfig", data_cfg))
     if "reward_model" not in env_names:
         return 0, 0
 
@@ -365,11 +362,15 @@ def _reward_model_reservation(
                 f"env.reward_model.resources.num_nodes={rm_nodes} exceeds cluster.num_nodes=1.",
             )
             return None
-        return 0, rm_gpn
-    return rm_nodes, 0
+    from nemo_rl.config.utils import get_reward_model_reservation
+
+    nodes, gpus = get_reward_model_reservation(
+        cast("RewardModelEnvironmentConfig", rm_cfg), num_nodes
+    )
+    return int(nodes), int(gpus)
 
 
-def _detect_policy_backend(policy: dict[str, Any]) -> str:
+def _detect_policy_backend(policy: Mapping[str, Any]) -> str:
     if _deep_get(policy, "megatron_cfg", "enabled", default=False):
         return "megatron"
     if _deep_get(policy, "automodel_cfg", "enabled", default=False):
@@ -389,6 +390,7 @@ def _detect_policy_backend(policy: dict[str, Any]) -> str:
 def expand_config(
     config_path: str, overrides: list[str]
 ) -> tuple[Optional[dict[str, Any]], list[str], list[CheckResult]]:
+    """Return the resolved recipe, its inheritance chain and validation results."""
     results: list[CheckResult] = []
     register_omegaconf_resolvers()
 
@@ -540,6 +542,10 @@ class _AnyStub(metaclass=_AnyStubMeta):
     def __getitem__(self, _item: Any) -> Any:
         return _AnyStub()
 
+    def __iter__(self) -> Any:
+        # Without this guard, Python calls __getitem__ with increasing indices forever.
+        raise ImportError("Cannot inspect data from a stubbed runtime dependency")
+
     def __or__(self, _other: Any) -> Any:
         return _AnyStub
 
@@ -636,7 +642,9 @@ def run_sc_compatibility_checks(
         master = validate_config(
             cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
         )
-        validate_single_controller_config(master)
+        # Keep production diagnostics out of JSON and YAML on stdout.
+        with contextlib.redirect_stdout(sys.stderr):
+            validate_single_controller_config(master)
         _add(
             results,
             1,
@@ -644,14 +652,6 @@ def run_sc_compatibility_checks(
             "PASS",
             "Passed production validate_config() + validate_single_controller_config()",
         )
-        if legacy_val is not None:
-            _add(
-                results,
-                1,
-                "sc_compat",
-                "FAIL",
-                f"SingleController requires `{legacy_key}: null`; use `async_rl.*` instead.",
-            )
         return master
     except ImportError as exc:
         _add(
@@ -749,40 +749,25 @@ def run_sc_compatibility_checks(
     return None
 
 
-def _validated_megatron_policy(cfg: dict[str, Any]) -> dict[str, Any]:
-    """Normalize the policy and check fusion when controller validation is skipped."""
-    from nemo_rl.models.policy import PolicyConfig
+def _validated_classic_policy(cfg: dict[str, Any]) -> PolicyConfig:
+    """Use the classic entry point to validate and normalize the training policy."""
+    from nemo_rl.config import EntryPoint, validate_config
 
-    # Match MasterConfig's extra handling so backend-specific generation
-    # settings survive validation of the shared GenerationConfig TypedDict.
-    class PolicyEnvelope(BaseModel, extra="allow"):
-        policy: PolicyConfig
-
-    envelope = PolicyEnvelope(policy=cfg["policy"])
-    policy = envelope.policy
-    if not (policy.get("megatron_cfg") or {}).get("use_fused_linear_logprobs"):
-        return dict(policy)
-
-    from nemo_rl.config import EntryPoint
-    from nemo_rl.config.validation.incompatible_checks.policy import (
-        _check_megatron as check_megatron_incompatible,
-    )
-    from nemo_rl.config.validation.unsupported_checks.policy import (
-        _check_megatron as check_megatron_unsupported,
-    )
-
-    entrypoint = EntryPoint.NONE
     if _is_ppo(cfg):
-        entrypoint = EntryPoint.PPO
-    elif cfg.get("grpo") is not None:
-        entrypoint = EntryPoint.GRPO
-    check_megatron_incompatible(envelope, policy, path="policy", entrypoint=entrypoint)
-    check_megatron_unsupported(policy, path="policy", entrypoint=entrypoint)
-    return dict(policy)
+        from nemo_rl.algorithms.ppo import MasterConfig as PpoMaster
+
+        return validate_config(
+            cfg, entrypoint=EntryPoint.PPO, config_type=PpoMaster
+        ).policy
+    from nemo_rl.algorithms.grpo import MasterConfig as GrpoMaster
+
+    return validate_config(
+        cfg, entrypoint=EntryPoint.GRPO, config_type=GrpoMaster
+    ).policy
 
 
 def _check_policy_parallelism(
-    policy: dict[str, Any], topo: TopologySummary, results: list[CheckResult]
+    policy: Mapping[str, Any], topo: TopologySummary, results: list[CheckResult]
 ) -> None:
     backend = topo.policy_backend
     if backend == "megatron":
@@ -866,6 +851,19 @@ def _check_policy_parallelism(
         )
     else:
         topo.policy_dp = topo.train_total_gpus // mp
+        if backend == "automodel":
+            replicas = int(pcfg.get("dp_replicate_size", 1))
+            if replicas != 1 and (
+                replicas <= 0 or replicas >= topo.policy_dp or topo.policy_dp % replicas
+            ):
+                _add(
+                    results,
+                    1,
+                    "policy_parallel",
+                    "FAIL",
+                    f"dp_replicate_size={replicas} must be 1 or a positive proper divisor of policy_dp={topo.policy_dp}.",
+                )
+                return
         etp_str = f", ETP={etp}" if backend == "megatron" else ""
         _add(
             results,
@@ -876,7 +874,7 @@ def _check_policy_parallelism(
             f"-> policy_dp={topo.policy_dp} across {topo.train_total_gpus} train GPUs",
         )
 
-    if ep > 1:
+    if ep > 1 or (backend == "megatron" and etp > 1):
         if backend == "megatron" and topo.policy_dp is not None:
             emp = pp * ep * etp
             if topo.train_total_gpus % emp != 0:
@@ -887,7 +885,16 @@ def _check_policy_parallelism(
                     "FAIL",
                     f"Megatron MoE PP*EP*ETP ({pp}*{ep}*{etp}={emp}) does not divide training GPUs ({topo.train_total_gpus}).",
                 )
-        elif backend != "megatron" and topo.train_total_gpus % ep != 0:
+        elif backend == "automodel" and topo.train_total_gpus % (ep * pp):
+            # Expert groups must fit inside each pipeline stage.
+            _add(
+                results,
+                1,
+                "policy_parallel",
+                "FAIL",
+                f"Automodel EP*PP={ep * pp} does not divide training GPUs ({topo.train_total_gpus}).",
+            )
+        elif backend == "dtensor" and topo.train_total_gpus % ep != 0:
             _add(
                 results,
                 1,
@@ -912,9 +919,55 @@ def _check_gen_parallelism(
     inf_gpus = topo.inference_total_gpus
     if topo.generation_backend == "vllm":
         vcfg = gen.get("vllm_cfg") or {}
-        vtp = int(vcfg.get("tensor_parallel_size", 1))
-        vpp = int(vcfg.get("pipeline_parallel_size", 1))
-        vep = int(vcfg.get("expert_parallel_size", 1))
+        required = (
+            "tensor_parallel_size",
+            "pipeline_parallel_size",
+            "expert_parallel_size",
+            "gpu_memory_utilization",
+            "max_model_len",
+        )
+        missing = [name for name in required if name not in vcfg]
+        if missing:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                f"Missing policy.generation.vllm_cfg settings: {', '.join(missing)}.",
+            )
+            return
+        utilization = vcfg.get("gpu_memory_utilization")
+        if utilization is None or not 0 < float(utilization) <= 1:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                f"vLLM gpu_memory_utilization must be in (0, 1], got {utilization!r}.",
+            )
+            return
+        cache_bytes = _deep_get(gen, "vllm_kwargs", "kv_cache_memory_bytes")
+        if cache_bytes is not None and int(cache_bytes) <= 0:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                "kv_cache_memory_bytes must be positive.",
+            )
+            return
+        if int(vcfg["max_model_len"]) <= 0:
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                "vLLM max_model_len must be positive.",
+            )
+            return
+        vtp = int(vcfg["tensor_parallel_size"])
+        vpp = int(vcfg["pipeline_parallel_size"])
+        vep = int(vcfg["expert_parallel_size"])
         if any(size <= 0 for size in (vtp, vpp, vep)):
             _add(
                 results,
@@ -960,13 +1013,64 @@ def _check_gen_parallelism(
                 "WARN",
                 f"vLLM TP={vtp} exceeds inference_gpus_per_node={topo.inference_gpus_per_node} (cross-node TP).",
             )
+    elif topo.generation_backend == "trtllm":
+        from nemo_rl.models.generation.disagg_layout import (
+            plan_engines,
+            resolve_disagg_layout,
+        )
+        from nemo_rl.models.generation.trtllm.config import (
+            resolve_role_overrides,
+            role_tensor_parallel_size,
+        )
+
+        resolved = resolve_role_overrides(cast("TrtllmConfig", gen))
+        layout = resolve_disagg_layout(resolved)
+        shared = resolved["trtllm_cfg"]
+        if not shared.get("max_model_len"):
+            raise ValueError("Set policy.generation.trtllm_cfg.max_model_len.")
+        tp = int(shared["tensor_parallel_size"])
+        if tp <= 0:
+            raise ValueError("Set a positive TRT-LLM tensor_parallel_size.")
+        roles, widths, replicas = plan_engines(
+            inf_gpus,
+            layout=layout,
+            aggregated_width=tp,
+            prefill_width=role_tensor_parallel_size(resolved, "prefill")
+            if layout.enabled
+            else tp,
+            decode_width=role_tensor_parallel_size(resolved, "decode")
+            if layout.enabled
+            else tp,
+            backend_cfg_key="trtllm_cfg",
+        )
+        topo.gen_tp = tp
+        topo.gen_num_engines = len(roles)
+        _add(
+            results,
+            1,
+            "gen_parallel",
+            "PASS",
+            f"TRT-LLM uses {replicas} replicas with engine widths {widths}.",
+        )
     elif topo.generation_backend == "sglang":
         scfg = gen.get("sglang_cfg") or {}
-        stp = int(scfg.get("tp_size", scfg.get("tensor_parallel_size", 1)))
-        gpus_per_engine = int(
-            _deep_get(scfg, "sglang_server_config", "num_gpus_per_engine", default=stp)
-        )
-        spp = int(scfg.get("pp_size", 1))
+        server = scfg.get("sglang_server_config") or {}
+        missing = [key for key in ("tp_size", "pp_size") if scfg.get(key) is None]
+        engine_size = server.get("num_gpus_per_engine")
+        if missing or engine_size is None:
+            if engine_size is None:
+                missing.append("sglang_server_config.num_gpus_per_engine")
+            _add(
+                results,
+                1,
+                "gen_parallel",
+                "FAIL",
+                f"Missing policy.generation.sglang_cfg settings: {', '.join(missing)}.",
+            )
+            return
+        stp = int(scfg["tp_size"])
+        gpus_per_engine = int(engine_size)
+        spp = int(scfg["pp_size"])
         topo.gen_tp, topo.gen_pp = stp, spp
         # SGLang currently supports one pipeline stage with one GPU per TP rank.
         if stp <= 0 or spp != 1 or gpus_per_engine != stp:
@@ -1025,6 +1129,8 @@ def _check_batch_alignment(
     policy: dict[str, Any],
     topo: TopologySummary,
     results: list[CheckResult],
+    *,
+    validated_automodel: bool = False,
 ) -> None:
     if topo.policy_dp is None:
         return
@@ -1039,11 +1145,32 @@ def _check_batch_alignment(
             "Training microbatch size must be positive.",
         )
         return
+    packing = policy.get("sequence_packing") or {}
+    if packing.get("enabled") and (packing.get("train_mb_tokens") or 0) <= 0:
+        _add(
+            results,
+            1,
+            "batch_alignment",
+            "FAIL",
+            "Set policy.sequence_packing.train_mb_tokens to a positive token count.",
+        )
     dyn_batch = bool(_deep_get(policy, "dynamic_batching", "enabled", default=False))
     algo = (cfg.get("ppo") if _is_ppo(cfg) else cfg.get("grpo")) or {}
     prompts = int(algo.get("num_prompts_per_step", 0) or 0)
     gens = int(algo.get("num_generations_per_prompt", 1) or 1)
     step_samples = prompts * gens
+
+    # Forest pads physical rows to the policy and critic execution multiple.
+    if _deep_get(cfg, "token_capture", "forest", "enabled", default=False):
+        if gbs % topo.policy_dp:
+            _add(
+                results,
+                1,
+                "batch_alignment",
+                "FAIL",
+                f"Batch size {gbs} must divide evenly across {topo.policy_dp} data ranks.",
+            )
+        return
 
     if gbs > 0:
         variable_batch = dyn_batch or bool(
@@ -1085,7 +1212,7 @@ def _check_batch_alignment(
                 f"Step rollout samples ({prompts}*{gens}={step_samples}) is not a multiple of train_global_batch_size={gbs}.",
             )
 
-    if dyn_batch:
+    if dyn_batch and not validated_automodel:
         max_seq = int(policy.get("max_total_sequence_length", 0) or 0)
         dyn_cfg = policy.get("dynamic_batching") or {}
         for tok_key in ("train_mb_tokens", "logprob_mb_tokens"):
@@ -1106,7 +1233,10 @@ def check_topology_and_parallelism(
     slurm_nodes: Optional[int],
     slurm_gpus_per_node: Optional[int],
     dedicated_ray_head: bool,
+    *,
+    validated_automodel: bool = False,
 ) -> tuple[Optional[TopologySummary], list[CheckResult]]:
+    """Return the cluster split and checks for allocation, parallelism and batches."""
     results: list[CheckResult] = []
     cluster = cfg.get("cluster") or {}
     num_nodes = int(cluster.get("num_nodes", 0) or 0)
@@ -1121,9 +1251,11 @@ def check_topology_and_parallelism(
         )
         return None, results
 
-    gym_gpu_nodes = int(
-        _deep_get(cfg, "env", "nemo_gym", "num_gpu_nodes", default=0) or 0
-    )
+    gym_gpu_nodes = 0
+    if _deep_get(cfg, "env", "should_use_nemo_gym", default=False):
+        gym_gpu_nodes = int(
+            _deep_get(cfg, "env", "nemo_gym", "num_gpu_nodes", default=0) or 0
+        )
     required_worker_nodes = num_nodes + gym_gpu_nodes
 
     if slurm_nodes is not None:
@@ -1220,7 +1352,9 @@ def check_topology_and_parallelism(
                 f"Inference gpus_per_node ({inference_gpus_per_node}) exceeds available student gpus_per_node ({student_gpus_per_node}).",
             )
             return None, results
-        inference_nodes = int(inf_res.get("num_nodes") or 1)
+        from nemo_rl.config.utils import get_inference_resources
+
+        inference_nodes = int(get_inference_resources(cast("GenerationConfig", gen))[0])
         if not 1 <= inference_nodes <= policy_nodes:
             _add(
                 results,
@@ -1296,11 +1430,36 @@ def check_topology_and_parallelism(
 
     _check_policy_parallelism(policy, topo, results)
     _check_gen_parallelism(gen, topo, results)
-    _check_batch_alignment(cfg, policy, topo, results)
+    if gen_backend == "megatron" and not colocated:
+        from nemo_rl.models.generation.dynamo.config import dynamo_enabled
+        from nemo_rl.models.generation.megatron.config import (
+            merged_inference_megatron_cfg,
+        )
+
+        if not dynamo_enabled(gen):
+            # A separate inference policy can override the trainer's parallel sizes.
+            layout = merged_inference_megatron_cfg(cast("PolicyConfig", policy))
+            topo.gen_tp = layout["tensor_model_parallel_size"]
+            topo.gen_pp = layout["pipeline_model_parallel_size"]
+            width = topo.gen_tp * topo.gen_pp
+            if width <= 0 or topo.inference_total_gpus % width:
+                _add(
+                    results,
+                    1,
+                    "gen_parallel",
+                    "FAIL",
+                    f"Megatron inference TP*PP={width} must divide {topo.inference_total_gpus} GPUs.",
+                )
+            else:
+                topo.gen_num_engines = topo.inference_total_gpus // width
+    _check_batch_alignment(
+        cfg, policy, topo, results, validated_automodel=validated_automodel
+    )
     return topo, results
 
 
 def check_external_paths(cfg: dict[str, Any]) -> list[CheckResult]:
+    """Check local dataset paths and the YAML files used by NeMo Gym."""
     results: list[CheckResult] = []
     if _deep_get(cfg, "env", "should_use_nemo_gym", default=False):
         paths = _deep_get(cfg, "env", "nemo_gym", "config_paths") or []
@@ -1379,6 +1538,7 @@ def check_external_paths(cfg: dict[str, Any]) -> list[CheckResult]:
 def find_model_config_json(
     model_name: str, explicit_path: Optional[str] = None
 ) -> Optional[Path]:
+    """Locate model metadata on disk without downloading a checkpoint."""
     if explicit_path:
         p = Path(explicit_path)
         p = p / "config.json" if p.is_dir() else p
@@ -1412,6 +1572,7 @@ def find_model_config_json(
 
 
 def parse_model_arch(config_json_path: Path) -> ModelArch:
+    """Estimate parameter counts from a Hugging Face model configuration."""
     raw = json.loads(config_json_path.read_text(encoding="utf-8"))
     tcfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
 
@@ -1422,6 +1583,8 @@ def parse_model_arch(config_json_path: Path) -> ModelArch:
     num_kv_heads = int(tcfg.get("num_key_value_heads", num_heads))
     head_dim = int(tcfg.get("head_dim") or (hidden // num_heads))
     vocab = int(tcfg.get("vocab_size", 151936))
+    if vocab <= 0:
+        raise ValueError(f"vocab_size must be positive, got {vocab}")
     tie_embed = bool(
         tcfg.get("tie_word_embeddings", raw.get("tie_word_embeddings", False))
     )
@@ -1611,14 +1774,24 @@ def _training_memory(
     edp = max(topo.train_total_gpus // max(pp * ep * etp, 1), 1)
 
     sharded = topo.policy_backend in ("dtensor", "automodel")
+    dense_shards = dp * cp
+    if topo.policy_backend == "automodel":
+        # Context ranks shard the dense state together. Each replica owns a copy.
+        replicas = int(
+            _deep_get(policy, "automodel_cfg", "dp_replicate_size", default=1)
+        )
+        dense_shards //= replicas
+    weight_shards = dense_shards if topo.policy_backend == "automodel" else dp
     param_term = (
-        (dense_mp / dp + expert_mp / edp) if sharded else (dense_mp + expert_mp)
+        (dense_mp / weight_shards + expert_mp / edp)
+        if sharded
+        else (dense_mp + expert_mp)
     )
     weights_gb = (param_term * param_bytes) / GIB
     grads_gb = (param_term * grad_bytes) / GIB
     opt_gb = (
         (
-            (dense_mp / (dp * cp if use_dist_opt else 1))
+            (dense_mp / (dense_shards if use_dist_opt else 1))
             + (expert_mp / (edp if use_dist_opt else 1))
         )
         * opt_bpp
@@ -1738,7 +1911,10 @@ def _unmodeled_policy_memory_savers(
             savers.append(f"{prefix}.megatron_cfg.peft")
         if _deep_get(mcfg, "fp8_cfg", "enabled", default=False):
             savers.append(f"{prefix}.megatron_cfg.fp8_cfg")
-        if _deep_get(mcfg, "fp4_cfg", "enabled", default=False):
+        fp4 = mcfg.get("fp4_cfg")
+        if isinstance(fp4, BaseModel):
+            fp4 = fp4.model_dump()
+        if fp4 and fp4.get("enabled"):
             savers.append(f"{prefix}.megatron_cfg.fp4_cfg")
         if mcfg.get("fine_grained_activation_offloading"):
             savers.append(f"{prefix}.megatron_cfg.fine_grained_activation_offloading")
@@ -1772,7 +1948,7 @@ def _training_verdict(
 ) -> tuple[Severity, str]:
     """Classify the estimated peak before rounding for display."""
     if peak_gb > capacity_gb:
-        return "FAIL", "High OOM risk. Estimated peak exceeds physical VRAM"
+        return "WARN", "High OOM risk. Estimated peak exceeds physical VRAM"
     if peak_gb >= budget_gb:
         return "WARN", "Estimated peak reaches the safety margin"
     return "PASS", "Estimated peak within usable VRAM budget"
@@ -1814,34 +1990,19 @@ def estimate_policy_vram(
     headroom_gb = budget_gb - total_est_gb
     sev, verdict = _training_verdict(total_est_gb, gpu_vram_gb, budget_gb)
     unmodeled_savers: list[str] = []
-    if sev == "FAIL":
-        policy_exceeds = training.peak + total_ctx_gb > gpu_vram_gb
-        critic_exceeds = (
-            critic_gb is not None and critic_gb + total_ctx_gb > gpu_vram_gb
+    if training.peak + total_ctx_gb > gpu_vram_gb:
+        unmodeled_savers.extend(
+            _unmodeled_policy_memory_savers(policy, topo.policy_backend)
         )
-        policy_savers = _unmodeled_policy_memory_savers(
-            policy, topo.policy_backend, prefix="policy"
-        )
+    if critic_gb is not None and critic_gb + total_ctx_gb > gpu_vram_gb:
         value_cfg = cfg.get("value") or {}
-        value_savers = (
+        unmodeled_savers.extend(
             _unmodeled_policy_memory_savers(
                 value_cfg, _detect_policy_backend(value_cfg), prefix="value"
             )
-            if critic_exceeds
-            else []
         )
-        if (not policy_exceeds or policy_savers) and (
-            not critic_exceeds or value_savers
-        ):
-            unmodeled_savers = (policy_savers if policy_exceeds else []) + (
-                value_savers if critic_exceeds else []
-            )
-            if unmodeled_savers:
-                sev = "WARN"
-                verdict = (
-                    "Unverified high OOM risk (unmodeled memory-saving features enabled: "
-                    f"{', '.join(unmodeled_savers)})"
-                )
+    if unmodeled_savers:
+        verdict += f" (unmodeled memory savings from {', '.join(unmodeled_savers)})"
     if sev == "PASS" and topo.colocated_ppo_critic and critic_gb is None:
         sev, verdict = "WARN", "Policy only, critic capacity unverified"
 
@@ -1899,16 +2060,14 @@ def estimate_rollout_vram(
 
     v_prec = str(vcfg.get("precision") or policy.get("precision", "bfloat16"))
     kv_dtype = str(vcfg.get("kv_cache_dtype", "auto"))
-    gpu_util = float(vcfg.get("gpu_memory_utilization", 0.7) or 0.7)
-    max_model_len = int(
-        vcfg.get("max_model_len") or policy.get("max_total_sequence_length", 4096)
-    )
+    gpu_util = float(vcfg["gpu_memory_utilization"])
+    max_model_len = int(vcfg["max_model_len"])
     enforce_eager = bool(vcfg.get("enforce_eager", False))
 
     weight_bytes = _dtype_bytes(v_prec, default=2.0)
-    kv_bytes = (
-        weight_bytes if kv_dtype == "auto" else _dtype_bytes(kv_dtype, default=2.0)
-    )
+    # FP8 weight quantization keeps the model dtype at BF16 for automatic KV storage.
+    model_dtype = "bfloat16" if v_prec == "fp8" else v_prec
+    kv_bytes = _dtype_bytes(model_dtype if kv_dtype == "auto" else kv_dtype)
 
     vtp, vpp, vep = max(topo.gen_tp, 1), max(topo.gen_pp, 1), max(topo.gen_ep, 1)
     dense_gpu = arch.dense_params / (vtp * vpp)
@@ -1935,6 +2094,13 @@ def estimate_rollout_vram(
     vllm_pool_gb = gpu_vram_gb * gpu_util
     margin_gb = gpu_vram_gb * safety_margin * 0.25
     kv_pool_gb = vllm_pool_gb - vllm_runtime_gb - margin_gb - weights_gb
+    # vLLM uses an explicit cache size in place of profiling the remaining pool.
+    pinned_bytes = _deep_get(
+        policy, "generation", "vllm_kwargs", "kv_cache_memory_bytes"
+    )
+    if pinned_bytes is not None:
+        kv_pool_gb = float(pinned_bytes) / GIB
+    over_capacity = kv_pool_gb + weights_gb + vllm_runtime_gb > gpu_vram_gb
 
     kv_heads_gpu = max(arch.num_kv_heads / vtp, 1.0)
     kv_bytes_seq = (
@@ -1947,26 +2113,20 @@ def estimate_rollout_vram(
     )
     kv_mb_seq = kv_bytes_seq / (1024**2)
 
+    max_full_seqs = (
+        max(0, int((kv_pool_gb * GIB) // kv_bytes_seq)) if kv_bytes_seq > 0 else 0
+    )
     if kv_pool_gb <= 0:
-        _add(
-            results,
-            2,
-            "rollout_vram",
-            "FAIL",
-            f"Rollout GPU VRAM ({topo.generation_backend}): OOM — weights ({weights_gb:.1f} GiB) + "
-            f"runtime ({vllm_runtime_gb:.1f} GiB) + margin ({margin_gb:.1f} GiB) "
-            f"exceed vLLM pool ({vllm_pool_gb:.1f} GiB at util={gpu_util:.2f} of {gpu_vram_gb:.0f} GiB).",
-            weights_gb=round(weights_gb, 2),
-            vllm_pool_gb=round(vllm_pool_gb, 2),
-            kv_pool_gb=round(kv_pool_gb, 2),
-        )
-        return results
-
-    max_full_seqs = int((kv_pool_gb * GIB) // kv_bytes_seq) if kv_bytes_seq > 0 else 0
-    if max_full_seqs < 1:
+        sev, verdict = "WARN", "High OOM risk. No estimated space for KV cache"
+    elif over_capacity:
         sev, verdict = (
-            "FAIL",
-            f"KV-CACHE OOM (0 full {max_model_len}-tok sequences fit)",
+            "WARN",
+            "High OOM risk. Explicit KV cache plus estimated weights and runtime exceed GPU capacity",
+        )
+    elif max_full_seqs < 1:
+        sev, verdict = (
+            "WARN",
+            f"High OOM risk. Estimated KV cache holds no full {max_model_len}-token sequence",
         )
     elif max_full_seqs < 4:
         sev, verdict = (
@@ -1979,6 +2139,11 @@ def estimate_rollout_vram(
             f"FITS (~{max_full_seqs} concurrent full {max_model_len}-tok seqs/engine)",
         )
 
+    pool_source = (
+        "explicit cache"
+        if pinned_bytes is not None
+        else f"pool={vllm_pool_gb:.1f} GiB @ util={gpu_util:.2f}"
+    )
     _add(
         results,
         2,
@@ -1986,7 +2151,7 @@ def estimate_rollout_vram(
         sev,
         f"Rollout GPU VRAM ({topo.generation_backend}): {verdict} — "
         f"weights={weights_gb:.1f} GiB, vllm_runtime={vllm_runtime_gb:.1f} GiB, "
-        f"kv_pool={kv_pool_gb:.1f} GiB (pool={vllm_pool_gb:.1f} GiB @ util={gpu_util:.2f}), "
+        f"kv_pool={kv_pool_gb:.1f} GiB ({pool_source}), "
         f"kv/seq={kv_mb_seq:.1f} MiB ({arch.num_kv_layers}/{arch.num_layers} KV layers)",
         weights_gb=round(weights_gb, 2),
         vllm_runtime_gb=round(vllm_runtime_gb, 2),
@@ -2004,6 +2169,7 @@ def estimate_rollout_vram(
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
+    """Separate validator options from Hydra overrides."""
     p = argparse.ArgumentParser(
         description="Two-tier CPU-only dry-run validator for NeMo-RL configs"
     )
@@ -2122,25 +2288,39 @@ def _format_text_report(
 
 
 def main() -> int:
+    """Run the requested checks and return one if any check fails."""
     args, overrides = parse_args()
     gpu_vram_gb, gpu_source = _resolve_gpu_vram(args)
 
-    env_nodes = os.environ.get("SLURM_JOB_NUM_NODES") or os.environ.get("SLURM_NNODES")
-    slurm_nodes = (
-        args.slurm_nodes
-        if args.slurm_nodes is not None
-        else (int(env_nodes) if env_nodes else None)
+    cfg, defaults_chain, all_results = expand_config(args.config, overrides)
+
+    def allocation_count(explicit: int | None, key: str, fallback: str) -> int | None:
+        if explicit is not None:
+            return explicit
+        name = key if os.environ.get(key) else fallback
+        raw = os.environ.get(name)
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            _add(
+                results=all_results,
+                tier=1,
+                category="slurm_alloc",
+                severity="FAIL",
+                message=f"{name} must be an integer, got {raw!r}.",
+            )
+            return None
+
+    slurm_nodes = allocation_count(
+        args.slurm_nodes, "SLURM_JOB_NUM_NODES", "SLURM_NNODES"
     )
-    env_gpus = os.environ.get("GPUS_PER_NODE") or os.environ.get("SLURM_GPUS_ON_NODE")
-    slurm_gpus = (
-        args.slurm_gpus_per_node
-        if args.slurm_gpus_per_node is not None
-        else (int(env_gpus) if env_gpus else None)
+    slurm_gpus = allocation_count(
+        args.slurm_gpus_per_node, "GPUS_PER_NODE", "SLURM_GPUS_ON_NODE"
     )
     head_env = os.environ.get("DEDICATED_RAY_HEAD") or "0"
     dedicated_ray_head = args.dedicated_ray_head or head_env == "1"
-
-    cfg, defaults_chain, all_results = expand_config(args.config, overrides)
     if head_env not in {"0", "1"}:
         _add(
             all_results,
@@ -2159,28 +2339,78 @@ def main() -> int:
             if master is not None:
                 # Keep the expanded YAML intact while using the runtime's normalized flags.
                 runtime_cfg = {**cfg, "policy": master.policy}
+                if master.value is not None:
+                    runtime_cfg["value"] = master.value
                 if master.on_policy_distillation is not None:
                     from nemo_rl.algorithms.opd import _opd_cfg
 
                     runtime_cfg["on_policy_distillation"] = _opd_cfg(master)
-            elif _deep_get(cfg, "policy", "megatron_cfg", "enabled"):
-                runtime_cfg = {**cfg, "policy": _validated_megatron_policy(cfg)}
+            elif not _is_single_controller_config(cfg) and (
+                _is_ppo(cfg) or cfg.get("grpo") is not None
+            ):
+                runtime_cfg = {**cfg, "policy": _validated_classic_policy(cfg)}
             topo, topo_results = check_topology_and_parallelism(
-                runtime_cfg, slurm_nodes, slurm_gpus, dedicated_ray_head
+                runtime_cfg,
+                slurm_nodes,
+                slurm_gpus,
+                dedicated_ray_head,
+                validated_automodel=master is not None
+                and _detect_policy_backend(master.policy) == "automodel",
             )
             all_results.extend(topo_results)
             all_results.extend(check_external_paths(cfg))
             if master is not None and topo is not None and topo.policy_dp:
+                value_dp = None
+                if master.ppo is not None and master.value is not None:
+                    # Dedicated critics use whole nodes. Other critics share the trainer.
+                    value_gpus = (
+                        topo.value_nodes * topo.gpus_per_node or topo.train_total_gpus
+                    )
+                    critic = replace(
+                        topo,
+                        policy_backend=_detect_policy_backend(master.value),
+                        train_total_gpus=value_gpus,
+                        policy_dp=None,
+                    )
+                    checks: list[CheckResult] = []
+                    _check_policy_parallelism(master.value, critic, checks)
+                    for check in checks:
+                        if check.severity == "FAIL":
+                            _add(
+                                all_results, 1, "value_parallel", "FAIL", check.message
+                            )
+                    value_dp = critic.policy_dp
                 from nemo_rl.algorithms.single_controller_utils.config import (
                     resolve_grpo_chunk_alignment,
                     validate_automodel_grpo_chunk_alignment,
                 )
                 from nemo_rl.config.utils import is_ppo_run
 
-                if not is_ppo_run(master):
+                if is_ppo_run(master):
+                    from nemo_rl.algorithms.single_controller_utils.config import (
+                        resolve_ppo_chunk_alignment,
+                    )
+
+                    if value_dp:
+                        resolve_ppo_chunk_alignment(master, topo.policy_dp, value_dp)
+                else:
                     try:
-                        resolve_grpo_chunk_alignment(master, topo.policy_dp)
-                        validate_automodel_grpo_chunk_alignment(master, topo.policy_dp)
+                        import warnings
+
+                        with warnings.catch_warnings(record=True) as notices:
+                            warnings.simplefilter("always", UserWarning)
+                            resolve_grpo_chunk_alignment(master, topo.policy_dp)
+                            validate_automodel_grpo_chunk_alignment(
+                                master, topo.policy_dp
+                            )
+                        for notice in notices:
+                            _add(
+                                all_results,
+                                1,
+                                "batch_alignment",
+                                "WARN",
+                                str(notice.message),
+                            )
                     except ValueError as exc:
                         _add(all_results, 1, "batch_alignment", "FAIL", str(exc))
         except (TypeError, ValueError, AttributeError, ImportError) as exc:
