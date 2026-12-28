@@ -19,7 +19,9 @@ Supported expert layouts, model architectures, and weight-refit formats remain s
 
 The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
 
-AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
+[Online draft co-training](/guides/automodel-speculative-decoding#singlecontroller-grpo) supports EAGLE3, DSpark and DFlash with full-batch GRPO, zero lookahead, fixed microbatches and TP=CP=PP=1.
+
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
 Setup validates the configuration before allocation and checks MoE gates after loading the model.
 
 ## Configuration entrypoint

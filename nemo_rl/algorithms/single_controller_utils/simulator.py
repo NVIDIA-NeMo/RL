@@ -138,6 +138,8 @@ def apply_simulator_overrides(
       - ``max_num_steps`` (and ``max_num_epochs``, so the step count is not
         clamped by a short dataset) when ``num_steps`` is set.
       - ``data.validation``: there is no validation pass without a trainer.
+      - ``policy.draft.enabled``: AutoModel has no draft to train or refit.
+        The generation engine keeps its own speculative decoding settings.
       - ``policy.generation.vllm_cfg.load_format`` defaults to ``auto``: the
         engine serves the checkpoint, since no refit follows to replace the
         ``dummy`` weights a training run starts from. An explicit ``dummy`` is
@@ -165,6 +167,10 @@ def apply_simulator_overrides(
                 stop_at_validation_metric=None, stop_at_validation_threshold=None
             )
     raw_config["data"]["validation"] = None
+    policy = raw_config["policy"]
+    draft = policy.get("draft")
+    if (policy.get("automodel_cfg") or {}).get("enabled") and isinstance(draft, dict):
+        draft["enabled"] = False
     generation = raw_config["policy"]["generation"]
     if generation["backend"] == "vllm" and "vllm_cfg" in generation:
         # Where configure_generation_config would default a training run to

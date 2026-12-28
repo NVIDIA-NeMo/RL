@@ -17,6 +17,20 @@ All three algorithms train alongside the policy on the same rollout batch, using
 
 ## Get Started
 
+### SingleController GRPO
+
+Run the four-node Qwen3-8B control with:
+
+```bash
+uv run examples/run_single_controller.py --config examples/configs/recipes/llm/grpo-qwen3-8b-4n8g-automodel-sc.yaml
+```
+
+Choose the sibling `-sc-eagle3.yaml`, `-sc-dspark.yaml` or `-sc-dflash.yaml` to train a draft.
+Each uses two policy nodes and two vLLM nodes, with AIME validation at startup, every five updates and at the end. The recipes set `async_rl.max_inflight_val_prompts=256` because validation samples one response per prompt while training samples 16.
+
+Use full-batch dispatch, zero lookahead, fixed microbatches and policy TP=CP=PP=1. Disable LoRA, router replay and dynamic sampling. The policy and draft gradients are clipped independently before a single optimizer step.
+Use Transformer Engine `FusedAdam` with `master_weights: true` and the default FP32 master weight dtype. Set `policy.generation.vllm_kwargs.speculative_config.model` to the draft checkpoint and keep speculative decoding enabled.
+
 ### Usage
 
 Draft co-training requires the Automodel backend:

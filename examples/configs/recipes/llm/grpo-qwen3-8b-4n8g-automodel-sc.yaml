@@ -3,8 +3,6 @@ defaults: grpo-qwen3-8b-4n8g-automodel.yaml
 grpo:
   async_grpo: null
   max_num_steps: 100
-  val_at_start: true
-  val_period: 5
   val_at_end: true
 
 policy:
@@ -40,11 +38,9 @@ async_rl:
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 checkpointing:
-  enabled: true
   checkpoint_dir: results/${logger.wandb.name}
   keep_top_k: 1
   metric_name: null
-  save_optimizer: true
   save_data_plane: true
 
 logger:

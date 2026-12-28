@@ -1336,7 +1336,10 @@ class AutomodelPolicyWorkerImpl(
             state.deferred_normalization = minimum < local_gbs
             if state.deferred_normalization:
                 if self.draft_runtime is not None:
-                    raise ValueError("Draft co-training requires a full-batch dispatch")
+                    raise ValueError(
+                        "Draft co-training requires a full-batch dispatch. "
+                        f"Expected {local_gbs} rows per rank, received {minimum}."
+                    )
                 self._raise_if_pipeline_parallel("SingleController streaming training")
                 if not dynamic:
                     _validate_sc_moe_gates(

@@ -24,7 +24,9 @@ AutoModel supports text GRPO on dense and MoE models with full-parameter trainin
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
+[Online draft co-training](/guides/automodel-speculative-decoding#singlecontroller-grpo) supports EAGLE3, DSpark and DFlash with full-batch GRPO, zero lookahead, fixed microbatches and TP=CP=PP=1.
+
+Packing, CPU offload, HSDP, VLM, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.

@@ -14,9 +14,7 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-AutoModel supports online EAGLE3, DSpark and DFlash draft training with full-batch GRPO, zero lookahead and TP=CP=PP=1. See [AutoModel speculative decoding](../guides/automodel-speculative-decoding.md).
-
-Draft co-training requires fixed microbatches, full-parameter training and no router replay or dynamic sampling.
+Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint

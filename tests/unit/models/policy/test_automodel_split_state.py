@@ -1115,6 +1115,11 @@ def test_full_batch_draft_update(worker, monkeypatch, abort):
     def backward(**kwargs):
         assert draft.training
         assert (
+            kwargs["post_processing_fn"]
+            is implementation.LossPostProcessor.return_value
+        )
+        assert kwargs["num_valid_microbatches"] == 2
+        assert (
             implementation.LossPostProcessor.call_args.kwargs["draft_runtime"]
             is worker.draft_runtime
         )
@@ -1147,6 +1152,6 @@ def test_full_batch_draft_update(worker, monkeypatch, abort):
 def test_draft_rejects_partial_dispatch(worker):
     worker.draft_runtime = Mock()
     worker.begin_train_step(Mock())
-    with pytest.raises(ValueError, match="full-batch"):
+    with pytest.raises(ValueError, match="Expected 2 rows per rank, received 1"):
         worker.train_microbatch(Mock(size=1))
     worker.abort_train_step()

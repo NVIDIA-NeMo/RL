@@ -514,28 +514,34 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         draft = get_draft_config(policy)
         dapo = grpo is not None and grpo.use_dynamic_sampling
 
-        if (
-            draft is not None
-            and draft.enabled
-            and (
-                streaming
-                or sampler.max_lookahead_versions != 0
-                or automodel["context_parallel_size"] != 1
-                or pp_enabled
-                or policy["dynamic_batching"]["enabled"]
-                or backend != "vllm"
-                or dapo
-                or (router_replay and router_replay["enabled"])
-            )
-        ):
-            raise_unsupported_feature(
-                feature="policy.draft.enabled",
-                condition="using an unsupported AutoModel SingleController configuration",
-                suggestion=(
-                    "use full-batch GRPO with zero lookahead, fixed microbatches, "
-                    "CP=PP=1, vLLM and no router replay or dynamic sampling."
-                ),
-            )
+        if draft is not None and draft.enabled:
+            conflicts = []
+            if streaming:
+                conflicts.append(
+                    f"async_rl.min_groups_for_streaming_train={async_rl.min_groups_for_streaming_train}"
+                )
+            if sampler.name == "in_order" and sampler.max_lookahead_versions:
+                conflicts.append(
+                    f"async_rl.sampler.max_lookahead_versions={sampler.max_lookahead_versions}"
+                )
+            if automodel["context_parallel_size"] != 1:
+                conflicts.append(
+                    f"policy.automodel_cfg.context_parallel_size={automodel['context_parallel_size']}"
+                )
+            if policy["dynamic_batching"]["enabled"]:
+                conflicts.append("policy.dynamic_batching.enabled=true")
+            if backend != "vllm":
+                conflicts.append(f"policy.generation.backend={backend}")
+            if dapo:
+                conflicts.append("grpo.use_dynamic_sampling=true")
+            if router_replay and router_replay["enabled"]:
+                conflicts.append("policy.router_replay.enabled=true")
+            if conflicts:
+                raise_unsupported_feature(
+                    feature=", ".join(conflicts),
+                    condition="using AutoModel SingleController with policy.draft.enabled=true",
+                    suggestion="use full-batch GRPO with zero lookahead, fixed microbatches, CP=1, vLLM and no router replay or dynamic sampling.",
+                )
 
         # streaming training
         if pp_enabled and grpo is not None and streaming:
