@@ -22,7 +22,9 @@ The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automode
 AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. HSDP, CPU offload, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
 Setup validates the configuration before allocation and checks MoE gates after loading the model.
 
-Sequence packing supports full-parameter BF16 GRPO with TP=CP=PP=1 and fixed prompt counts. Native Qwen3-Next cannot be packed because its linear attention does not preserve sample boundaries.
+Sequence packing supports full-parameter BF16 GRPO with TP=CP=PP=1 and fixed prompt counts. Packing is disabled for native Qwen3-Next because its linear attention does not preserve sample boundaries.
+Native Qwen3 MoE is also excluded because its attention layer does not receive packed document offsets.
+Native Qwen3.5 dense and MoE models use Transformer Engine attention with fused RoPE disabled.
 
 ## Configuration entrypoint
 
@@ -126,7 +128,10 @@ Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 If the controller skips a step after training begins, `abort_train_step` discards the accumulated gradients.
 For static and dynamic batching, DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment.
-For sequence packing, a collective sum counts rows and empty ranks. Ranks may have different row counts, and each must have at least one row. The cumulative count must stay within GBS and equal GBS before the optimizer update.
+For sequence packing, a collective sum counts rows and empty ranks. Ranks may have different row counts, and each must have at least one row. The cumulative number of trained rows must stay within GBS.
+When filtering masks every response token in a streaming chunk, the controller skips that chunk and records its sample IDs.
+At commit, the number of trained rows plus the number of explicitly skipped rows must equal GBS. Only trained tokens and sequences contribute to gradient normalization.
+A step with no valid training tokens cannot update the policy.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
