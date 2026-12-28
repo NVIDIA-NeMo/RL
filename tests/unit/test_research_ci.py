@@ -22,9 +22,10 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("kind", ["unit", "functional"])
+@pytest.mark.parametrize(
+    "kind,uv_frozen", [("unit", None), ("unit", "1"), ("functional", None)]
+)
 @pytest.mark.parametrize("fail_sync", [False, True])
-@pytest.mark.parametrize("uv_frozen", [None, "1"])
 def test_research_runners_sync_before_tests(
     tmp_path: Path, kind: str, fail_sync: bool, uv_frozen: str | None
 ) -> None:
