@@ -1,8 +1,24 @@
-defaults: ./vlm_grpo-qwen2.5-vl-3b-instruct-clevr-1n8g-megatrontp2.v1.yaml
-policy:
-  make_sequence_length_divisible_by: 1
+defaults: ../../vlm_grpo_3B.yaml
 checkpointing:
   checkpoint_dir: results/vlm_grpo-qwen2.5-vl-3b-instruct-clevr-1n4g-megatrontp1
+policy:
+  max_total_sequence_length: 3072
+  automodel_cfg:
+    enabled: false
+  dynamic_batching:
+    enabled: false
+  make_sequence_length_divisible_by: 1
+  optimizer: null
+  megatron_cfg:
+    enabled: true
+    optimizer:
+      lr: 5.0e-07
+      min_lr: 5.0e-08
+    scheduler:
+      lr_warmup_iters: 50
+      lr_warmup_init: 5.0e-08
+    distributed_data_parallel_config:
+      overlap_grad_reduce: false
 logger:
   wandb:
     name: vlm_grpo-qwen2.5-vl-3b-instruct-clevr-1n4g-megatrontp1

@@ -3,12 +3,24 @@ grpo:
   max_num_steps: 450
   seq_logprob_error_threshold: 2.0
   skip_reference_policy_logprobs_calculation: true
+  async_grpo: null
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 loss_fn:
   seq_logprob_error_in_loss: true
   force_on_policy_ratio: true
   reference_policy_kl_penalty: 0.0
 checkpointing:
   checkpoint_dir: results/grpo-qwen2.5-math-1.5b-instruct-1n8g-megatron-single-forward
+  save_data_plane: true
 policy:
   model_name: Qwen/Qwen2.5-Math-1.5B-Instruct
   tokenizer:
@@ -27,7 +39,13 @@ policy:
   generation:
     max_new_tokens: 512
     vllm_cfg:
+      async_engine: true
       max_model_len: 512
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4
 data:
   max_input_seq_length: 512
 logger:

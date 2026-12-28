@@ -1,7 +1,21 @@
 defaults: ../../vlm_grpo_3B.yaml
+grpo:
+  async_grpo: null
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 checkpointing:
   checkpoint_dir: results/clevr_grpo
+  save_data_plane: true
 policy:
+  is_vlm: true
   max_total_sequence_length: 3072
   automodel_cfg:
     enabled: false
@@ -19,6 +33,14 @@ policy:
       lr_warmup_init: 5.0e-08
     distributed_data_parallel_config:
       overlap_grad_reduce: false
+  generation:
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4
 logger:
   wandb:
     name: vlm-grpo-3b-megatron
