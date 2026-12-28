@@ -30,8 +30,10 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_megatron_enabled,
+    is_ppo_run,
     uses_async_rollouts,
 )
+from nemo_rl.environments.nemo_gym_shards import apply_shard_overlay, parse_shard_plan
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
@@ -456,6 +458,8 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     # resolve config
     policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
+    env = get_env_config(config)
+    top_k = generation.get("top_k")
     megatron = policy.get("megatron_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
     layout: dict[str, Any] = {**(megatron or {}), **mcore}
@@ -471,6 +475,48 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             "policy.generation.backend='megatron' requires the Megatron trainer "
             "(policy.megatron_cfg.enabled=true)."
         )
+
+    # gym training uses the server's top-k default and replays that same distribution
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and env
+        and env.get("should_use_nemo_gym")
+    ):
+        top_k_enabled = top_k is not None and top_k > 0
+        if (
+            top_k_enabled
+            and not is_ppo_run(config)
+            and config.loss_fn.use_importance_sampling_correction
+        ):
+            mode = mcore["logprobs_mode"]
+            if mode != "processed_logprobs":
+                raise ValueError(
+                    f"Megatron NeMo Gym with policy.generation.top_k={top_k} and "
+                    "importance sampling correction requires "
+                    "policy.generation.mcore_generation_config.logprobs_mode="
+                    f"processed_logprobs, got {mode!r}."
+                )
+
+        gym = env.get("nemo_gym") or {}
+        plan = parse_shard_plan(gym)
+        policies = (
+            {shard.name: apply_shard_overlay(gym, plan, shard) for shard in plan.shards}
+            if plan is not None
+            else {"default": gym}
+        )
+        for name, resolved in policies.items():
+            policy_model = resolved.get("policy_model") or {}
+            models = policy_model.get("responses_api_models") or {}
+            model = models.get("vllm_model") or {}
+            override = (model.get("extra_body") or {}).get("top_k")
+            # MCore uses 0 when the configured top_k is unset or negative.
+            allowed = (None, top_k) if top_k_enabled else (None, -1, 0)
+            if override not in allowed:
+                raise ValueError(
+                    f"NeMo Gym shard {name!r} policy_model.responses_api_models."
+                    f"vllm_model.extra_body.top_k={override} conflicts with "
+                    f"policy.generation.top_k={top_k}. Remove the Gym override."
+                )
 
     # engine role
     if "_disaggregation_role" in generation:

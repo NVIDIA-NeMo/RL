@@ -3207,6 +3207,86 @@ class TestSetup:
         mc.policy["generation"]["top_k"] = 20
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_megatron_gym_top_k_importance_correction(self):
+        mc = _make_master_config(backend="megatron", megatron_enabled=True)
+        mc.env["should_use_nemo_gym"] = True
+        generation = mc.policy["generation"]
+        generation.update(top_k=20, val_top_k=20)
+        mcore = generation["mcore_generation_config"]
+        mcore["logprobs_mode"] = "raw_logprobs"
+        mc.loss_fn.use_importance_sampling_correction = True
+        with pytest.raises(ValueError, match="processed_logprobs"):
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_generation_compatibility(
+            _forest_ppo_config(copy.deepcopy(mc)),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        )
+        mc.loss_fn.use_importance_sampling_correction = False
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        mc.loss_fn.use_importance_sampling_correction = True
+        mcore["logprobs_mode"] = "processed_logprobs"
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize("sharded", [False, True])
+    @pytest.mark.parametrize("top_k", [None, -1, 20])
+    def test_megatron_gym_top_k_policy_override(self, sharded, top_k):
+        extra_body = {}
+        policy = {
+            "policy_model": {
+                "responses_api_models": {"vllm_model": {"extra_body": extra_body}}
+            }
+        }
+        gym = (
+            {
+                "shards": [
+                    {"name": "first", "config_paths": ["first.yaml"]},
+                    {
+                        "name": "second",
+                        "config_paths": ["second.yaml"],
+                        "overrides": policy,
+                    },
+                ]
+            }
+            if sharded
+            else policy
+        )
+        mc = _make_master_config(
+            backend="megatron",
+            megatron_enabled=True,
+            env={"should_use_nemo_gym": True, "nemo_gym": gym},
+        )
+        generation = mc.policy["generation"]
+        generation.update(top_k=top_k, val_top_k=top_k)
+        generation["mcore_generation_config"]["logprobs_mode"] = "processed_logprobs"
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        for value in (None, -1, 0) if top_k in (None, -1) else (None, top_k):
+            extra_body["top_k"] = value
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        extra_body["top_k"] = 1
+        with pytest.raises(ValueError, match=r"extra_body.top_k=1 conflicts"):
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        ("gym", "field", "bad"),
+        [
+            (False, "val_temperature", -0.5),
+            (False, "val_temperature", float("nan")),
+            (False, "val_top_p", 1.1),
+            (True, "val_temperature", 2.1),
+            (True, "val_top_p", 0.0),
+        ],
+    )
+    def test_megatron_validation_sampling_bounds(self, gym, field, bad):
+        mc = _make_master_config(backend="megatron", megatron_enabled=True)
+        mc.env["should_use_nemo_gym"] = gym
+        mc.grpo.val_period = 1
+        generation = mc.policy["generation"]
+        generation.update(val_temperature=0.0, val_top_p=1.0 if gym else 0.0)
+        check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        generation[field] = bad
+        with pytest.raises(ValueError, match=field):
+            check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize("top_k", [20, -1, None])
     def test_megatron_top_k_with_native_and_gym_rollouts(self, top_k):
         mc = _make_master_config(backend="megatron", megatron_enabled=True)

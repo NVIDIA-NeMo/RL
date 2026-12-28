@@ -2154,13 +2154,46 @@ def test_nemo_gym_dedup_keeps_authoritative_changed_seed_media(
         )
 
 
+@pytest.mark.parametrize("flag", ["return_tokenized_data", "prevent_retokenization"])
+def test_megatron_gym_validation_rejects_inline_token_echo(flag):
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
+    async def check():
+        gym_class = NemoGym.__ray_metadata__.modified_class
+        env = SimpleNamespace(
+            cfg={"token_capture": {"enabled": True, "generation_backend": "megatron"}},
+            _require_spinup=lambda: None,
+            _tokenizer=object(),
+        )
+        row = {
+            NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
+            "responses_create_params": {
+                "metadata": {"extra_body": json.dumps({flag: True})}
+            },
+        }
+        with pytest.raises(ValueError, match=flag):
+            await anext(
+                gym_class._stream_rollouts(
+                    env, [row], "validation", skip_postprocess=True
+                )
+            )
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("capture", [False, True])
 def test_validation_skips_training_postprocess_without_trainable_tokens(capture):
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
     async def check():
         row = {
             "_rowidx": 0,
+            NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
             "agent_ref": {"name": "test_agent"},
-            "responses_create_params": {"input": []},
+            "responses_create_params": {
+                "input": [],
+                "metadata": {"extra_body": {"seed": 42}},
+            },
         }
         scored = {
             "reward": 1.0,
@@ -2174,7 +2207,9 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
 
         gym_class = NemoGym.__ray_metadata__.modified_class
         env = SimpleNamespace(
-            cfg={},
+            cfg={
+                "token_capture": {"enabled": capture, "generation_backend": "megatron"}
+            },
             _require_spinup=lambda: None,
             _tokenizer=object(),
             _forest_training=False,
@@ -2879,9 +2914,16 @@ def test_sampling_names_match_gym():
 
 
 @pytest.mark.nemo_gym
-@pytest.mark.parametrize(("backend", "top_logprobs"), [("vllm", 4), ("megatron", 0)])
+@pytest.mark.parametrize(
+    ("backend", "top_logprobs", "extra_body"),
+    [
+        ("vllm", 4, {}),
+        ("megatron", 0, None),
+        ("megatron", 0, {"seed": 123, "return_tokenized_data": True}),
+    ],
+)
 def test_spinup_configures_policy_model_for_capture(
-    monkeypatch, tmp_path, backend, top_logprobs
+    monkeypatch, tmp_path, backend, top_logprobs, extra_body
 ):
     """Gym requests score centering on vLLM and skips inline token echo on Megatron."""
     from unittest.mock import MagicMock
@@ -2920,7 +2962,11 @@ def test_spinup_configures_policy_model_for_capture(
     monkeypatch.setattr(nemo_gym_mod, "_get_node_ip_local", lambda: "127.0.0.1")
     monkeypatch.setenv(nemo_gym_mod._TOKEN_CAPTURE_CONTROL_ENV, "unused")
     cfg = {
-        "initial_global_config_dict": {},
+        "initial_global_config_dict": {
+            "policy_model": {
+                "responses_api_models": {"vllm_model": {"extra_body": extra_body}}
+            }
+        },
         "model_name": "policy",
         "base_urls": ["http://127.0.0.1:1/v1"],
         "token_capture": {
@@ -2935,10 +2981,13 @@ def test_spinup_configures_policy_model_for_capture(
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
     config = started[-1]
     model = config["policy_model"]["responses_api_models"]["vllm_model"]
+    assert model["return_token_id_information"] is False
     if backend == "megatron":
         assert "sampling_overrides" not in model
         assert model["extra_body"]["return_tokenized_data"] is False
         assert model["extra_body"]["prevent_retokenization"] is False
+        if extra_body:
+            assert model["extra_body"]["seed"] == 123
     else:
         assert model["sampling_overrides"] == {
             "logprobs": True,
@@ -2953,7 +3002,7 @@ def test_spinup_configures_policy_model_for_capture(
             base_url="http://unused/v1",
             api_key="gym",  # pragma: allowlist secret
             model="policy",
-            return_token_id_information=False,
+            return_token_id_information=model["return_token_id_information"],
             uses_reasoning_parser=False,
             sampling_overrides=model.get("sampling_overrides", {}),
             extra_body=model.get("extra_body", {}),

@@ -701,8 +701,9 @@ def test_megatron_sampling_profiles_are_request_local() -> None:
     _, _, (greedy, sampled) = worker._prepare_data_for_generation(data)
     assert (greedy.temperature, greedy.top_k, greedy.top_p) == (0, 1, 0)
     assert (sampled.temperature, sampled.top_k, sampled.top_p) == (0.5, 8, 0.8)
-    train = worker._build_sampling_params(greedy=False, stop_words=None)
-    assert (train.temperature, train.top_k, train.top_p) == (1.0, 4, 0.9)
+    del data["sampling_params"]
+    _, _, training = worker._prepare_data_for_generation(data)
+    assert [(p.temperature, p.top_k, p.top_p) for p in training] == [(1.0, 4, 0.9)] * 2
 
 
 @pytest.mark.mcore

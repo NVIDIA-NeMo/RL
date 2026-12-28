@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_env_config,
     get_generation_config,
     get_policy_config,
     get_reward_model_config,
@@ -81,6 +82,29 @@ def _check_validation_sampling(
             f"This run does not use {path}.val_temperature, val_top_p or val_top_k, "
             "so set them equal to temperature, top_p and top_k, respectively."
         )
+
+    # megatron validation sampling
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and validation_sampling_enabled
+        and generation["backend"] == "megatron"
+    ):
+        env = get_env_config(config)
+        gym = bool(env and env.get("should_use_nemo_gym"))
+        temperature = generation["val_temperature"]
+        top_p = generation["val_top_p"]
+        if (
+            not math.isfinite(temperature)
+            or temperature < 0
+            or (gym and temperature > 2)
+        ):
+            bounds = "in [0, 2] for NeMo Gym" if gym else "finite and nonnegative"
+            raise ValueError(
+                f"Megatron val_temperature must be {bounds}, got {temperature}."
+            )
+        if not 0 <= top_p <= 1 or (gym and top_p == 0):
+            bounds = "in (0, 1] for NeMo Gym" if gym else "in [0, 1]"
+            raise ValueError(f"Megatron val_top_p must be {bounds}, got {top_p}.")
 
     # sglang validation sampling
     if (

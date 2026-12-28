@@ -20,6 +20,13 @@ from typing import Any
 
 from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 
+# MCore's _ChatRequestOptions defaults prevent_retokenization to true, which
+# also enables return_tokenized_data. Both must be off for external capture.
+MEGATRON_CAPTURE_EXTRA_BODY = {
+    "return_tokenized_data": False,
+    "prevent_retokenization": False,
+}
+
 
 def _json_mapping(value: Any, *, field_name: str) -> dict[str, Any]:
     """Return a copied dict from a mapping or JSON object string.
@@ -85,6 +92,17 @@ def _metadata_extra_body(nemo_gym_example: dict[str, Any]) -> dict[str, Any]:
         metadata["extra_body"],
         field_name="responses_create_params.metadata.extra_body",
     )
+
+
+def validate_megatron_validation_metadata(row: dict[str, Any]) -> None:
+    """Reject per-row overrides that would re-enable inline echo when capture is skipped."""
+    extra_body = _metadata_extra_body(row)
+    for flag in MEGATRON_CAPTURE_EXTRA_BODY:
+        if extra_body.get(flag):
+            raise ValueError(
+                "Megatron Gym validation skips capture. Remove "
+                f"metadata.extra_body.{flag} to disable inline token echo."
+            )
 
 
 def _chat_template_kwargs_for_processor(

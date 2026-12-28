@@ -84,7 +84,10 @@ def _check_validation_sampling(
         if generation["val_top_k"] != generation["top_k"]:
             raise_unsupported_feature(
                 feature="generation.val_top_k overrides",
-                condition="using Megatron generation with NeMo Gym",
+                condition=(
+                    "using Megatron generation with NeMo Gym and "
+                    f"val_top_k={generation['val_top_k']!r}, top_k={generation['top_k']!r}"
+                ),
                 suggestion="set val_top_k to match top_k.",
             )
     elif backend not in ("vllm", "trtllm") or not enable_nemo_gym:

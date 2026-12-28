@@ -773,7 +773,8 @@ class _FakeGeneration:
     def wake_carries_weight_updates(self) -> bool:
         return True
 
-    def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
+    def finish_generation(self, *, release_gpu: bool = True, **kwargs: Any) -> bool:
+        assert release_gpu is True
         self._events.append("finish_generation")  # type: ignore[union-attr]
         return True
 
@@ -1964,7 +1965,9 @@ class TestSaveTrigger:
                 events.append("drain")
 
             actor._run_validation = validate
-            actor._dispatched_rollouts.add(asyncio.create_task(lookahead()))
+            actor._dispatched_rollouts.add(
+                asyncio.create_task(asyncio.wait_for(lookahead(), timeout=2))
+            )
 
         actor = _run_train_pump(
             mc,

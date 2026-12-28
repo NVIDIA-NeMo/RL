@@ -8226,8 +8226,9 @@ class TestValidateFunction:
 
     @pytest.mark.parametrize("colocated", [False, True])
     @pytest.mark.parametrize("gym", [False, True])
+    @pytest.mark.parametrize("top_k", [None, -1, 20])
     def test_megatron_validation_sampling(
-        self, sampling_config, colocated: bool, gym: bool
+        self, sampling_config, colocated: bool, gym: bool, top_k: int | None
     ) -> None:
         sc = SingleControllerMasterConfig.model_construct(
             policy=sampling_config.policy,
@@ -8245,13 +8246,13 @@ class TestValidateFunction:
             mcore_generation_config={"expose_http_server": gym},
             temperature=1.0,
             val_temperature=0.5,
-            top_k=None,
-            val_top_k=None,
+            top_k=top_k,
+            val_top_k=top_k,
         )
         check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         generation["val_top_k"] = 5
         if gym:
-            with pytest.raises(ValueError, match="val_top_k to match top_k"):
+            with pytest.raises(ValueError, match=rf"val_top_k=5, top_k={top_k}"):
                 check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
             check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)

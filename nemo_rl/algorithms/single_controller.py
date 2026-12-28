@@ -430,6 +430,7 @@ class SingleControllerActor:
     # Closed across training rollout drain, refit and validation.
     _validation_complete: asyncio.Event | None = None
     _validation_in_progress: bool = False
+    _yielding_generation_gpus: bool = False
 
     def __init__(
         self,
@@ -1208,7 +1209,11 @@ class SingleControllerActor:
         """Yield shared GPUs to training or checkpointing without aging requests."""
         self._rollout_permitted.clear()
         self._rollout_manager.suspend_request_deadlines()
-        await asyncio.to_thread(self._gen.finish_generation)
+        self._yielding_generation_gpus = True
+        try:
+            await asyncio.to_thread(self._gen.finish_generation)
+        finally:
+            self._yielding_generation_gpus = False
 
     async def _validate_current_step(self) -> dict[str, Any]:
         """Keep the watchdog active until the validation pass finishes."""
@@ -4777,7 +4782,9 @@ class SingleControllerActor:
                 self._gen_fleet.raise_if_exhausted()
 
             work_remains = (
-                self._train_steps < max_num_steps or self._validation_in_progress
+                self._train_steps < max_num_steps
+                or self._validation_in_progress
+                or self._yielding_generation_gpus
             )
             if work_remains and idle_s > watchdog_cfg.stall_timeout_s:
                 message = (

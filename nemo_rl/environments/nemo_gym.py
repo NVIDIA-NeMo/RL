@@ -96,6 +96,10 @@ from nemo_rl.environments.nemo_gym_multimodal import (
     _without_initial_media_sources,
     normalize_media_in_examples,
 )
+from nemo_rl.environments.nemo_gym_request import (
+    MEGATRON_CAPTURE_EXTRA_BODY,
+    validate_megatron_validation_metadata,
+)
 from nemo_rl.environments.nemo_gym_shards import (
     DEFAULT_PLACEMENT_STRATEGY,
     GYM_LOG_DIR_KEY,
@@ -1507,11 +1511,10 @@ Depending on your data shape, you may want to change these values."""
             policy_overrides["return_token_id_information"] = False
             staging_backend = _external_staging_backend(token_capture)
             if staging_backend == "megatron_worker":
-                # MCore defaults prevent_retokenization to true, which forces inline
-                # token metadata on validation calls that skip external staging.
-                policy_overrides.setdefault("extra_body", {}).update(
-                    return_tokenized_data=False, prevent_retokenization=False
-                )
+                policy_overrides["extra_body"] = {
+                    **(policy_overrides.get("extra_body") or {}),
+                    **MEGATRON_CAPTURE_EXTRA_BODY,
+                }
             elif token_capture.get("top_logprobs", 0) > 0:
                 policy_overrides.setdefault("sampling_overrides", {}).update(
                     build_score_centering_request_overrides(
@@ -2045,6 +2048,13 @@ Depending on your data shape, you may want to change these values."""
         from nemo_rl.utils.fastokens import maybe_patch_fastokens
 
         maybe_patch_fastokens(bool(self.cfg.get("use_fastokens")))
+
+        # Per-row metadata takes precedence over the Gym model defaults.
+        capture = self.cfg.get("token_capture") or {}
+        if capture.get("enabled") and capture.get("generation_backend") == "megatron":
+            for row in nemo_gym_examples:
+                if row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                    validate_megatron_validation_metadata(row)
 
         # Normalize local media before shipping requests to vLLM. Helper is a no-op
         # for text-only rows and already-qualified URLs.
