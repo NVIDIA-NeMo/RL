@@ -654,7 +654,7 @@ class TQPolicy(TQDriverMixin, Policy):
         Aggregates per-rank step results into one training-step output dict.
         """
         # Only packed AutoModel workers validate the logical row count at commit.
-        kwargs = {}
+        kwargs = trace_context_kwargs()
         if (
             skipped_rows
             and is_automodel_enabled(self.cfg.get("automodel_cfg"))
@@ -664,7 +664,6 @@ class TQPolicy(TQDriverMixin, Policy):
         futures = self.worker_group.run_all_workers_single_data(
             "finish_train_step_presharded",
             **kwargs,
-            **trace_context_kwargs(),
         )
         results = ray.get(futures)
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
