@@ -395,3 +395,63 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name].dtype == fp8 for name in quantized)
     assert all(sent[name] is incoming[name] for name in attention)
     assert all(sent[name] is incoming[name] for name in kept)
+
+
+def test_prequantized_refit_bypasses_online_fp8_conversion(monkeypatch):
+    """Native pre-quantized refit payloads skip Qwen online FP8 validation and conversion."""
+    from nemo_rl.models.generation.trtllm import trtllm_backend as backend
+    from nemo_rl.models.policy.utils import IPCProtocol
+
+    extension, model_loader, _ = _ipc_extension(backend)
+    model = extension.engine.model_engine.model
+    model.model_config = SimpleNamespace(
+        quant_config=SimpleNamespace(
+            layer_quant_mode=SimpleNamespace(
+                has_fp8_block_scales=lambda: True,
+                has_mxfp8=lambda: False,
+            )
+        )
+    )
+
+    incoming = {
+        "layers.0.attn.wq_a.weight": torch.zeros(4, 4, dtype=torch.float8_e4m3fn),
+        "layers.0.attn.wq_a.scale": torch.ones(4, 1, dtype=torch.float8_e8m0fnu),
+        "layers.0.ffn.experts.0.w1.weight": torch.zeros(4, 4, dtype=torch.int8),
+        "layers.0.ffn.experts.0.w1.scale": torch.ones(4, 1, dtype=torch.float8_e8m0fnu),
+    }
+    info = {name: (t.shape, t.dtype) for name, t in incoming.items()}
+
+    # Without pre-quantized bypass, Qwen validate_routed_experts would reject these keys.
+    extension.prepare_refit_info(info)
+    assert extension._local_expert_lookup is None
+
+    def packed_consumer(*, post_unpack_func, **_):
+        post_unpack_func(list(incoming.items()))
+
+    monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
+    monkeypatch.setattr(
+        backend.fp8_quantization,
+        "load_weights",
+        MagicMock(side_effect=AssertionError("native refit called online conversion")),
+    )
+    assert extension.update_weights_from_collective() is True
+    sent = model_loader.reload.call_args.args[1]
+    assert sent.keys() == incoming.keys()
+    assert all(sent[name] is incoming[name] for name in incoming)
+
+    # IPC-ZMQ path shares the same bypass.
+    model_loader.reload.reset_mock()
+    ipc_key = "layers.0.attn.wq_a.weight"
+    buffer = torch.zeros(512, dtype=torch.uint8)
+    extension.zmq_socket.recv_pyobj.side_effect = [
+        ("ipc_handle", [ipc_key], 512),
+        IPCProtocol.COMPLETE,
+    ]
+    monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
+    monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
+    monkeypatch.setattr(backend.torch.cuda, "empty_cache", lambda: None)
+    assert extension.update_weights_via_ipc_zmq() is True
+    model_loader.reload.assert_called_once()
+    ipc_sent = model_loader.reload.call_args.args[1]
+    assert list(ipc_sent) == [ipc_key]
+    assert ipc_sent[ipc_key].dtype == torch.float8_e4m3fn
