@@ -17,6 +17,7 @@
 import inspect
 import itertools
 import math
+import os
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any, Iterable, Iterator, Optional, Tuple
@@ -31,6 +32,7 @@ from nemo_rl.data_plane.codec import pad_field
 from nemo_rl.data_plane.schema import MICROBATCH_PADDED_FIELDS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.huggingface.common import (
+    FlashAttentionKwargs,
     get_flash_attention_kwargs,
     pack_sequences,
 )
@@ -122,7 +124,9 @@ class ProcessedInputs:
     position_ids: Optional[torch.Tensor] = None
 
     # Flash attention configuration
-    flash_attn_kwargs: dict[str, Any] = field(default_factory=dict)
+    flash_attn_kwargs: FlashAttentionKwargs | dict[str, Any] = field(
+        default_factory=dict
+    )
 
     # Multimodal (VLM) inputs
     vlm_kwargs: dict[str, Any] = field(default_factory=dict)
@@ -131,7 +135,7 @@ class ProcessedInputs:
     def has_flash_attention(self) -> bool:
         """Check if flash attention is configured.
 
-        Works for both empty dict {} and dataclass objects like FlashAttnKwargs.
+        Packed inputs carry FlashAttentionKwargs. Unpacked inputs use an empty dict.
         """
         return bool(self.flash_attn_kwargs)
 
@@ -222,7 +226,10 @@ def _sc_packed_widths(
     """Plan physical widths for a TP=CP=PP=1 SC dispatch."""
     automodel = cfg["automodel_cfg"]
     backend = (automodel.get("automodel_kwargs") or {}).get("backend") or {}
-    hybrid = backend.get("dispatcher") == "hybridep"
+    dispatcher = (
+        backend.get("dispatcher") if isinstance(backend, dict) else backend.dispatcher
+    )
+    hybrid = dispatcher == "hybridep"
     if not hybrid and automodel.get("expert_parallel_size", 1) == 1:
         # One packed row per forward. pack_sequences already concatenates valid tokens.
         return [0] * count
@@ -235,8 +242,10 @@ def _sc_packed_widths(
     torch.distributed.all_reduce(targets, op=torch.distributed.ReduceOp.MAX)
     alignment = cfg["make_sequence_length_divisible_by"]
     if hybrid:
-        # HybridEP's combine kernel uses 64-token tiles.
-        alignment = math.lcm(alignment, 64)
+        chunk = int(os.environ.get("NUM_OF_TOKENS_PER_CHUNK_COMBINE_API", "64"))
+        if chunk <= 0:
+            raise ValueError("NUM_OF_TOKENS_PER_CHUNK_COMBINE_API must be positive")
+        alignment = math.lcm(alignment, 64, chunk)
     return [
         ((width + alignment - 1) // alignment) * alignment for width in targets.tolist()
     ]

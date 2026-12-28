@@ -232,6 +232,25 @@ def test_sequence_packing_rejects_pipeline_parallelism(config):
         )
 
 
+def test_packing_rejects_lora(config):
+    policy = config["policy"]
+    policy["sequence_packing"]["enabled"] = True
+    policy["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    policy["generation"]["lora_refit_mode"] = "merged"
+    with pytest.raises(ValueError, match=r"policy\.automodel_cfg\.lora_cfg\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("precision", ["float16", "float32"])
+def test_packed_precision_guidance(config, precision):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["precision"] = precision
+    with pytest.raises(ValueError, match="requires precision='bfloat16'"):
+        check_policy(MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 @pytest.mark.parametrize("train_budget,logprob_budget", [(9000, 9000), (8960, 9024)])
 def test_hybridep_independent_packing_budgets(config, train_budget, logprob_budget):
     policy = config["policy"]
@@ -239,7 +258,10 @@ def test_hybridep_independent_packing_budgets(config, train_budget, logprob_budg
         enabled=True, train_mb_tokens=train_budget, logprob_mb_tokens=logprob_budget
     )
     policy["automodel_cfg"]["automodel_kwargs"] = {
-        "backend": {"dispatcher": "hybridep"}
+        "backend": {
+            "_target_": "nemo_automodel.components.models.common.utils.BackendConfig",
+            "dispatcher": "hybridep",
+        }
     }
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)

@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from nemo_rl.models.automodel.data import ProcessedInputs
+from nemo_rl.models.huggingface.common import FlashAttentionKwargs
 
 _QWEN35_MODEL_TYPES = frozenset(
     {"qwen3_5", "qwen3_5_text", "qwen3_5_moe", "qwen3_5_moe_text"}
@@ -67,6 +68,14 @@ def _is_native_qwen35(model: nn.Module) -> bool:
 def configure_packed_attention(model: nn.Module) -> None:
     """Validate and initialize model-specific packed attention for SC."""
     model_type = _model_type(model)
+    if model_type == "qwen3_moe":
+        from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+        if isinstance(model, Qwen3MoeForCausalLM):
+            raise ValueError(
+                "Sequence packing is unsupported for native Qwen3 MoE because "
+                "its attention does not receive document boundaries."
+            )
     if model_type == "qwen3_next":
         from nemo_automodel.components.models.qwen3_next.model import (
             Qwen3NextForCausalLM,
@@ -95,6 +104,8 @@ def configure_packed_attention(model: nn.Module) -> None:
 
 def _qwen35_packed_forward_kwargs(processed_inputs: ProcessedInputs) -> dict[str, Any]:
     flash = processed_inputs.flash_attn_kwargs
+    if not isinstance(flash, FlashAttentionKwargs):
+        raise TypeError("Packed Qwen3.5 requires FlashAttentionKwargs")
     cu_seqlens = flash.cu_seqlens_q.to(torch.int32)
     valid_tokens = int(cu_seqlens[-1])
     positions = torch.arange(processed_inputs.seq_len, device=cu_seqlens.device)
@@ -130,7 +141,8 @@ def packed_attention_kwargs(
         if not _qwen35_adapter_configured(model):
             raise RuntimeError(
                 "Native Qwen3.5 packed attention is not configured. "
-                "Initialize it during AutoModel SC setup."
+                "Initialize it during AutoModel SC setup. "
+                "Disable sequence packing outside SingleController."
             )
         return _qwen35_packed_forward_kwargs(processed_inputs)
     return {"flash_attn_kwargs": processed_inputs.flash_attn_kwargs}

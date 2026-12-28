@@ -160,17 +160,22 @@ class TestGetMicrobatchIterator:
             assert isinstance(batch, ProcessedMicrobatch)
 
     @pytest.mark.parametrize(
-        "sc,tp,hybrid,expected",
+        "sc,tp,ep,dispatcher,chunk,expected",
         [
-            (True, 1, False, [61, 80, 61]),
-            (True, 1, True, [128, 128, 64]),
-            (False, 1, False, [512, 512, 512]),
-            (False, 2, False, [512, 512, 512]),
+            (True, 1, 1, "torch", 64, [61, 80, 61]),
+            (True, 1, 2, "torch", 64, [100, 80, 61]),
+            (True, 1, 2, "hybridep", 64, [128, 128, 64]),
+            (True, 1, 2, "hybridep", 128, [128, 128, 128]),
+            (False, 1, 1, "torch", 64, [512, 512, 512]),
+            (False, 2, 1, "torch", 64, [512, 512, 512]),
         ],
     )
     def test_packed_forward_widths(
-        self, mock_tokenizer, monkeypatch, sc, tp, hybrid, expected
+        self, mock_tokenizer, monkeypatch, sc, tp, ep, dispatcher, chunk, expected
     ):
+        from nemo_automodel.components.models.common.utils import BackendConfig
+
+        monkeypatch.setenv("NUM_OF_TOKENS_PER_CHUNK_COMBINE_API", str(chunk))
         data = BatchedDataDict(
             {
                 "input_ids": torch.arange(3 * 80).reshape(3, 80),
@@ -184,9 +189,9 @@ class TestGetMicrobatchIterator:
             "dynamic_batching": {"enabled": False},
             "automodel_cfg": {
                 "tensor_parallel_size": tp,
-                "expert_parallel_size": 2 if hybrid else 1,
+                "expert_parallel_size": ep,
                 "automodel_kwargs": {
-                    "backend": {"dispatcher": "hybridep" if hybrid else "torch"}
+                    "backend": BackendConfig(dispatcher=dispatcher) if ep > 1 else {}
                 },
             },
             "make_sequence_length_divisible_by": 1,
