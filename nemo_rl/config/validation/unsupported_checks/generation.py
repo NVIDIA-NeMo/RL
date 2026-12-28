@@ -757,6 +757,21 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
+        # The Megatron HTTP server uses one top-k default for all Gym calls.
+        if (
+            backend == "megatron"
+            and "val_top_k" in generation
+            and generation["val_top_k"] != generation.get("top_k")
+        ):
+            raise_unsupported_feature(
+                feature="generation.val_top_k overrides",
+                condition=(
+                    "using Megatron generation with NeMo Gym and "
+                    f"val_top_k={generation['val_top_k']!r}, top_k={generation.get('top_k')!r}"
+                ),
+                suggestion="set val_top_k to match top_k.",
+            )
+
     # single controller generation backends
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend not in (
         "vllm",
