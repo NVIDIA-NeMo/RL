@@ -156,28 +156,14 @@ def _unfold_router_output_multiplier(
 ) -> list[torch.nn.Module]:
     """Undo vLLM Muse Spark's router output-multiplier fold before a layerwise reload.
 
-    vLLM's layerwise finalizer (checked at vLLM 0c81a03) does not run the
-    model-level ``process_weights_after_loading`` hook that folds
-    ``output_multiplier`` into the router gate weight, so re-arming the
-    multiplier as ``_rearm_router_output_multiplier`` does is not enough on this
-    path: nothing folds afterwards. A refit that replaces the gate weight then
-    leaves it unfolded with no multiplier, ``1 / output_multiplier`` times too
-    large.
-
-    Dividing the multiplier back out and re-arming it returns every folded gate
-    to the state it had before its first load. vLLM applies an armed multiplier
-    at run time, so that state is correct whether or not the transport replaces
-    the gate weight, and ``_fold_router_output_multiplier`` restores the folded
-    layout once the reload has finished.
+    Undoing it first keeps gates the refit does not replace from being folded twice.
 
     Args:
         model: The vLLM model about to be refitted.
         model_config: The vLLM model config. Read only when a folded gate exists.
 
     Returns:
-        The modules whose fold was undone, to pass to
-        ``_fold_router_output_multiplier``. Empty for models without the folding
-        hook, before the first fold, and when the config names no multiplier.
+        The modules to pass to ``_fold_router_output_multiplier`` after the reload.
     """
     folded = [
         module
@@ -199,10 +185,7 @@ def _unfold_router_output_multiplier(
 
 
 def _fold_router_output_multiplier(modules: Sequence[torch.nn.Module]) -> None:
-    """Fold the router output multiplier back in after a layerwise reload.
-
-    vLLM's fold does nothing on a module whose multiplier is already cleared, so
-    this stays correct on a vLLM whose layerwise finalizer folds by itself.
+    """Fold the router output multiplier back in; vLLM's layerwise finalizer does not.
 
     Args:
         modules: The modules ``_unfold_router_output_multiplier`` returned.
@@ -212,22 +195,21 @@ def _fold_router_output_multiplier(modules: Sequence[torch.nn.Module]) -> None:
 
 
 def _refresh_residual_gate_coefficients(model: torch.nn.Module) -> None:
-    """Recompute vLLM Muse Spark's cached residual coefficients after a layerwise reload.
-
-    Each gated residual connection caches ``alpha`` and ``beta``, derived from its
-    trainable ``gate`` weight, and its forward pass reads only the cache. vLLM
-    fills the cache in the same model-level ``process_weights_after_loading`` hook
-    that folds the router multiplier, which the layerwise finalizer (checked at
-    vLLM 0c81a03) does not run. Without this, a refit updates ``gate`` but
-    generation keeps the coefficients of the initial checkpoint.
+    """Recompute the residual coefficients vLLM Muse Spark caches from ``gate`` weights.
 
     Args:
-        model: The refitted vLLM model. Models without such connections are untouched.
+        model: The refitted vLLM model.
     """
     for module in model.modules():
         materialize = getattr(module, "materialize_coefficients", None)
-        if callable(materialize):
-            materialize()
+        if not callable(materialize):
+            continue
+        cached = dict(module.named_buffers(recurse=False))
+        materialize()
+        # Captured CUDA graphs read the original buffers, so update those in place.
+        for name, buffer in cached.items():
+            buffer.copy_(getattr(module, name))
+            setattr(module, name, buffer)
 
 
 def _unquantized_flashinfer_trtllm_modules(

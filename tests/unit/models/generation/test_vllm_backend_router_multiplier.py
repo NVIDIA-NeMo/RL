@@ -178,7 +178,7 @@ def test_unfold_skips_models_without_a_folded_gate():
     torch.testing.assert_close(folded.router.weight, RAW_GATE * MULTIPLIER)
 
 
-@pytest.mark.parametrize("transport", ["ipc", "collective"])
+@pytest.mark.parametrize("transport", ["ipc", "collective", "nccl_reshard"])
 def test_layerwise_weight_update_refreshes_derived_state(monkeypatch, transport):
     """A layerwise refit folds the router gate once and refreshes residual coefficients."""
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import (
@@ -194,12 +194,14 @@ def test_layerwise_weight_update_refreshes_derived_state(monkeypatch, transport)
     quant_method.unquantized_backend = UnquantizedMoeBackend("FlashInfer TRTLLM")
     experts = torch.nn.Module()
     experts.__dict__["quant_method"] = quant_method
+    experts.expert_placement_strategy = "linear"
     moe = _loaded_moe()
     model = torch.nn.Module()
     model.add_module("experts", experts)
     model.add_module("moe", moe)
     residual = _GatedResidual()
     model.add_module("residual", residual)
+    alpha, beta = residual.alpha, residual.beta
 
     ext = vllm_backend.VllmInternalWorkerExtension.__new__(
         vllm_backend.VllmInternalWorkerExtension
@@ -243,5 +245,6 @@ def test_layerwise_weight_update_refreshes_derived_state(monkeypatch, transport)
         expected_beta = torch.sigmoid(torch.full((2,), scale))
         torch.testing.assert_close(residual.beta, expected_beta)
         torch.testing.assert_close(residual.alpha, torch.sqrt(1 - expected_beta**2))
+        assert residual.alpha is alpha and residual.beta is beta  # updated in place
         assert moe.router_output_multiplier is None
         assert moe.moe_router.router_output_multiplier is None
