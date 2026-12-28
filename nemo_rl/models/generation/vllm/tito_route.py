@@ -14,6 +14,7 @@
 """The token-in/token-out core of the vLLM HTTP server."""
 
 import asyncio
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
+from nemo_rl.models.generation.capture_context import rewrites_history
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.tito import (
     TITO_GENERATE_ROUTE,
@@ -29,6 +31,7 @@ from nemo_rl.models.generation.tito import (
     TitoGenerateResponse,
     TitoRootRejected,
 )
+from nemo_rl.models.generation.vllm.config import aged_turn_priority
 from nemo_rl.models.generation.vllm.utils import (
     OffPolicySamplingError,
     chat_generation_tokens,
@@ -50,7 +53,7 @@ async def resolve_tito_parent(worker: Any, admission: Any) -> tuple[Any, list[in
 
     Raises:
         ValueError: The admission is undecided, its parent's tokens differ from
-            the recorded length, or it restores a generation prefix.
+            the recorded length or inline tokens, or it restores a generation prefix.
     """
     if admission.mode == "candidate":
         raise ValueError(
@@ -71,6 +74,11 @@ async def resolve_tito_parent(worker: Any, admission: Any) -> tuple[Any, list[in
                 f"Parent {admission.parent_call_id} resolved to {len(parent)} "
                 f"tokens but the admission records {admission.prev_len}"
             )
+        if (
+            admission.required_prefix_token_ids
+            and admission.required_prefix_token_ids != parent
+        ):
+            raise ValueError("Inline prefix tokens disagree with the captured parent")
     admission, generation_cut = await worker._prefix_recovery.resolve_restore(
         admission, parent
     )
@@ -102,13 +110,15 @@ def register_tito_route(
     from vllm.entrypoints.serve.utils.api_utils import with_cancellation
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-    def refusal(message: str, *, headers: dict[str, str] | None = None) -> JSONResponse:
+    def refusal(
+        message: str, *, param: str | None = None, headers: dict[str, str] | None = None
+    ) -> JSONResponse:
         return JSONResponse(
             content={
                 "error": {
                     "message": message,
                     "type": "invalid_request_error",
-                    "param": "token_ids",
+                    "param": param,
                     "code": 400,
                 }
             },
@@ -119,6 +129,12 @@ def register_tito_route(
     @app.post(TITO_GENERATE_ROUTE)
     @with_cancellation
     async def tito_generate(request: TitoGenerateRequest, raw_request: Request):
+        aging_s = worker.cfg["vllm_cfg"].get("turn_priority_aging_s")
+        priority = 0
+        if aging_s is not None:
+            priority = aged_turn_priority(
+                0, aging_s=aging_s, arrival_ms=time.time_ns() // 1_000_000
+            )
         try:
             sampling = on_policy_sampling(
                 temperature=request.temperature,
@@ -139,15 +155,20 @@ def register_tito_route(
             try:
                 admission = worker._capture_admission(request)
             except ValidationError as error:
-                return refusal(str(error))
+                return refusal(str(error), param="ng_capture")
             if admission is None:
-                return refusal("ng_capture requires token capture on this worker")
+                return refusal(
+                    "ng_capture requires token capture on this worker",
+                    param="ng_capture",
+                )
             if admission.root_reason in reject_root_reasons:
-                return refusal(str(TitoRootRejected(admission.root_reason)))
+                return refusal(
+                    str(TitoRootRejected(admission.root_reason)), param="ng_capture"
+                )
             try:
                 admission, parent = await resolve_tito_parent(worker, admission)
             except ValueError as error:
-                return refusal(str(error))
+                return refusal(str(error), param="ng_capture")
         prompt_token_ids = request.build_prompt(parent)
         max_model_len = engine_client.model_config.max_model_len
         remaining = max_model_len - len(prompt_token_ids)
@@ -173,6 +194,7 @@ def register_tito_route(
             prompt_token_ids,
             admission=admission,
             prefix_token_ids=parent or None,
+            rewritten_history=rewrites_history(admission),
         )
         try:
             (engine_input,) = await engine_client.renderer.render_cmpl_async(
@@ -180,7 +202,10 @@ def register_tito_route(
             )
             final_output = None
             async for output in engine_client.generate(
-                engine_input, sampling_params, f"tito-{uuid.uuid4().hex}"
+                engine_input,
+                sampling_params,
+                f"tito-{uuid.uuid4().hex}",
+                priority=priority,
             ):
                 final_output = output
             if final_output is None:

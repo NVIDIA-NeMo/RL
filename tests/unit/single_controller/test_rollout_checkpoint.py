@@ -188,6 +188,25 @@ def test_bootstrap_anchor_mismatch_names_redacted_config_paths(tmp_path: Path) -
     assert "custom-secret-one" not in manifest
 
 
+def test_old_bootstrap_anchor_accepts_only_disabled_tito_defaults(
+    tmp_path: Path,
+) -> None:
+    def identity(**options):
+        cfg = _DumpedConfig({"policy": {"generation": {"vllm_cfg": options}}})
+        return bootstrap_compatibility_identity(cast(Any, cfg))
+
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=identity())
+    validate_bootstrap_anchor(
+        anchor, identity=identity(tito_interface=False, tito_reject_root_reasons=[])
+    )
+    with pytest.raises(ValueError, match="tito_interface"):
+        validate_bootstrap_anchor(anchor, identity=identity(tito_interface=True))
+    with pytest.raises(ValueError, match="tito_reject_root_reasons"):
+        validate_bootstrap_anchor(
+            anchor, identity=identity(tito_reject_root_reasons=["no_prefix_match"])
+        )
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     tmp_path: Path, enabled: bool

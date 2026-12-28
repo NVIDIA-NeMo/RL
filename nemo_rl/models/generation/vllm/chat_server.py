@@ -55,7 +55,7 @@ from vllm.entrypoints.serve.tokenize.protocol import (
 )
 from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 from vllm.entrypoints.serve.utils.api_utils import with_cancellation
-from vllm.exceptions import VLLMClientError, VLLMValidationError
+from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationError
 from vllm.reasoning.abs_reasoning_parsers import ReasoningParserManager
 from vllm.renderers.chat_utils.chat_template import load_chat_template
 from vllm.renderers.hf import HfRenderer
@@ -998,10 +998,12 @@ def register_routes(
     openai_serving_chat = server.serving_chat
     openai_serving_tokenization = server.serving_tokenization
 
+    @app.exception_handler(GracefulHTTPError)
     @app.exception_handler(VLLMClientError)
-    async def refuse_unparsed_request(raw_request: Request, error: VLLMClientError):
-        # vLLM raises some request errors from the body's validators, before any
-        # route runs; unhandled, FastAPI answers them with a 500.
+    async def handle_vllm_error(
+        raw_request: Request, error: VLLMClientError | GracefulHTTPError
+    ):
+        # Preserve vLLM's retry status for queue limits and errors raised before routing.
         failure = error_reply(error)
         if failure is None:
             raise error

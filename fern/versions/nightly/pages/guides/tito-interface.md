@@ -15,7 +15,7 @@ Requirements, checked when the run starts:
 
 | Requirement | Reason |
 | --- | --- |
-| `vllm_cfg.async_engine: true` and `vllm_cfg.expose_http_server: true` | The interface is part of the HTTP server. |
+| Native vLLM server with `vllm_cfg.async_engine: true` and `vllm_cfg.expose_http_server: true` | Send token requests directly to a native worker. Dynamo and the generation router do not serve this route. |
 | No routed experts, media capture, sampler top-k capture, or generation-prefix cuts | The interface does not carry them yet. |
 
 ## The token-only route

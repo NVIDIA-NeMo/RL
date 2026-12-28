@@ -13,9 +13,9 @@
 # limitations under the License.
 """Token-in/token-out request and response contract."""
 
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, NonNegativeInt, PositiveInt
+from pydantic import BaseModel, Field, PositiveInt, StrictInt
 
 TITO_GENERATE_ROUTE = "/v1/tito/generate"
 
@@ -41,7 +41,7 @@ class TitoGenerateRequest(BaseModel, extra="forbid"):
     ``ng_capture`` the call is not recorded and ``token_ids`` is the full prompt.
     """
 
-    token_ids: list[NonNegativeInt] = Field(min_length=1)
+    token_ids: list[Annotated[StrictInt, Field(ge=0)]] = Field(min_length=1)
     ng_capture: dict[str, Any] | None = None
     temperature: float
     top_p: float

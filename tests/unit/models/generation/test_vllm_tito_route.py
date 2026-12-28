@@ -38,6 +38,7 @@ def _admission(mode="token_in", *, prev_len=3, generation_cut=None, root_reason=
         root_reason=root_reason,
         model_call_id="call-2",
         parent_call_id="call-1",
+        required_prefix_token_ids=[],
         prev_len=prev_len,
         generation_cut=generation_cut,
     )
@@ -60,6 +61,7 @@ def _worker(*, parent=(1, 2, 3)):
         "val_top_p": 1.0,
         "val_top_k": None,
         "stop_token_ids": [9],
+        "vllm_cfg": {},
     }
     worker._prefix_recovery = NoPrefixRecovery()
     worker._resolve_admission_prefix.return_value = list(parent)
@@ -158,7 +160,10 @@ def route(monkeypatch):
     )
     calls = []
 
-    async def generate(engine_input, sampling_params, request_id):
+    priorities = []
+
+    async def generate(engine_input, sampling_params, request_id, *, priority):
+        priorities.append(priority)
         calls.append((engine_input, sampling_params))
         yield types.SimpleNamespace(outputs=[generation])
 
@@ -180,6 +185,7 @@ def route(monkeypatch):
         worker=worker,
         engine_client=engine_client,
         calls=calls,
+        priorities=priorities,
         abort=abort,
     )
 
@@ -215,6 +221,7 @@ def test_http_rejects_off_policy_sampling_before_capture(route, fields, match):
 
     assert response.status_code == 400
     assert match in response.json()["error"]["message"]
+    assert response.json()["error"]["param"] is None
     route.worker._capture_admission.assert_not_called()
     route.worker._begin_request_capture.assert_not_called()
     route.engine_client.renderer.render_cmpl_async.assert_not_called()
@@ -248,6 +255,7 @@ def test_http_rejects_malformed_capture_before_generation(route, capture):
     response = asyncio.run(_post(route, _request(ng_capture=capture).model_dump()))
 
     assert response.status_code == 400
+    assert response.json()["error"]["param"] == "ng_capture"
     assert "validation error" in response.json()["error"]["message"]
     route.worker._begin_request_capture.assert_not_called()
     route.engine_client.renderer.render_cmpl_async.assert_not_called()
@@ -290,8 +298,40 @@ def test_uncaptured_call_generates_from_the_submitted_tokens(route):
     assert sampling_params.stop_token_ids == [9]
 
 
-def test_captured_call_continues_its_parent(route):
+@pytest.mark.parametrize("token", [True, 1.0, "1", -1])
+def test_http_rejects_non_token_ids(route, token):
+    response = asyncio.run(
+        _post(route, {**_request().model_dump(), "token_ids": [token]})
+    )
+    assert response.status_code == 422
+    route.worker._begin_request_capture.assert_not_called()
+
+
+def test_token_priority_uses_the_same_arrival_clock_as_chat(route, monkeypatch):
+    from nemo_rl.models.generation.vllm.config import aged_turn_priority
+
+    monkeypatch.setattr("time.time_ns", lambda: 2_000_000_000)
+    route.worker.cfg["vllm_cfg"]["turn_priority_aging_s"] = 1.0
+    asyncio.run(route.handler(_request(), MagicMock()))
+    older_chat = aged_turn_priority(0, aging_s=1.0, arrival_ms=1000)
+    newer_chat = aged_turn_priority(0, aging_s=1.0, arrival_ms=3000)
+    assert older_chat < route.priorities[0] < newer_chat
+
+
+def test_conflicting_inline_parent_refused_before_capture(route):
     admission = _admission()
+    admission.required_prefix_token_ids = [1, 2, 4]
+    route.worker._capture_admission.return_value = admission
+    response = asyncio.run(_post(route, _request(ng_capture={}).model_dump()))
+    assert response.status_code == 400
+    assert "Inline prefix" in response.json()["error"]["message"]
+    route.worker._begin_request_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("inline", [[], [1, 2, 3]])
+def test_captured_call_continues_its_parent(route, inline):
+    admission = _admission()
+    admission.required_prefix_token_ids = inline
     route.worker._capture_admission.return_value = admission
     request = _request(ng_capture={"model_call_id": "call-2"})
 
@@ -305,7 +345,11 @@ def test_captured_call_continues_its_parent(route):
         admission,
     )
     route.worker._begin_request_capture.assert_called_once_with(
-        request, [1, 2, 3, 4, 5], admission=admission, prefix_token_ids=[1, 2, 3]
+        request,
+        [1, 2, 3, 4, 5],
+        admission=admission,
+        prefix_token_ids=[1, 2, 3],
+        rewritten_history=False,
     )
     route.engine_client.renderer.render_cmpl_async.assert_awaited_once_with(
         [{"prompt_token_ids": [1, 2, 3, 4, 5]}]
@@ -355,18 +399,25 @@ def test_engine_failure_fails_the_capture(route):
     route.worker._finish_request_capture.assert_not_called()
 
 
-@pytest.mark.nemo_gym
-def test_token_only_calls_stage_a_training_row(route):
-    """A root call and its continuation linearize into one exact training row."""
+def test_token_only_disconnect_aborts_capture(route):
+    route.worker._capture_admission.return_value = _admission()
+    route.engine_client.renderer.render_cmpl_async.side_effect = (
+        asyncio.CancelledError()
+    )
+    request = _request(ng_capture={"model_call_id": "call-2"})
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(route.handler(request, MagicMock()))
+
+    route.abort.assert_awaited_once_with(request, "client_disconnect")
+    route.worker._finish_request_capture.assert_not_called()
+
+
+@pytest.fixture
+def captured_route(route):
     from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
     from nemo_gym.token_id_capture.staging import install_capture
-    from nemo_gym.token_id_capture.staging.rebuild import verify_and_linearize
-    from nemo_gym.token_id_capture.staging.records import (
-        CallRecord,
-        RolloutReceipt,
-        StagedCallBaseSnapshot,
-        StageResult,
-    )
+    from nemo_gym.token_id_capture.staging.records import StageResult
 
     from nemo_rl.models.generation.prefix_recovery import CaptureRegistry
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
@@ -403,6 +454,51 @@ def test_token_only_calls_stage_a_training_row(route):
     )
     handler = app.routes[TITO_GENERATE_ROUTE]
 
+    return worker, sink, handler
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("enabled", [False, True])
+def test_rewritten_root_respects_forest_policy(captured_route, enabled):
+    from nemo_gym.token_id_capture.replay import replay_context
+
+    worker, sink, handler = captured_route
+    worker._invalidate_rewritten_history = enabled
+    replay = replay_context(
+        [
+            {"role": "user", "content": "start"},
+            {"role": "assistant", "content": "old"},
+            {"role": "user", "content": "again"},
+        ],
+        render_digest="a" * 64,
+    )
+    request = _request(
+        ng_capture={
+            "capture_key": "rollout",
+            "model_call_id": "second",
+            "mode": "text",
+            "root_reason": "no_prefix_match",
+            "request_replay": replay.model_dump(mode="json"),
+        }
+    )
+    response = _body(asyncio.run(handler(request, MagicMock())))
+    assert response["ng_commit_coords"]["disposition"] == (
+        "capture_failed" if enabled else "staged"
+    )
+    assert len(sink.records) == (0 if enabled else 1)
+
+
+@pytest.mark.nemo_gym
+def test_token_only_calls_stage_a_training_row(captured_route):
+    """A root call and its continuation linearize into one exact training row."""
+    from nemo_gym.token_id_capture.staging.rebuild import verify_and_linearize
+    from nemo_gym.token_id_capture.staging.records import (
+        CallRecord,
+        RolloutReceipt,
+        StagedCallBaseSnapshot,
+    )
+
+    _, sink, handler = captured_route
     root = _body(
         asyncio.run(
             handler(

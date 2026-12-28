@@ -2050,6 +2050,7 @@ def _setup_fake_vllm_app(
     if hf_tokenizer is not None:
         renderer = sys.modules["vllm.renderers.hf"].HfRenderer()
         renderer.get_tokenizer = lambda: hf_tokenizer
+        renderer.tokenizer = hf_tokenizer
         worker.llm.renderer = renderer
         worker.llm_async_engine_args.enable_return_routed_experts = False
 

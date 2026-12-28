@@ -478,8 +478,8 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
             )
         if "first_call" in reject_root_reasons:
             raise ValueError(
-                "vllm_cfg.tito_reject_root_reasons cannot contain first_call: every "
-                "rollout starts with one"
+                "vllm_cfg.tito_reject_root_reasons cannot contain first_call: "
+                "rejecting it would block the first call for a new agent or model server"
             )
     api_server_count = vllm_cfg.get("http_api_server_count", 1)
     if api_server_count < 1:
