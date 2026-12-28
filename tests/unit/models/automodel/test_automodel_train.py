@@ -96,7 +96,8 @@ def test_qwen35_packing_requires_adapter_initialization() -> None:
 @pytest.mark.automodel
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA and TE")
 @pytest.mark.parametrize("model_kind", ["dense", "dense_conditional", "moe"])
-def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
+@pytest.mark.parametrize("width", [26, 32])
+def test_qwen35_packing_preserves_document_boundaries(model_kind: str, width: int):
     from nemo_automodel.components.models.common import BackendConfig
     from nemo_automodel.components.models.qwen3_5.model import (
         Qwen3_5ForCausalLM,
@@ -166,11 +167,13 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
             for parameter in model.parameters():
                 parameter.normal_(0, 0.02)
         configure_packed_attention(model)
-        tokens = torch.randint(0, vocab_size, (1, 32))
+        tokens = torch.randint(0, vocab_size, (1, width))
         changed_tokens = tokens.clone()
         changed_tokens[:, :12] = (changed_tokens[:, :12] + 1) % vocab_size
         lengths = torch.tensor([12, 14])
-        position_ids = torch.cat((torch.arange(12), torch.arange(14), torch.zeros(6)))
+        position_ids = torch.cat(
+            (torch.arange(12), torch.arange(14), torch.zeros(width - 26))
+        )
         position_ids = position_ids.to(torch.long).unsqueeze(0)
 
         def logits(input_ids):
@@ -184,7 +187,10 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
             model_batch = _prepare_cp1(model, inputs).model_batch
             assert model_batch["packed_token_indices"].tolist() == list(range(26))
             assert model_batch["cu_seqlens"].tolist() == [0, 12, 26]
-            assert model_batch["cu_seqlens_padded"].tolist() == [0, 12, 32]
+            if width == 26:
+                assert "cu_seqlens_padded" not in model_batch
+            else:
+                assert model_batch["cu_seqlens_padded"].tolist() == [0, 12, width]
             return model_forward(model, model_batch).logits
 
         with torch.no_grad():

@@ -86,8 +86,10 @@ Sequence packing groups text samples by token budget within each full-batch or s
 | Setting | Effect |
 | --- | --- |
 | `policy.sequence_packing.enabled` | Enables sequence packing for the policy. |
-| `policy.sequence_packing.train_mb_tokens` | Training pack token budget and minimum padded width for both training and logprob forwards. With HybridEP, use a multiple of 64. |
-| `policy.sequence_packing.logprob_mb_tokens` | Logprob pack token budget. With HybridEP, keep it at or below `train_mb_tokens`. |
+| `policy.sequence_packing.train_mb_tokens` | Token budget for forming each training pack. |
+| `policy.sequence_packing.logprob_mb_tokens` | Independent token budget for each policy or reference logprob pack. |
+
+Dense models process the valid tokens in each pack. With expert parallelism, workers align each microbatch to the largest corresponding planned pack across ranks. HybridEP rounds that width up to a multiple of 64. For example, a 6,101-token maximum requires 6,144 slots with 64-token alignment, even with an 8,960-token budget. Allow memory for rounding when choosing a budget.
 
 ### AutoModel LoRA
 

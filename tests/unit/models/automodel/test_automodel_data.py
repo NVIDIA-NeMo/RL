@@ -159,6 +159,61 @@ class TestGetMicrobatchIterator:
         for batch in batches:
             assert isinstance(batch, ProcessedMicrobatch)
 
+    @pytest.mark.parametrize(
+        "sc,tp,hybrid,expected",
+        [
+            (True, 1, False, [61, 80, 61]),
+            (True, 1, True, [128, 128, 64]),
+            (False, 1, False, [512, 512, 512]),
+            (False, 2, False, [512, 512, 512]),
+        ],
+    )
+    def test_packed_forward_widths(
+        self, mock_tokenizer, monkeypatch, sc, tp, hybrid, expected
+    ):
+        data = BatchedDataDict(
+            {
+                "input_ids": torch.arange(3 * 80).reshape(3, 80),
+                "input_lengths": torch.tensor([40, 21, 80]),
+                "sample_mask": torch.ones(3),
+            }
+        )
+        data.micro_batch_indices = [[(0, 2), (2, 3)]]
+        data.micro_batch_lengths = [[61, 80]]
+        cfg = {
+            "dynamic_batching": {"enabled": False},
+            "automodel_cfg": {
+                "tensor_parallel_size": tp,
+                "expert_parallel_size": 2 if hybrid else 1,
+                "automodel_kwargs": {
+                    "backend": {"dispatcher": "hybridep" if hybrid else "torch"}
+                },
+            },
+            "make_sequence_length_divisible_by": 1,
+            "sequence_packing": {"enabled": True, "train_mb_tokens": 512},
+        }
+
+        def reduce_max(tensor, *, op):
+            assert op == torch.distributed.ReduceOp.MAX
+            if tensor.numel() == 1:
+                tensor.fill_(3)
+            else:
+                # The other rank has three real packs. Our dummy repeats pack zero.
+                assert tensor.tolist() == [61, 80, 61]
+                tensor.copy_(torch.maximum(tensor, tensor.new_tensor([100, 72, 60])))
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", reduce_max)
+        batches, real = get_microbatch_iterator(
+            data, cfg, 1, None, mock_tokenizer, sc_packing=sc
+        )
+        inputs = [batch.processed_inputs for batch in batches]
+        assert real == 2
+        assert [batch.input_ids.shape[1] for batch in inputs] == expected
+        assert inputs[0].flash_attn_kwargs.cu_seqlens_q.tolist() == [0, 40, 61]
+        torch.testing.assert_close(
+            inputs[0].input_ids[:, :61], inputs[2].input_ids[:, :61]
+        )
+
     @patch("nemo_rl.models.automodel.data.torch.distributed.all_reduce")
     def test_sequence_packing(self, mock_all_reduce, mock_tokenizer):
         """Test sequence packing."""

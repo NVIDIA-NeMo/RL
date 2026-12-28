@@ -610,6 +610,11 @@ def test_packed_streaming_matches_full_batch(tiny_fp32_model_path) -> None:
             packed=True,
         )
         try:
+            ray.get(
+                policy.worker_group.run_all_workers_single_data(
+                    "configure_sequence_packing"
+                )
+            )
             if not streaming:
                 _add_logprobs(policy, data)
             worker_group = policy.worker_group

@@ -232,41 +232,37 @@ def test_sequence_packing_rejects_pipeline_parallelism(config):
         )
 
 
-@pytest.mark.parametrize(
-    "train_budget,logprob_budget,dispatcher,error",
-    [
-        (9000, 9000, "hybridep", "train_mb_tokens to be a multiple of 64"),
-        (8960, 9024, "hybridep", "logprob_mb_tokens .* to be at most"),
-        (8960, 8960, "hybridep", None),
-        (8960, 8900, "hybridep", None),
-        (9000, 9000, "torch", None),
-    ],
-)
-def test_hybridep_sequence_packing_budget(
-    config: dict[str, Any],
-    train_budget: int,
-    logprob_budget: int,
-    dispatcher: str,
-    error: str | None,
-) -> None:
+@pytest.mark.parametrize("train_budget,logprob_budget", [(9000, 9000), (8960, 9024)])
+def test_hybridep_independent_packing_budgets(config, train_budget, logprob_budget):
     policy = config["policy"]
     policy["sequence_packing"].update(
-        enabled=True,
-        train_mb_tokens=train_budget,
-        logprob_mb_tokens=logprob_budget,
+        enabled=True, train_mb_tokens=train_budget, logprob_mb_tokens=logprob_budget
     )
     policy["automodel_cfg"]["automodel_kwargs"] = {
-        "backend": {
-            "_target_": "nemo_automodel.components.models.common.BackendConfig",
-            "dispatcher": dispatcher,
-        }
+        "backend": {"dispatcher": "hybridep"}
     }
     master = MasterConfig(**config)
-    if error:
-        with pytest.raises(ValueError, match=error):
-            check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    else:
-        check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("policy.automodel_cfg.tensor_parallel_size", 2),
+        ("grpo.use_dynamic_sampling", True),
+        ("policy.precision", "float32"),
+    ],
+)
+def test_packing_unsupported_combinations(config, path, value):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    raw = OmegaConf.create(config)
+    OmegaConf.update(raw, path, value, merge=False)
+    with pytest.raises(ValueError, match=path):
+        check_unsupported_feature(
+            MasterConfig(**OmegaConf.to_container(raw, resolve=True)),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])

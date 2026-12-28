@@ -650,6 +650,8 @@ class AutomodelPolicyWorkerImpl(
     AbstractPolicyWorker,
     ColocatablePolicyInterface,
 ):
+    _sc_packing: bool = False
+
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.
 
@@ -901,6 +903,7 @@ class AutomodelPolicyWorkerImpl(
             module for module in self.model.modules() if isinstance(module, Gate)
         )
         configure_packed_attention(self.model)
+        self._sc_packing = True
 
     def validate_sc_lora(self) -> None:
         """Check the loaded modules after AutoModel has applied the LoRA targets."""
@@ -1452,6 +1455,7 @@ class AutomodelPolicyWorkerImpl(
                     state.mbs,
                     self.dp_mesh,
                     tokenizer=self.tokenizer,
+                    sc_packing=self._sc_packing,
                 )
                 mb_results = self._forward_backward(
                     processed_iterator,
@@ -1656,6 +1660,7 @@ class AutomodelPolicyWorkerImpl(
                 logprob_batch_size,
                 self.dp_mesh,
                 tokenizer=self.tokenizer,
+                sc_packing=self._sc_packing,
             )
 
             for batch_idx, processed_mb in enumerate(processed_iterator):

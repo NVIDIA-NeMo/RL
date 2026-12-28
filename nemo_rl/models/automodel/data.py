@@ -16,6 +16,7 @@
 
 import inspect
 import itertools
+import math
 from dataclasses import dataclass, field
 from functools import cache
 from typing import Any, Iterable, Iterator, Optional, Tuple
@@ -165,6 +166,8 @@ def make_processed_microbatch_iterator(
     raw_iterator: Iterator[BatchedDataDict[Any]],
     tokenizer: AutoTokenizer,
     cfg: dict[str, Any],
+    *,
+    packed_widths: list[int] | None = None,
 ) -> Iterator[ProcessedMicrobatch]:
     """Wrap a raw microbatch iterator to yield processed microbatches.
 
@@ -176,6 +179,7 @@ def make_processed_microbatch_iterator(
         raw_iterator: Iterator yielding raw BatchedDataDict microbatches
         tokenizer: Tokenizer for processing
         cfg: Configuration dictionary (enable_seq_packing is inferred from cfg["sequence_packing"]["enabled"])
+        packed_widths: Optional physical widths in execution order, including dummy packs.
 
     Yields:
         ProcessedMicrobatch objects containing processed tensors ready for model forward
@@ -183,7 +187,7 @@ def make_processed_microbatch_iterator(
     # Infer enable_seq_packing from config to mirror mcore pattern
     enable_seq_packing = cfg.get("sequence_packing", {}).get("enabled", False)
 
-    for data_dict in raw_iterator:
+    for index, data_dict in enumerate(raw_iterator):
         # Pad to the microbatch width to avoid materializing full-batch routes.
         for key, pad in MICROBATCH_PADDED_FIELDS.items():
             if key in data_dict:
@@ -201,6 +205,7 @@ def make_processed_microbatch_iterator(
             tokenizer,
             enable_seq_packing,
             cfg,
+            packed_width=packed_widths[index] if packed_widths is not None else None,
         )
 
         yield ProcessedMicrobatch(
@@ -211,12 +216,40 @@ def make_processed_microbatch_iterator(
         )
 
 
+def _sc_packed_widths(
+    data: BatchedDataDict[Any], cfg: dict[str, Any], count: int
+) -> list[int]:
+    """Plan physical widths for a TP=CP=PP=1 SC dispatch."""
+    automodel = cfg["automodel_cfg"]
+    backend = (automodel.get("automodel_kwargs") or {}).get("backend") or {}
+    hybrid = backend.get("dispatcher") == "hybridep"
+    if not hybrid and automodel.get("expert_parallel_size", 1) == 1:
+        # One packed row per forward. pack_sequences already concatenates valid tokens.
+        return [0] * count
+
+    # Expert collectives need matching widths. Replay the same bins as the dummy
+    # iterator and synchronize all positions at once, before any model collectives.
+    assert data.micro_batch_lengths is not None
+    widths = list(itertools.islice(itertools.cycle(data.micro_batch_lengths[0]), count))
+    targets = torch.tensor(widths, device="cuda", dtype=torch.long)
+    torch.distributed.all_reduce(targets, op=torch.distributed.ReduceOp.MAX)
+    alignment = cfg["make_sequence_length_divisible_by"]
+    if hybrid:
+        # HybridEP's combine kernel uses 64-token tiles.
+        alignment = math.lcm(alignment, 64)
+    return [
+        ((width + alignment - 1) // alignment) * alignment for width in targets.tolist()
+    ]
+
+
 def get_microbatch_iterator(
     data: BatchedDataDict[Any],
     cfg: dict[str, Any],
     mbs: int,
     dp_mesh: Any,  # noqa: ARG001
     tokenizer: AutoTokenizer,
+    *,
+    sc_packing: bool = False,
 ) -> tuple[Iterator[ProcessedMicrobatch], int]:
     """Create processed microbatch iterator based on batching strategy.
 
@@ -226,6 +259,7 @@ def get_microbatch_iterator(
         mbs: Microbatch size
         dp_mesh: Data parallel mesh
         tokenizer: Tokenizer for processing
+        sc_packing: Size TP=1 SC packs independently of the training budget.
 
     Returns:
         Tuple of (processed_microbatch_iterator, iterator_length)
@@ -233,6 +267,7 @@ def get_microbatch_iterator(
     # Infer enable_seq_packing from config to mirror mcore pattern
     enable_seq_packing = cfg.get("sequence_packing", {}).get("enabled", False)
 
+    packed_widths = None
     dummy_iterator: Iterator[BatchedDataDict[Any]] = iter([])
 
     if cfg["dynamic_batching"]["enabled"]:
@@ -246,7 +281,10 @@ def get_microbatch_iterator(
 
         # Sequence packing can end up with unevenly distributed batch counts across DP ranks.
         # We add dummy batches to the end of the iterator to make the batch counts equal.
-        dummy_batch_ct = int(max_batch_ct.item() - iterator_len)
+        total = int(max_batch_ct.item())
+        dummy_batch_ct = total - iterator_len
+        if sc_packing and cfg["automodel_cfg"]["tensor_parallel_size"] == 1:
+            packed_widths = _sc_packed_widths(data, cfg, total)
         dummy_iterator = data.make_microbatch_iterator_for_packable_sequences()
         dummy_iterator = itertools.islice(
             itertools.cycle(dummy_iterator), dummy_batch_ct
@@ -260,6 +298,7 @@ def get_microbatch_iterator(
         itertools.chain(mb_iterator, dummy_iterator),
         tokenizer,
         cfg,
+        packed_widths=packed_widths,
     )
     return processed_iterator, iterator_len
 
@@ -269,6 +308,8 @@ def process_microbatch(
     tokenizer: AutoTokenizer,
     enable_seq_packing: bool,
     cfg: dict[str, Any],
+    *,
+    packed_width: int | None = None,
 ) -> ProcessedInputs:
     """Process a microbatch and prepare inputs for model forward.
 
@@ -277,6 +318,7 @@ def process_microbatch(
         tokenizer: Tokenizer for padding value
         enable_seq_packing: Whether sequence packing is enabled
         cfg: Configuration dictionary
+        packed_width: Minimum physical width. Zero packs only valid tokens.
 
     Returns:
         ProcessedInputs containing all tensors and metadata for forward pass
@@ -292,9 +334,10 @@ def process_microbatch(
             ],  # flash attention 2 expects flattened input
             padding_value=tokenizer.eos_token_id,
             return_attention_mask=False,
-            min_seq_len=cfg["sequence_packing"][
-                "train_mb_tokens"
-            ],  # TODO: this is a WAR for sequence packing, we should fix this. Without this, backward will fail when TP is enabled.
+            # Preserve the fixed-width TP backward workaround outside SC.
+            min_seq_len=cfg["sequence_packing"]["train_mb_tokens"]
+            if packed_width is None
+            else packed_width,
         )
         seq_len = input_ids.shape[1]
         attention_mask = None

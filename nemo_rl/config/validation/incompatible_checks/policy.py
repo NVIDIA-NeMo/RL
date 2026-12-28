@@ -144,30 +144,6 @@ def _check_automodel(
                 f"but the recipe set automodel_kwargs.attn_implementation={attn_implementation}."
             )
 
-        backend = automodel_kwargs.get("backend") or {}
-        if (
-            entrypoint == EntryPoint.SINGLE_CONTROLLER
-            and path == "policy"
-            and packing is not None
-            and backend.get("dispatcher") == "hybridep"
-        ):
-            train_budget = packing["train_mb_tokens"]
-            logprob_budget = packing["logprob_mb_tokens"]
-            # HybridEP specializes its combine kernel in chunks of 64 tokens.
-            if train_budget % 64:
-                raise ValueError(
-                    "AutoModel SC HybridEP sequence packing requires "
-                    "policy.sequence_packing.train_mb_tokens to be a multiple of 64 "
-                    f"(the padded input width for both stages); got {train_budget}."
-                )
-            if logprob_budget > train_budget:
-                raise ValueError(
-                    "AutoModel SC HybridEP sequence packing requires "
-                    f"policy.sequence_packing.logprob_mb_tokens ({logprob_budget}) "
-                    "to be at most train_mb_tokens "
-                    f"({train_budget}), which sets the padded input width."
-                )
-
     # single controller dynamic batching
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
