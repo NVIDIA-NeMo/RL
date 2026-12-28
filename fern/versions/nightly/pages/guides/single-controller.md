@@ -161,6 +161,22 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
             gpus_per_node: 1  # inference GPUs; remainder go to training
     ```
 
+    For text-only NeMo Gym rollouts with SGLang, use the [two-GPU MCQA recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/nemo_gym/grpo_qwen3_0_6b_sglang_single_controller.yaml) with one Megatron trainer GPU and one generation GPU.
+    The Gym checkout needs the `sglang_model` training adapter and its `create_generate` HTTP client.
+    The recipe expects prepared MCQA data under `3rdparty/Gym-workspace/Gym/data/mcqa/`.
+    For a two-step smoke test from the NeMo RL root, route the bundled examples to the MCQA agent and skip validation.
+
+    ```bash
+    samples=$(mktemp --suffix=.jsonl)
+    jq -c '.task_source = "mcqa_simple_agent"' 3rdparty/Gym-workspace/Gym/resources_servers/mcqa/data/example.jsonl > "$samples"
+    uv run examples/run_single_controller.py \
+        --config examples/nemo_gym/grpo_qwen3_0_6b_sglang_single_controller.yaml \
+        data.train.data_path="$samples" data.validation=null grpo.max_num_steps=2
+    ```
+
+    Use the same tokenizer, chat template, and context length for Gym and SGLang.
+    Keep `async_rl.generation_router.enabled` and `token_capture.enabled` off. SGLang provides its own router, and the Gym adapter returns the sampled token IDs and log probabilities from `/generate`.
+
     TensorRT-LLM generation (`backend: "trtllm"`) is supported in non-colocated mode (`colocated.enabled: false`) with `trtllm_cfg.async_engine: true` and `trtllm_cfg.expose_http_server: true` for NeMo-Gym rollouts. Prefill-decode (PD) disaggregation requires NeMo-Gym, and token capture is text-only and hosted on the PD frontends with `frontend_tokenize: true`. TRT-LLM runs with a fixed fleet: shard restart, refit deadline, generation router, and router replay are not supported. See [examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller.yaml).
 
     For default non-colocated vLLM refit, the SingleController entrypoint uses the same vLLM generation path as legacy GRPO/PPO, so you can opt into vLLM's native reload API with:
@@ -725,7 +741,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Generation backend: vLLM, Megatron, SGLang, and TRT-LLM generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
-  - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
+  - SGLang supports non-colocated native rollouts and text-only NeMo Gym rollouts. The native path supports both Megatron and AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM: non-colocated only (`trtllm_cfg.async_engine: true`) with Megatron policy workers only (AutoModel is not supported); colocated inference, fleet health/shard restart, refit deadline, VLM token capture, `top_logprobs` with `token_capture`, router replay, and generation router are not supported.
 - [Training-time validation](#training-time-validation) is supported for GRPO with direct, non-colocated vLLM (native environments or NeMo Gym) or non-colocated SGLang (native environments).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.

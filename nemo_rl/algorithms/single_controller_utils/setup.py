@@ -1060,11 +1060,11 @@ def _spinup_gym(
     tokenizer: PreTrainedTokenizerBase,
     policy_api_key: Optional[str],
 ) -> tuple[NemoGymShardSet, float]:
-    """Spin up the NeMo-Gym shard set against the reserved vLLM URLs.
+    """Spin up the NeMo-Gym shard set against the policy's serving URLs.
 
     Args:
         master_config: SC MasterConfig.
-        base_urls: Reserved vLLM OpenAI server URLs.
+        base_urls: Policy server or router URLs passed to Gym.
         tokenizer: Installed on the actor at spinup rather than passed per rollout
             call. See NemoGym.set_tokenizer.
         policy_api_key: The bearer token the vLLM server requires on its OpenAI
@@ -1120,9 +1120,8 @@ def _spinup_gym_after_generation(
 ) -> tuple[NemoGymShardSet, float]:
     """Spin up NeMo-Gym once a backend that cannot reserve URLs has started.
 
-    TRT-LLM reports its OpenAI server (or PD frontend) URLs only after its
-    engines are up. Waiting here, on a build-pool thread, lets that startup
-    overlap trainer initialization instead of running ahead of it.
+    Waiting on the build pool lets SGLang router or TRT-LLM frontend
+    startup overlap trainer initialization.
 
     Args:
         master_config: SC MasterConfig.
@@ -1140,7 +1139,6 @@ def _spinup_gym_after_generation(
             "NeMo-Gym needs an OpenAI server URL from every generation shard; "
             f"got {base_urls!r}. For TRT-LLM set trtllm_cfg.expose_http_server=true."
         )
-    # TRT-LLM's OpenAI servers and PD frontends do not check an API key.
     return _spinup_gym(
         master_config=master_config,
         base_urls=base_urls,
@@ -2477,8 +2475,8 @@ def setup_single_controller(
                 flush=True,
             )
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
-        elif generation_config["backend"] == "trtllm":
-            # Gym waits on the generation future for TRT-LLM's post-startup URLs (router rejected in unsupported_checks).
+        elif generation_config["backend"] in ("sglang", "trtllm"):
+            # These backends publish their serving URLs only after startup.
             gym_waits_for_generation = True
             gym_base_urls = []
         else:

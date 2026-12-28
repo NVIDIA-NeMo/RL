@@ -459,8 +459,32 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+
+    if enable_nemo_gym and entrypoint == EntryPoint.GRPO:
+        raise_unsupported_feature(
+            feature="NeMo-Gym with SGLang generation",
+            condition="using legacy GRPO",
+            suggestion="use SingleController with examples/run_single_controller.py.",
+        )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        policy = get_policy_config(config)
+        if enable_nemo_gym and policy and policy.get("is_vlm"):
+            raise_unsupported_feature(
+                feature="policy.is_vlm",
+                condition="using NeMo-Gym with SGLang generation",
+                suggestion="use a text-only policy or a multimodal Gym backend.",
+            )
+
+        if config.async_rl.generation_router.enabled:
+            raise_unsupported_feature(
+                feature="async_rl.generation_router",
+                condition="using SGLang generation in SingleController",
+                suggestion="disable async_rl.generation_router.",
+            )
+
         # rollout health monitor
         fault_tolerance = SGLangFaultToleranceConfig.model_validate(
             sglang.get("sglang_fault_tolerance_config", {})
@@ -750,11 +774,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # single controller with nemo gym
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and enable_nemo_gym:
-        if backend not in ("vllm", "megatron", "trtllm"):
+        if backend not in ("vllm", "megatron", "sglang", "trtllm"):
             raise_unsupported_feature(
                 feature=f"{backend} generation",
                 condition="using SingleController with NeMo Gym",
-                suggestion="use vLLM, Megatron or TRT-LLM generation.",
+                suggestion="use vLLM, Megatron, SGLang or TRT-LLM generation.",
             )
 
         # gym omits top_k from requests, so the server must apply it

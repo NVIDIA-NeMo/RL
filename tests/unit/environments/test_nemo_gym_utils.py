@@ -54,7 +54,7 @@ from nemo_rl.environments.nemo_gym_multi_harness import (
 )
 
 
-@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
+@pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm", "sglang"])
 def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
     generation = {
         "backend": backend,
@@ -64,9 +64,12 @@ def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
         "stop_strings": ["stop"],
         "stop_token_ids": [1],
     }
-    config = SimpleNamespace(policy={"generation": generation}, data={})
+    config = SimpleNamespace(
+        policy={"generation": generation}, data={}, env={"should_use_nemo_gym": True}
+    )
 
     setup_nemo_gym_config(config, tokenizer=None)
+    assert nemo_gym_mod.should_use_nemo_gym(config)
 
     assert generation["vllm_cfg"] == {
         "async_engine": backend == "vllm",

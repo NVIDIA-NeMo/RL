@@ -2958,8 +2958,10 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
 
 
 @pytest.mark.nemo_gym
+@pytest.mark.parametrize("model_server", ["vllm_model", "sglang_model"])
 def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
     monkeypatch,
+    model_server: str,
 ):
     """Gym puts each row's _ng_model_sampling on the trained agent's model calls,
     refuses a policy_model call without them, and keeps a judge's own sampling;
@@ -3015,7 +3017,7 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
             {
                 "policy_model": {
                     "responses_api_models": {
-                        "vllm_model": {"sampling_overrides": {"temperature": 1.0}}
+                        model_server: {"sampling_overrides": {"temperature": 1.0}}
                     }
                 }
             }
