@@ -73,5 +73,6 @@ async_rl:
   # and normalize_advantages=false; critic epochs stay full batch.
   min_groups_for_streaming_train: ${ppo.num_prompts_per_step}
   max_inflight_prompts: 1280
+  max_inflight_val_prompts: null  # Use max_inflight_prompts unless validation needs a separate limit.
   # num_prompts_per_step * (warmup_lookahead_versions + 1) -- sized for the peak window.
   max_buffered_rollouts: 1280

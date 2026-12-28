@@ -77,7 +77,11 @@ def _check_validation_sampling(
     if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
         raise_unsupported_feature(
             feature="validation sampling overrides without vLLM or TRT-LLM NeMo-Gym rollouts",
-            suggestion="match validation sampling parameters to training or use vLLM or TRT-LLM NeMo-Gym rollouts.",
+            suggestion=(
+                "use direct non-colocated vLLM with native environments."
+                if entrypoint == EntryPoint.SINGLE_CONTROLLER
+                else "match validation sampling parameters to training or use vLLM or TRT-LLM NeMo-Gym rollouts."
+            ),
         )
 
     # val_top_k

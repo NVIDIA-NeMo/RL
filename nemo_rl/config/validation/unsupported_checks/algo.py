@@ -310,11 +310,13 @@ def check_ppo(config: PPOMasterConfig) -> None:
         "stop_at_validation_metric",
         "stop_at_validation_threshold",
     ):
-        if getattr(ppo, field) != type(ppo).model_fields[field].default:
+        value = getattr(ppo, field)
+        default = type(ppo).model_fields[field].default
+        if value != default:
             raise_unsupported_feature(
-                feature=f"ppo.{field}",
+                feature=f"ppo.{field}={value!r}",
                 condition="using legacy PPO",
-                suggestion="use SingleController or keep the default value.",
+                suggestion=f"use SingleController or keep the default value ({default!r}).",
             )
 
     # seq_logprob_error_in_loss
@@ -667,7 +669,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         raise_unsupported_feature(
             feature="SingleController validation",
             condition="using colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use direct non-colocated vLLM, or non-colocated SGLang for native GRPO.",
+            suggestion=(
+                "use direct non-colocated vLLM with native environments."
+                if ppo is not None
+                else "use direct non-colocated vLLM, or non-colocated SGLang with native environments."
+            ),
         )
 
     if validation_enabled and ppo is not None and config.env.get("should_use_nemo_gym"):

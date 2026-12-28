@@ -1810,6 +1810,12 @@ def test_legacy_ppo_rejects_sc_validation(field: str, value: int | str | float) 
         check_ppo(config)
 
 
+@pytest.mark.parametrize("threshold", ["nan", float("inf"), float("-inf")])
+def test_ppo_rejects_nonfinite_validation_threshold(threshold: str | float) -> None:
+    with pytest.raises(ValueError, match="stop_at_validation_threshold"):
+        PPOConfig(stop_at_validation_threshold=threshold)
+
+
 def test_ppo_rejects_in_loss_filter() -> None:
     config = _make_noncolocated_setup_config()
     config.policy["automodel_cfg"]["context_parallel_size"] = 1

@@ -392,6 +392,35 @@ class TestPPOValidation:
         mc.ppo.val_period = 2
         check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("val_temperature", 2.1), ("val_top_p", 0.0), ("val_top_k", -2)],
+    )
+    def test_ppo_rejects_invalid_validation_sampling(
+        self, field: str, value: float
+    ) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = 2
+        generation = mc.policy["generation"]
+        generation.update(val_temperature=0.7, val_top_p=1.0, val_top_k=None)
+        generation[field] = value
+        with pytest.raises(ValueError, match=field):
+            check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        ("field", "message"),
+        [
+            ("val_batch_size", "Validation batch size"),
+            ("max_val_samples", "max_val_samples"),
+        ],
+    )
+    def test_ppo_rejects_zero_validation_size(self, field: str, message: str) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = 2
+        setattr(mc.ppo, field, 0)
+        with pytest.raises(ValueError, match=message):
+            check_single_controller_compatibility(mc)
+
     def test_ppo_validation_allows_only_reported_checkpoint_metrics(self) -> None:
         mc = _ppo_master_config(megatron_enabled=True)
         mc.ppo.val_period = 10

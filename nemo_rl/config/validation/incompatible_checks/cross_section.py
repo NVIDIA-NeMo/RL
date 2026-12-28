@@ -31,6 +31,7 @@ from nemo_rl.config.utils import (
     is_blockwise_fp8_param_storage,
     is_lora_enabled,
     is_megatron_enabled,
+    is_ppo_run,
     is_validation_enabled,
     is_validation_sampling_overridden,
     uses_async_rollouts,
@@ -80,6 +81,26 @@ def _check_validation_sampling(
             f"This run does not use {path}.val_temperature, val_top_p or val_top_k, "
             "so set them equal to temperature, top_p and top_k, respectively."
         )
+
+    # Check vLLM request limits before the first scheduled PPO validation.
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and validation_sampling_enabled
+        and is_ppo_run(config)
+        and generation["backend"] == "vllm"
+        and is_validation_sampling_overridden(generation)
+    ):
+        temperature = generation["val_temperature"]
+        top_p = generation["val_top_p"]
+        top_k = generation["val_top_k"]
+        if not 0 <= temperature <= 2:
+            raise ValueError(
+                f"vLLM val_temperature must be in [0, 2], got {temperature}"
+            )
+        if not 0 < top_p <= 1:
+            raise ValueError(f"vLLM val_top_p must be in (0, 1], got {top_p}")
+        if top_k is not None and top_k < -1:
+            raise ValueError(f"vLLM val_top_k must be null or >= -1, got {top_k}")
 
     # sglang validation sampling
     if (

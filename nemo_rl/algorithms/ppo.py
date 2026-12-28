@@ -21,7 +21,7 @@ from typing import Any, Literal, NotRequired, Optional, TypedDict, TypeVar, cast
 import numpy as np
 import ray
 import torch
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import BaseModel, Field, FiniteFloat, PositiveInt
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -185,6 +185,12 @@ class AsyncPPOConfig(BaseModel, extra="allow"):
 
 
 class PPOConfig(BaseModel, extra="allow"):
+    """PPO settings.
+
+    Only SingleController supports overriding val_start_at,
+    val_num_generations_per_prompt, stop_at_validation_metric and stop_at_validation_threshold.
+    """
+
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
     max_num_epochs: int = 100000
@@ -194,7 +200,7 @@ class PPOConfig(BaseModel, extra="allow"):
     val_start_at: int = -1
     val_num_generations_per_prompt: PositiveInt = 1
     stop_at_validation_metric: str | None = None
-    stop_at_validation_threshold: float | None = None
+    stop_at_validation_threshold: FiniteFloat | None = None
     val_batch_size: int = 256
     val_at_start: bool = True
     # Whether to run validation on the last training step. Setting this to True ensures the
