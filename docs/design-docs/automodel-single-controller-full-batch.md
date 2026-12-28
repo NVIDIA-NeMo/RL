@@ -16,7 +16,7 @@ Supported expert layouts, model architectures, and weight-refit formats remain s
 
 AutoModel supports online EAGLE3, DSpark and DFlash draft training with full-batch GRPO, zero lookahead and TP=CP=PP=1. See [AutoModel speculative decoding](../guides/automodel-speculative-decoding.md).
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+Draft co-training requires fixed microbatches, full-parameter training and no router replay or dynamic sampling.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint

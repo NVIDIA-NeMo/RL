@@ -287,8 +287,8 @@ class RolloutRetryPolicy:
     backoff_base_s: float = 1.0
     max_backoff_s: float = 30.0
     # Run-wide cap on prompts that may exhaust their data budget and be dropped,
-    # enforced across every generate_and_push call. 0 means none may be: the first
-    # exhaustion propagates the original failure.
+    # enforced across every generate_and_push and generate_for_finalization call.
+    # 0 means none may be: the first exhaustion propagates the original failure.
     max_skipped_prompts: int = 0
     # Cap on CONSECUTIVE prompts that may exhaust their infra budget and be dropped;
     # any commit resets the run of failures. 0 means none may be, so the first
@@ -1173,7 +1173,6 @@ class AsyncNemoGymRolloutImpl:
         self._task_to_env = task_to_env
         self._num_generations_per_prompt = num_generations_per_prompt
         self._max_seq_len = max_seq_len
-        self._max_rollout_turns = max_rollout_turns
         self._generation_config = generation_config
         self._mask_env_flagged_samples = mask_env_flagged_samples
         self._mask_sample_rules = tuple(mask_sample_rules)
@@ -1409,18 +1408,6 @@ class AsyncNemoGymRolloutImpl:
             assert not self._generation_config[key], (  # type: ignore
                 f"{key} is not supported in the generation config in NeMo-Gym path!"
             )
-        # NeMo-Gym requests leave top_k unset (it is not OpenAI-compatible); only
-        # NeMo-RL's vLLM server pins it to the configured profile.
-        assert (
-            not self._generation_config["top_k"]
-            or self._generation_config["backend"] == "vllm"
-        ), "top_k in the NeMo-Gym path needs the vLLM generation backend!"
-
-        # Validate max_rollout_turns.
-        assert self._max_rollout_turns == 1, (
-            "`max_rollout_turns` is not supported in NeMo-Gym path! "
-            "Please set `max_rollout_turns` to 1."
-        )
 
     def _build_inputs(
         self,
@@ -2237,7 +2224,7 @@ class AsyncNemoGymRolloutImpl:
         component_columns = build_reward_component_columns(
             [
                 None
-                if "receipt" in result
+                if self._forest_training and "receipt" in result
                 else extract_reward_components(result["full_result"])
                 for result in results
             ]
@@ -2277,6 +2264,11 @@ class AsyncNemoGymRolloutImpl:
                         # (nemo_gym._postprocess_receipt_mode): a gym result with
                         # no reward finalizes as 0.0 rather than a KeyError.
                         reward=float(result["full_result"].get("reward") or 0.0),
+                        reward_components={
+                            name: float(column[index])
+                            for name, column in component_columns.items()
+                        }
+                        or None,
                     )
                 )
                 continue
@@ -2714,8 +2706,9 @@ class RolloutManager:
         self._canonical_output_tokens = 0
         self._recovery_siblings_reused = 0
         self._recovery_siblings_redispatched = 0
-        # Run-wide, shared across concurrent generate_and_push calls. Safe as a plain
-        # int: every caller runs on the SingleController's single event loop.
+        # Run-wide, shared across concurrent generate_and_push and
+        # generate_for_finalization calls. Safe as a plain int: every caller runs on
+        # the SingleController's single event loop.
         self._skipped_prompts: int = 0
         # Infra drops since the last commit. Shared for the same reason, and shared
         # deliberately: the question it answers -- "is the fleet still answering
@@ -3224,27 +3217,7 @@ class RolloutManager:
                     is_terminal_gym_episode_failure(error)
                     or data_attempts >= policy.max_data_attempts
                 ):
-                    self._stats.record_data_failure(reason)
-                    if self._skipped_prompts >= policy.max_skipped_prompts:
-                        # At the default of 0 this fires on the first exhaustion and the
-                        # original failure propagates unchanged -- one knob, and its
-                        # zero value is the old "fail_fast" without a second key to
-                        # contradict it.
-                        if policy.max_skipped_prompts == 0:
-                            raise
-                        raise RolloutDataFailure(
-                            f"skipped {self._skipped_prompts} prompts and this one also "
-                            f"exhausted its data budget, exceeding max_skipped_prompts="
-                            f"{policy.max_skipped_prompts}; the dataset or "
-                            "sequence-length configuration is likely wrong"
-                        ) from error
-                    self._skipped_prompts += 1
-                    print(
-                        f"skipping prompt idx={input_sample['idx']} after "
-                        f"{data_attempts} deterministic failure(s) ({reason}: {error})",
-                        flush=True,
-                    )
-                    self._stats.skipped += 1
+                    self._skip_exhausted_prompt(error, input_sample, data_attempts)
                     return RolloutOutcome.SKIPPED
                 print(
                     f"retrying prompt idx={input_sample['idx']} after deterministic "
@@ -3330,6 +3303,39 @@ class RolloutManager:
         self._stats.skipped += 1
         return RolloutOutcome.SKIPPED
 
+    def _skip_exhausted_prompt(
+        self, error: Exception, input_sample: DatumSpec, data_attempts: int
+    ) -> None:
+        """Count a prompt whose data budget ran out against ``max_skipped_prompts``.
+
+        Raises:
+            Exception: ``error`` itself when ``max_skipped_prompts`` is 0.
+            RolloutDataFailure: ``max_skipped_prompts`` prompts were already skipped.
+        """
+        policy = self._retry_policy
+        reason = type(error).__name__
+        self._stats.record_data_failure(reason)
+        if self._skipped_prompts >= policy.max_skipped_prompts:
+            # At the default of 0 this fires on the first exhaustion and the
+            # original failure propagates unchanged -- one knob, and its
+            # zero value is the old "fail_fast" without a second key to
+            # contradict it.
+            if policy.max_skipped_prompts == 0:
+                raise error
+            raise RolloutDataFailure(
+                f"skipped {self._skipped_prompts} prompts and this one also "
+                f"exhausted its data budget, exceeding max_skipped_prompts="
+                f"{policy.max_skipped_prompts}; the dataset or "
+                "sequence-length configuration is likely wrong"
+            ) from error
+        self._skipped_prompts += 1
+        print(
+            f"skipping prompt idx={input_sample['idx']} after "
+            f"{data_attempts} deterministic failure(s) ({reason}: {error})",
+            flush=True,
+        )
+        self._stats.skipped += 1
+
     async def generate_for_finalization(
         self,
         input_sample: DatumSpec,
@@ -3340,11 +3346,24 @@ class RolloutManager:
     ) -> Optional[tuple["ReassemblyRequest", dict[str, Any]]]:
         """Capture siblings with stable lineage and configured retry granularity.
 
-        Returns the metadata-only request and the group's rollout metrics, which
-        are empty unless the successful attempt dispatched every sibling. Returns
-        ``None`` when infrastructure retries are exhausted within the configured
-        drop budget. The caller then owns the backpressure permit and
-        target-step shortfall.
+        Returns:
+            The metadata-only request and the group's rollout metrics. The metrics
+            are empty unless the successful attempt dispatched every sibling. The
+            method returns ``None`` instead when it gives up on the prompt within a
+            budget: its infrastructure budget within
+            ``max_consecutive_dropped_prompts``, or its data budget within
+            ``max_skipped_prompts``. Before it returns ``None``, it discards a group
+            it reserved itself. The caller owns the backpressure permit, the
+            target-step shortfall and, if it passed ``lineage_group_id``, the
+            discard of that group.
+
+        Raises:
+            RolloutRedispatchExhausted: The infrastructure budget ran out, and more
+                than ``max_consecutive_dropped_prompts`` prompts in a row were
+                dropped.
+            RolloutDataFailure: The data budget ran out beyond ``max_skipped_prompts``.
+            Exception: The prompt's own error, when its data budget ran out and
+                ``max_skipped_prompts`` is 0.
         """
         assert self._tq_buffer is not None, (
             "generate_for_finalization requires tq_buffer to be set at __init__"
@@ -3412,8 +3431,12 @@ class RolloutManager:
                     is_terminal_gym_episode_failure(error)
                     or data_attempts >= policy.max_data_attempts
                 ):
-                    self._stats.record_data_failure(reason)
-                    raise
+                    self._skip_exhausted_prompt(error, input_sample, data_attempts)
+                    if owns_recovery_group:
+                        # Nobody above this method knows the group it reserved.
+                        async with self._recovery_mutation() as cut:
+                            await self.discard_recovery_group(cut, recovery_group_id)
+                    return None
                 print(
                     f"retrying prompt idx={input_sample['idx']} after deterministic "
                     f"failure {data_attempts}/{policy.max_data_attempts} "
@@ -3663,6 +3686,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
                 previous = pending_group_results.get(generation_index)
                 if previous is not None:
@@ -3698,6 +3724,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
 
         try:
@@ -3797,6 +3826,11 @@ class RolloutManager:
                     )
                     if self._forest_training
                     else None
+                ),
+                reward_components=(
+                    None
+                    if self._forest_training
+                    else self._recovery_ledger.finalization_reward_components(group_id)
                 ),
                 resolved_agent_name=resolved_agent_name,
                 attribution_key=attribution_key,

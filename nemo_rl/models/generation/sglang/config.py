@@ -31,23 +31,6 @@ class SglangQuantizationConfig(TypedDict):
     scheme: Literal["bf16"]
 
 
-SUPPORTED_SGLANG_QUANTIZATION_SCHEMES = frozenset({"bf16"})
-
-
-def get_sglang_quantization_scheme(quantization_config: dict[str, Any]) -> str:
-    """Return the configured SGLang weight precision.
-
-    The block must declare a supported ``scheme`` so omissions and typos fail.
-    """
-    scheme = quantization_config["scheme"]
-    if scheme not in SUPPORTED_SGLANG_QUANTIZATION_SCHEMES:
-        supported = ", ".join(sorted(SUPPORTED_SGLANG_QUANTIZATION_SCHEMES))
-        raise ValueError(
-            f"SGLang quantization.scheme must be one of {{{supported}}}, got {scheme!r}."
-        )
-    return scheme
-
-
 class SGLangServerConfig(TypedDict):
     # When True, sets SGLang `enable_memory_saver=True` so weights/KV can be released
     # during training and re-acquired before generation.
@@ -244,6 +227,8 @@ class SglangSpecificArgs(TypedDict):
     pp_size: NotRequired[int]
     # Expert parallelism size (MoE).
     ep_size: NotRequired[int]
+    # MoE GEMM runner backend (e.g. "auto", "triton", "flashinfer_cutlass").
+    moe_runner_backend: NotRequired[str]
     # --- LoRA ---
     # Enable LoRA support; auto-set when `lora_paths` is provided.
     enable_lora: NotRequired[bool | None]

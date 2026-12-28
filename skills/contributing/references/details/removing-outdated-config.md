@@ -15,7 +15,7 @@ This module is only for config the code no longer accepts. A key that still work
 
 ## The three steps
 
-### 1. Add the check to `nemo_rl/utils/outdated_config_checks.py`
+### 1. Add the check to `nemo_rl/config/validation/outdated_checks.py`
 
 One `reject_outdated_*` function per removal, called from `check_outdated_config`:
 
@@ -34,11 +34,11 @@ def reject_outdated_<thing>(config: dict[str, Any]) -> None:
     )
 ```
 
-Training entrypoints in `examples/` and `research/`, along with `tools/refit_verifier.py`, call `check_outdated_config(config)` on the resolved dictionary before building `MasterConfig`. Evaluation skips this check. For keys in policy configuration blocks, import `get_policy_configs` from `nemo_rl.config.utils` and iterate over `get_policy_configs(config)` to visit `policy`, `value`, `teacher`, `teachers[i]` and `env.reward_model`.
+`validate_config` calls `check_outdated_config` on the resolved dictionary before building `MasterConfig`. Evaluation skips this check because its datasets have a different layout. For keys in policy configuration blocks, import `get_policy_configs` from `nemo_rl.config.utils` and iterate over `get_policy_configs(config)` to visit `policy`, `value`, `teacher`, `teachers[i]` and `env.reward_model`.
 
 The message is the whole point. State what is wrong and what to write instead — a user who only reads the exception should be able to fix their YAML. Do not write "deprecated" when you mean removed: nothing here warns, everything raises.
 
-### 2. Cover it in `tests/unit/utils/test_outdated_config_checks.py`
+### 2. Cover it in `tests/unit/config/validation/test_outdated_checks.py`
 
 Add a section for the new function (the file is grouped by function, with banner comments). Cover the rejected shape, the accepted shape, and absence of the key.
 
@@ -47,7 +47,7 @@ The `outdated_config` subtest of `tests/unit/test_config_validation.py::test_shi
 ### 3. Run the tests, then sweep the repo for leftovers
 
 ```bash
-uv run --group test pytest tests/unit/utils/test_outdated_config_checks.py \
+uv run --group test pytest tests/unit/config/validation/test_outdated_checks.py \
     tests/unit/test_config_validation.py -q
 ```
 
@@ -65,8 +65,4 @@ grep -rn "<the old key>" --exclude-dir=.git .
 
 Not in the consumer. A check next to the code that reads the key only fires if that code path runs, which is how the `metric_name` format check ended up living in nine copies across six algorithms and only firing at the first checkpoint save.
 
-Not after schema validation either. Entrypoints call `check_outdated_config(config)` on the resolved config **before** building the `MasterConfig`: pydantic rejects a missing required key on its own terms, so a check that runs later can never explain a removal that changed such a key's shape -- the user sees `data.train Field required` instead of the migration guide. `tests/unit/utils/test_outdated_config_checks.py::test_every_entrypoint_checks_outdated_config` enforces that a new entrypoint cannot skip the call, and that it comes first.
-
-## Exemptions
-
-`examples/run_eval.py` and `examples/configs/evals/` are exempt: eval configs have a different structure from training configs. Both exemptions carry a written reason. If a new entrypoint needs one, add a `pytest.skip` with the reason in `test_every_entrypoint_checks_outdated_config` (`tests/unit/utils/test_outdated_config_checks.py`) — do not encode the special case inside the check itself.
+Keep migration checks before schema validation. Otherwise a missing required key can hide the migration message behind a generic schema error. [test_validate_config.py](../../../../tests/unit/config/validation/test_validate_config.py) checks entrypoint wiring, the validation order and the evaluation exemption.

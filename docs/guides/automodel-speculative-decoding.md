@@ -25,11 +25,9 @@ uv run examples/run_single_controller.py --config examples/configs/recipes/llm/g
 ```
 
 Choose the sibling `-sc-eagle3.yaml`, `-sc-dspark.yaml` or `-sc-dflash.yaml` to train a draft.
-Each uses two policy nodes and two vLLM nodes, with AIME validation at startup,
-every five updates and at the end. Use full-batch dispatch and zero lookahead
-with fixed microbatches and policy TP=CP=PP=1. The draft loss is averaged over
-the microbatch slots in one dispatch. The policy and draft gradients are
-clipped independently before a single optimizer step.
+Each uses two policy nodes and two vLLM nodes, with AIME validation at startup, every five updates and at the end. The recipes set `async_rl.max_inflight_val_prompts=256` because validation samples one response per prompt while training samples 16.
+
+Use full-batch dispatch, zero lookahead, fixed microbatches and policy TP=CP=PP=1. Disable LoRA, router replay and dynamic sampling. The policy and draft gradients are clipped independently before a single optimizer step.
 
 ### Usage
 

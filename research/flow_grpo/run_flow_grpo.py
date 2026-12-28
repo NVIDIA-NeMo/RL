@@ -16,6 +16,7 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from flow_grpo.actor_environments import REWARD_WORKER, register_actor_environments
 from flow_grpo.algorithms.flow_grpo import (
@@ -32,7 +33,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
 from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.utils.config import (
@@ -41,7 +42,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import Logger, get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.utils.venvs import make_actor_runtime_env
 
 
@@ -70,15 +70,13 @@ def main() -> None:
     cfg = load_config(args.config)
     if overrides:
         cfg = parse_hydra_overrides(cfg, overrides)
-    cfg = OmegaConf.to_container(cfg, resolve=True)
-    check_outdated_config(cfg)
+    cfg = cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True))
     print("Final config:")
     pprint.pprint(cfg)
 
     # Validate against the schema; field defaults live on the BaseModels
     # (config-conventions v2), so downstream code reads values directly.
-    master = MasterConfig.model_validate(cfg)
-    check_unsupported_feature(master, entrypoint=EntryPoint.NONE)
+    master = validate_config(cfg, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
     master.logger.log_dir = get_next_experiment_dir(master.logger.log_dir)
     print(f"📊 log_dir: {master.logger.log_dir}")

@@ -30,7 +30,6 @@ from transformers import PreTrainedTokenizerBase
 from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
-    _get_effort_config,
     exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import (
@@ -58,6 +57,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import (
     RolloutGroupResult,
     attach_initial_nemo_gym_image_payloads,
+    get_effort_config,
     run_async_multi_turn_rollout_groups,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -1530,7 +1530,7 @@ class AsyncTrajectoryCollector:
                 max_rollout_turns=None,
                 greedy=False,
                 effort_config=(
-                    _get_effort_config(self.master_config)
+                    get_effort_config(self.master_config.env)
                     if isinstance(self.master_config, GRPOMasterConfig)
                     else None
                 ),

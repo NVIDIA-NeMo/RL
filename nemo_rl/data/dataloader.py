@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterator
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
+from hydra.utils import get_method
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
@@ -59,42 +63,63 @@ class MultipleDataloaderWrapper:
     def __init__(
         self,
         expected_num_prompts: int,
-        data_config: dict,
+        data_config: DataConfig,
         dataloaders: dict[str, StatefulDataLoader],
+        *,
+        defer_iterator_creation: bool = False,
     ):
         self.expected_num_prompts = expected_num_prompts
         self.data_config = data_config
         self.dataloaders = dataloaders
 
-        # init data iterators
-        self.data_iterators = {
-            task_name: iter(dataloader) for task_name, dataloader in dataloaders.items()
-        }
+        # The SingleController sends the wrapper to a Ray actor before iteration.
+        self.data_iterators = (
+            None if defer_iterator_creation else self._make_data_iterators()
+        )
 
         # custom dataloader function to decide how to sample the data from the dataloaders
         self.custom_dataloader_func = self._load_custom_dataloader_func()
         # records to pass additional information to the custom dataloader function
         self.records = {}
 
-    def _load_custom_dataloader_func(self):
-        import sys
-        from pathlib import Path
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        # A worker may not have the driver's callback module on its import path.
+        del state["custom_dataloader_func"]
+        return state
 
-        from hydra.utils import get_method
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.custom_dataloader_func = self._load_custom_dataloader_func()
 
-        project_root_path = Path(__file__).absolute().parents[2]
-        sys.path = [str(project_root_path)] + sys.path
+    def _load_custom_dataloader_func(self) -> Callable[..., Any]:
+        project_root = str(Path(__file__).absolute().parents[2])
+        if not sys.path or sys.path[0] != project_root:
+            sys.path[:] = [
+                project_root,
+                *(path for path in sys.path if path != project_root),
+            ]
 
         return get_method(self.data_config["custom_dataloader"])
+
+    def _make_data_iterators(self) -> dict[str, Iterator]:
+        return {task: iter(dataloader) for task, dataloader in self.dataloaders.items()}
 
     def __iter__(self):
         return self
 
     def __next__(self):
-        # sample data from the dataloaders
-        result, self.data_iterators = self.custom_dataloader_func(
-            self.data_iterators, self.dataloaders, **self.records
-        )
+        if self.data_iterators is None:
+            self.data_iterators = self._make_data_iterators()
+        try:
+            result, self.data_iterators = self.custom_dataloader_func(
+                self.data_iterators, self.dataloaders, **self.records
+            )
+        except StopIteration as exc:
+            raise RuntimeError(
+                "custom_dataloader raised StopIteration; reset exhausted source "
+                "iterators inside the callback."
+            ) from exc
 
         # check if the number of prompts is expected
         assert len(result["message_log"]) == self.expected_num_prompts, (

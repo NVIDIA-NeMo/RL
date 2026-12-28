@@ -31,9 +31,7 @@ on_policy_distillation:
     validate_decomposition: false
 
 loss_fn:
-  # opd_full replaces the policy-gradient objective, so the base recipe's ratio
-  # and importance-sampling knobs have no code path and are rejected at loss
-  # construction (see _validate_opd_full_loss_config in loss_functions.py).
+  # opd_full replaces the policy gradient, so disable ratio and importance sampling options.
   use_importance_sampling_correction: false
   truncated_importance_sampling_type: null
   use_on_policy_kl_approximation: false

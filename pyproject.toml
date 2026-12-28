@@ -445,7 +445,7 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd545
 # AnyQuantizer containers when toggling DDP hooks. Also finds GroupedLinear expert
 # weights on Transformer Engine 2.21+, which passes no bias inputs when bias=False.
 nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
-nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.7.0" }
+nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "ebf0352a82ca5699148ea10bec2b8eedd121e382" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
@@ -493,6 +493,9 @@ explicit = true
 
 [tool.uv]
 managed = true
+# Same uv everywhere: uv.lock is written and checked by one version, the one the image installs
+# (UV_VERSION in docker/Dockerfile*). Bump them together and relock in the same PR.
+required-version = "==0.13.6"
 environments = [
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'",
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'aarch64'",
@@ -654,6 +657,7 @@ constraint-dependencies = [
   "soupsieve>=4.1.3",                         # Security fix floor (transitive)
   "dnspython>=2.9.2",                         # Security fix floor (transitive)
   "msgpack>=1.2.4",                           # Security fix floor (transitive)
+  "diskcache>=5.6.4",                         # Off the scanner-flagged 5.6.3; same code, no upstream fix yet
 ]
 
 # NOTE: do not exclude `nvidia-cutlass-dsl-libs-base` again. The 4.5.x workaround for
