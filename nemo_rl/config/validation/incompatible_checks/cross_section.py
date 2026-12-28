@@ -93,6 +93,8 @@ def _check_validation_sampling(
         gym = bool(env and env.get("should_use_nemo_gym"))
         temperature = generation["val_temperature"]
         top_p = generation["val_top_p"]
+        # Mirror Gym's ModelCallSampling bounds here so the training driver can
+        # validate requests without installing the separate Gym dependency.
         if (
             not math.isfinite(temperature)
             or temperature < 0

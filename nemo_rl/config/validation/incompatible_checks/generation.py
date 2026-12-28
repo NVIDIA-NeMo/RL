@@ -30,9 +30,9 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_megatron_enabled,
-    is_ppo_run,
     uses_async_rollouts,
 )
+from nemo_rl.environments.nemo_gym_request import validate_megatron_extra_body
 from nemo_rl.environments.nemo_gym_shards import apply_shard_overlay, parse_shard_plan
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.disagg_layout import (
@@ -483,16 +483,29 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         and env.get("should_use_nemo_gym")
     ):
         top_k_enabled = top_k is not None and top_k > 0
-        if (
-            top_k_enabled
-            and not is_ppo_run(config)
-            and config.loss_fn.use_importance_sampling_correction
-        ):
+        if top_k_enabled:
+            loss = config.loss_fn
+            weighted_kl = (
+                loss.reference_policy_kl_penalty != 0
+                and not loss.use_kl_in_reward
+                and loss.use_on_policy_kl_approximation
+            )
+            # Full-vocabulary OPD reports sequence errors without masking rows.
+            opd = getattr(config, "on_policy_distillation", None)
+            threshold = get_algo_config(config).seq_logprob_error_threshold
+            filters_sequences = threshold is not None and not (
+                opd and opd.enabled and opd.full and opd.full.enabled
+            )
             mode = mcore["logprobs_mode"]
-            if mode != "processed_logprobs":
+            if mode != "processed_logprobs" and (
+                loss.use_importance_sampling_correction
+                or weighted_kl
+                or filters_sequences
+            ):
                 raise ValueError(
                     f"Megatron NeMo Gym with policy.generation.top_k={top_k} and "
-                    "importance sampling correction requires "
+                    "importance sampling correction, on-policy KL weighting in the loss "
+                    "or sequence error filtering requires "
                     "policy.generation.mcore_generation_config.logprobs_mode="
                     f"processed_logprobs, got {mode!r}."
                 )
@@ -508,15 +521,12 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             policy_model = resolved.get("policy_model") or {}
             models = policy_model.get("responses_api_models") or {}
             model = models.get("vllm_model") or {}
-            override = (model.get("extra_body") or {}).get("top_k")
-            # MCore uses 0 when the configured top_k is unset or negative.
-            allowed = (None, top_k) if top_k_enabled else (None, -1, 0)
-            if override not in allowed:
-                raise ValueError(
-                    f"NeMo Gym shard {name!r} policy_model.responses_api_models."
-                    f"vllm_model.extra_body.top_k={override} conflicts with "
-                    f"policy.generation.top_k={top_k}. Remove the Gym override."
-                )
+            validate_megatron_extra_body(
+                model.get("extra_body") or {},
+                top_k=top_k,
+                disable_echo=False,
+                source=f"NeMo Gym shard {name!r} policy_model.responses_api_models.vllm_model",
+            )
 
     # engine role
     if "_disaggregation_role" in generation:

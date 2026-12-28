@@ -21,7 +21,8 @@ from typing import Any
 from nemo_rl.environments.nemo_gym_task import get_nemo_gym_task_input
 
 # MCore's _ChatRequestOptions defaults prevent_retokenization to true, which
-# also enables return_tokenized_data. Both must be off for external capture.
+# also enables return_tokenized_data. Its private parser exports no key
+# constants, so test_megatron_capture_options checks these names against it.
 MEGATRON_CAPTURE_EXTRA_BODY = {
     "return_tokenized_data": False,
     "prevent_retokenization": False,
@@ -83,10 +84,12 @@ def _metadata_extra_body(nemo_gym_example: dict[str, Any]) -> dict[str, Any]:
     )
     if not isinstance(params, dict):
         raise TypeError("responses_create_params must be a dict")
-    metadata = params.get("metadata", {})
+    metadata = params.get("metadata")
+    if metadata is None:
+        return {}
     if not isinstance(metadata, dict):
         raise TypeError("responses_create_params.metadata must be a dict")
-    if "extra_body" not in metadata:
+    if "extra_body" not in metadata or metadata["extra_body"] == "":
         return {}
     return _json_mapping(
         metadata["extra_body"],
@@ -94,15 +97,25 @@ def _metadata_extra_body(nemo_gym_example: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def validate_megatron_validation_metadata(row: dict[str, Any]) -> None:
-    """Reject per-row overrides that would re-enable inline echo when capture is skipped."""
-    extra_body = _metadata_extra_body(row)
-    for flag in MEGATRON_CAPTURE_EXTRA_BODY:
-        if extra_body.get(flag):
-            raise ValueError(
-                "Megatron Gym validation skips capture. Remove "
-                f"metadata.extra_body.{flag} to disable inline token echo."
-            )
+def validate_megatron_extra_body(
+    extra_body: dict[str, Any], *, top_k: int | None, disable_echo: bool, source: str
+) -> None:
+    """Check the overrides Gym merges into a Megatron policy request."""
+    override = extra_body.get("top_k")
+    # MCore uses 0 when the configured top_k is unset or negative.
+    allowed = (None, top_k) if top_k is not None and top_k > 0 else (None, -1, 0)
+    if override not in allowed:
+        raise ValueError(
+            f"{source}.extra_body.top_k={override} conflicts with "
+            f"policy.generation.top_k={top_k}. Remove the Gym override."
+        )
+    if disable_echo:
+        for flag in MEGATRON_CAPTURE_EXTRA_BODY:
+            if extra_body.get(flag):
+                raise ValueError(
+                    "Megatron Gym validation skips capture. Remove "
+                    f"{source}.extra_body.{flag} to disable inline token echo."
+                )
 
 
 def _chat_template_kwargs_for_processor(

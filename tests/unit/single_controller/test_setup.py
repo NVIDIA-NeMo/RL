@@ -3207,23 +3207,33 @@ class TestSetup:
         mc.policy["generation"]["top_k"] = 20
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_megatron_gym_top_k_importance_correction(self):
+    @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
+    @pytest.mark.parametrize("consumer", ["actor", "kl", "sequence_filter"])
+    def test_megatron_gym_top_k_importance_correction(self, algorithm, consumer):
         mc = _make_master_config(backend="megatron", megatron_enabled=True)
         mc.env["should_use_nemo_gym"] = True
         generation = mc.policy["generation"]
         generation.update(top_k=20, val_top_k=20)
         mcore = generation["mcore_generation_config"]
         mcore["logprobs_mode"] = "raw_logprobs"
-        mc.loss_fn.use_importance_sampling_correction = True
-        with pytest.raises(ValueError, match="processed_logprobs"):
-            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-        check_generation_compatibility(
-            _forest_ppo_config(copy.deepcopy(mc)),
-            entrypoint=EntryPoint.SINGLE_CONTROLLER,
-        )
+        if algorithm == "ppo":
+            mc = _forest_ppo_config(mc)
         mc.loss_fn.use_importance_sampling_correction = False
         check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-        mc.loss_fn.use_importance_sampling_correction = True
+        if consumer == "actor":
+            mc.loss_fn.use_importance_sampling_correction = True
+        elif consumer == "kl":
+            mc.loss_fn.use_on_policy_kl_approximation = True
+            mc.loss_fn.reference_policy_kl_penalty = 0.0
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            mc.loss_fn.reference_policy_kl_penalty = 0.01
+            mc.loss_fn.use_kl_in_reward = True
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            mc.loss_fn.use_kl_in_reward = False
+        else:
+            getattr(mc, algorithm).seq_logprob_error_threshold = 1.5
+        with pytest.raises(ValueError, match="processed_logprobs"):
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         mcore["logprobs_mode"] = "processed_logprobs"
         check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
@@ -3285,6 +3295,34 @@ class TestSetup:
         check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         generation[field] = bad
         with pytest.raises(ValueError, match=field):
+            check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.nemo_gym
+    @pytest.mark.parametrize(
+        ("temperature", "top_p"),
+        [
+            (-0.01, 1.0),
+            (0.0, 1.0),
+            (2.0, 1.0),
+            (2.01, 1.0),
+            (1.0, 0.0),
+            (1.0, 0.01),
+            (1.0, 1.01),
+        ],
+    )
+    def test_megatron_validation_matches_gym(self, temperature, top_p):
+        from nemo_gym.core.model_call_sampling import ModelCallSampling
+
+        mc = _make_master_config(backend="megatron", megatron_enabled=True)
+        mc.env["should_use_nemo_gym"] = True
+        mc.grpo.val_period = 1
+        mc.policy["generation"].update(val_temperature=temperature, val_top_p=top_p)
+        try:
+            ModelCallSampling(temperature=temperature, top_p=top_p)
+        except ValidationError:
+            with pytest.raises(ValueError, match="val_temperature|val_top_p"):
+                check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        else:
             check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("top_k", [20, -1, None])
@@ -4155,6 +4193,7 @@ class TestSetup:
         mock_spinup.assert_called_once_with(
             mc.env,
             base_urls=patched_factories["fake_gen"].client_base_urls,
+            megatron_top_k=None,
             model_name="test-model",
             # Reaches the actor once, at spinup, rather than riding along with every
             # run_rollouts call.
@@ -5206,6 +5245,10 @@ class TestSetup:
     def test_megatron_token_capture_propagates_backend(self, patched_factories):
         """Megatron token capture derives generation_backend and rides into Gym."""
         mc = self._make_megatron_token_capture_config()
+        mc.policy["generation"].update(top_k=20, val_top_k=20)
+        mc.policy["generation"]["mcore_generation_config"]["logprobs_mode"] = (
+            "processed_logprobs"
+        )
         patched_factories["setup_response_data"].return_value = (
             list(range(8)),
             None,
@@ -5235,6 +5278,7 @@ class TestSetup:
             actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert mc.token_capture.generation_backend == "megatron"
+        assert mock_spinup.call_args.kwargs["megatron_top_k"] == 20
         assert mock_spinup.call_args.kwargs["token_capture"]["generation_backend"] == (
             "megatron"
         )
