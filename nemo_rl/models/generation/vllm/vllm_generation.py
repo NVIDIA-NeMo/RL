@@ -1537,7 +1537,10 @@ class VllmGeneration(GenerationInterface):
         """
         # Local import: nemo_rl.experience pulls the rollout stack, which must not
         # become a load-time dependency of the generation backend.
-        from nemo_rl.experience.failures import GenerationUnavailable
+        from nemo_rl.experience.failures import (
+            GenerationUnavailable,
+            SamplerStagingTimeout,
+        )
 
         timeout_seconds = float(
             os.environ.get("NRL_VLLM_ASYNC_TIMEOUT_SECONDS", "900")
@@ -1606,9 +1609,19 @@ class VllmGeneration(GenerationInterface):
                 f"is unavailable: {type(error).__name__}: {error}"
             ) from error
         except (asyncio.CancelledError, GeneratorExit):
+            # Start before the worker can begin its own cancellation timeout.
+            started_at = asyncio.get_running_loop().time()
             ray.cancel(worker_gen_proxy)
             if "sampler_staging_key" in data:
-                await drain_cancelled_staging(worker_gen_proxy.completed())
+                try:
+                    await drain_cancelled_staging(
+                        worker_gen_proxy.completed(), started_at=started_at
+                    )
+                except SamplerStagingTimeout as error:
+                    error.add_note(
+                        f"generation shard {dp_shard_idx} (worker {leader_worker_idx})"
+                    )
+                    raise
             raise
 
     async def generate_text_async(

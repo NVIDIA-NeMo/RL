@@ -29,6 +29,7 @@ silently shifts the advantage of every sibling in the group.
 import asyncio
 import contextlib
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 import ray.exceptions
@@ -46,6 +47,7 @@ from nemo_rl.experience.failures import (
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    SamplerStagingTimeout,
     UnsupportedOutputCap,
     classify_rollout_failure,
 )
@@ -281,6 +283,43 @@ class TestNoPartialCompletionSurvives:
 
 
 class TestNativeSamplerStaging:
+    @pytest.mark.parametrize("sibling_failed", [False, True])
+    def test_unconfirmed_write_stops_without_retry_or_clear(self, sibling_failed):
+        calls = 0
+
+        async def generate(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if sibling_failed and calls == 1:
+                await asyncio.sleep(0)
+                raise GenerationUnavailable("sibling failed")
+            if sibling_failed:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            raise SamplerStagingTimeout("unconfirmed PUT")
+
+        count = 2 if sibling_failed else 1
+        impl = _make_impl(_FakeGeneration([]), num_generations=count)
+        impl._generate_response = generate
+        buffer = _RecordingBuffer()
+        manager = _make_manager(
+            buffer,
+            impl,
+            RolloutRetryPolicy.single_attempt(
+                max_infra_attempts=2, max_data_attempts=2
+            ),
+        )
+        manager._stage_sampler_candidates = True
+        manager._clear_sampler_staging = AsyncMock()
+        with pytest.raises(SamplerStagingTimeout):
+            asyncio.run(
+                asyncio.wait_for(manager.generate_and_push(_sample()), timeout=5)
+            )
+        assert calls == count
+        manager._clear_sampler_staging.assert_not_awaited()
+        assert len(buffer.removals) == 1
+        assert not buffer.commits
+
     def test_keys_follow_each_turn_when_siblings_finish_out_of_order(
         self, monkeypatch, terminating_env
     ):
