@@ -104,7 +104,7 @@ Completed attempt receipts retain unselected records for cleanup. Before publica
 
 ## Configuration and supported scope
 
-For a coordinator/child configuration, see the [Claude Code subagent-training example](https://github.com/NVIDIA-NeMo/RL/tree/aroshanghias/claude-subagent-example-20261106/examples/nemo_gym/subagent_training). Its README lists runtime requirements and validation criteria; run-specific results are recorded in the pull request.
+For a coordinator/child configuration, see the [Claude Code subagent-training example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/nemo_gym/subagent_training/README.md). Its README lists runtime requirements and validation criteria; run-specific results are recorded in the pull request.
 
 Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the native recency-agent example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
 

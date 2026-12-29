@@ -91,9 +91,7 @@ policy:
         reasoning_parser: nano_v3
         chat_template_content_format: string
         chat_template: ${policy.tokenizer.chat_template}
-        default_chat_template_kwargs:
-          enable_thinking: false
-          truncate_history_thinking: false
+        default_chat_template_kwargs: ${policy.tokenizer.chat_template_kwargs}
     vllm_kwargs:
       max_num_seqs: 4
       limit_mm_per_prompt:
@@ -129,6 +127,9 @@ env:
       responses_api_models:
         vllm_model:
           uses_reasoning_parser: true
+          port: 6990
+          propagate_context_overflow_errors: true
+          chat_template_kwargs: ${policy.tokenizer.chat_template_kwargs}
 token_capture:
   enabled: true
   forest:

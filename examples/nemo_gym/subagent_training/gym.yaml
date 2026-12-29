@@ -15,14 +15,6 @@ math_with_judge:
         input: []
       should_use_judge: false
       domain: math
-policy_model:
-  responses_api_models:
-    vllm_model:
-      port: 6990
-      propagate_context_overflow_errors: true
-      chat_template_kwargs:
-        enable_thinking: false
-        truncate_history_thinking: false
 math_subagent:
   responses_api_agents:
     harness_agent:
@@ -63,6 +55,7 @@ math_subagent:
           PATH: ${oc.env:PATH}
           TMPDIR: ${oc.env:SUBAGENT_RUN_DIR,logs/subagent-training}/tmp
           CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: '1'
+          CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1'
           DISABLE_AUTOUPDATER: '1'
           CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1'
           CLAUDE_CODE_MAX_OUTPUT_TOKENS: '2048'

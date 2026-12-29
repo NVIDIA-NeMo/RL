@@ -29,8 +29,7 @@ Foreground means Claude Code returns the child result to the coordinator before 
   (TP8/EP16), and one generation node (four TP2 replicas). It is not a hardware-minimal
   recipe. Changing the model requires reviewing its template, parsers and topology.
 - Git for initializing each local sandbox repository. The supplied coordinator profile does not request worktree isolation.
-- Node.js/npm for Gym's installation of the pinned Claude Code CLI **2.1.303**.
-  Model calls go through Gym to the local vLLM workers, not an Anthropic model.
+- Node.js/npm for Gym's installation of Claude Code CLI **2.1.303**. Gym reuses an existing `claude` on `PATH` or in `~/.local/bin` instead of installing the configured version. Verify `claude --version` inside the allocated runtime reports **2.1.303**. Model calls go through Gym to the local vLLM workers, not an Anthropic model.
 - A Python executable in the allocated runtime that imports Gym, FastAPI, aiohttp,
   Pydantic and OmegaConf; this is the sandbox runner interpreter.
 - The checkout and example assets available at identical absolute paths on each
@@ -53,13 +52,13 @@ export SUBAGENT_CHAT_TEMPLATE="$SUBAGENT_MODEL/chat_template.jinja"
 export SUBAGENT_SANDBOX_PYTHON=/absolute/path/to/runtime/bin/python
 mkdir -p "$SUBAGENT_RUN_DIR/tmp" "$SUBAGENT_RUN_DIR/sandboxes"
 
-uv run python examples/run_grpo_single_controller.py \
+uv run python examples/run_single_controller.py \
   --config "$SUBAGENT_EXAMPLE_DIR/grpo.yaml"
 ```
 
-W&B is enabled. Authenticate it through the normal runtime environment; optionally set `WANDB_ENTITY` and `SUBAGENT_RUN_NAME`. All nodes need the configured paths and runtime executable. The setup commands stage the coordinator and solver profiles into each sandbox and commit them in a new sandbox-local Git repository. The supplied coordinator profile uses foreground children without worktree isolation. No personal Claude configuration is needed.
+W&B is enabled. Authenticate it through the normal runtime environment; optionally set `WANDB_ENTITY` and `SUBAGENT_RUN_NAME`. All nodes need the configured paths and runtime executable. The setup commands stage the coordinator and solver profiles into each sandbox and commit them in a new sandbox-local Git repository. The supplied coordinator profile uses foreground children without worktree isolation. `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` prevents loading project, ancestor and user `CLAUDE.md` instructions while retaining discovery of the staged agent profiles. No personal Claude configuration is needed.
 
-The learner, serving defaults, and Gym request settings all set `enable_thinking: false` and `truncate_history_thinking: false`. Keep them aligned. NeMo-RL supplies temperature, top-p, and the 2,048-token output budget with each rollout. Do not set `sampling_overrides` on the trained Gym model server. Child `maxTurns: 1` does not prevent Claude Code's native token-limit recovery requests. The CLI episode has a 1,800-second timeout and the wrapper has a 1,900-second timeout.
+The learner, serving defaults and Gym request settings share `policy.tokenizer.chat_template_kwargs`, which sets `enable_thinking: false` and `truncate_history_thinking: false`. Change the template flags there. NeMo-RL supplies temperature, top-p, and the 2,048-token output budget with each rollout. Do not set `sampling_overrides` on the trained Gym model server. Child `maxTurns: 1` does not prevent Claude Code's native token-limit recovery requests. The CLI episode has a 1,800-second timeout and the wrapper has a 1,900-second timeout.
 
 The in-order sampler uses `max_lookahead_versions: 0`: each rollout batch is generated with the learner's current weights before its update. This keeps the example's numerical validation separate from policy-version lag.
 
