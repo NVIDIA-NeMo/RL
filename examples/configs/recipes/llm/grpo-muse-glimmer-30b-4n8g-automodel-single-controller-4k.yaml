@@ -58,6 +58,9 @@ policy:
       skip_tokenizer_init: false
     vllm_kwargs:
       language_model_only: true
+      compilation_config:
+        pass_config:
+          fuse_allreduce_rms: false
     stop_token_ids:
     - 200008
     - 200001
