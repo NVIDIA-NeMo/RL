@@ -1,5 +1,17 @@
 defaults: ../../../../examples/modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml
 
+grpo:
+  async_grpo: null
+
+data_plane:
+  enabled: true
+
+async_rl:
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+
 cluster:
   gpus_per_node: 8
   segment_size: null
@@ -14,5 +26,11 @@ policy:
       NVLINK_DOMAIN_SIZE: "8"
       USE_MNNVL: "0"
   generation:
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 8
+        num_nodes: 2
     vllm_cfg:
+      async_engine: true
       tensor_parallel_size: 2

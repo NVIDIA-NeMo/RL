@@ -14,7 +14,7 @@ exit_if_max_steps_reached
 
 # Run the experiment
 cd $PROJECT_ROOT
-PYTHONPATH=$HF_HOME/modules:$PYTHONPATH uv run examples/run_grpo.py \
+PYTHONPATH=$HF_HOME/modules:$PYTHONPATH uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir=$LOG_DIR \
@@ -41,4 +41,7 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
 
     # Clean up checkpoint directory after successful run to save space.
     rm -rf "$CKPT_DIR"
+else
+    echo "[ERROR] Expected at least $MAX_STEPS steps in $JSON_METRICS, but target step was not reached." >&2
+    exit 1
 fi

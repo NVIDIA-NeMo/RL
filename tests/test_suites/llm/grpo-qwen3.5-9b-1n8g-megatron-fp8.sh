@@ -13,7 +13,7 @@ NUM_MINUTES=240
 exit_if_max_steps_reached
 
 cd $PROJECT_ROOT
-uv run examples/run_grpo.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir=$LOG_DIR \
@@ -38,4 +38,7 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
     # mean with ~2x margin (bf16 parent: 0.002).
 
     rm -rf "$CKPT_DIR"
+else
+    echo "[ERROR] Expected train/loss through step $MAX_STEPS" >&2
+    exit 1
 fi

@@ -1,6 +1,15 @@
 defaults: grpo-qwen3.5-9b-1n8g-megatron.yaml
+grpo:
+  async_grpo: null
 checkpointing:
   checkpoint_dir: results/grpo-qwen3.5-9b-1n8g-megatron-fp8
+  save_data_plane: true
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
 loss_fn:
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: tis
@@ -30,7 +39,13 @@ policy:
       NVTE_FP8_BLOCK_SCALING_FP32_SCALES: '1'
       PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
   generation:
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        num_nodes: 1
     vllm_cfg:
+      async_engine: true
       tensor_parallel_size: 1
       precision: fp8
       use_deep_gemm: true
