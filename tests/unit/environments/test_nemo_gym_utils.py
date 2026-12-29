@@ -3534,6 +3534,144 @@ def test_sharded_factory_rejects_a_shard_override_of_multi_harness(detected_uv_d
     assert cluster.actors == []
 
 
+def test_sharded_factory_reads_spinup_timeout_from_config_and_strips_it(
+    detected_uv_dirs,
+):
+    config = _shard_env_configs(
+        spinup_timeout=3600,
+        shards=[{"name": "math", "config_paths": ["math.yaml"]}],
+    )
+    cluster = _FakeGymCluster()
+    with (
+        _patched_cluster(cluster),
+        patch.object(
+            nemo_gym_mod,
+            "_spinup_shards_concurrently",
+            wraps=nemo_gym_mod._spinup_shards_concurrently,
+        ) as spinup_spy,
+    ):
+        _build(config)
+
+    assert spinup_spy.call_args.args[1] == 3600.0
+    assert (
+        "spinup_timeout" not in cluster.actors[0].config["initial_global_config_dict"]
+    )
+
+
+def test_unsharded_factory_strips_spinup_timeout_from_gym_config(detected_uv_dirs):
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        _build(_env_configs(spinup_timeout=3600))
+
+    assert (
+        "spinup_timeout" not in cluster.actors[0].config["initial_global_config_dict"]
+    )
+
+
+@pytest.mark.parametrize(
+    "bad_timeout", [0, -10, float("inf"), float("nan"), True, "1800"]
+)
+def test_build_nemo_gym_actors_rejects_invalid_spinup_timeout(
+    detected_uv_dirs, bad_timeout
+):
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        with pytest.raises(ValueError, match="spinup_timeout"):
+            _build(_env_configs(spinup_timeout=bad_timeout))
+
+    assert cluster.actors == []
+
+
+@pytest.mark.parametrize("spinup_timeout", [None, 1200.0])
+def test_sharded_factory_rejects_spinup_timeout_shorter_than_external_readiness(
+    detected_uv_dirs, spinup_timeout
+):
+    readiness = {
+        "services": [
+            {
+                "name": "genrm",
+                "url": "http://127.0.0.1:18000/health",
+                "expected_backends": 1,
+            }
+        ],
+        "timeout_seconds": 3600.0,
+        "poll_interval_seconds": 1.0,
+        "request_timeout_seconds": 5.0,
+    }
+    extra = {"external_service_readiness": readiness}
+    if spinup_timeout is not None:
+        extra["spinup_timeout"] = spinup_timeout
+    config = _shard_env_configs(
+        shards=[{"name": "math", "config_paths": ["math.yaml"]}],
+        **extra,
+    )
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        with pytest.raises(
+            nemo_gym_mod.ShardConfigError,
+            match="shorter than external_service_readiness",
+        ):
+            _build(config)
+
+    assert cluster.actors == []
+
+
+def test_sharded_factory_accepts_spinup_timeout_matching_external_readiness(
+    detected_uv_dirs,
+):
+    readiness = {
+        "services": [
+            {
+                "name": "genrm",
+                "url": "http://127.0.0.1:18000/health",
+                "expected_backends": 1,
+            }
+        ],
+        "timeout_seconds": 3600.0,
+        "poll_interval_seconds": 1.0,
+        "request_timeout_seconds": 5.0,
+    }
+    config = _shard_env_configs(
+        spinup_timeout=3600.0,
+        external_service_readiness=readiness,
+        shards=[{"name": "math", "config_paths": ["math.yaml"]}],
+    )
+    cluster = _FakeGymCluster()
+    with (
+        _patched_cluster(cluster),
+        patch.object(
+            nemo_gym_mod,
+            "_spinup_shards_concurrently",
+            wraps=nemo_gym_mod._spinup_shards_concurrently,
+        ) as spinup_spy,
+    ):
+        _build(config)
+
+    assert spinup_spy.call_args.args[1] == 3600.0
+    assert (
+        "spinup_timeout" not in cluster.actors[0].config["initial_global_config_dict"]
+    )
+
+
+def test_sharded_factory_rejects_a_shard_override_of_spinup_timeout(detected_uv_dirs):
+    config = _shard_env_configs(
+        shards=[
+            {"name": "judged", "config_paths": ["judge.yaml"]},
+            {
+                "name": "tools",
+                "config_paths": ["tools.yaml"],
+                "overrides": {"spinup_timeout": 4000.0},
+            },
+        ],
+    )
+    cluster = _FakeGymCluster()
+    with _patched_cluster(cluster):
+        with pytest.raises(nemo_gym_mod.ShardConfigError, match="'tools' overrides"):
+            _build(config)
+
+    assert cluster.actors == []
+
+
 def test_actor_describes_its_servers_and_labels_rows_once_routes_are_installed():
     routes = _resolved_routes()
     actor = _spun_up_actor()

@@ -899,6 +899,29 @@ def extract_external_service_readiness(
     return ExternalServiceReadinessConfig.model_validate(readiness_dict)
 
 
+def _validate_spinup_timeout(value: Any) -> float:
+    """Validate that a Gym spinup timeout is a positive finite number."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(
+            "env.nemo_gym.spinup_timeout must be a positive finite number, "
+            f"got {value!r}"
+        )
+    return float(value)
+
+
+def extract_spinup_timeout(nemo_gym_dict: dict[str, Any]) -> float | None:
+    """Remove and validate NeMo-RL's ``spinup_timeout`` knob from Gym config."""
+    raw = nemo_gym_dict.pop("spinup_timeout", None)
+    if raw is None:
+        return None
+    return _validate_spinup_timeout(raw)
+
+
 def _probe_external_service(
     service: ExternalServiceReadinessTargetConfig,
     *,
@@ -3491,6 +3514,7 @@ def _build_gym_actor_config(
     if nemo_gym_dict.pop("turn_priority", False):
         _apply_turn_priority(nemo_gym_dict)
     external_service_readiness = extract_external_service_readiness(nemo_gym_dict)
+    extract_spinup_timeout(nemo_gym_dict)
     port_range = {
         key: value
         for key in ("port_range_low", "port_range_high")
@@ -3943,7 +3967,7 @@ def build_nemo_gym_actors(
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
-    spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
+    spinup_timeout: float | None = None,
     checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     """Create and spin up every NeMo-Gym actor this job needs.
@@ -3977,6 +4001,16 @@ def build_nemo_gym_actors(
             actors already created are torn down first.
     """
     nemo_gym_dict = dict(env_configs["nemo_gym"])
+    configured_spinup_timeout = extract_spinup_timeout(nemo_gym_dict)
+    resolved_spinup_timeout = (
+        _validate_spinup_timeout(spinup_timeout)
+        if spinup_timeout is not None
+        else (
+            configured_spinup_timeout
+            if configured_spinup_timeout is not None
+            else DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS
+        )
+    )
     plan = parse_shard_plan(nemo_gym_dict)
     mask_sample_rule_fields = _mask_sample_rule_fields(env_configs)
     # Checked before any actor starts; servers are matched to agents after.
@@ -4013,7 +4047,7 @@ def build_nemo_gym_actors(
         token_capture=token_capture,
         policy_api_key=policy_api_key,
         pg_ready_timeout=pg_ready_timeout,
-        spinup_timeout=spinup_timeout,
+        spinup_timeout=resolved_spinup_timeout,
         multi_harness=multi_harness,
         checkpoint_state_root=checkpoint_state_root,
     )
@@ -4161,6 +4195,22 @@ def _build_sharded_gym_actors(
                 f"Shard {shard_name!r} overrides env.nemo_gym.multi_harness; every "
                 "shard must use the shared block."
             )
+        if "spinup_timeout" in merged:
+            raise ShardConfigError(
+                f"Shard {shard_name!r} overrides env.nemo_gym.spinup_timeout; "
+                "spinup_timeout is a single global deadline for all shards."
+            )
+        readiness_dict = merged.get("external_service_readiness")
+        if readiness_dict is not None:
+            readiness = ExternalServiceReadinessConfig.model_validate(readiness_dict)
+            if spinup_timeout < readiness.timeout_seconds:
+                raise ShardConfigError(
+                    f"env.nemo_gym.spinup_timeout ({spinup_timeout}s) is shorter than "
+                    f"external_service_readiness.timeout_seconds "
+                    f"({readiness.timeout_seconds}s) for shard {shard_name!r}. "
+                    f"Raise env.nemo_gym.spinup_timeout to at least "
+                    f"{readiness.timeout_seconds}."
+                )
 
     # This may create a temporary all-node placement group while materializing
     # the actor venv. Finish it before the shard group reserves those CPUs.
