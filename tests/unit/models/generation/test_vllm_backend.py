@@ -998,6 +998,67 @@ def test_unquantized_weight_update_uses_layerwise_reload(monkeypatch):
     ext._maybe_process_fp8_kv_cache.assert_not_called()
 
 
+class _GatedResidual(torch.nn.Module):
+    """Mimics vLLM Muse Spark's residual connection, which caches its coefficients."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = torch.nn.Parameter(torch.zeros(2))
+        self.beta = torch.empty(2)
+        self.materialize_coefficients()
+
+    def materialize_coefficients(self) -> None:
+        self.beta.copy_(torch.sigmoid(self.gate.detach()))
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("transport", ["ipc", "collective", "nccl_reshard"])
+def test_layerwise_refit_refreshes_residual_coefficients(monkeypatch, transport):
+    """Every layerwise refit recomputes the coefficients from the new gate weight."""
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    model = _make_unquantized_moe_model("FlashInfer TRTLLM")
+    residual = _GatedResidual()
+    model.add_module("residual", residual)
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(
+        model=model,
+        vllm_config=SimpleNamespace(
+            kernel_config=SimpleNamespace(moe_backend="auto"), quant_config=None
+        ),
+    )
+    ext.model_config = object()
+    ext.device = torch.device("cpu")
+    ext._maybe_process_mtp_drafter_after_loading = lambda: None
+    ext._uses_fp8_kv_cache = lambda: False
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _config: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.initialize_layerwise_reload",
+        lambda _model: None,
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.reload.finalize_layerwise_reload",
+        lambda _model, _config: None,
+    )
+    monkeypatch.setattr(
+        vllm_backend, "_refresh_hpc_modules_after_layerwise_reload", lambda _model: None
+    )
+
+    for gate in (2.0, 3.0):
+        with ext._weight_update_lifecycle(transport) as finalize:
+            with torch.no_grad():
+                residual.gate.fill_(gate)
+            finalize()
+        torch.testing.assert_close(residual.beta, torch.sigmoid(torch.full((2,), gate)))
+
+
 @pytest.mark.vllm
 @pytest.mark.parametrize("transport", ["ipc", "collective"])
 def test_unquantized_native_refit_processes_dense_draft(monkeypatch, transport):
