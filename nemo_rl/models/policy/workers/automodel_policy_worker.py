@@ -1526,6 +1526,9 @@ class AutomodelPolicyWorkerImpl(
             self._train_step_state = None
             self.optimizer.zero_grad()
             release_moe_dispatcher_state(self.model)
+            # With expandable_segments, empty_cache() unmaps pages that in-flight
+            # expert-shard collectives may still read.
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
         self._train_step_commit_failed = False
         return state.metrics
