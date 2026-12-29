@@ -5,6 +5,7 @@ cluster:
   gpus_per_node: 8
 
 policy:
+  logprob_batch_size: 1
   generation:
     colocated:
       resources:
