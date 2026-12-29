@@ -6,7 +6,8 @@
 [submodule "3rdparty/Automodel-workspace/Automodel"]
 	path = 3rdparty/Automodel-workspace/Automodel
 	url = https://github.com/NVIDIA-NeMo/Automodel.git
-	branch = nemo-rl-bump-41f926247376
+	# GLM-5.4 support: NVIDIA-NeMo/Automodel#5465 (e7dd02a4), newer than the release NeMo RL pins.
+	branch = main
 	shallow = true
 [submodule "3rdparty/Gym-workspace/Gym"]
 	path = 3rdparty/Gym-workspace/Gym
