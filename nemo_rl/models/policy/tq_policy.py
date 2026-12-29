@@ -658,7 +658,8 @@ class TQPolicy(TQDriverMixin, Policy):
         if (
             skipped_rows
             and is_automodel_enabled(self.cfg.get("automodel_cfg"))
-            and self.cfg["sequence_packing"]["enabled"]
+            and (packing := self.cfg.get("sequence_packing"))
+            and packing["enabled"]
         ):
             kwargs["skipped_rows"] = skipped_rows
         futures = self.worker_group.run_all_workers_single_data(

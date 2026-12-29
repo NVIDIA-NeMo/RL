@@ -1818,17 +1818,6 @@ def setup_single_controller(
                 stacklevel=2,
             )
     if token_capture_cfg.enabled:
-        if (
-            capture_media
-            and not is_ppo_run(master_config)
-            and master_config.grpo.deduplicate_multimodal_data
-        ):
-            raise ValueError(
-                "token_capture.enabled does not support "
-                "grpo.deduplicate_multimodal_data=true: capture rows carry "
-                "their own media"
-            )
-
         # check the capture host after NeMo-Gym applies its generation overrides
         generation_config_dict = cast(dict[str, Any], generation_config)
         generation_backend = generation_config["backend"]
@@ -2321,7 +2310,8 @@ def setup_single_controller(
             validate_automodel_grpo_chunk_alignment(master_config, policy_dp)
             automodel = master_config.policy.get("automodel_cfg")
             if automodel and automodel["enabled"]:
-                if master_config.policy["sequence_packing"]["enabled"]:
+                packing = master_config.policy.get("sequence_packing")
+                if packing and packing["enabled"]:
                     trainer.run_all_workers_single_data("configure_sequence_packing")
                 elif (
                     master_config.async_rl.min_groups_for_streaming_train

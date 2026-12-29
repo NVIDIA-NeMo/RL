@@ -423,14 +423,13 @@ class TestTQPolicySplitFanout:
         assert train_meta.fields == [*DP_TRAIN_FIELDS, ROUTED_EXPERTS_FIELD]
 
     @pytest.mark.parametrize(
-        "automodel,packed", [(True, True), (True, False), (False, True)]
+        "automodel,packed", [(True, True), (True, False), (True, None), (False, True)]
     )
     def test_filtered_rows_reach_only_packed_automodel(self, automodel, packed):
         policy, group = _make_tq_policy()
-        policy.cfg.update(
-            automodel_cfg={"enabled": automodel},
-            sequence_packing={"enabled": packed},
-        )
+        policy.cfg["automodel_cfg"] = {"enabled": automodel}
+        if packed is not None:
+            policy.cfg["sequence_packing"] = {"enabled": packed}
         with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
             mock_ray.get.return_value = [
                 {
