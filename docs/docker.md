@@ -89,6 +89,10 @@ docker buildx build -f docker/Dockerfile \
     .
 ```
 
+Any nonempty value of `STRIP_UV_CACHE`, including `0`, removes the cache. Leave it unset or empty to keep the cache.
+
+With `NEMO_GYM_PREFETCH_CONFIGS` set, the outer `uv run` uses hardlinks when the cache will be removed so the installed packages and their metadata stay readable. It uses symlinks when the cache stays in the image. Gym server environments always use hardlinks.
+
 > [!NOTE]
 > On a long-lived local builder, BuildKit's cache mount (keyed by base image, uv version, and the HybridEP setting) persists across builds regardless of `STRIP_UV_CACHE` -- it just controls whether a copy also ships in the image layers. To reset that mount, run `docker buildx prune --filter type=exec.cachemount`.
 
