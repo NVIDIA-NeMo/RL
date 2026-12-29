@@ -179,6 +179,9 @@ navigation:
         - page: GLM-5.3-Flash
           path: ./nightly/pages/guides/models/glm/glm5-3-flash.md
           slug: glm5-3-flash
+        - page: GLM-5.4
+          path: ./nightly/pages/guides/models/glm/glm5-4.md
+          slug: glm5-4
         slug: glm
       - section: Gemma
         path: ./nightly/pages/guides/models/gemma/index.md
