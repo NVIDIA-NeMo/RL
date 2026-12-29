@@ -129,9 +129,7 @@ policy:
       # schema field. Omitting it means backend=DEFAULT, which is what makes
       # an engine report itself as disaggregated at all.
       cache_transceiver_config:
-        backend: NIXL                 # Python transceiver (default with KVCM V2) requires NIXL;
-                                      # UCX, MOONCAKE and MPI require transceiver_runtime: CPP
-                                      # and kv_cache_config.use_kv_cache_manager_v2: false.
+        backend: NIXL                 # DEFAULT | UCX | NIXL | MOONCAKE | MPI
 ```
 
 Colocated generation is not supported yet; set `colocated.enabled: false`.
