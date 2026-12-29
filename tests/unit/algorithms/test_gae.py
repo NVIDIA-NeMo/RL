@@ -286,11 +286,13 @@ def test_gae_fallback_does_not_log_fast_path_activation(
     )
 
 
+@pytest.mark.parametrize("sample_weights", [(1.0, 1.0, 1.0), (0.5, 2.0, 0.0)])
 @pytest.mark.parametrize("normalize", [False, True])
 @pytest.mark.parametrize("use_kl", [False, True])
 @pytest.mark.parametrize("decoupling", ["none", "fixed", "adaptive"])
 def test_gae_public_path_preserves_rewards_whitening_and_decoupling(
     device: torch.device,
+    sample_weights: tuple[float, float, float],
     normalize: bool,
     use_kl: bool,
     decoupling: str,
@@ -331,14 +333,16 @@ def test_gae_public_path_preserves_rewards_whitening_and_decoupling(
         token_rewards, values, mask, lam=policy_lambda
     )
     _, expected_returns = _reference_gae(token_rewards, values, mask)
+    weights = mask.new_tensor(sample_weights)[:, None]
+    loss_mask = mask * weights
     if normalize:
-        expected_advantages = estimator._reward_whiten(expected_advantages, mask)
+        expected_advantages = estimator._reward_whiten(expected_advantages, loss_mask)
     expected_advantages = expected_advantages.masked_fill(~mask.bool(), 0)
 
     advantages, returns = estimator.compute_advantage(
         prompt_ids=torch.arange(3, device=device),
         rewards=rewards,
-        mask=mask,
+        mask=loss_mask,
         values=values,
         logprobs_policy=policy_logprobs,
         logprobs_reference=reference_logprobs,
@@ -346,4 +350,5 @@ def test_gae_public_path_preserves_rewards_whitening_and_decoupling(
 
     torch.testing.assert_close(advantages, expected_advantages)
     torch.testing.assert_close(returns, expected_returns)
+    torch.testing.assert_close(loss_mask, mask * weights)
     assert torch.count_nonzero(advantages[~mask.bool()]) == 0
