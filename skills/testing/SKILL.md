@@ -1,7 +1,7 @@
 ---
 name: testing
-description: Testing conventions for NeMo-RL. Covers what not to unit-test, Ray actor coverage pragmas, nightly test requirements, and recipe naming rules.
-when_to_use: Writing or reviewing tests; adding a nightly test; naming a recipe; 'what not to unit-test', 'coverage pragma', 'Ray actor test', 'nightly test requirement', 'how to name recipes', during code review of test files.
+description: Testing conventions for NeMo-RL. Covers test doubles, what not to unit-test, Ray actor coverage pragmas, nightly test requirements, and recipe naming rules.
+when_to_use: Writing or reviewing tests; changing fields or methods used by test doubles; adding a nightly test; naming a recipe; 'what not to unit-test', 'coverage pragma', 'Ray actor test', 'nightly test requirement', 'how to name recipes', during code review of test files.
 ---
 
 # Testing Conventions
@@ -24,6 +24,10 @@ class RolloutActor:
 def remote_eval(batch):
     ...
 ```
+
+## Test Doubles and Fixtures
+
+When production code reads a new field or calls a new method, check the fixtures and hand-written doubles for each affected path. Objects built with `object.__new__` or `SimpleNamespace` can miss nested fields that the real constructor supplies. When a call moves between methods, update the new caller's fixture and move any assertions that still expect the old caller to make the call.
 
 ## What Not to Unit-Test
 
