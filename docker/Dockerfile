@@ -282,6 +282,9 @@ ENV LD_LIBRARY_PATH="/opt/nemo_rl_venv/lib/python3.13/site-packages/z3/lib:/opt/
 
 # First copy only the dependency files
 COPY --from=nemo-rl pyproject.toml uv.lock ./
+# Backends with their own uv project (see UvProject in actor_environments.py); their
+# worker venvs are pre-built from these locks by the prefetch below.
+COPY --from=nemo-rl packages/vllm/pyproject.toml packages/vllm/uv.lock ./packages/vllm/
 # Copy in the top level __init__.py/package_info.py since build-custom-vllm.sh needs the nemo_rl package to exist.
 # transformers_compat.py comes along because __init__.py imports it, and setuptools imports the
 # package to resolve the dynamic version whenever `uv lock --check` below has to build root metadata.
@@ -333,7 +336,8 @@ uv_cache_restore force
 trap 'uv_cache_persist prune' EXIT
 
 uv venv --seed
-# Drop what the restored cache carried in that uv.lock no longer pins -- versions from
+# Drop what the restored cache carried in that neither uv.lock nor packages/vllm/uv.lock
+# (the vLLM workers' own project) still pins -- versions from
 # older locks, which neither the seed export's `uv cache prune --ci` (it keeps every
 # source-built version) nor the durable cache mount ever evict (see
 # docker/prune_uv_cache.py). It runs before any sync, so it only ever judges restored
@@ -342,7 +346,7 @@ uv venv --seed
 # layer only hides them, and the image would still ship every byte; and the
 # `uv_cache_persist prune` trap above mirrors the result back into the cache mount.
 du -sh "${UV_CACHE_DIR}"
-"${UV_PROJECT_ENVIRONMENT}/bin/python" /usr/local/bin/prune_uv_cache.py --lock uv.lock --cache-dir "${UV_CACHE_DIR}"
+"${UV_PROJECT_ENVIRONMENT}/bin/python" /usr/local/bin/prune_uv_cache.py --lock uv.lock --lock packages/vllm/uv.lock --cache-dir "${UV_CACHE_DIR}"
 du -sh "${UV_CACHE_DIR}"
 # The custom build scripts will alter the pyproject.toml and uv.lock
 if [[ -n "${BUILD_CUSTOM_VLLM:-}" ]]; then
@@ -366,9 +370,8 @@ apt-get update
 apt-get install -y --no-install-recommends libnvidia-ml-dev
 # Everything is hardlinked against the uv cache; this layer holds exactly one real copy of every wheel.
 UV_LINK_MODE=hardlink uv sync --frozen --no-install-project
-if [[ -z "${SKIP_VLLM_BUILD:-}" ]]; then
-    UV_LINK_MODE=hardlink uv sync --frozen --extra vllm --no-install-project
-fi
+# vLLM is not a root extra: the worker-venv prefetch below syncs packages/vllm/uv.lock
+# (and honors SKIP_VLLM_BUILD), which warms the cache with vLLM's wheels.
 if [[ -z "${SKIP_SGLANG_BUILD:-}" ]]; then
     UV_LINK_MODE=hardlink uv sync --frozen --extra sglang --no-install-project
 fi
@@ -501,6 +504,8 @@ trap 'uv_cache_persist' EXIT
 # WARNING: removing this check (or this layer) without also reverting --frozen
 # above would let an out-of-date lock ship silently. Keep it before the SKIP exit.
 uv lock --check
+# Backend projects lock separately, against the same core nemo-rl.
+uv lock --check --directory packages/vllm
 
 if [[ -n "${SKIP_TRTLLM_BUILD:-}" ]]; then
     echo "SKIP_TRTLLM_BUILD is set; skipping the isolated TRT-LLM build"
@@ -737,8 +742,10 @@ RUN printf '%s\n' /opt/amazon/ofi-nccl/lib /opt/amazon/efa/lib \
 ENV LD_LIBRARY_PATH="/opt/amazon/ofi-nccl/lib:/opt/amazon/efa/lib:${LD_LIBRARY_PATH}"
 
 # Copy in source from build context (defaults to cloned repo, can be overridden)
-# Exclude pyproject.toml and uv.lock since those may be altered by build-custom-vllm.sh
+# Exclude pyproject.toml and uv.lock, at the root and in packages/vllm, since
+# build-custom-vllm.sh and build-custom-flashinfer.sh may have altered them
 COPY --from=nemo-rl --exclude=pyproject.toml --exclude=uv.lock \
+    --exclude=packages/vllm/pyproject.toml --exclude=packages/vllm/uv.lock \
     --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge \
     --exclude=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/** \
     . /opt/nemo-rl
@@ -758,7 +765,8 @@ EOF
 # so do a quick check before trying to unshallow.
 RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow || true
 # Opt-in, off by default: <dir>/<extra>.txt is installed over the locked packages in every worker
-# venv that carries that extra. Rules and limits: fern/versions/nightly/pages/docker.md, "Overriding Packages in the Worker Venvs".
+# venv that carries that extra or is built from packages/<extra> (vllm.txt: the vLLM workers).
+# Rules and limits: fern/versions/nightly/pages/docker.md, "Overriding Packages in the Worker Venvs".
 ARG VENV_PACKAGE_OVERRIDES_DIR=
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
@@ -789,7 +797,7 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # dependency layer's cache from this layer would make overlayfs copy every wheel up.
 # Build exactly the venvs phase 1 built, by name. Re-deriving the list here would
 # mean filtering on the actor name again, which cannot tell that e.g.
-# AsyncTrajectoryCollector needs the vLLM extra -- so under SKIP_VLLM_BUILD the two
+# AsyncTrajectoryCollector is built from packages/vllm -- so under SKIP_VLLM_BUILD the two
 # passes would disagree and this layer would build three venvs the dependency layer
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.

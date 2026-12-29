@@ -653,6 +653,19 @@ class TestTheControllerStopsWaitingForASilentRank:
         asyncio.run(ctrl._sync_weights_within({"k": 1}, "first"))
         assert calls == [{"kv_scales": {"k": 1}}]
 
+    @pytest.mark.parametrize("refit_timeout_s", [None, 30.0])
+    def test_the_refit_metrics_reach_the_step_log(self, refit_timeout_s):
+        """Sparse refit reports its delta sizes; both await paths must keep them."""
+        metrics = {"delta/changed_pct": 1.5, "transfer/payloads": 3.0}
+        ctrl = self._ctrl(refit_timeout_s, lambda **_: metrics)
+        asyncio.run(ctrl._sync_weights_within(None, "first"))
+        assert ctrl._refit_metrics == metrics
+
+        # A synchronizer that reports nothing must not leave the last step's numbers.
+        ctrl._weight_synchronizer = SimpleNamespace(sync_weights=lambda **_: None)
+        asyncio.run(ctrl._sync_weights_within(None, "retry"))
+        assert ctrl._refit_metrics == {}
+
     def test_a_refit_that_succeeds_is_untouched(self):
         calls = []
         ctrl = self._ctrl(30.0, lambda **kw: calls.append(kw))

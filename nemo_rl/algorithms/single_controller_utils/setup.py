@@ -99,7 +99,13 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.components.local import generator_api
+from nemo_rl.components.remote import (
+    connect_remote_generator,
+    remote_generation_config,
+)
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_algo_config,
     get_inference_resources,
@@ -127,6 +133,7 @@ from nemo_rl.data_plane import (
     build_data_plane_client,
     data_plane_supports_checkpointing,
 )
+from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     SAMPLER_TOPK_FIELDS,
@@ -163,7 +170,6 @@ from nemo_rl.experience.rollouts import (
     resolve_reward_penalty_config,
     should_mask_flagged_samples,
 )
-from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
     FleetHealthPolicy,
@@ -175,27 +181,27 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterImpl,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.generation.megatron import megatron_generation_cls
-from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
-from nemo_rl.models.generation.sglang.config import SGLangConfig
-from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
-from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
-from nemo_rl.models.generation.trtllm.config import replica_width
-from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
 )
 from nemo_rl.models.megatron.router_replay import (
-    configure_vllm_for_router_replay,
     router_replay_enabled,
 )
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
-from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.policy.utils import configure_lora_refit, is_lora_enabled
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
+from nemo_rl.runtime.generation import (
+    apply_vllm_generation_config as _apply_vllm_generation_config,
+)
+from nemo_rl.runtime.generation import (
+    build_generation as _build_generation,
+)
+from nemo_rl.runtime.generation import (
+    finish_deferred_generation as _finish_deferred_generation,
+)
+from nemo_rl.runtime.policy import build_trainer as _build_trainer
 from nemo_rl.utils.checkpoint import (
     CheckpointManager,
     validate_warm_start_checkpoint,
@@ -220,7 +226,8 @@ class SingleControllerActorArgs:
     env_handles: dict[str, EnvironmentInterface]
     # None on a simulator run with the no-op trainer: every node is inference.
     train_cluster: Optional[RayVirtualCluster]
-    inference_cluster: RayVirtualCluster
+    # None when the generator runs in another job (policy.generation.remote).
+    inference_cluster: Optional[RayVirtualCluster]
     dp_client: DataPlaneClient
     dataloader: StatefulDataLoader | MultipleDataloaderWrapper
     weight_synchronizer: WeightSynchronizer
@@ -565,10 +572,16 @@ def _inference_gpus_per_instance(master_config: MasterConfig) -> int:
     if backend == "sglang":
         return generation_config["sglang_cfg"].get("gpus_per_server", 1)
     if backend == "trtllm":
+        # Configuration only: the TRT-LLM workers are not needed here.
+        from nemo_rl.models.generation.trtllm.config import TrtllmConfig, replica_width
+
         # Under PD disaggregation the unit to keep inside one NVLink
         # domain is the whole replica, not one engine (as in grpo.setup).
         return replica_width(cast(TrtllmConfig, generation_config))
     if backend == "megatron":
+        # The other generation backends do not need Megatron construction.
+        from nemo_rl.models.generation.megatron import MegatronGeneration
+
         return MegatronGeneration.nvlink_domain_span(master_config.policy)
     raise ValueError(
         "single_controller_utils.setup only supports vllm, sglang, trtllm, "
@@ -647,11 +660,28 @@ def _dedicated_value_node_count(master_config: MasterConfig) -> int:
     return cast(int, value_config["resources"].num_nodes)
 
 
+def _local_inference_cluster(
+    inference_cluster: Optional[RayVirtualCluster],
+) -> RayVirtualCluster:
+    """The inference cluster of a generator built in this job.
+
+    Remote mode has none: its generator runs in another job, and the paths that
+    build a generator here are not taken.
+    """
+    if inference_cluster is None:
+        raise RuntimeError(
+            "No inference cluster: the generator is served by another job"
+        )
+    return inference_cluster
+
+
 def _build_clusters(
     master_config: MasterConfig,
+    *,
+    remote_generation: bool = False,
 ) -> tuple[
     RayVirtualCluster,
-    RayVirtualCluster,
+    Optional[RayVirtualCluster],
     Optional[RayVirtualCluster],
     Optional[dict[str, tuple[str, int]]],
 ]:
@@ -683,6 +713,23 @@ def _build_clusters(
     )
     policy_nodes = cluster_config.num_nodes - teacher_nodes - value_nodes - rm_nodes
     student_gpus_per_node = gpus_per_node - rm_gpus_per_node
+    if remote_generation:
+        # The generator's GPUs belong to its own job; the student room all trains.
+        constraints, _, _ = prepare_segment_topology(
+            segment_size, policy_nodes, role="training"
+        )
+        train = RayVirtualCluster(
+            name="sc_policy_cluster",
+            bundle_ct_per_node_list=[student_gpus_per_node] * policy_nodes,
+            use_gpus=True,
+            num_gpus_per_node=student_gpus_per_node,
+            max_colocated_worker_groups=1,
+            port_range_low=port_range_low,
+            port_range_high=port_range_high,
+            segment_size=segment_size,
+            node_resource_constraints=constraints,
+        )
+        return train, None, None, None
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
     # the PPO path.
@@ -834,182 +881,6 @@ def _build_clusters(
             node_resource_constraints=value_constraints,
         )
     return train_cluster, inference_cluster, value_cluster, teacher_topology
-
-
-def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
-    """Write the generation-config keys vLLM derives from the policy (idempotent)."""
-    generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
-    vllm_config = cast(VllmConfig, generation_config)
-    merge_vllm_hf_overrides(
-        vllm_config.setdefault("vllm_kwargs", {}), master_config.policy
-    )
-    configure_vllm_for_router_replay(master_config.policy)
-
-
-def _build_generation(
-    inference_cluster: RayVirtualCluster,
-    master_config: MasterConfig,
-    *,
-    defer_model_load: bool = False,
-    reserved_http_server_ports: Optional[dict[int, int]] = None,
-    tokenizer: Optional[PreTrainedTokenizerBase] = None,
-    processor: Optional[AutoProcessor] = None,
-    quantization_config: Optional[dict[str, Any]] = None,
-) -> tuple[Any, float]:
-    """Spin up the generation backend (vLLM, SGLang, TRT-LLM, or Megatron).
-
-    Args:
-        inference_cluster: Ray virtual cluster the generation workers run on.
-        master_config: SC MasterConfig.
-        defer_model_load: If True (for the NeMo-Gym flow), reserve OpenAI server URLs without loading weights; caller runs gen.load_and_start() later (vLLM only).
-        reserved_http_server_ports: OpenAI server ports pre-published to NeMo-Gym,
-            keyed by the distributed rank that adopts each one (Megatron only).
-        tokenizer: Tokenizer for the dedicated Megatron inference policy (Megatron only).
-        processor: Optional AutoProcessor for VLM paths (Megatron only).
-        quantization_config: Trainer-produced ModelOpt config for real-quant
-            rollout (vLLM only).
-
-    Returns:
-        A tuple of (generation object, wall time spent in this call). The
-        generation object is a VllmGeneration, SGLangGeneration, TrtllmGeneration,
-        or MegatronGeneration.
-    """
-    t0 = time.perf_counter()
-    generation_config = master_config.policy["generation"]
-    generation_config["model_name"] = master_config.policy["model_name"]
-    backend = generation_config["backend"]
-
-    if backend == "vllm":
-        _apply_vllm_generation_config(master_config)
-        vllm_config = cast(VllmConfig, generation_config)
-        if quantization_config is not None:
-            # After the merge above: merged later, a user quantization_config would be
-            # deep-merged into this one without an error; injected now, any difference raises.
-            prepare_real_quant_generation_config(vllm_config, quantization_config)
-        gen = VllmGeneration(
-            cluster=inference_cluster,
-            config=vllm_config,
-            defer_model_load=defer_model_load,
-        )
-
-    elif backend == "trtllm":
-        assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
-        )
-        gen = TrtllmGeneration(
-            cluster=inference_cluster,
-            config=cast(TrtllmConfig, generation_config),
-        )
-
-    elif backend == "sglang":
-        assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
-        )
-        sglang_config = cast(SGLangConfig, generation_config)
-        sglang_config["sglang_cfg"].setdefault(
-            "model_path", master_config.policy["model_name"]
-        )
-        gen = SGLangGeneration(
-            cluster=inference_cluster,
-            sglang_cfg=sglang_config,
-        )
-
-    elif backend == "megatron":
-        assert not defer_model_load, (
-            "defer_model_load is only supported for the vllm backend"
-        )
-        assert tokenizer is not None, "Megatron generation requires a tokenizer"
-        # Non-colocated only: colocated Megatron routes to `_build_trainer_then_megatron_generation`
-        # at the dispatch and never reaches here.
-        # The inference and trainer policies build in parallel;
-        # the inference engine only becomes live at the initial refit, which delivers weights.
-        # With policy.generation.dynamo=true this is MegatronDynamoGeneration, which
-        # builds one engine per prefill/decode role instead of one inference policy.
-        gen = megatron_generation_cls(generation_config)(
-            config=master_config.policy,
-            tokenizer=tokenizer,
-            cluster=inference_cluster,
-            reserved_http_server_ports=reserved_http_server_ports,
-            processor=processor,
-            skip_weight_load=True,
-        )
-
-    else:
-        raise ValueError(
-            "single_controller_utils.setup only supports vllm, sglang, trtllm, "
-            f"or megatron generation; got {backend!r}"
-        )
-
-    if not defer_model_load:
-        gen.finish_generation()
-
-    return gen, time.perf_counter() - t0
-
-
-def _finish_deferred_generation(generation: Any) -> tuple[Any, float]:
-    """Finish loading and starting the deferred generation.
-
-    Args:
-        generation: The deferred generation object.
-
-    Returns:
-        A tuple of (finished generation object, wall time spent in this call).
-    """
-    t0 = time.perf_counter()
-    generation.load_and_start()
-    generation.finish_generation()
-    return generation, time.perf_counter() - t0
-
-
-def _build_trainer(
-    train_cluster: RayVirtualCluster,
-    master_config: MasterConfig,
-    tokenizer,
-    processor,
-    *,
-    weights_path: Optional[Path],
-    optimizer_path: Optional[Path],
-    checkpointing: bool,
-    storage_unit_node_ids: Optional[list[str]] = None,
-    reserved_http_server_ports: Optional[dict[int, int]] = None,
-) -> tuple[Any, float]:
-    """Build the TQ-mediated trainer (driver-side TQPolicy).
-
-    Args:
-        train_cluster: Ray virtual cluster the trainer workers run on.
-        master_config: SC MasterConfig.
-        tokenizer: Tokenizer used by the policy.
-        processor: Optional AutoProcessor for VLM paths.
-        weights_path: Checkpointed policy weights to resume from, or None.
-        optimizer_path: Checkpointed optimizer state to resume from, or None.
-        checkpointing: Whether data-plane checkpoint save or restore is needed.
-        storage_unit_node_ids: Storage-unit plan for TQ's bootstrap, one Ray
-            node ID per unit; None when storage units are off.
-        reserved_http_server_ports: Pre-published OpenAI server ports for NeMo Gym,
-            keyed by the colocated Megatron trainer rank that adopts each one.
-
-    Returns:
-        A tuple of (TQPolicy trainer, wall time spent in this call).
-    """
-    t0 = time.perf_counter()
-    loss_config = master_config.loss_fn
-    init_reference_model = loss_config.reference_policy_kl_penalty > 0
-    trainer = TQPolicy(
-        cluster=train_cluster,
-        config=master_config.policy,
-        tokenizer=tokenizer,
-        processor=processor,
-        weights_path=weights_path,
-        optimizer_path=optimizer_path,
-        init_optimizer=True,
-        init_reference_model=init_reference_model,
-        dp_cfg=master_config.data_plane,
-        checkpointing=checkpointing,
-        storage_unit_node_ids=storage_unit_node_ids,
-        reserved_http_server_ports=reserved_http_server_ports,
-    )
-    return trainer, time.perf_counter() - t0
 
 
 def _build_value(
@@ -1613,6 +1484,73 @@ def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
     )
 
 
+def _reject_sparse_refit_resume(
+    generation_config: Any, trainer_checkpoint_path: Optional[str]
+) -> None:
+    """Fail a resume that a sparse vLLM refit would silently get wrong.
+
+    vLLM loads policy.model_name, while the sparse baseline is the trainer's restored
+    weights. Deltas against that baseline land on the wrong weights, and the
+    synchronizer reports itself current, so no full refit ever corrects them.
+    """
+    transport = generation_config.get("refit_transport")
+    if (
+        trainer_checkpoint_path is None
+        or generation_config["backend"] != "vllm"
+        or transport not in VLLM_SPARSE_REFIT_TRANSPORTS
+    ):
+        return
+    raise ValueError(
+        f"policy.generation.refit_transport={transport!r} cannot resume from a "
+        f"checkpoint ({trainer_checkpoint_path}) on the SingleController path: the "
+        "rollout engine starts from policy.model_name, not the restored weights. "
+        "Start a fresh run, or resume with refit_transport=null."
+    )
+
+
+def finish_generation_config(master_config: MasterConfig) -> None:
+    """Derive the generation settings the recipe implies, in place.
+
+    The SingleController runs this before it builds its engines, and a remote
+    generator's host (nemo_rl.components.host) runs it before building its own, so
+    both build the engine from the same settings.
+    """
+    policy_config = master_config.policy
+    generation_config = policy_config["generation"]
+    # Normalize the optional request count once before partitions/workers start.
+    top_logprobs = generation_config.setdefault("top_logprobs", 0)
+    if top_logprobs > 0:
+        vllm_config = cast(VllmConfig, generation_config)
+        vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
+        cap = vllm_kwargs.get("max_logprobs")
+        if cap is None or (cap != -1 and cap < top_logprobs):
+            vllm_kwargs["max_logprobs"] = top_logprobs
+
+    # Validate every LoRA rollout representation and materialize native vLLM
+    # settings before generation and trainer are constructed concurrently.
+    configure_lora_refit(policy_config)
+    # Only GRPO has end-to-end coverage here; the other algorithms warn.
+    if is_ppo_run(master_config):
+        nvfp4_entry_point = "single_controller_ppo"
+    elif opd_module.is_opd_enabled(master_config):
+        nvfp4_entry_point = "single_controller_distillation"
+    else:
+        nvfp4_entry_point = "single_controller"
+    normalize_nvfp4_pertoken_policy_config(policy_config, entry_point=nvfp4_entry_point)
+
+
+def validate_generation_settings(master_config: MasterConfig) -> None:
+    """Run the generation backend's own checks on the finished settings.
+
+    Pure config, so it runs before anything builds; see finish_generation_config.
+    """
+    if master_config.policy["generation"]["backend"] == "vllm":
+        # Only the vLLM facade is needed here; its workers stay unimported.
+        from nemo_rl.models.generation.vllm import VllmGeneration
+
+        VllmGeneration.validate_settings(master_config)
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -1639,19 +1577,14 @@ def setup_single_controller(
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
+    # Config checks (unsupported_checks/generation.py) rejected what it cannot do.
+    remote_generation = remote_generation_config(master_config) is not None
+    if remote_generation and simulator is not None:
+        raise ValueError("The simulator cannot drive a remote generator")
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
 
-    generation_config = master_config.policy["generation"]
-    # Normalize the optional request count once before partitions/workers start.
-    top_logprobs = generation_config.setdefault("top_logprobs", 0)
-    if top_logprobs > 0:
-        vllm_config = cast(VllmConfig, generation_config)
-        vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
-        cap = vllm_kwargs.get("max_logprobs")
-        if cap is None or (cap != -1 and cap < top_logprobs):
-            vllm_kwargs["max_logprobs"] = top_logprobs
     effort_config = get_effort_config(master_config.env)
     resolved_reward_penalty_config = resolve_reward_penalty_config(
         master_config.reward_penalties,
@@ -1667,17 +1600,8 @@ def setup_single_controller(
     data_config = master_config.data
     use_multiple_dataloader = data_config.get("use_multiple_dataloader", False)
 
-    # Validate every LoRA rollout representation and materialize native vLLM
-    # settings before generation and trainer are constructed concurrently.
-    configure_lora_refit(policy_config)
-    # Only GRPO has end-to-end coverage here; the other algorithms warn.
-    if is_ppo_run(master_config):
-        nvfp4_entry_point = "single_controller_ppo"
-    elif opd_module.is_opd_enabled(master_config):
-        nvfp4_entry_point = "single_controller_distillation"
-    else:
-        nvfp4_entry_point = "single_controller"
-    normalize_nvfp4_pertoken_policy_config(policy_config, entry_point=nvfp4_entry_point)
+    # Before generation and trainer are constructed concurrently.
+    finish_generation_config(master_config)
 
     if algo_cfg.use_dynamic_sampling:
         if not sampler_supports_transactional_admission(master_config.async_rl.sampler):
@@ -1897,6 +1821,7 @@ def setup_single_controller(
     weights_path, optimizer_path = checkpointer.get_resume_paths(
         trainer_checkpoint_path
     )
+    _reject_sparse_refit_resume(generation_config, trainer_checkpoint_path)
     if is_ppo_run(master_config):
         # Only a fresh run reads this; a resume ignores it and restores the critic
         # from its own checkpoint, so the key can stay in the config.
@@ -2039,9 +1964,10 @@ def setup_single_controller(
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    # tokenizer and refit settings are derived after config validation
-    if generation_config["backend"] == "vllm":
-        VllmGeneration.validate_settings(master_config)
+    # The generator's own host finishes and validates a remote backend's settings
+    # (nemo_rl.components.host runs the same two functions).
+    if not remote_generation:
+        validate_generation_settings(master_config)
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
@@ -2184,7 +2110,7 @@ def setup_single_controller(
         teacher_segment_topology = None
     else:
         train_cluster, inference_cluster, value_cluster, teacher_segment_topology = (
-            _build_clusters(master_config)
+            _build_clusters(master_config, remote_generation=remote_generation)
         )
     dedicated_value = value_cluster is not None
     colocated = generation_config["colocated"]["enabled"]
@@ -2234,7 +2160,8 @@ def setup_single_controller(
     clusters_by_name: dict[str, RayVirtualCluster] = {}
     if train_cluster is not None:
         clusters_by_name["train"] = train_cluster
-    clusters_by_name["inference"] = inference_cluster
+    if inference_cluster is not None:
+        clusters_by_name["inference"] = inference_cluster
     if value_cluster is not None:
         clusters_by_name["value"] = value_cluster
     clusters_by_name.update(
@@ -2388,7 +2315,7 @@ def setup_single_controller(
             )
         else:
             generation, time_metrics["gen_time"] = _build_generation(
-                inference_cluster, master_config
+                _local_inference_cluster(inference_cluster), master_config
             )
 
         # trainer (+ critic when PPO)
@@ -2420,6 +2347,9 @@ def setup_single_controller(
         time_metrics.update(train_side_metrics)
 
         t0 = time.perf_counter()
+        # Colocated generation shares the already constructed Megatron policy.
+        from nemo_rl.models.generation.megatron import MegatronGeneration
+
         generation = MegatronGeneration(
             config=master_config.policy,
             tokenizer=tokenizer,
@@ -2462,16 +2392,23 @@ def setup_single_controller(
     if use_nemo_gym:
         # Before the Gym build task below reads master_config.env.
         set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
-        if megatron_backend:
+        if remote_generation:
+            # Already serving in its own job: connect, and hand Gym its endpoints.
+            generation = connect_remote_generator(master_config)
+            gym_base_urls = list(generation.info.openai_base_urls)
+        elif megatron_backend:
             # Megatron serves one frontend per model-parallel group; pre-publish
             # every address so Gym can spread sessions over all of them.
             t0 = time.perf_counter()
+            # Only Megatron generation reserves these backend-specific frontends.
+            from nemo_rl.models.generation.megatron import MegatronGeneration
+
             (
                 megatron_reserved_urls,
                 reserved_http_server_ports,
                 megatron_port_holders,
             ) = MegatronGeneration.reserve_http_server_addresses(
-                inference_cluster,
+                _local_inference_cluster(inference_cluster),
                 master_config.policy,
             )
             gen_reserve_time = time.perf_counter() - t0
@@ -2488,7 +2425,7 @@ def setup_single_controller(
         else:
             # defer generation, only get base_urls for nemo_gym spinup
             generation, gen_reserve_time = _build_generation(
-                inference_cluster,
+                _local_inference_cluster(inference_cluster),
                 master_config=master_config,
                 defer_model_load=True,
                 quantization_config=real_quant_config,
@@ -2521,7 +2458,9 @@ def setup_single_controller(
                 # Only the deferred vLLM backend exists at this point and can carry
                 # a key; a Megatron generation server is built later and checks none.
                 policy_api_key=(
-                    generation.http_server_api_key if generation is not None else None
+                    generation.http_server_api_key
+                    if generation is not None and not remote_generation
+                    else None
                 ),
             )
 
@@ -2538,7 +2477,11 @@ def setup_single_controller(
         )
     else:
         # Non-colocated: generation + trainer run on disjoint GPUs, so bring them up in parallel.
-        if defer_generation_model_load:
+        if remote_generation:
+            build_tasks["generation"] = partial(
+                lambda client: (client, 0.0), generation
+            )
+        elif defer_generation_model_load:
             build_tasks["generation"] = partial(
                 _finish_deferred_generation,
                 generation=generation,
@@ -2546,7 +2489,7 @@ def setup_single_controller(
         else:
             build_tasks["generation"] = partial(
                 _build_generation,
-                inference_cluster=inference_cluster,
+                inference_cluster=_local_inference_cluster(inference_cluster),
                 master_config=master_config,
                 reserved_http_server_ports=reserved_http_server_ports,
                 tokenizer=tokenizer,
@@ -2561,7 +2504,7 @@ def setup_single_controller(
     _restore_adaptive_loss_state(loss_fn, save_state)
 
     # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.
-    start_communicator_early = _start_communicator_early(
+    start_communicator_early = not remote_generation and _start_communicator_early(
         generation_config["backend"],
         colocated=colocated,
         has_teachers=bool(teacher_clusters),
@@ -2597,8 +2540,10 @@ def setup_single_controller(
                 inference_cluster=inference_cluster,
                 refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
                 refit_timeout_s=master_config.async_rl.generation_fleet_health.refit_timeout_s,
+                generation_config=generation_config,
             )
-        generation.weight_synchronizer = new_synchronizer
+        if not remote_generation:
+            generation.weight_synchronizer = new_synchronizer
         new_synchronizer.init_communicator()
         elapsed = time.perf_counter() - t0
         setup_timing_metrics.collective_init_time_s = elapsed
@@ -2766,6 +2711,7 @@ def setup_single_controller(
                     inference_cluster=inference_cluster,
                     refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
                     refit_timeout_s=master_config.async_rl.generation_fleet_health.refit_timeout_s,
+                    generation_config=generation_config,
                 )
                 generation.weight_synchronizer = weight_synchronizer
                 weight_synchronizer.init_communicator()
@@ -2839,6 +2785,9 @@ def setup_single_controller(
         setup_timing_metrics.generation_init_load_time_s = gen_load_time
 
     if megatron_reserved_urls:
+        # Verification belongs to the selected Megatron backend.
+        from nemo_rl.models.generation.megatron import MegatronGeneration
+
         MegatronGeneration.verify_served_addresses(
             generation.dp_openai_server_base_urls, megatron_reserved_urls
         )
@@ -2904,9 +2853,28 @@ def setup_single_controller(
     # Mooncake memory owners when storage_unit_segment_size > 0.
     storage_units = start_storage_units(dp_config, storage_unit_node_ids)
     if token_capture_cfg.enabled:
-        media_columns = generation.setup_token_capture(
-            dp_config,
+        from pydantic import TypeAdapter
+
+        capture_dp_config: dict[str, Any] = dict(dp_config)
+        if remote_generation:
+            # The generator attaches from another Ray cluster, so it needs this
+            # deployment's TQ endpoints. In-process, TQ is found through Ray, and the
+            # TQ client refuses a connection.
+            from nemo_rl.data_plane.adapters.transfer_queue import (
+                export_tq_connection,
+            )
+
+            capture_dp_config["connection"] = export_tq_connection()
+        # Its JSON form in both modes; start_token_capture turns it back into a
+        # DataPlaneConfig wherever the generator runs (nemo_rl.components.local).
+        capture_dp_config = TypeAdapter(DataPlaneConfig).dump_python(
+            capture_dp_config, mode="json"
+        )
+        # Capture starts stamping calls with weight version 0, the initial weights.
+        media_columns = generator_api(generation).start_token_capture(
+            capture_dp_config,
             token_capture_cfg.staging_partition,
+            weight_version=0,
             capture_media=capture_media,
             media_family=media_family,
             top_logprobs=master_config.policy["generation"]["top_logprobs"],
@@ -2930,7 +2898,6 @@ def setup_single_controller(
                 "media capture is enabled but no serving worker reported the "
                 "media column spec it pinned the staging column to"
             )
-        generation.set_rollout_weight_version(0)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring
@@ -3116,7 +3083,10 @@ def setup_single_controller(
         max_seq_len=_generation_max_seq_len(generation_config),
         rollout_recovery_config=master_config.rollout_recovery,
         max_rollout_turns=algo_cfg.max_rollout_turns,
-        policy_generation=generation,
+        # Rollouts reach a remote generator through Gym, never through this handle.
+        policy_generation=(
+            generator_api(generation) if remote_generation else generation
+        ),
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),

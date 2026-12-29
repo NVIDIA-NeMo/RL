@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import GYM_RETRY_STATUSES
+from nemo_rl.config.constants import GYM_RETRY_STATUSES, VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
@@ -430,12 +430,30 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
             VllmCheckpointEnginePluginConfig.model_validate(plugin)
 
-        # sparse storage
-        if entrypoint == EntryPoint.GRPO and transport == "vllm_s3_sparse":
-            bucket = refit.sparse.storage.s3_bucket
-            if not bucket or not bucket.strip():
+        # sparse refit
+        if (
+            entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+            and transport in VLLM_SPARSE_REFIT_TRANSPORTS
+        ):
+            # sparse storage
+            if transport == "vllm_s3_sparse":
+                bucket = refit.sparse.storage.s3_bucket
+                if not bucket or not bucket.strip():
+                    raise ValueError(
+                        f"vllm_s3_sparse requires {path}.refit_cfg.sparse.storage.s3_bucket."
+                    )
+
+            # The sync engine starts its own refit server; the async engine (also
+            # turned on by Dynamo) serves the refit endpoints on its HTTP server.
+            # NeMo-Gym setup turns the HTTP server on itself.
+            if (
+                (vllm.get("async_engine") or generation.get("dynamo"))
+                and not vllm.get("expose_http_server")
+                and not (env and env.get("should_use_nemo_gym"))
+            ):
                 raise ValueError(
-                    f"vllm_s3_sparse requires {path}.refit_cfg.sparse.storage.s3_bucket."
+                    f"policy.generation.refit_transport={transport} with the async vLLM "
+                    "engine requires policy.generation.vllm_cfg.expose_http_server=true."
                 )
 
 

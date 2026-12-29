@@ -1601,7 +1601,9 @@ def test_sync_weights_rejects_unconfirmed_inflight_kv_recomputation() -> None:
     )
     ctrl._inflight_by_group_id = {}
     ctrl._rollout_recovery_enabled = False
-    ctrl._master_config = SimpleNamespace(env={})
+    ctrl._master_config = SimpleNamespace(
+        env={}, token_capture=SimpleNamespace(enabled=False)
+    )
 
     with pytest.raises(NotImplementedError, match="active-request KV state"):
         asyncio.run(ctrl._sync_weights())
@@ -3009,6 +3011,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._opd_stat_sumsq = 0.0
     ctrl._opd_stat_count = 0
     ctrl._teacher_coordinator = None
+    ctrl._refit_metrics = {}
     return ctrl
 
 
@@ -3931,9 +3934,9 @@ def test_train_pump_skips_empty_chunk_and_trains_later_valid_chunk(
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
     assert trainer.prepare_for_training.call_count == 2
-    trainer.begin_train_step.assert_called_once_with(None)
+    trainer.begin_train_step.assert_called_once_with(loss_fn=None)
     trainer.train_microbatches_from_meta.assert_called_once_with(
-        valid_meta, train_fields=ctrl._train_fields
+        meta=valid_meta, train_fields=ctrl._train_fields
     )
     trainer.finish_train_step.assert_called_once_with()
     assert ctrl._train_steps == 1

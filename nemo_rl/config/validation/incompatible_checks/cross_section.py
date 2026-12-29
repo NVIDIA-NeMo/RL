@@ -264,7 +264,12 @@ def _check_resources(
 
     # non-colocated generation
     # GRPO setup checks the remaining nodes after resolving teacher overrides and shared checkpoints.
-    if not colocated["enabled"] and not grpo_teachers:
+    # A remote generator's GPUs belong to its own job (policy.generation.remote).
+    if (
+        not colocated["enabled"]
+        and not grpo_teachers
+        and generation.get("remote") is None
+    ):
         # resolve config
         resources = colocated.get("resources") or {}
         nodes = resources.get("num_nodes")

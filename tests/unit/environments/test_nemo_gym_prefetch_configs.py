@@ -27,7 +27,7 @@ Passing here does NOT mean the image build succeeds. Known gaps:
 
 * ``prefetch_local_vllm_model`` is skipped whenever vllm is absent, which in CI is
   **always**: ``L0_Unit_Tests_Nemo_Gym.sh`` runs ``uv run --extra nemo_gym`` and vllm
-  is a separate extra, while Gym's ``local_vllm_model/app.py`` imports it at module
+  lives in its own project (packages/vllm), while Gym's ``local_vllm_model/app.py`` imports it at module
   scope. ``vllm_serve_env_vars`` -- required only by ``LocalVLLMModelConfig`` -- is
   therefore unguarded here. Tracked in
   https://github.com/NVIDIA-NeMo/RL/issues/3806.

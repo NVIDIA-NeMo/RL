@@ -70,6 +70,11 @@ uv add --optional --extra <group> <package>
 uv lock
 ```
 
+vLLM is not a root extra: its workers use their own uv project, `packages/vllm`. To change a
+vLLM-side pin, edit `packages/vllm/pyproject.toml` and run `uv lock --directory packages/vllm`.
+Its lock records the core's dependencies, every extra and every dependency group, and Gym's
+metadata: after a change to any of them, re-lock `packages/vllm` as well. CI checks both locks.
+
 Commit both `pyproject.toml` and `uv.lock` together:
 
 ```bash

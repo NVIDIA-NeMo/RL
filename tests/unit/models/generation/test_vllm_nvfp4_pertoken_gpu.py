@@ -12,7 +12,7 @@ def test_lightning_non_gated_native_reload_and_cuda_graph(tmp_path) -> None:
     """Exercise real quantization, native loaders, padding and graph-stable reload.
 
     This is a single MoE layer, not a full Lightning training validation.
-    Run on a scheduled Blackwell allocation with the vLLM extra.
+    Run on a scheduled Blackwell allocation in the vLLM project's venv (packages/vllm).
     """
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("requires a Blackwell datacenter GPU")

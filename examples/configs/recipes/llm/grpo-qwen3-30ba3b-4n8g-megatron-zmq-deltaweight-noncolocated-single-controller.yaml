@@ -1,0 +1,36 @@
+# SingleController variant of grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated.yaml.
+defaults: ./grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated.yaml
+
+grpo:
+  val_period: 0
+  # SC reads async_rl instead, and the entrypoint raises if this block is set.
+  async_grpo: null
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller
+
+# TransferQueue data plane is mandatory for the SingleController path.
+data_plane:
+  enabled: true
+
+# Synchronous: every rollout batch is generated on the latest weights.
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+
+policy:
+  generation:
+    vllm_cfg:
+      async_engine: true
+      # The async engine serves the sparse refit endpoints on its HTTP server.
+      expose_http_server: true
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller
+  wandb:
+    name: grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller

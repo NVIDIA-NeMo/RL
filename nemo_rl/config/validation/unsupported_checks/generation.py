@@ -331,18 +331,21 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
             )
 
-        # grpo
-        if entrypoint == EntryPoint.GRPO and (
+        # grpo and single controller
+        # The sparse synchronizer does not send KV scales, so an FP8 KV cache is
+        # refused along with FP8 weights.
+        if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER) and (
             generation["colocated"]["enabled"]
             or not megatron_enabled
             or vllm.get("precision") == "fp8"
+            or kv_cache_dtype.startswith("fp8")
             or generation.get("quant_cfg")
             or generation.get("real_quant")
         ):
             raise_unsupported_feature(
                 feature=f"policy.generation.refit_transport={refit_transport}",
-                condition="using colocated generation, a non-Megatron policy or quantized vLLM rollouts",
-                suggestion="use non-colocated BF16/FP16 vLLM without quantization and a Megatron policy, or set policy.generation.refit_transport=null.",
+                condition="using colocated generation, a non-Megatron policy, an FP8 KV cache or quantized vLLM rollouts",
+                suggestion="use non-colocated BF16/FP16 vLLM without quantization or an FP8 KV cache and a Megatron policy, or set policy.generation.refit_transport=null.",
             )
 
     # ppo refit
@@ -634,6 +637,94 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
+def _check_remote_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Reject what a generator served by another job cannot do yet.
+
+    Each rejected feature still needs the generator object in the controller's
+    process (or is untested across jobs).
+    """
+    # resolve config
+    generation = get_generation_config(config)
+    if generation is None or generation.get("remote") is None:
+        return
+    remote = "using policy.generation.remote"
+
+    # entrypoint: only the SingleController reaches a remote generator; any other
+    # would build a local one and leave the served generator idle.
+    if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+        raise_unsupported_feature(
+            feature="policy.generation.remote",
+            condition=f"using the {entrypoint.value} entrypoint",
+            suggestion="use examples/run_single_controller.py, or remove "
+            "policy.generation.remote.",
+        )
+    sc = cast("SingleControllerMasterConfig", config)
+
+    # backend: the other backends' weight synchronizers need the generator in this
+    # process.
+    backend = generation["backend"]
+    if backend not in ("vllm", "trtllm"):
+        raise_unsupported_feature(
+            feature=f"policy.generation.backend={backend}",
+            condition=remote,
+            suggestion="serve a vllm or trtllm generator, or run it in this job.",
+        )
+
+    # inference resources: unused, every node of this job trains.
+    resources = generation["colocated"].get("resources") or {}
+    reserved = [
+        f"policy.generation.colocated.resources.{name}"
+        for name in ("num_nodes", "gpus_per_node")
+        if resources.get(name) is not None
+    ]
+    if reserved:
+        raise_unsupported_feature(
+            feature=", ".join(reserved),
+            condition=remote,
+            suggestion="set them to null: the generator's GPUs belong to its own "
+            "job, and cluster.* sizes this trainer job.",
+        )
+
+    # features
+    env = get_env_config(config)
+    vllm_cfg = cast("dict[str, Any]", generation.get("vllm_cfg") or {})
+    unsupported = {
+        "generation.colocated.enabled": generation["colocated"]["enabled"],
+        "refit_transport other than collective or sparse delta": generation.get(
+            "refit_transport"
+        )
+        not in (None, *VLLM_SPARSE_REFIT_TRANSPORTS),
+        "async_rl.generation_fleet_health": (
+            sc.async_rl.generation_fleet_health.enabled
+        ),
+        "async_rl.refit_actor": sc.async_rl.refit_actor.enabled,
+        "checkpointing": sc.checkpointing.enabled,
+        "rollout snapshots": (
+            sc.rollout_checkpointing.snapshot_attempt_interval_s is not None
+        ),
+        "rollouts without NeMo-Gym": not (env and env.get("should_use_nemo_gym")),
+        "token capture with a data plane other than simple TQ": (
+            sc.token_capture.enabled and sc.data_plane["backend"] != "simple"
+        ),
+        "VLM generation": bool(sc.policy.get("is_vlm")),
+        "PPO": sc.ppo is not None,
+        "on-policy distillation": sc.on_policy_distillation is not None,
+        "a key-protected generation HTTP server": bool(
+            vllm_cfg.get("http_server_api_key_required")
+        ),
+        # Its quantization config comes from the trainer, and nothing sends it to
+        # the generator's host.
+        "policy.generation.real_quant": bool(generation.get("real_quant")),
+    }
+    rejected = [name for name, present in unsupported.items() if present]
+    if rejected:
+        raise_unsupported_feature(
+            feature=", ".join(rejected),
+            condition=remote,
+            suggestion="turn them off, or run the generator in this job.",
+        )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
@@ -662,6 +753,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # dispatch checks
+    _check_remote_generation(config, entrypoint=entrypoint)
     if dynamo:
         _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":

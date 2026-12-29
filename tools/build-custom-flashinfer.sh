@@ -60,39 +60,36 @@ uv run --no-project --with tomlkit python - <<'PY'
 from pathlib import Path
 from tomlkit import parse, dumps, inline_table
 
-pyproject_path = Path("pyproject.toml")
+# vLLM's own uv project, packages/vllm, is where FlashInfer is pinned for vLLM.
+pyproject_path = Path("packages/vllm/pyproject.toml")
 text = pyproject_path.read_text()
 doc = parse(text)
 
-# 1) Add [tool.uv.sources].flashinfer-python = { path = "3rdparty/flashinfer", editable = true }
+# 1) Add [tool.uv.sources].flashinfer-python, relative to packages/vllm
 tool = doc.setdefault("tool", {})
 uv = tool.setdefault("uv", {})
 sources = uv.setdefault("sources", {})
 desired = inline_table()
-desired.update({"path": "3rdparty/flashinfer", "editable": True})
+desired.update({"path": "../../3rdparty/flashinfer", "editable": True})
 sources["flashinfer-python"] = desired
 
-# 2) Add flashinfer-python to [project.optional-dependencies].vllm
+# 2) Add flashinfer-python to [project].dependencies
 project = doc.get("project")
 if project is None:
-    raise SystemExit("[ERROR] Missing [project] in pyproject.toml")
+    raise SystemExit("[ERROR] Missing [project] in packages/vllm/pyproject.toml")
 
-opt = project.get("optional-dependencies")
-vllm_list = opt["vllm"]
-if not vllm_list:
-    vllm_list = []
-if "flashinfer-python" not in vllm_list:
-    vllm_list.append("flashinfer-python")
-opt["vllm"] = vllm_list
+deps = project.get("dependencies")
+if "flashinfer-python" not in deps:
+    deps.append("flashinfer-python")
 
 pyproject_path.write_text(dumps(doc))
-print("[INFO] Updated pyproject.toml for local FlashInfer.")
+print("[INFO] Updated packages/vllm/pyproject.toml for local FlashInfer.")
 PY
 
-# Ensure build deps and re-lock
+# Ensure build deps and re-lock vLLM's project
 uv pip install setuptools_scm
-uv lock
+uv lock --directory packages/vllm
 
 cat <<EOF
-[INFO] pyproject.toml updated. NeMo RL is now configured to use the local FlashInfer at 3rdparty/flashinfer.
+[INFO] packages/vllm/pyproject.toml updated. NeMo RL's vLLM workers now use the local FlashInfer at 3rdparty/flashinfer.
 EOF

@@ -17,7 +17,7 @@
 quantizer, a sibling of ``quantization/fp8.py``), so every test goes through
 the ``nvfp4_module`` fixture rather than a bare top-of-file import — the same
 pattern ``test_vllm_fp8_quantization.py`` uses — so the file still collects
-cleanly outside the vllm extra.
+cleanly outside the vLLM project's venv (packages/vllm).
 """
 
 import contextlib

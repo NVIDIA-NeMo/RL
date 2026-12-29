@@ -45,6 +45,23 @@ def post():
         yield value
 
 
+def _generation(
+    receiver_urls: tuple[str, ...] = ("http://receiver",),
+    relay_addresses: tuple[str, ...] = (),
+    *,
+    ready: bool = True,
+) -> MagicMock:
+    """A generator implementing the delta_weights operations of GeneratorAPI."""
+    generation = MagicMock()
+    generation.start_delta_receivers.return_value = {
+        "receiver_urls": list(receiver_urls),
+        "relay_addresses": list(relay_addresses),
+        "relay_groups": [list(relay_addresses)] if relay_addresses else [],
+    }
+    generation.prepare_delta_update.return_value = ready
+    return generation
+
+
 def _remote_sparse_sync(
     mock_ray: MagicMock,
     transport: str,
@@ -59,15 +76,10 @@ def _remote_sparse_sync(
     ]
     policy.worker_group.run_all_workers_single_data.return_value = commit_refs
 
-    generation = MagicMock()
-    generation.worker_group.run_all_workers_single_data.return_value = [MagicMock()]
-    generation.invalidate_kv_cache.return_value = True
-
-    get_results: list[object] = [["http://receiver"]]
-    if transport == "zmq":
-        get_results.extend([["tcp://relay:19090"], [None]])
-    get_results.extend([[{"weight": ((8,), "float32")}], stream_result])
-    mock_ray.get.side_effect = get_results
+    generation = _generation(
+        relay_addresses=("tcp://relay:19090",) if transport == "zmq" else ()
+    )
+    mock_ray.get.side_effect = [[{"weight": ((8,), "float32")}], stream_result]
 
     sync = VllmRemoteSparseWeightSynchronizer(policy, generation, transport=transport)
     with patch(f"{_MODULE}.post_vllm_refit_endpoints"):
@@ -112,6 +124,12 @@ def _check_sparse_refit(generation, *, colocated=False, megatron_enabled=True):
     check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
+def test_validate_remote_sparse_refit_accepts_async_engine_with_http_server():
+    config = _valid_config()
+    config["vllm_cfg"].update(async_engine=True, expose_http_server=True)
+    _check_sparse_refit(config)
+
+
 def test_validate_remote_sparse_refit_accepts_supported_scope():
     config = _valid_config()
     _check_sparse_refit(config)
@@ -154,6 +172,19 @@ def test_reject_unknown_refit_transport():
             {},
             "refit_prequantize requires",
         ),
+        # The async engine has no refit endpoints without its HTTP server.
+        (
+            {
+                "vllm_cfg": {
+                    "precision": "bfloat16",
+                    "kv_cache_dtype": "auto",
+                    "async_engine": True,
+                    "expose_http_server": False,
+                }
+            },
+            {},
+            "expose_http_server=true",
+        ),
     ],
 )
 def test_validate_remote_sparse_refit_rejects_unsupported_scope(
@@ -170,12 +201,8 @@ class TestVllmRemoteSparseWeightSynchronizer:
     def test_init_communicator_joins_prelaunched_baseline(self, mock_ray, post):
         baseline_ref = MagicMock()
         policy = MagicMock()
-        generation = MagicMock()
-        generation.worker_group.run_all_workers_single_data.return_value = [MagicMock()]
-        mock_ray.get.side_effect = [
-            ["http://receiver"],
-            [{"weight": ((8,), "float32")}],
-        ]
+        generation = _generation()
+        mock_ray.get.side_effect = [[{"weight": ((8,), "float32")}]]
         sync = VllmRemoteSparseWeightSynchronizer(
             policy,
             generation,
@@ -197,6 +224,25 @@ class TestVllmRemoteSparseWeightSynchronizer:
         assert sync._baseline_init_refs == []
         assert sync._overwrite_names == ["weight"]
 
+    def test_a_generator_group_hands_the_trainer_one_relay_list_per_member(
+        self, mock_ray, post
+    ):
+        generation = _generation(
+            receiver_urls=("http://a", "http://b"),
+            relay_addresses=("tcp://a", "tcp://b"),
+        )
+        groups = [["tcp://a"], ["tcp://b"]]
+        generation.start_delta_receivers.return_value["relay_groups"] = groups
+        mock_ray.get.side_effect = [[{"weight": ((8,), "float32")}]]
+        sync = VllmRemoteSparseWeightSynchronizer(
+            MagicMock(), generation, transport="zmq", baseline_init_refs=[MagicMock()]
+        )
+        post.return_value = [{"overwrite_names": []}]
+
+        sync.init_communicator()
+
+        assert sync._targets == groups
+
     def test_merge_refit_info_rejects_conflicting_metadata(self):
         with pytest.raises(ValueError, match="Conflicting sparse refit metadata"):
             VllmRemoteSparseWeightSynchronizer._merge_refit_info(
@@ -210,9 +256,7 @@ class TestVllmRemoteSparseWeightSynchronizer:
         policy = MagicMock()
         policy.worker_group.workers = [object()]
         policy.worker_group.run_all_workers_multiple_data.return_value = [MagicMock()]
-        generation = MagicMock()
-        generation.worker_group.workers = [object()]
-        generation.worker_group.run_all_workers_single_data.return_value = [MagicMock()]
+        generation = _generation(receiver_urls=())
         mock_ray.get.return_value = []
         sync = VllmRemoteSparseWeightSynchronizer(policy, generation, transport="s3")
 
@@ -221,9 +265,7 @@ class TestVllmRemoteSparseWeightSynchronizer:
 
     def test_shutdown_cancels_pending_work_and_stops_zmq(self, mock_ray):
         policy = MagicMock()
-        generation = MagicMock()
-        generation.worker_group.workers = [object()]
-        generation.worker_group.run_all_workers_single_data.return_value = [MagicMock()]
+        generation = _generation()
         sync = VllmRemoteSparseWeightSynchronizer(policy, generation, transport="zmq")
         init_ref, commit_ref = MagicMock(), MagicMock()
         sync._baseline_init_refs = [init_ref]
@@ -237,10 +279,7 @@ class TestVllmRemoteSparseWeightSynchronizer:
         assert mock_ray.cancel.call_count == 2
         mock_ray.cancel.assert_any_call(init_ref, force=False)
         mock_ray.cancel.assert_any_call(commit_ref, force=False)
-        generation.worker_group.run_all_workers_single_data.assert_called_once_with(
-            "stop_zmq_sparse_refit_relay",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-        )
+        generation.stop_delta_receivers.assert_called_once_with()
         assert sync.is_stale
         assert sync._baseline_init_refs == []
         assert sync._baseline_commit_refs == []
@@ -250,8 +289,7 @@ class TestVllmRemoteSparseWeightSynchronizer:
 
     def test_fails_before_transfer_when_kv_cache_invalidation_fails(self, mock_ray):
         policy = MagicMock()
-        generation = MagicMock()
-        generation.invalidate_kv_cache.return_value = False
+        generation = _generation(ready=False)
         sync = VllmRemoteSparseWeightSynchronizer(policy, generation, transport="s3")
 
         with pytest.raises(RuntimeError, match="KV cache invalidation failed"):
@@ -293,23 +331,9 @@ class TestVllmRemoteSparseWeightSynchronizer:
             ]["overwrite_names"]
             == []
         )
-        assert [
-            entry.args[0]
-            for entry in generation.worker_group.run_all_workers_single_data.call_args_list
-        ] == [
-            "report_refit_server_base_url",
-            "start_zmq_sparse_refit_relay",
-            "configure_zmq_sparse_refit_relay",
-        ]
-        generation.worker_group.run_all_workers_single_data.assert_any_call(
-            "start_zmq_sparse_refit_relay",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-        )
-        generation.worker_group.run_all_workers_single_data.assert_any_call(
-            "configure_zmq_sparse_refit_relay",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            relay_addresses=["tcp://relay:19090"],
-        )
+        generation.start_delta_receivers.assert_called_once_with(transport="zmq")
+        generation.prepare_delta_update.assert_called_once_with()
+        assert sync._targets == [["tcp://relay:19090"]]
         post.assert_any_call(
             ["http://receiver/nemo-rl/refit/zmq-flush"],
             {"transfer_id": ANY, "expected_payloads": 3},
@@ -415,3 +439,90 @@ class TestVllmRemoteSparseWeightSynchronizer:
         policy.worker_group.run_all_workers_single_data.assert_called_once_with(
             "finish_remote_sparse_delta_sync", succeeded=False
         )
+
+
+class _CollectiveOnlyGeneration:
+    """A generation backend that declares no delta_weights capability."""
+
+    GENERATOR_CAPABILITIES = ("collective_weights",)
+
+    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+        raise AssertionError("the client must refuse before calling the backend")
+
+
+def test_a_generator_without_delta_weights_is_refused():
+    """The client refuses a generator that does not declare the capability."""
+    from nemo_rl.components.client import UnsupportedCapabilityError
+
+    sync = VllmRemoteSparseWeightSynchronizer(
+        MagicMock(), _CollectiveOnlyGeneration(), transport="zmq"
+    )
+
+    with pytest.raises(UnsupportedCapabilityError, match="delta_weights"):
+        sync.init_communicator()
+
+
+class TestVllmGenerationDeltaReceivers:
+    """VllmGeneration's delta_weights operations drive its engines' receivers."""
+
+    @staticmethod
+    def _generation():
+        module = pytest.importorskip("nemo_rl.models.generation.vllm.vllm_generation")
+        generation = module.VllmGeneration.__new__(module.VllmGeneration)
+        generation.worker_group = MagicMock()
+        return module, generation
+
+    @staticmethod
+    def _methods(generation) -> list[str]:
+        calls = generation.worker_group.run_all_workers_single_data.call_args_list
+        return [call.args[0] for call in calls]
+
+    def test_zmq_starts_and_wires_the_relays(self):
+        module, generation = self._generation()
+        with patch.object(module, "ray") as ray:
+            ray.get.side_effect = [
+                ["http://a", None],
+                ["tcp://relay", None],
+                [None],  # configure
+                [None],  # stop
+            ]
+            receivers = generation.start_delta_receivers("zmq")
+            generation.stop_delta_receivers()
+
+        assert receivers == {
+            "receiver_urls": ["http://a"],
+            "relay_addresses": ["tcp://relay"],
+            "relay_groups": [["tcp://relay"]],
+        }
+        assert self._methods(generation) == [
+            "report_refit_server_base_url",
+            "start_zmq_sparse_refit_relay",
+            "configure_zmq_sparse_refit_relay",
+            "stop_zmq_sparse_refit_relay",
+        ]
+        generation.worker_group.run_all_workers_single_data.assert_any_call(
+            "configure_zmq_sparse_refit_relay",
+            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            relay_addresses=["tcp://relay"],
+        )
+
+    def test_s3_starts_no_relays_and_stops_nothing(self):
+        module, generation = self._generation()
+        with patch.object(module, "ray") as ray:
+            ray.get.side_effect = [["http://a"]]
+            receivers = generation.start_delta_receivers("s3")
+            generation.stop_delta_receivers()
+
+        assert receivers == {
+            "receiver_urls": ["http://a"],
+            "relay_addresses": [],
+            "relay_groups": [],
+        }
+        assert self._methods(generation) == ["report_refit_server_base_url"]
+
+    def test_prepare_delta_update_drops_kv_state(self):
+        _, generation = self._generation()
+        generation.invalidate_kv_cache = MagicMock(return_value=True)
+
+        assert generation.prepare_delta_update() is True
+        generation.invalidate_kv_cache.assert_called_once_with()

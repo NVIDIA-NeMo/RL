@@ -151,7 +151,9 @@ def _rebuildable(dp_size=4, workers_per_shard=1, dead_shards=(), train_world_siz
     # A rebuild redistributes refit metadata, because a restarted engine has none and
     # update_weights_from_collective asserts on it.
     refit_info_pushes = []
-    generation.prepare_refit_info = lambda info: refit_info_pushes.append(info)
+    generation.prepare_refit_info = lambda state_dict_info: refit_info_pushes.append(
+        state_dict_info
+    )
     generation.refit_info_pushes = refit_info_pushes
     generation.rebuild_collective = lambda membership, ip, port: (
         vllm_generation.VllmGeneration.rebuild_collective(
@@ -221,11 +223,11 @@ class TestRebuildDispatch:
         enabled_names = []
         sync._policy.cfg = {"megatron_cfg": {"enabled": True}}
         sync._policy.prepare_refit_info = lambda: initial_info
-        sync._policy.enable_refit_prequantize = lambda names: (
-            enabled_names.extend(names) or updated_info
+        sync._policy.enable_refit_prequantize = lambda param_names: (
+            enabled_names.extend(param_names) or updated_info
         )
-        sync._generation.prepare_refit_info = lambda info: (
-            pushed_info.append(info)
+        sync._generation.prepare_refit_info = lambda state_dict_info: (
+            pushed_info.append(state_dict_info)
             or (["model.weight"] if len(pushed_info) == 1 else None)
         )
 

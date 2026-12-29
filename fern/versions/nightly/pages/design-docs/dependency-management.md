@@ -90,25 +90,31 @@ graph TD
     end
 ```
 
-The driver script (`examples/run_grpo.py`) runs with the [default dependencies specified in `pyproject.toml`](https://github.com/NVIDIA-NeMo/RL/blob/main/pyproject.toml#L21-L54) (without optional extras like `mcore` or `vllm`). However, the application creates multiple worker groups, each potentially requiring different Python environments.
+The driver script (`examples/run_grpo.py`) runs with the [default dependencies specified in `pyproject.toml`](https://github.com/NVIDIA-NeMo/RL/blob/main/pyproject.toml#L21-L54) (without optional extras like `mcore`). However, the application creates multiple worker groups, each potentially requiring different Python environments.
 
 ### Worker Groups and Virtual Environments
 
 Within the driver script, NeMo RL starts multiple [`RayWorkerGroup`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/worker_groups.py#L303-L313) instances. Each worker group manages a set of Ray actors that execute tasks in parallel. These workers may have specialized dependency requirements:
 
 - **Policy workers** (e.g., using Megatron-Core): Require `mcore` dependencies
-- **Generation workers** (e.g., vLLM): Require `vllm` dependencies  
+- **Generation workers** (e.g., vLLM): vLLM's workers use their own uv project, `packages/vllm`
 - **Environment workers** (e.g., math evaluation): Use system/base dependencies
 
-Each worker type is mapped to the uv extras its virtual environment needs in `ACTOR_ENVIRONMENTS` in [`nemo_rl/distributed/actor_environments.py`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/actor_environments.py). [`ACTOR_ENVIRONMENT_REGISTRY`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/ray_actor_environment_registry.py) is built from it at import time, and `docker/Dockerfile` runs the same module as a script to prefetch one virtual environment per worker type into the image:
+Each worker type is mapped to the uv extras (or the backend project) its virtual environment needs in `ACTOR_ENVIRONMENTS` in [`nemo_rl/distributed/actor_environments.py`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/actor_environments.py). [`ACTOR_ENVIRONMENT_REGISTRY`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/ray_actor_environment_registry.py) is built from it at import time, and `docker/Dockerfile` runs the same module as a script to prefetch one virtual environment per worker type into the image:
 
 ```python
 # nemo_rl/distributed/actor_environments.py -- None means the driver's interpreter
-ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
-    # An actor can need more than one extra: the vLLM workers also get nemo_gym
-    # because token capture imports it inside the worker.
-    "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker": ["vllm", "nemo_gym"],
-    "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker": ["mcore"],
+ACTOR_ENVIRONMENTS: dict[str, list[str] | UvProject | None] = {
+    # A UvProject builds the venv from a backend's own uv project, with its extras:
+    # the vLLM workers also get nemo_gym because token capture imports it in the worker.
+    "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker": UvProject(
+        VLLM_PROJECT, ("nemo_gym",)
+    ),
+    # A list names extras of the root pyproject.toml.
+    "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker": [
+        "mcore",
+        "nemo_gym",
+    ],
     "nemo_rl.environments.math_environment.MathEnvironment": None,
     # ... more mappings
 }

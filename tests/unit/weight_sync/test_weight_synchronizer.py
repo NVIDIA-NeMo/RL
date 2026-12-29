@@ -52,6 +52,9 @@ from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
 )
+from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
+    VllmRemoteSparseWeightSynchronizer,
+)
 from tests.unit.models.generation.config_validation import (
     check_generation as check_generation_settings,
 )
@@ -731,12 +734,12 @@ class TestCollectiveWeightSynchronizer:
         sync.sync_weights()
         sync.sync_weights()
 
+        # The sender spec is part of describe(), read once and cached.
         assert events == [
             "offload_before_refit",
             "get_collective_sender_spec",
             "broadcast_weights_for_collective",
             "offload_before_refit",
-            "get_collective_sender_spec",
             "broadcast_weights_for_collective",
         ]
 
@@ -797,12 +800,15 @@ class TestCollectiveWeightSynchronizer:
 
     @patch("nemo_rl.weight_sync.collective_weight_synchronizer.ray")
     def test_sync_weights_raises_on_failure(self, mock_ray):
-        mock_ray.get.side_effect = [
-            None,  # futures_train
-            [False],  # futures_inference -- update failed
-        ]
+        # Send and receive run concurrently, so answer by future, not call order.
         policy = _mock_policy()
         gen = _mock_generation()
+        train_futures, inference_futures = [MagicMock()], [MagicMock()]
+        policy.broadcast_weights_for_collective.return_value = train_futures
+        gen.update_weights_from_collective.return_value = inference_futures
+        mock_ray.get.side_effect = lambda futures: (
+            [False] if futures is inference_futures else None  # update failed
+        )
         sync = CollectiveWeightSynchronizer(
             policy, gen, _mock_cluster(), _mock_cluster()
         )
@@ -824,8 +830,9 @@ class TestCollectiveWeightSynchronizer:
         sync.init_communicator()
 
         policy.prepare_refit_info.assert_called_once_with()
+        # Role-API clients pass named inputs.
         gen.prepare_refit_info.assert_called_once_with(
-            policy.prepare_refit_info.return_value
+            state_dict_info=policy.prepare_refit_info.return_value
         )
         policy.init_collective.assert_called_once_with(
             "10.0.0.1", 29500, 6, train_world_size=4, nccl_peer="nemo"
@@ -858,10 +865,10 @@ class TestCollectiveWeightSynchronizer:
 
         sync.init_communicator()
 
-        policy.enable_refit_prequantize.assert_called_once_with(["layer_0"])
+        policy.enable_refit_prequantize.assert_called_once_with(param_names=["layer_0"])
         assert gen.prepare_refit_info.call_args_list == [
-            call(state_dict_info),
-            call(updated_info),
+            call(state_dict_info=state_dict_info),
+            call(state_dict_info=updated_info),
         ]
         policy.init_collective.assert_called_once()
 
@@ -1324,6 +1331,58 @@ class TestFactory:
             colocated=True,
         )
         assert isinstance(sync, SGLangColocatedWeightSynchronizer)
+
+    @staticmethod
+    def _sparse_generation(transport="vllm_zmq_sparse"):
+        return _mock_generation(
+            cfg={
+                "refit_transport": transport,
+                "refit_cfg": {"sparse": {"request_timeout_s": 42.0}},
+                "vllm_cfg": {
+                    "precision": "bfloat16",
+                    "kv_cache_dtype": "auto",
+                    "http_refit_api_key_env_var": "REFIT_KEY",
+                },
+            }
+        )
+
+    def test_non_colocated_vllm_sparse_transport_returns_sparse(self):
+        """SC builds every refit here, so a sparse transport must not fall through
+        to the collective synchronizer, which would refit every weight instead."""
+        policy = _mock_policy(cfg={"megatron_cfg": {"enabled": True}})
+
+        sync = create_weight_synchronizer(
+            policy=policy,
+            generation=self._sparse_generation(),
+            generation_backend=VLLM_BACKEND,
+            colocated=False,
+            train_cluster=_mock_cluster(),
+            inference_cluster=_mock_cluster(),
+        )
+
+        assert isinstance(sync, VllmRemoteSparseWeightSynchronizer)
+        assert sync._transport == "zmq"
+        assert sync._request_timeout_s == 42.0
+        assert sync._api_key_env_var == "REFIT_KEY"
+
+    def test_sparse_transport_is_read_from_the_recipe_for_a_client(self):
+        """A remote generator is a role-API client, which has no ``cfg``: the
+        transport and its settings come from the recipe's generation config."""
+        policy = _mock_policy(cfg={"megatron_cfg": {"enabled": True}})
+
+        sync = create_weight_synchronizer(
+            policy=policy,
+            generation=object(),
+            generation_backend=VLLM_BACKEND,
+            colocated=False,
+            train_cluster=_mock_cluster(),
+            inference_cluster=_mock_cluster(),
+            generation_config=self._sparse_generation().cfg,
+        )
+
+        assert isinstance(sync, VllmRemoteSparseWeightSynchronizer)
+        assert sync._transport == "zmq"
+        assert sync._request_timeout_s == 42.0
 
     def test_non_colocated_vllm_returns_collective(self):
         policy = _mock_policy()

@@ -105,6 +105,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.validation import validate_config
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -248,6 +249,8 @@ def _make_master_config(
             "enabled": dp_enabled,
             "impl": "transfer_queue",
             "backend": "simple",
+            # Required: start_token_capture validates the config it is sent.
+            "claim_meta_poll_interval_s": 0.01,
         },
         data={
             "use_multiple_dataloader": use_multiple_dataloader,
@@ -431,7 +434,9 @@ def test_build_generation_passes_sglang_config():
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
     inference_cluster = MagicMock(name="inference_cluster")
 
-    with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:
+    with patch(
+        "nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration"
+    ) as mock_sglang:
         generation, _ = sc_setup_mod._build_generation(
             inference_cluster,
             master_config,
@@ -456,7 +461,7 @@ def test_build_generation_merges_vllm_hf_overrides():
         "hf_overrides": {"generation_only": 1}
     }
 
-    with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
+    with patch("nemo_rl.models.generation.vllm.VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
 
     vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
@@ -1488,7 +1493,7 @@ def test_build_trainer_initializes_reference_model_only_for_nonzero_kl(
         )
     )
 
-    with patch.object(sc_setup_mod, "TQPolicy") as mock_policy:
+    with patch("nemo_rl.models.policy.tq_policy.TQPolicy") as mock_policy:
         sc_setup_mod._build_trainer(
             MagicMock(name="train_cluster"),
             master_config,
@@ -4998,9 +5003,11 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", side_effect=_spinup_gym
             ) as mock_spinup,
             patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
-            patch.object(
-                sc_setup_mod, "megatron_generation_cls"
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.megatron_generation_cls"
             ) as mock_megatron_generation_cls,
             patch.object(sc_setup_mod, "ray") as mock_ray,
             router_patch,
@@ -5144,7 +5151,9 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", return_value=fake_gym_actor
             ) as mock_spinup,
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -5174,7 +5183,9 @@ class TestSetup:
             patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
             patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -5279,7 +5290,9 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
             ),
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -5649,6 +5662,112 @@ def _gym_vllm_config(**kwargs: Any) -> MasterConfig:
     mc = TestSetup._gym_vllm_config(**kwargs)
     mc.policy["model_name"] = "test-model"
     return mc
+
+
+class _RecordingTransport:
+    """Stands in for HttpTransport: records what would cross to the generator's job."""
+
+    in_process = False
+
+    def __init__(self, info: Any) -> None:
+        self.info = info
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, operation: str, inputs: dict[str, Any]) -> Any:
+        self.calls.append((operation, inputs))
+        return self.info if operation == "describe" else None
+
+    def submit(self, operation: str, inputs: dict[str, Any]) -> Future:
+        future: Future = Future()
+        future.set_result(self.call(operation, inputs))
+        return future
+
+    def close(self) -> None:
+        pass
+
+
+def test_setup_trains_against_a_remote_generator(patched_factories) -> None:
+    """policy.generation.remote: connect instead of building, and hand over endpoints."""
+    from nemo_rl.components.api import GeneratorAPI, GeneratorInfo, api_capabilities
+    from nemo_rl.components.client import ComponentClient
+    from nemo_rl.data_plane.interfaces import TQConnection, TQEndpoint
+
+    mc = _gym_vllm_config()
+    mc.env["should_use_nemo_gym"] = True
+    mc.policy["generation"]["vllm_cfg"].update(
+        {"async_engine": True, "expose_http_server": True}
+    )
+    mc.policy["generation"]["remote"] = {
+        "endpoint": "http://gen-a.example.org:9000",
+        "run_id": "run-1",
+    }
+    mc.token_capture.enabled = True
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    transport = _RecordingTransport(
+        GeneratorInfo(
+            backend="vllm",
+            model_name="test-model",
+            world_size=2,
+            capabilities=tuple(api_capabilities(GeneratorAPI)),
+            openai_base_urls=("http://gen-a.example.org:8000/v1",),
+        )
+    )
+    remote = ComponentClient(GeneratorAPI, transport)
+    endpoint = TQEndpoint(
+        role="TransferQueueController",
+        server_id="controller",
+        host="trainer.example.org",
+        ports={"request": 5000},
+    )
+    connection = TQConnection(
+        controller=endpoint, storage_units={}, storage_config={"num_storage_units": 1}
+    )
+
+    with (
+        TestSetup._gym_patches(),
+        patch.object(
+            sc_setup_mod, "connect_remote_generator", return_value=remote
+        ) as connect,
+        patch(
+            "nemo_rl.data_plane.adapters.transfer_queue.export_tq_connection",
+            return_value=connection,
+        ),
+        patch.object(sc_setup_mod, "ray"),
+        patch(
+            "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+            return_value=[MagicMock(name="finalizer_0")],
+        ),
+    ):
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Read while the patch is active; leaving the block restores the real one.
+        gym_kwargs = sc_setup_mod.build_nemo_gym_actors.call_args.kwargs
+
+    # The generator is connected to, never built here, and the cluster holds no
+    # inference GPUs.
+    connect.assert_called_once_with(mc)
+    patched_factories["_build_generation"].assert_not_called()
+    assert patched_factories["_build_clusters"].call_args.kwargs == {
+        "remote_generation": True
+    }
+    assert actor_args.gen_handle is remote
+    # Gym reaches the generator's own OpenAI servers.
+    assert gym_kwargs["base_urls"] == ["http://gen-a.example.org:8000/v1"]
+    # Weights still go through a synchronizer, which is not attached to the client.
+    weight_sync = patched_factories["create_weight_synchronizer"].return_value
+    weight_sync.init_communicator.assert_called_once()
+    assert (
+        patched_factories["create_weight_synchronizer"].call_args.kwargs["generation"]
+        is remote
+    )
+    # Token capture is sent as JSON, with this deployment's TQ endpoints.
+    (capture,) = [
+        inputs for op, inputs in transport.calls if op == "start_token_capture"
+    ]
+    dp_cfg = capture["dp_cfg"]
+    assert json.loads(json.dumps(dp_cfg)) == dp_cfg
+    assert dp_cfg["connection"]["controller"]["host"] == "trainer.example.org"
+    assert dp_cfg["backend"] == mc.data_plane["backend"]
+    assert capture["staging_partition"] == mc.token_capture.staging_partition
 
 
 class TestStartupOverlap:
@@ -6042,7 +6161,7 @@ class TestRealQuantSetup:
     ):
         mc = self._vllm_config_with_user_quantization_config(user_config)
 
-        with patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation:
+        with patch("nemo_rl.models.generation.vllm.VllmGeneration") as vllm_generation:
             sc_setup_mod._build_generation(
                 MagicMock(), mc, quantization_config=dict(_REAL_QUANT_CONFIG)
             )
@@ -6059,7 +6178,7 @@ class TestRealQuantSetup:
         mc = self._vllm_config_with_user_quantization_config({"x": 1})
 
         with (
-            patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation,
+            patch("nemo_rl.models.generation.vllm.VllmGeneration") as vllm_generation,
             pytest.raises(ValueError, match="conflicts"),
         ):
             sc_setup_mod._build_generation(
@@ -7387,7 +7506,7 @@ def test_token_capture_megatron_registers_media_columns_only_for_multimodal(
             sc_setup_mod, "build_nemo_gym_actors", return_value=fake_gym_actor
         ) as mock_spinup,
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-        patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+        patch("nemo_rl.models.generation.megatron.MegatronGeneration") as mock_megatron,
         patch.object(sc_setup_mod, "ray"),
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -7423,8 +7542,9 @@ def test_token_capture_megatron_registers_media_columns_only_for_multimodal(
     finalizer_config = mock_finalizers.call_args.args[1]
     assert finalizer_config.capture_media is multimodal
     actor_args.gen_handle.setup_token_capture.assert_called_once()
-    setup_args, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
-    assert setup_args[1] == mc.token_capture.staging_partition
+    # Setup calls the generator through its role API, which passes named inputs.
+    _, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
+    assert setup_kwargs["staging_partition"] == mc.token_capture.staging_partition
     assert setup_kwargs["capture_media"] is multimodal
     assert setup_kwargs["media_family"] == ("omni" if multimodal else None)
     assert setup_kwargs["top_logprobs"] == 0
@@ -7927,7 +8047,7 @@ def _trtllm_sc_config():
 def test_build_generation_passes_trtllm_config():
     mc = _trtllm_sc_config()
     cluster = MagicMock()
-    with patch.object(sc_setup_mod, "TrtllmGeneration") as constructor:
+    with patch("nemo_rl.models.generation.trtllm.TrtllmGeneration") as constructor:
         generation, _ = _REAL_BUILD_GENERATION(cluster, mc)
     constructor.assert_called_once_with(cluster=cluster, config=mc.policy["generation"])
     generation.finish_generation.assert_called_once_with()
@@ -8123,7 +8243,10 @@ def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
     mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
 
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    trtllm_generation_cls = sc_setup_mod.TrtllmGeneration
+    # Setup imports no generation backend; load the one under test directly.
+    from nemo_rl.models.generation.trtllm import TrtllmGeneration
+
+    trtllm_generation_cls = TrtllmGeneration
 
     generation = trtllm_generation_cls.__new__(trtllm_generation_cls)
     generation._disagg_actors = []
@@ -8156,3 +8279,118 @@ def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
         "_build_trainer",
     ]:
         patched_factories[name].assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "vllm_s3_sparse"])
+def test_sparse_refit_rejects_a_resume(transport):
+    """vLLM restarts from model_name, so deltas against the restored trainer
+    weights would land on the wrong weights with nothing to correct them."""
+    with pytest.raises(ValueError, match="cannot resume from a checkpoint"):
+        sc_setup_mod._reject_sparse_refit_resume(
+            {"backend": "vllm", "refit_transport": transport}, "/ckpt/step_3"
+        )
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "checkpoint_path"),
+    [
+        ({"backend": "vllm", "refit_transport": "vllm_zmq_sparse"}, None),
+        ({"backend": "vllm", "refit_transport": None}, "/ckpt/step_3"),
+        ({"backend": "vllm", "refit_transport": "nixl"}, "/ckpt/step_3"),
+        ({"backend": "megatron", "refit_transport": "mcore"}, "/ckpt/step_3"),
+    ],
+)
+def test_sparse_refit_resume_check_allows_other_runs(
+    generation_config, checkpoint_path
+):
+    sc_setup_mod._reject_sparse_refit_resume(generation_config, checkpoint_path)
+
+
+def test_sparse_refit_resume_fails_before_any_cluster_is_built(
+    tmp_path, patched_factories
+):
+    """A sparse-refit resume must stop setup before it reserves GPUs or starts vLLM."""
+    mc = _make_master_config(megatron_enabled=True)
+    generation = mc.policy["generation"]
+    generation["refit_transport"] = "vllm_zmq_sparse"
+    generation["vllm_cfg"].update(
+        precision="bfloat16",
+        kv_cache_dtype="auto",
+        async_engine=True,
+        expose_http_server=True,
+    )
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = str(tmp_path / "step_3")
+    checkpointer.load_training_info.return_value = vars(_save_state())
+    checkpointer.get_resume_paths.return_value = (None, None)
+
+    with (
+        patch.object(sc_setup_mod, "CheckpointManager", return_value=checkpointer),
+        pytest.raises(ValueError, match="cannot resume from a checkpoint"),
+    ):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+
+
+def _sc_sparse_refit_recipe(overrides: list[str]) -> dict:
+    """The SC delta-weight nightly recipe, resolved with CLI-style overrides."""
+    register_omegaconf_resolvers()
+    recipe = Path(__file__).resolve().parents[3] / (
+        "examples/configs/recipes/llm/"
+        "grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller.yaml"
+    )
+    merged = OmegaConf.merge(load_config(recipe), OmegaConf.from_dotlist(overrides))
+    return OmegaConf.to_container(merged, resolve=True)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        # SC runs vLLM's async engine, whose sparse refit routes live on its HTTP
+        # server; checked at load time, before any engine starts.
+        (["policy.generation.vllm_cfg.expose_http_server=false"], "expose_http_server"),
+        # Dynamo turns the async engine on later in setup.
+        (
+            [
+                "policy.generation.vllm_cfg.async_engine=false",
+                "policy.generation.vllm_cfg.expose_http_server=false",
+                "policy.generation.dynamo=true",
+            ],
+            "expose_http_server",
+        ),
+        # An FP8 KV cache (which needs FP8 weights); sparse refit sends no KV scales.
+        (
+            [
+                "policy.generation.vllm_cfg.kv_cache_dtype=fp8",
+                "policy.generation.vllm_cfg.precision=fp8",
+            ],
+            "FP8 KV cache",
+        ),
+        (["policy.generation.colocated.enabled=true"], "colocated generation"),
+    ],
+)
+def test_sc_sparse_refit_rejects_unsupported_setups_at_load(
+    monkeypatch, overrides, message
+):
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    with pytest.raises(ValueError, match=message):
+        validate_config(
+            _sc_sparse_refit_recipe(overrides),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+            config_type=MasterConfig,
+        )
+
+
+def test_sc_sparse_refit_allows_gym_to_turn_on_the_http_server(monkeypatch):
+    """NeMo-Gym setup turns the HTTP server on itself, so it may be unset at load."""
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    config = _sc_sparse_refit_recipe(
+        [
+            "policy.generation.vllm_cfg.expose_http_server=false",
+            "env.should_use_nemo_gym=true",
+        ]
+    )
+    validate_config(
+        config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )

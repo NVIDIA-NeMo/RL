@@ -244,13 +244,13 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
 
 def run_probe() -> None:
     """Install the probe hooks on the shared SC launcher and run GRPO."""
-    load_config = entrypoint_utils._load_config
+    load_recipe = entrypoint_utils.load_recipe
     watch_controller = entrypoint_utils.run_with_controller_liveness_watch
 
     def load_probe_config(
         config_path: str, overrides: list[str], *, simulator: SimulatorConfig | None
     ) -> MasterConfig:
-        config = load_config(config_path, overrides, simulator=simulator)
+        config = load_recipe(config_path, overrides, simulator=simulator)
         return validate_probe_config(config)
 
     def watch_probe_controller(
@@ -270,7 +270,7 @@ def run_probe() -> None:
 
     with (
         patch.object(entrypoint_utils, "SingleControllerActor", _RefitProbeController),
-        patch.object(entrypoint_utils, "_load_config", load_probe_config),
+        patch.object(entrypoint_utils, "load_recipe", load_probe_config),
         patch.object(
             entrypoint_utils,
             "run_with_controller_liveness_watch",

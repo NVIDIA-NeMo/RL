@@ -64,7 +64,7 @@ def test_the_warmup_runs_setup_arguments_and_its_wait_is_timed():
     asyncio.run(_start_and_wait(ctrl))
 
     ctrl._trainer.warmup_first_pass.assert_called_once_with(
-        ctrl._loss_fn,
+        loss_fn=ctrl._loss_fn,
         train_fields=("input_ids", "sample_mask"),
         run_logprobs=True,
         seqlens=None,
