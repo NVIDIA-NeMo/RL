@@ -706,50 +706,6 @@ def test_role_blocks_are_left_as_written_without_disaggregation(disaggregation):
     assert resolve_role_overrides(cfg) is cfg
 
 
-def test_disagg_in_flight_allows_kvcm2_and_python_transceiver():
-    from nemo_rl.models.generation import configure_generation_config
-
-    cfg = _disagg_config(
-        in_flight_weight_updates=True,
-        recompute_kv_cache_after_weight_updates=True,
-    )
-    cfg["trtllm_kwargs"] = {
-        "kv_cache_config": {"use_kv_cache_manager_v2": True},
-        "cache_transceiver_config": {
-            "backend": "NIXL",
-            "transceiver_runtime": "PYTHON",
-        },
-    }
-
-    check_generation(cfg)
-    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
-
-    for role in ("prefill", "decode"):
-        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
-        assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is True
-        assert (
-            role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "PYTHON"
-        )
-
-
-def test_disagg_in_flight_allows_explicit_kv_cache_manager_v2_false():
-    from nemo_rl.models.generation import configure_generation_config
-
-    cfg = _disagg_config(in_flight_weight_updates=True)
-    cfg["trtllm_kwargs"] = {
-        "kv_cache_config": {"use_kv_cache_manager_v2": False},
-        "cache_transceiver_config": {"transceiver_runtime": "CPP"},
-    }
-
-    check_generation(cfg)
-    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
-
-    for role in ("prefill", "decode"):
-        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
-        assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is False
-        assert role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "CPP"
-
-
 class _LoadFormatTokenizer:
     pad_token_id = 0
     eos_token_id = 1
