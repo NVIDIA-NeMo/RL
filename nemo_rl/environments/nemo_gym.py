@@ -1428,6 +1428,9 @@ class NemoGym(EnvironmentInterface):
         initial_global_config_dict["port_range_low"] = _gym_port_low
         initial_global_config_dict["port_range_high"] = _gym_port_high
 
+        # The image sets UV_PYTHON, which `uv pip install` would follow instead of a server
+        # venv built with a different interpreter. Point pip at the venv it installs into.
+        initial_global_config_dict.setdefault("uv_pip_set_python", True)
         initial_global_config_dict.setdefault(
             "global_aiohttp_connector_limit_per_host", 16_384
         )
