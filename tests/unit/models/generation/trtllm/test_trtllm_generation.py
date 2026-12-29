@@ -706,51 +706,11 @@ def test_role_blocks_are_left_as_written_without_disaggregation(disaggregation):
     assert resolve_role_overrides(cfg) is cfg
 
 
-@pytest.mark.parametrize("use_v2", [True, "auto"])
-@pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
-def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location):
-    kv_cfg = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
-    if location == "shared":
-        cfg = _disagg_config(in_flight_weight_updates=True)
-        cfg["trtllm_kwargs"] = kv_cfg
-    else:
-        cfg = _disagg_config(
-            in_flight_weight_updates=True, **{location: {"trtllm_kwargs": kv_cfg}}
-        )
-
-    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        check_generation(cfg)
-
-
-@pytest.mark.parametrize("runtime", ["PYTHON", "auto", "cpp"])
-@pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
-def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location):
-    tx_cfg = {"cache_transceiver_config": {"transceiver_runtime": runtime}}
-    if location == "shared":
-        cfg = _disagg_config(in_flight_weight_updates=True)
-        cfg["trtllm_kwargs"] = tx_cfg
-    else:
-        cfg = _disagg_config(
-            in_flight_weight_updates=True, **{location: {"trtllm_kwargs": tx_cfg}}
-        )
-
-    with pytest.raises(ValueError, match="transceiver_runtime"):
-        check_generation(cfg)
-
-
-def test_aggregated_in_flight_rejects_explicit_kv_cache_manager_v2():
-    cfg = _config(in_flight_weight_updates=True)
-    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
-
-    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        check_generation(cfg)
-
-
-def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver():
+def test_disagg_in_flight_allows_kvcm2_and_python_transceiver():
     from nemo_rl.models.generation import configure_generation_config
 
     cfg = _disagg_config(
-        in_flight_weight_updates=False,
+        in_flight_weight_updates=True,
         recompute_kv_cache_after_weight_updates=True,
     )
     cfg["trtllm_kwargs"] = {
