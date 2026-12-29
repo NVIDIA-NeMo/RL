@@ -49,6 +49,28 @@ class ReplayGate:
     layer: Optional[int]  # index i of the ``layers.<i>`` decoder block owning the gate
     num_experts: Optional[int]
     handle: RouterReplay
+    # ``routed_experts`` slot of each visit, in order; None unless the model is looped.
+    slots: Optional[list[int]] = None
+
+
+def loop_visit_slots(model: nn.Module, layer: Optional[int]) -> Optional[list[int]]:
+    """Slots a decoder layer occupies in the rollout's per-visit ``routed_experts``.
+
+    vLLM emits one slot per layer *visit*: the prelude, every cycle of the loop block, then
+    the coda. Returns None when the model is not looped.
+    """
+    config = getattr(model, "config", None)
+    config = getattr(config, "text_config", config)
+    cycles = getattr(config, "loop_cycles", None)
+    if layer is None or not isinstance(cycles, int) or cycles < 2:
+        return None
+    prelude = config.loop_prelude_layers
+    loop = config.loop_layers
+    if layer < prelude:
+        return [layer]
+    if layer < prelude + loop:
+        return [layer + cycle * loop for cycle in range(cycles)]
+    return [layer + (cycles - 1) * loop]
 
 
 def require_automodel_moe_model(
@@ -98,6 +120,9 @@ def _replaying_apply(handle: RouterReplay, indices: torch.Tensor) -> torch.Tenso
         return RouterReplay.apply(handle, indices)
     handle._nrl_consulted = True
     target, keep_live = replay
+    if target.dim() == indices.dim() + 1:
+        # Looped layer: the model sets ``handle.visit`` before each run.
+        target, keep_live = target[:, handle.visit], keep_live[:, handle.visit]
     if target.shape != indices.shape:
         raise ValueError(
             f"Replay indices shape {tuple(target.shape)} does not match the gate selection "
@@ -128,6 +153,7 @@ def router_replay_gates(model: nn.Module) -> list[ReplayGate]:
             ReplayGate(
                 name=name,
                 layer=_decoder_layer_index(name),
+                slots=loop_visit_slots(model, _decoder_layer_index(name)),
                 # The standard Gate names it n_experts; Gemma4Gate names it num_experts.
                 num_experts=getattr(module, "n_experts", None)
                 or getattr(module, "num_experts", None),
@@ -137,14 +163,27 @@ def router_replay_gates(model: nn.Module) -> list[ReplayGate]:
     return gates
 
 
-def _payload_layers(gates: list[ReplayGate], num_payload_layers: int) -> list[int]:
-    """Which ``routed_experts`` layer slot each gate replays.
+def _payload_layers(
+    gates: list[ReplayGate], num_payload_layers: int
+) -> list[list[int]]:
+    """Which ``routed_experts`` layer slots each gate replays (one per run of the gate).
 
     vLLM may emit one slot per MoE layer, or one per decoder layer (hybrid models such as
     NemotronH also count Mamba/attention layers); the latter is indexed by decoder layer.
+    A looped model has one slot per layer visit; its gates carry their own ``slots``.
     """
+    if any(gate.slots is not None for gate in gates):
+        if (
+            any(gate.slots is None for gate in gates)
+            or max(slot for gate in gates for slot in gate.slots) >= num_payload_layers
+        ):
+            raise ValueError(
+                f"routed_experts has {num_payload_layers} layer visit slots, which do not cover "
+                f"the loop slots {[gate.slots for gate in gates]} of the MoE gates."
+            )
+        return [list(gate.slots) for gate in gates]
     if num_payload_layers == len(gates):
-        return list(range(len(gates)))
+        return [[i] for i in range(len(gates))]
     layers = [gate.layer for gate in gates if gate.layer is not None]
     if len(layers) != len(gates) or max(layers) >= num_payload_layers:
         raise ValueError(
@@ -152,7 +191,7 @@ def _payload_layers(gates: list[ReplayGate], num_payload_layers: int) -> list[in
             f"{len(gates)} MoE gates nor their decoder-layer indices "
             f"{[gate.layer for gate in gates]}."
         )
-    return layers
+    return [[layer] for layer in layers]
 
 
 def microbatch_routed_experts(
@@ -205,17 +244,20 @@ def _validated_targets(
     invalid row (partially negative, out of range, or repeating an expert) is corruption.
     """
     batch, seq, num_payload_layers, topk = routed_experts.shape
-    slots = _payload_layers(gates, num_payload_layers)
+    gate_slots = _payload_layers(gates, num_payload_layers)
+    # One target per gate run: a looped gate contributes one entry per visit.
+    slots = [slot for per_gate in gate_slots for slot in per_gate]
+    run_gates = [gate for gate, per_gate in zip(gates, gate_slots) for _ in per_gate]
     device = "cuda" if torch.cuda.is_available() else routed_experts.device
     targets = (
-        routed_experts[:, :, slots].reshape(batch * seq, len(gates), topk).to(device)
+        routed_experts[:, :, slots].reshape(batch * seq, len(slots), topk).to(device)
     )
     keep_live = (targets == ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL).all(
         dim=-1, keepdim=True
     )
     unbounded = torch.iinfo(torch.int64).max
     num_experts = torch.tensor(
-        [unbounded if g.num_experts is None else g.num_experts for g in gates],
+        [unbounded if g.num_experts is None else g.num_experts for g in run_gates],
         device=device,
     ).view(1, -1, 1)
     sorted_targets = torch.sort(targets, dim=-1)[0]
@@ -225,7 +267,7 @@ def _validated_targets(
     )
     if invalid.any():
         row, gate_idx = (int(i) for i in invalid.nonzero()[0])
-        gate = gates[gate_idx]
+        gate = run_gates[gate_idx]
         sample, local_token = divmod(row, seq)
         if cp_sharder is None:
             token = local_token
@@ -274,8 +316,18 @@ def replay_routes(
         gates, routed_experts, cp_sharder=cp_sharder, original_seq_len=original_seq_len
     )
     try:
-        for i, gate in enumerate(gates):
-            gate.handle._nrl_replay = (targets[:, i], keep_live[:, i])
+        run = 0
+        for gate in gates:
+            if gate.slots is None:
+                gate.handle._nrl_replay = (targets[:, run], keep_live[:, run])
+                run += 1
+            else:
+                visits = len(gate.slots)
+                gate.handle._nrl_replay = (
+                    targets[:, run : run + visits],
+                    keep_live[:, run : run + visits],
+                )
+                run += visits
             gate.handle._nrl_consulted = False
         yield keep_live
         # A gate class that builds a RouterReplay handle but never calls
