@@ -1,0 +1,29 @@
+# Matched Sudoku run with Megatron training and colocated vLLM diffusion generation.
+defaults: just_grpo-sudoku6x6-4n8g-megatron-inference-long.yaml
+policy:
+  generation:
+    backend: vllm
+    refit_transport: null
+    worker_extension_cls_fqn: just_grpo.generation.reference_vllm.ReferenceVllmWorker
+    vllm_cfg:
+      async_engine: false
+      enforce_eager: true
+      gpu_memory_utilization: 0.35
+      max_model_len: 2048
+      enable_prefix_caching: false
+    vllm_kwargs:
+      max_num_seqs: 32
+      diffusion_config:
+        canvas_length: ${just_grpo.sampling.block_size}
+        max_denoising_steps: ${just_grpo.sampling.max_steps}
+        temperature: ${just_grpo.sampling.temperature}
+        selection_policy: ${just_grpo.sampling.selection_policy}
+        confidence_threshold: ${just_grpo.sampling.threshold}
+        return_entropy: ${just_grpo.sampling.returns_entropy}
+        return_reveal_steps: ${just_grpo.sampling.returns_reveal_steps}
+just_grpo:
+  runtime: reference_vllm
+logger:
+  log_dir: results/just_grpo_sudoku6x6_megatron_vllm
+  wandb:
+    name: ${oc.env:WANDB_RUN_NAME,just_grpo_sudoku6x6_megatron_vllm}
