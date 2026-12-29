@@ -1,0 +1,17 @@
+# GRPO on math problems with the shared-prompt update. Run it with run_grpo.py of this project.
+defaults: ../../../examples/configs/grpo_math_1B.yaml
+
+policy:
+  worker_extension_cls_fqn: prompt_side_gradient.worker_extension.SharedPromptPolicyWorker
+  # A microbatch then holds the responses of one prompt, whose tokens are prefilled once.
+  train_micro_batch_size: ${grpo.num_generations_per_prompt}
+  prompt_gradient:
+    # "exact": backward pass on every prompt position, the gradient of the ordinary update.
+    # "detached": no backward pass on the prompt. "sparse": on the positions selected below.
+    mode: exact
+    # Sparse mode only: the first and last prompt positions, and the fraction of
+    # block_size-position blocks with the largest key and value gradient.
+    num_leading_positions: 0
+    num_trailing_positions: 0
+    block_fraction: 0.0
+    block_size: 256
