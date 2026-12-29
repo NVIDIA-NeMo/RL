@@ -1,0 +1,33 @@
+defaults: ./vlm_grpo_3B.yaml
+grpo:
+  num_prompts_per_step: 16
+  num_generations_per_prompt: 8
+  # SC carries one media payload per completion through TransferQueue.
+  deduplicate_multimodal_data: false
+  val_at_start: true
+  val_at_end: true
+  async_grpo: null
+checkpointing:
+  metric_name: null
+  save_data_plane: true
+policy:
+  is_vlm: true
+  dynamic_batching:
+    enabled: false
+  generation:
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 1
+    vllm_cfg:
+      async_engine: true
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
