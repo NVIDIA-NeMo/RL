@@ -5169,7 +5169,15 @@ class TestSetupReferenceModelState:
 class TestFinalizeMegatronSetup:
     """Tests for finalize_megatron_setup function."""
 
-    @pytest.mark.parametrize("use_gigatoken", [None, False, True])
+    @pytest.mark.parametrize(
+        ("tokenizer", "expected_name", "use_gigatoken"),
+        [
+            (None, "test-model", False),
+            ({"use_gigatoken": False}, "test-model", False),
+            ({"use_gigatoken": True}, "test-model", True),
+            ({"name": "test-instruct"}, "test-instruct", False),
+        ],
+    )
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
@@ -5182,6 +5190,8 @@ class TestFinalizeMegatronSetup:
         mock_build_tokenizer,
         mock_update_model_config,
         mock_pg_collection,
+        tokenizer,
+        expected_name,
         use_gigatoken,
     ):
         """Test basic finalize_megatron_setup."""
@@ -5216,8 +5226,8 @@ class TestFinalizeMegatronSetup:
                 },
             }
         }
-        if use_gigatoken is not None:
-            config["tokenizer"] = {"use_gigatoken": use_gigatoken}
+        if tokenizer is not None:
+            config["tokenizer"] = tokenizer
 
         result = finalize_megatron_setup(
             config=config,
@@ -5240,9 +5250,9 @@ class TestFinalizeMegatronSetup:
         mock_get_model_config.assert_called_once_with(mock_model)
         assert mock_update_model_config.call_args.args[1] is runtime_model_config
         mock_build_tokenizer.assert_called_once()
-        assert mock_build_tokenizer.call_args.args[0].use_gigatoken is bool(
-            use_gigatoken
-        )
+        tokenizer_config = mock_build_tokenizer.call_args.args[0]
+        assert tokenizer_config.tokenizer_model == expected_name
+        assert tokenizer_config.use_gigatoken is use_gigatoken
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
         )
