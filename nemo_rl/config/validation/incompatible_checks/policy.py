@@ -144,6 +144,17 @@ def _check_automodel(
                 f"but the recipe set automodel_kwargs.attn_implementation={attn_implementation}."
             )
 
+    # context parallel relies on torch's DTensor SDPA dispatch; other explicit
+    # attention implementations bypass it and attend only to the local shard
+    cp_size = automodel.get("context_parallel_size", 1)
+    attn_impl_override = automodel_kwargs.get("attn_implementation")
+    if cp_size > 1 and attn_impl_override is not None and attn_impl_override != "sdpa":
+        raise ValueError(
+            f"{path}.automodel_cfg.context_parallel_size={cp_size} requires "
+            f"{path}.automodel_cfg.automodel_kwargs.attn_implementation='sdpa', "
+            f"but the recipe set {attn_impl_override!r}."
+        )
+
     # single controller dynamic batching
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
