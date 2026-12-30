@@ -29,15 +29,27 @@ exit_if_max_steps_reached
 
 cd $PROJECT_ROOT
 
-# Match the non-capture recipe's original DAPO split, not Gym's deduplicated variant.
-(
-    cd 3rdparty/Gym-workspace/Gym
-    mkdir -p data/math_with_judge
-    uv run --project "$PROJECT_ROOT" python resources_servers/math_with_judge/prepare_bytedtsinghua_dapo17k_aime24.py
-    # The standalone converter omits the routing field normally added by ng_prepare_data.
-    jq -ce '.task_source = "math_with_judge_simple_agent" | .responses_create_params.input |= [{role: "user", content: .}]' \
-        data/dapo17k_bytedtsinghua_train.jsonl > data/math_with_judge/dapo17k_train.jsonl
-)
+# Match the non-capture split without exporting a second training file or unused AIME24 rows.
+uv run python - <<'PY'
+import json
+from pathlib import Path
+
+from datasets import load_dataset
+
+train = load_dataset("BytedTsinghua-SIA/DAPO-Math-17k", split="train")
+output = Path("3rdparty/Gym-workspace/Gym/data/math_with_judge/dapo17k_train.jsonl")
+output.parent.mkdir(parents=True, exist_ok=True)
+with output.open("w", encoding="utf-8") as f:
+    for row in train.select_columns(["prompt", "reward_model"]):
+        question = row["prompt"][0]["content"]
+        task = {
+            "responses_create_params": {"input": [{"role": "user", "content": question}]},
+            "question": question,
+            "expected_answer": row["reward_model"]["ground_truth"],
+            "task_source": "math_with_judge_simple_agent",
+        }
+        f.write(json.dumps(task, ensure_ascii=False, separators=(",", ":")) + "\n")
+PY
 
 # Token capture is only wired up on the SingleController path.
 uv run examples/run_single_controller.py \
