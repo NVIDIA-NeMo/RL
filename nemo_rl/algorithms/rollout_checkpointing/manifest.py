@@ -397,6 +397,13 @@ def bootstrap_compatibility_identity(
         forest = capture.get("forest")
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
+    generation = dumped.get("policy", {}).get("generation")
+    vllm_cfg = generation.get("vllm_cfg") if generation else None
+    if vllm_cfg is not None:
+        if vllm_cfg.get("tito_interface") is False:
+            vllm_cfg.pop("tito_interface")
+        if vllm_cfg.get("tito_reject_root_reasons") == []:
+            vllm_cfg.pop("tito_reject_root_reasons")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

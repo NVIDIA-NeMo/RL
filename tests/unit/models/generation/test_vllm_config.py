@@ -608,3 +608,72 @@ def test_hf_overrides_policy_nested_mapping_is_not_aliased() -> None:
 def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
     with pytest.raises(ValueError, match="must be a mapping"):
         merge_vllm_hf_overrides({"hf_overrides": "oops"}, {})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"async_engine": False, "expose_http_server": True},
+        {"async_engine": True, "expose_http_server": False},
+    ],
+)
+def test_tito_interface_rejects_settings_that_cannot_serve_it(fields) -> None:
+    with pytest.raises(ValueError, match="tito_interface"):
+        validate_vllm_async_actor_settings(
+            cast(VllmConfig, {"vllm_cfg": {"tito_interface": True, **fields}})
+        )
+
+
+@pytest.mark.parametrize("mode", ["raw_logits", "processed_logits"])
+@pytest.mark.parametrize("source", ["vllm_cfg", "vllm_kwargs"])
+def test_tito_interface_rejects_logits(mode, source) -> None:
+    config = {
+        "vllm_cfg": {
+            "tito_interface": True,
+            "async_engine": True,
+            "expose_http_server": True,
+        },
+        "vllm_kwargs": {},
+    }
+    config[source]["logprobs_mode"] = mode
+    with pytest.raises(ValueError, match="requires log probabilities"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, config))
+    config["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
+    validate_vllm_async_actor_settings(cast(VllmConfig, config))
+
+
+def test_tito_interface_rejects_dynamo() -> None:
+    with pytest.raises(ValueError, match="native server, not Dynamo"):
+        validate_vllm_async_actor_settings(
+            cast(
+                VllmConfig,
+                {
+                    "dynamo": True,
+                    "vllm_cfg": {
+                        "tito_interface": True,
+                        "async_engine": True,
+                        "expose_http_server": True,
+                    },
+                },
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"tito_reject_root_reasons": ["no_prefix_match"]}, "requires"),
+        (
+            {
+                "tito_interface": True,
+                "async_engine": True,
+                "expose_http_server": True,
+                "tito_reject_root_reasons": ["first_call"],
+            },
+            "first_call",
+        ),
+    ],
+)
+def test_tito_root_rejection_rejects_unusable_settings(fields, match) -> None:
+    with pytest.raises(ValueError, match=match):
+        validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": fields}))
