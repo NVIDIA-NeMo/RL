@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 
@@ -28,9 +29,10 @@ def validate_config(
     config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
 ) -> ConfigT:
     """Validate a resolved configuration and return the model used by the entrypoint."""
-    # Eval datasets do not use the training data.train layout.
+    # Outdated config checks apply only to training YAML files.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)
     validated = config_type.model_validate(config)
+    check_incompatible_config(validated, entrypoint=entrypoint)
     check_unsupported_feature(validated, entrypoint=entrypoint)
     return validated

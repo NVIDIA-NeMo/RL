@@ -685,6 +685,18 @@ def test_reward_settings_reject_invalid_records(state):
         CaptureRewardSettings.from_state(state)
 
 
+@pytest.mark.parametrize("token_ids", [None, {}, {"unwanted": None}, {"unwanted": []}])
+def test_saved_unwanted_token_penalty_requires_ids(token_ids):
+    state = {
+        "version": 2,
+        "penalties": {"penalize_unwanted_tokens": True, "token_ids": token_ids},
+        "effort": None,
+        "length_penalty": None,
+    }
+    with pytest.raises(ValueError, match=r"reward_penalties\.token_ids\.unwanted"):
+        CaptureRewardSettings.from_state(state)
+
+
 def _think_settings(open_id, close_id, tags=("<think>", "</think>")):
     return CaptureRewardSettings.from_configs(
         RewardPenaltyConfig(

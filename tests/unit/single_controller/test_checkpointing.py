@@ -43,7 +43,7 @@ import os
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional, Union
@@ -124,7 +124,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfig,
     ForestConfigDisabled,
     TokenCaptureConfig,
-    validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
@@ -133,6 +132,8 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     StepAssembly as _StepAssembly,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import ResponseDatasetConfig
 from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.interfaces import DatumSpec
@@ -151,7 +152,7 @@ from nemo_rl.environments.gym_checkpoint_coordinator import (
     GymCheckpointNotReady,
     GymCheckpointOperationError,
 )
-from nemo_rl.experience.rollout_manager import RolloutManager
+from nemo_rl.experience.rollout_manager import RolloutManager, ValidationRollout
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
     ROLLOUT_RECOVERY_STATE_FILENAME,
@@ -1091,7 +1092,7 @@ def _actor_master_config(
     """MasterConfig for in-process SingleControllerActor tests.
 
     All fields are populated (init_tmp_checkpoint dumps the whole config to
-    config.yaml); values satisfy validate_single_controller_config.
+    config.yaml).
     """
     sampler_cfg = (
         WindowedSamplerConfig(max_staleness_versions=1)
@@ -2179,7 +2180,7 @@ class TestSaveTrigger:
             mc.policy["megatron_cfg"] = megatron_cfg
 
         with pytest.raises(ValueError, match="checkpoint.async_save=true"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_deferred_finalize_accepts_megatron_async_save(self, tmp_path):
         mc = _actor_master_config(tmp_path, defer_finalize=True)
@@ -2188,7 +2189,7 @@ class TestSaveTrigger:
             "checkpoint": {"async_save": True},
         }
 
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_deferred_finalize_rejects_rollout_snapshots(self, tmp_path):
         mc = _actor_master_config(
@@ -2200,14 +2201,20 @@ class TestSaveTrigger:
         }
 
         with pytest.raises(ValueError, match="rollout_checkpointing"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("on_trainer_checkpoint", [True, False])
     def test_deferred_finalize_allows_only_deadline_turn_snapshots(
         self, tmp_path, on_trainer_checkpoint
     ):
         """Only a snapshot after each trainer checkpoint needs step_N published early."""
-        mc = _actor_master_config(tmp_path, defer_finalize=True)
+        mc = _actor_master_config(
+            tmp_path,
+            defer_finalize=True,
+            token_capture_enabled=True,
+            checkpoint_must_save_by="01:00:00:00",
+        )
+        mc.env["should_use_nemo_gym"] = True
         mc.policy["megatron_cfg"] = {
             "enabled": True,
             "checkpoint": {"async_save": True},
@@ -2217,9 +2224,9 @@ class TestSaveTrigger:
 
         if on_trainer_checkpoint:
             with pytest.raises(ValueError, match="snapshot_on_trainer_checkpoint"):
-                validate_single_controller_config(mc)
+                check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestFinalizerStateRelease:
@@ -5568,7 +5575,118 @@ class TestMetricName:
         )
 
         with pytest.raises(ValueError, match="require validation to be enabled"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        ("training_limit", "validation_limit", "expected_peak"),
+        [(2, None, 2), (1, 2, 2), (4, 2, 2), (1, 8, 4)],
+    )
+    @pytest.mark.parametrize("max_samples", [4, None])
+    def test_validation_refills_slots_and_logs_in_prompt_order(
+        self,
+        tmp_path: Path,
+        training_limit: int,
+        validation_limit: int | None,
+        expected_peak: int,
+        max_samples: int | None,
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.async_rl.max_inflight_prompts = training_limit
+        mc.async_rl.max_inflight_val_prompts = validation_limit
+        mc.grpo.val_batch_size = 3
+        mc.grpo.max_val_samples = max_samples
+        mc.grpo.val_num_generations_per_prompt = 2
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            rewards = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            next_batch_started = asyncio.Event()
+            active = peak = 0
+
+            async def rollout(
+                sample: dict[str, int], *, validation: ValidationRollout
+            ) -> SimpleNamespace:
+                nonlocal active, peak
+                idx = sample["idx"]
+                active += 1
+                peak = max(peak, active)
+                # The next batch must start while prompt 0 is still running.
+                if idx == 0:
+                    await asyncio.wait_for(next_batch_started.wait(), timeout=5)
+                elif idx == 3:
+                    next_batch_started.set()
+                await asyncio.sleep(0)
+                active -= 1
+                return SimpleNamespace(
+                    completions=[
+                        SimpleNamespace(
+                            reward=rewards[idx][i],
+                            message_log=[
+                                {"role": "assistant", "content": f"{idx}-{i}"}
+                            ],
+                        )
+                        for i in range(validation.num_generations_per_prompt)
+                    ],
+                    rollout_metrics={"mean_gen_tokens_per_sample": idx + 1},
+                )
+
+            def batches() -> Iterator[BatchedDataDict]:
+                yield BatchedDataDict({"idx": [0, 1, 2]})
+                assert active > 0  # Fetch the next batch on demand.
+                yield BatchedDataDict({"idx": [3] if max_samples is None else [3, 4]})
+
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = batches()
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = rollout
+            try:
+                metrics = await actor._run_validation()
+                assert peak == expected_peak
+                assert actor._validation_completed_prompts == 4
+                assert metrics == {
+                    "accuracy": 0.5,
+                    "pass_k": 0.75,
+                    "num_samples": 8,
+                    "avg_length": 2.5,
+                }
+                logged = actor._logger.log_batched_dict_as_jsonl.call_args.args[0]
+                assert logged["rewards"] == [0, 0, 1, 0, 0, 1, 1, 1]
+                assert [log[0]["content"] for log in logged["content"]] == [
+                    f"{idx}-{i}" for idx in range(4) for i in range(2)
+                ]
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
+
+    def test_validation_cancelled_prompt_does_not_publish_metrics(
+        self, tmp_path: Path
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.policy["generation"].update(
+            val_temperature=0.5, val_top_p=1.0, val_top_k=None
+        )
+
+        async def check() -> None:
+            actor = _ACTOR_CLS(mc, _make_actor_args(), SetupTimingMetrics())
+            actor._val_dataloader = [BatchedDataDict({"idx": [0]})]
+            actor._val_env_handles = {}
+            actor._logger = MagicMock()
+            actor._rollout_manager.run_rollout = AsyncMock(
+                side_effect=asyncio.CancelledError
+            )
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await actor._run_validation()
+                actor._logger.log_metrics.assert_not_called()
+                actor._logger.log_batched_dict_as_jsonl.assert_not_called()
+            finally:
+                actor._checkpointer.shutdown()
+
+        asyncio.run(check())
 
     def test_validation_truncates_prompt_batch_and_omits_unknown_length(self, tmp_path):
         mc = _actor_master_config(tmp_path)
@@ -5606,7 +5724,7 @@ class TestMetricName:
         mc = _actor_master_config(tmp_path, metric_name="val:accuracy")
         mc.grpo.val_at_start = True
         with pytest.raises(ValueError, match="requires periodic or final validation"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("save_period", "periodic"), [(1, False), (4, False), (1, True), (4, True)]
@@ -5650,7 +5768,7 @@ class TestMetricName:
         mc.grpo.val_period = 2
         mc.checkpointing.keep_top_k = 1
         mc.checkpointing.ft_keep_latest_k = 2
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         validation_steps = []
 
         def seed(actor):
@@ -5679,7 +5797,7 @@ class TestMetricName:
         mc.grpo.val_period = 2
         mc.grpo.stop_at_validation_metric = "accuracy"
         mc.grpo.stop_at_validation_threshold = 0.75
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         def seed(actor):
             actor._run_validation = AsyncMock(return_value={"accuracy": 0.75})
@@ -5747,7 +5865,7 @@ class TestMetricName:
         )
 
         with pytest.raises(ValueError, match="requires train:<name> or val:<name>"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 # ── setup resume-path wiring ─────────────────────────────────────────────────

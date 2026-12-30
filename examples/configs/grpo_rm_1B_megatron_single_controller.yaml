@@ -13,12 +13,6 @@
 # See docs/guides/environments.md.
 defaults: grpo_math_1B_megatron_generation_colocated_single_controller.yaml
 
-policy:
-  generation:
-    mcore_generation_config:
-      # Required by refit_transport=mcore (set by the colocated exemplar).
-      refit_backend: nccl
-
 data:
   default:
     env_name: "reward_model"

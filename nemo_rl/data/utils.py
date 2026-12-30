@@ -18,10 +18,10 @@ from typing import Any, Callable, Optional, Union, cast
 import yaml
 from transformers import AutoProcessor, AutoTokenizer
 
+from nemo_rl.config.utils import get_required_env_names
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import (
     AllTaskProcessedDataset,
-    extract_necessary_env_names,
     load_preference_dataset,
     load_response_dataset,
     merge_datasets,
@@ -206,7 +206,7 @@ def setup_response_data(
     has_envs = env_configs is not None
     if has_envs:
         print("\n▶ Setting up envs...")
-        env_name_list = extract_necessary_env_names(data_config)
+        env_name_list = get_required_env_names(data_config)
         envs = {}
         for env_name in env_name_list:
             registered_env_name = "vlm" if is_vlm else env_name

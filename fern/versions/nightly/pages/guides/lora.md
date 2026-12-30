@@ -193,13 +193,14 @@ uv run examples/run_grpo.py policy.automodel_cfg.lora_cfg.enabled=true
 For Automodel training with synchronous vLLM generation, **native LoRA refit is the default**: NeMo RL sends only the factorized A/B tensors, replaces an in-memory vLLM adapter, and selects it on every generation request. The base model is loaded once and is not overwritten during adapter updates.
 
 Native refit currently supports the topology-default transport (colocated CUDA IPC or non-colocated NCCL) and matching BF16/FP16 trainer and rollout precision. It exports the trainer's LoRA tensors through the model's Automodel state-dict adapter when one is present, so custom model layouts such as grouped MoE are converted to conventional per-expert HF/PEFT factors with the orientation consumed by vLLM. It fails at setup for unsupported combinations such as asynchronous vLLM, vLLM's exposed HTTP server (NeMo Gym), speculative decoding, quantized rollout models, custom refit transports, DoRA, `moe_rank_scaling`, or Megatron LoRA. Models with dynamically updated MoE router bias fail before their first native refit rather than silently omitting that mutable state.
-Native refit also fails rather than silently dropping a trained module that the selected vLLM model implementation cannot apply. For example, Qwen2 does not expose `lm_head` as a native-LoRA module; configure its Automodel LoRA policy with `match_all_linear=false` and `exclude_modules=["*lm_head*"]`, or use merged refit.
+Native refit fails if the selected vLLM model implementation cannot apply a trained module. For example, Qwen2 does not expose `lm_head` as a native-LoRA module. Exclude it with `match_all_linear=false` and `exclude_modules=["*lm_head*"]`, or use merged refit.
+For AutoModel single-controller GRPO with tied input and output embeddings, you must exclude `lm_head` from the LoRA targets even with merged refit. The Qwen2.5 example selects only `target_modules=["*_proj"]` with `match_all_linear=false`.
 
 Individual recipes may still set `policy.automodel_cfg.automodel_kwargs.force_hf=true` for model-specific training or parallelization compatibility. That setting is independent of native refit; native refit itself accepts either HF-native LoRA names or names converted by a custom Automodel state-dict adapter.
 
 Native refit requires `policy.generation.backend: vllm`. Other rollout backends use the `merged` representation and must set `policy.generation.lora_refit_mode: merged`.
 
-The previous full-weight behavior remains available as an explicit compatibility or performance opt-in:
+[Single-controller GRPO](/guides/single-controller#automodel-lora) requires merged refit for both AutoModel and Megatron. For other GRPO runs, opt into full-weight refit with:
 
 ```yaml
 policy:

@@ -72,6 +72,7 @@ def test_every_entrypoint_validates_config(entrypoint):
         )
         assert name.split(".")[-1] not in {
             "check_outdated_config",
+            "check_incompatible_config",
             "check_unsupported_feature",
         }, f"{path} must not call {name} directly"
 
@@ -79,6 +80,7 @@ def test_every_entrypoint_validates_config(entrypoint):
 def test_validation_order(monkeypatch):
     stages = Mock()
     monkeypatch.setattr(validation, "check_outdated_config", stages.outdated)
+    monkeypatch.setattr(validation, "check_incompatible_config", stages.incompatible)
     monkeypatch.setattr(validation, "check_unsupported_feature", stages.unsupported)
 
     class Config(BaseModel):
@@ -93,6 +95,7 @@ def test_validation_order(monkeypatch):
     assert stages.mock_calls == [
         call.outdated(raw),
         call.schema(3),
+        call.incompatible(model, entrypoint=entrypoint),
         call.unsupported(model, entrypoint=entrypoint),
     ]
 
@@ -101,11 +104,14 @@ def test_eval_skips_training_dataset_migration(monkeypatch):
     class Config(BaseModel):
         data: dict[str, str]
 
+    check_incompatible = Mock()
     check_unsupported = Mock()
+    monkeypatch.setattr(validation, "check_incompatible_config", check_incompatible)
     monkeypatch.setattr(validation, "check_unsupported_feature", check_unsupported)
     raw = {"data": {"dataset_name": "eval"}}
     model = validate_config(raw, entrypoint=EntryPoint.EVAL, config_type=Config)
     assert model == Config(data=raw["data"])
+    check_incompatible.assert_called_once_with(model, entrypoint=EntryPoint.EVAL)
     check_unsupported.assert_called_once_with(model, entrypoint=EntryPoint.EVAL)
 
     with pytest.raises(ValueError, match="data has no train section"):

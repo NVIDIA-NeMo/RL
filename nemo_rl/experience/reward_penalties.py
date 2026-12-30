@@ -376,6 +376,13 @@ class CaptureRewardSettings:
                 f"unsupported capture reward_settings version={value['version']!r}"
             )
         penalties = RewardPenaltyConfig.model_validate(value["penalties"])
+        if penalties.penalize_unwanted_tokens and (
+            penalties.token_ids is None or not penalties.token_ids.unwanted
+        ):
+            raise ValueError(
+                "reward_penalties.token_ids.unwanted must be set when "
+                "reward_penalties.penalize_unwanted_tokens is true."
+            )
         effort = (
             EffortLevelsConfig.model_validate(value["effort"])
             if value["effort"] is not None

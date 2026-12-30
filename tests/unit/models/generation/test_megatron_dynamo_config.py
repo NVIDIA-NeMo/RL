@@ -18,25 +18,34 @@ from types import SimpleNamespace
 
 import pytest
 
-from nemo_rl.models.generation import (
-    configure_generation_config,
-    resolve_generation_class,
-)
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationInterface
-from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.generation.megatron import (
+    MegatronGeneration,
+    megatron_generation_cls,
+)
 from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
 from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     engine_widths,
     plan_megatron_engines,
-    reject_megatron_dynamo_outside_single_controller,
     role_overrides,
     validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoGeneration,
+)
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_single_controller_generation,
+    single_controller_config,
+)
+from tests.unit.models.generation.config_validation import (
+    check_generation as check_generation_settings,
 )
 
 pytestmark = pytest.mark.mcore
@@ -141,26 +150,34 @@ def test_role_layouts_never_reach_megatron_cfg() -> None:
 
 @pytest.mark.parametrize("backend", ["sglang", "trtllm", "dynamo"])
 def test_dynamo_switch_is_refused_for_backends_without_a_dynamo_path(backend) -> None:
-    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
-    with pytest.raises(ValueError, match=f"does not apply to backend='{backend}'"):
-        configure_generation_config({"backend": backend, "dynamo": True}, tokenizer)
+    with pytest.raises(
+        ValueError, match=f"Dynamo is not supported when using backend={backend}"
+    ):
+        check_generation_settings(
+            {
+                "backend": backend,
+                "dynamo": True,
+                "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                "trtllm_cfg": {"async_engine": True},
+            }
+        )
 
 
 def test_dynamo_switch_resolves_to_the_sibling_class() -> None:
-    assert resolve_generation_class(_megatron_config()) is MegatronDynamoGeneration
+    assert megatron_generation_cls(_megatron_config()) is MegatronDynamoGeneration
     assert issubclass(MegatronDynamoGeneration, GenerationInterface)
     assert not issubclass(MegatronDynamoGeneration, MegatronGeneration)
     plain = {**_megatron_config(), "dynamo": False}
-    assert resolve_generation_class(plain) is MegatronGeneration
+    assert megatron_generation_cls(plain) is MegatronGeneration
 
 
 def test_dynamo_switch_passes_generation_config_validation_for_megatron() -> None:
     """The shared ``dynamo`` switch also serves vLLM; its validation must not
     refuse the Megatron backend."""
     tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
-    config = configure_generation_config(
-        _megatron_config(stop_token_ids=None), tokenizer
-    )
+    generation = _megatron_config(stop_token_ids=None)
+    check_generation_settings(generation, megatron_cfg=MEGATRON_POLICY["megatron_cfg"])
+    config = configure_generation_config(generation, tokenizer)
     assert config["stop_token_ids"] == [1]
 
 
@@ -303,7 +320,7 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
 
     assert engine_width(policy, "prefill") == 2
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        engine_width(policy, "decode")
+        check_generation_settings(generation, megatron_cfg=policy["megatron_cfg"])
 
 
 @pytest.mark.parametrize(
@@ -537,17 +554,6 @@ def test_validation_rejects_native_refit_backends_the_engines_cannot_use(
         validate_megatron_dynamo_generation(config)
 
 
-def _master_config(generation: dict) -> SimpleNamespace:
-    """The fields MegatronGeneration.validate_settings reads, at accepted values."""
-    return SimpleNamespace(
-        policy=_policy(generation),
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
-        ),
-    )
-
-
 @pytest.mark.parametrize(
     "role_layouts",
     [
@@ -562,9 +568,9 @@ def test_megatron_generation_refuses_the_switch_until_rollouts_are_served(
     role_layouts,
 ) -> None:
     generation = _megatron_config(**role_layouts)
-    with pytest.raises(NotImplementedError, match="not served by MegatronGeneration"):
-        resolve_generation_class(generation).validate_settings(
-            _master_config(generation)
+    with pytest.raises(ValueError, match="dynamo=true.*SingleController rollouts"):
+        check_single_controller_generation(
+            single_controller_config(_policy(generation))
         )
 
 
@@ -572,51 +578,58 @@ def test_megatron_generation_names_an_unservable_shape_first() -> None:
     generation = _megatron_config()
     generation["disaggregation"]["enabled"] = False
     with pytest.raises(ValueError, match="disaggregation.enabled=true"):
-        resolve_generation_class(generation).validate_settings(
-            _master_config(generation)
+        check_single_controller_generation(
+            single_controller_config(_policy(generation))
         )
 
 
+@pytest.mark.parametrize(
+    "entrypoint",
+    [EntryPoint.GRPO, EntryPoint.DISTILLATION, EntryPoint.SINGLE_CONTROLLER],
+)
+def test_megatron_generation_requires_megatron_trainer(entrypoint) -> None:
+    config = single_controller_config(_policy())
+    config.policy["megatron_cfg"] = {"enabled": False}
+    with pytest.raises(ValueError, match="policy.megatron_cfg.enabled=true"):
+        check_generation(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [EntryPoint.GRPO, EntryPoint.DISTILLATION, EntryPoint.SINGLE_CONTROLLER],
+)
 @pytest.mark.parametrize("dynamo", [True, False], ids=["dynamo_on", "dynamo_off"])
-def test_a_user_supplied_engine_role_is_refused_by_both_classes(dynamo) -> None:
-    """The role is written per engine; a stray one in the user's config is refused.
-
-    The check lives in MegatronGeneration.validate_settings, which both classes
-    run, so the role is caught with Dynamo on and off; the derived per-engine
-    configs that carry a role never pass through validate_settings.
-    """
-    generation = {
-        **_megatron_config(),
-        "dynamo": dynamo,
-        "_disaggregation_role": "prefill",
-    }
+def test_megatron_generation_rejects_user_supplied_engine_role(
+    entrypoint, dynamo
+) -> None:
+    """Only derived engine configs may specify a role."""
+    generation = _megatron_config(dynamo=dynamo, _disaggregation_role="prefill")
+    config = single_controller_config(_policy(generation))
     with pytest.raises(ValueError, match="set per engine by MegatronDynamoGeneration"):
-        resolve_generation_class(generation).validate_settings(
-            _master_config(generation)
-        )
+        check_generation(config, entrypoint=entrypoint)
 
 
 def test_megatron_generation_refuses_router_replay_behind_dynamo() -> None:
     """The KV handoff carries no routing-replay buffers, so the switch refuses router replay."""
     generation = _megatron_config()
-    master_config = _master_config(generation)
+    master_config = single_controller_config(_policy(generation))
     master_config.policy["router_replay"] = {"enabled": True}
     with pytest.raises(
         ValueError,
-        match="router_replay.enabled must be false when policy.generation.dynamo=true",
+        match="router_replay.enabled.*policy.generation.dynamo=true",
     ):
-        resolve_generation_class(generation).validate_settings(master_config)
+        check_single_controller_generation(master_config)
 
 
 def test_megatron_generation_refuses_quantization_behind_dynamo() -> None:
     generation = _megatron_config()
-    master_config = _master_config(generation)
+    master_config = single_controller_config(_policy(generation))
     master_config.policy["quant_cfg"] = {"algorithm": "fp8"}
     with pytest.raises(
         ValueError,
-        match="policy.quant_cfg must be unset when policy.generation.dynamo=true",
+        match="policy.quant_cfg.*policy.generation.dynamo=true",
     ):
-        resolve_generation_class(generation).validate_settings(master_config)
+        check_single_controller_generation(master_config)
 
 
 def test_megatron_generation_refuses_disaggregation_without_dynamo() -> None:
@@ -624,7 +637,9 @@ def test_megatron_generation_refuses_disaggregation_without_dynamo() -> None:
     plain aggregated engines."""
     generation = _megatron_config(dynamo=False)
     with pytest.raises(ValueError, match="requires policy.generation.dynamo=true"):
-        MegatronGeneration.validate_settings(_master_config(generation))
+        check_single_controller_generation(
+            single_controller_config(_policy(generation))
+        )
 
 
 @pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
@@ -636,18 +651,33 @@ def test_megatron_generation_refuses_role_layouts_without_dynamo(role_key) -> No
     )
     generation["disaggregation"]["enabled"] = False
     with pytest.raises(ValueError, match="ignored without it"):
-        MegatronGeneration.validate_settings(_master_config(generation))
+        check_single_controller_generation(
+            single_controller_config(_policy(generation))
+        )
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
+def test_legacy_megatron_disaggregation_requires_dynamo(entrypoint):
+    generation = _megatron_config(dynamo=False)
+    config = GenerationTestConfig(policy=_policy(generation))
+    with pytest.raises(ValueError, match="requires policy.generation.dynamo=true"):
+        check_generation(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
-def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(role_key) -> None:
-    """Legacy entrypoints never run ``validate_settings``; without this check the
-    per-role layouts would be dropped and the run would use the shared layout."""
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
+def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
+    role_key, entrypoint
+) -> None:
+    """Legacy runs would silently drop per-role layouts without Dynamo."""
     generation = _megatron_config(
         dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
     )
+    generation["disaggregation"]["enabled"] = False
     with pytest.raises(ValueError, match="ignored without it"):
-        reject_megatron_dynamo_outside_single_controller(generation)
+        check_generation(
+            single_controller_config(_policy(generation)), entrypoint=entrypoint
+        )
 
 
 def test_dynamo_cfg_is_the_shared_dynamo_schema() -> None:

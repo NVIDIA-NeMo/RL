@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported features and configuration combinations at startup.
 
-    validate_config runs this after building MasterConfig. Common checks run before
-    algorithm-specific checks.
+    validate_config runs this after schema and compatibility validation.
+    Common checks run before algorithm-specific checks.
 
     Args:
         config: The validated MasterConfig.
@@ -56,6 +56,7 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
     check_other(config, entrypoint=entrypoint)
 
     # dispatch algorithm-specific checks
+    algo.check_common(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.DISTILLATION:
         algo.check_distillation(cast("DistillationMasterConfig", config))
     elif entrypoint == EntryPoint.DPO:

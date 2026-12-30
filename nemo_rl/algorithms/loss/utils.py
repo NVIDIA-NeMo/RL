@@ -26,20 +26,6 @@ from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
 
-def skips_policy_logprob_pass(
-    loss_cfg: Any, seq_logprob_error_threshold: Optional[float]
-) -> bool:
-    """Whether the separate policy-logprob forward can be skipped.
-
-    ``force_on_policy_ratio`` makes the ratio 1, so previous logprobs are only
-    needed when the sequence-logprob threshold is checked before training.
-    """
-    return bool(
-        loss_cfg.force_on_policy_ratio
-        and (seq_logprob_error_threshold is None or loss_cfg.seq_logprob_error_in_loss)
-    )
-
-
 def pop_row_outputs(metrics: list[dict[str, Any]]) -> dict[str, list[Any]]:
     """Remove every ``ROW_OUTPUT_KEYS`` entry and join each output's rows in row order.
 

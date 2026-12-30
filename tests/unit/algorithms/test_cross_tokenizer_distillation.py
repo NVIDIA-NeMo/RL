@@ -61,6 +61,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
@@ -1086,6 +1087,19 @@ def test_xtoken_checks_teacher_draft_refit():
         )
 
 
+@pytest.mark.parametrize("path", ["policy", "teachers.0"])
+def test_xtoken_requires_automodel(path):
+    config = _make_master_config()
+    megatron = {"enabled": True, "pipeline_model_parallel_size": 1}
+    if path == "policy":
+        config.policy.update(megatron_cfg=megatron, automodel_cfg={"enabled": False})
+    else:
+        config.teachers[0].megatron_cfg = megatron
+        config.teachers[0].automodel_cfg = {"enabled": False}
+    with pytest.raises(ValueError, match=f"{path}.automodel_cfg.enabled=true"):
+        check_policy(config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION)
+
+
 def test_xtoken_rejects_teacher_automodel_pipeline_parallel():
     cfg = _make_master_config()
     cfg.teachers.append(cfg.teachers[0].model_copy(deep=True))
@@ -1132,7 +1146,7 @@ def test_xtoken_rejects_teacher_automodel_pipeline_parallel():
         ),
     ],
 )
-def test_setup_rejects_divisor_not_divisible_by_context_parallel_size(
+def test_xtoken_rejects_divisor_not_divisible_by_context_parallel_size(
     student_cp, student_div, teacher_cp, teacher_div, same_vocab, match
 ):
     cfg = _make_master_config()
@@ -1143,19 +1157,10 @@ def test_setup_rejects_divisor_not_divisible_by_context_parallel_size(
     teacher.make_sequence_length_divisible_by = teacher_div
     if same_vocab:
         teacher.aligner.projection_matrix_path = None
-    with (
-        patch.object(xt_mod, "RayVirtualCluster") as mock_cluster,
-        pytest.raises(AssertionError, match=match),
-    ):
-        setup(
-            cfg,
-            student_tokenizer=_make_tokenizer(32),
-            teacher_tokenizers=[_make_tokenizer(32 if same_vocab else 24)],
-            train_dataset=MagicMock(),
-            val_dataset=None,
+    with pytest.raises(ValueError, match=match):
+        check_incompatible_config(
+            cfg, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
         )
-    # The check fires before any cluster/policy construction.
-    assert mock_cluster.call_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1345,27 +1350,35 @@ def test_teacher_weight_score_masks_dropped_samples():
 
 @pytest.mark.parametrize("mode", ["averaged_logits", "select_teacher"])
 def test_sum_weights_metric_rejected_outside_sum_mode(mode):
-    # Dynamic weighting only applies in kd_loss_mode="sum" (matching the
-    # reference); reject other modes at config load.
+    config = _make_master_config()
+    config.loss_fn.kd_loss_mode = mode
+    config.loss_fn.sum_weights_metric = "ce"
     with pytest.raises(ValueError, match="sum_weights_metric"):
-        CrossTokenizerDistillationLossConfig(kd_loss_mode=mode, sum_weights_metric="ce")
+        check_incompatible_config(
+            config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
+        )
+
+
+def test_normalize_teacher_by_vocab_rejected_outside_sum_mode():
+    config = _make_master_config()
+    config.loss_fn.kd_loss_mode = "averaged_logits"
+    config.loss_fn.normalize_teacher_by_vocab = True
+    with pytest.raises(ValueError, match="normalize_teacher_by_vocab"):
+        check_incompatible_config(
+            config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
+        )
 
 
 @pytest.mark.parametrize("weights", [[0.0, 0.0], [1.0, -1.0]])
 def test_averaged_logits_rejects_zero_weight_sum(weights):
-    # averaged_logits divides by sum(teacher_weights) to form a convex average,
-    # so a zero weight-sum (all zeros, or a signed set cancelling to 0) is
-    # rejected at construction with a clear message instead of failing with a
-    # deep ZeroDivisionError mid-step.
+    config = _make_master_config()
+    config.loss_fn.kd_loss_mode = "averaged_logits"
+    config.teachers = [
+        config.teachers[0].model_copy(update={"weight": weight}) for weight in weights
+    ]
     with pytest.raises(ValueError, match="must not sum to zero"):
-        CrossTokenizerDistillationLossFn(
-            CrossTokenizerDistillationLossConfig(kd_loss_mode="averaged_logits"),
-            student_vocab_size=8,
-            teacher_vocab_sizes=[8, 8],
-            projection_matrix_paths=[None, None],
-            teacher_weights=weights,
-            teacher_gold_loss=[None, None],
-            teacher_xtoken_loss=[None, None],
+        check_incompatible_config(
+            config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
         )
 
 
@@ -1647,28 +1660,14 @@ def test_resolve_gold_xtoken_per_teacher_overrides():
     assert fn._resolve_gold_xtoken(1, False) == (False, False)
 
 
-def test_compute_teacher_kd_rejects_xtoken_without_gold():
-    # A cross-tokenizer teacher resolved to xtoken_loss=True but gold_loss=False
-    # must fail loud per teacher (xtoken is a modifier inside the gold path).
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
-    fn.gold_loss = False
-    fn.xtoken_loss = False
-    fn.projection_matrix_paths = ["t0_proj.pt"]  # non-null => cross-tokenizer
-    fn.teacher_vocab_sizes = [24]
-    fn.teacher_gold_loss = [False]
-    fn.teacher_xtoken_loss = [True]
-
-    with pytest.raises(
-        ValueError, match="teacher 0: xtoken_loss=True requires gold_loss=True"
-    ):
-        fn._compute_teacher_kd(
-            0,
-            torch.zeros(1, 4, 8),
-            {},
-            {0: torch.zeros(1, 4, 24)},
-            {0: MagicMock()},
-            torch.tensor(10.0),
-            use_per_teacher_flags=True,
-            tp_group=None,
-            cp_group=None,
+@pytest.mark.parametrize("override", [False, True])
+def test_rejects_xtoken_without_gold(override):
+    config = _make_master_config()
+    if override:
+        config.teachers[0].xtoken_loss = True
+    else:
+        config.loss_fn.xtoken_loss = True
+    with pytest.raises(ValueError, match="xtoken_loss=True requires .*gold_loss=True"):
+        check_incompatible_config(
+            config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
         )
