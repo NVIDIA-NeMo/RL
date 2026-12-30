@@ -421,6 +421,12 @@ def test_rollout_checkpoint_config_rejects_invalid_extra_excluded_path(
 ) -> None:
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
+        checkpointing=CheckpointingConfig(
+            enabled=False,
+            checkpoint_dir="results/checkpoints",
+            metric_name=None,
+            higher_is_better=False,
+        ),
         rollout_checkpointing=RolloutCheckpointConfig(
             extra_fingerprint_excluded_paths=[path]
         ),
