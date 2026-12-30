@@ -1,0 +1,39 @@
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
+grpo:
+  num_prompts_per_step: 10
+  num_generations_per_prompt: 4
+  max_num_steps: 100
+  use_dynamic_sampling: true
+  use_leave_one_out_baseline: false
+  reward_scaling:
+    enabled: true
+    target_min: -1.0
+  reward_shaping:
+    enabled: true
+    overlong_buffer_length: 256
+    max_response_length: 3072
+loss_fn:
+  normalization: global_token_mean
+  ratio_clip_max: 0.28
+  reference_policy_kl_penalty: 0.0
+policy:
+  model_name: Qwen/Qwen2.5-1.5B-Instruct
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 4096
+  generation:
+    max_new_tokens: 3072
+    colocated:
+      resources:
+        gpus_per_node: 4
+data:
+  max_input_seq_length: 1024
+checkpointing:
+  enabled: true
+  checkpoint_dir: results/dapo-qwen2.5-1.5b-automodel-single-controller
+logger:
+  log_dir: logs/dapo-qwen2.5-1.5b-automodel-single-controller
+  wandb:
+    name: dapo-qwen2.5-1.5b-automodel-single-controller
+cluster:
+  gpus_per_node: 8

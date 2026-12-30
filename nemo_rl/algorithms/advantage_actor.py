@@ -21,12 +21,14 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from nemo_rl.algorithms.loss.interfaces import RowOutputKind
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageOutcome,
     AdvantageRequest,
     AdvantageStageConfig,
 )
+from nemo_rl.algorithms.single_controller_utils.debug_writer import ChunkReceipt
 from nemo_rl.data_plane import DataPlaneConfig, build_data_plane_client
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.observability import is_metrics_client
@@ -68,6 +70,15 @@ class AdvantageActor:  # pragma: no cover
     async def flush_train_data_dump(self) -> None:
         """Wait until this worker's dump chunks are written (before the merge)."""
         await asyncio.to_thread(self._computer.flush_train_data_dump)
+
+    async def dump_row_outputs(
+        self,
+        step: int,
+        kinds: dict[str, RowOutputKind],
+        untrained_sample_ids: set[str],
+    ) -> list[ChunkReceipt]:
+        """Add the step's per-row loss outputs to this worker's dumped rows."""
+        return await self._computer.dump_row_outputs(step, kinds, untrained_sample_ids)
 
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
         if not is_metrics_client(self._dp_client):

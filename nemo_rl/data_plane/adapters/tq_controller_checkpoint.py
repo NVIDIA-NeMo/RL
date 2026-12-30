@@ -36,6 +36,11 @@ from nemo_rl.data_plane.adapters.tq_controller_patch import assert_stock_tq_vers
 LOGGER = logging.getLogger(__name__)
 
 
+def controller_actor() -> Any:
+    """The TransferQueue controller actor, which serves the ``nrl_*_snapshot`` methods."""
+    return ray.get_actor("TransferQueueController", namespace="transfer_queue")
+
+
 class SnapshotControllerMixin:
     """Keep one immutable metadata cut while live request traffic continues."""
 

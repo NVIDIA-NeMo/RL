@@ -216,6 +216,7 @@ _BEHAVIORAL_DATASET_CONFIG_KEYS = (
     "split",
     "split_validation_size",
     "subset",
+    "task_name",  # picks the processor, prompt and environment for the rows
 )
 
 
@@ -304,29 +305,6 @@ def merge_datasets(datasets: list[Any]) -> Any:
         return concatenate_datasets(datasets)
 
     return ConcatDataset(datasets)
-
-
-def extract_necessary_env_names(data_config: dict) -> list[str]:
-    """Extract the necessary environment names from the data config.
-
-    Some environments are set in env_configs but not used in the data config.
-    This function extracts the necessary environment names from the data config.
-
-    Args:
-        data_config: The data config.
-
-    Returns:
-        The necessary environment names.
-    """
-    necessary_env_names = set()
-    for key in ("train", "validation", "default"):
-        configs = data_config.get(key)
-        if not isinstance(configs, list):
-            configs = [configs]
-        for config in configs:
-            if isinstance(config, dict) and "env_name" in config:
-                necessary_env_names.add(config["env_name"])
-    return list(necessary_env_names)
 
 
 def get_huggingface_cache_path(repo_id, branch="main", repo_type="datasets"):

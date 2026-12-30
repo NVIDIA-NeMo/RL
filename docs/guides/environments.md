@@ -174,12 +174,24 @@ The resource allocation logic works as follows:
 
 In the future, the resource control part will be refactored to enable fine-grained resource configuration for each actor. For detailed resource management and optimization strategies, see [#1100](https://github.com/NVIDIA-NeMo/RL/issues/1100).
 
+### Throughput with SingleController and Async Rollouts
+
+With the SingleController and with legacy async GRPO, each rollout asks the reward model for its score as soon as it finishes, one sample at a time. The `RewardModelEnvironment` is a single Ray actor that handles one request at a time, so concurrent rollouts queue behind batch-size-1 forward passes. Under high rollout concurrency, or with a large reward model, scoring can become the throughput bottleneck.
+
+For the same reason, the SingleController rejects a reward model that would run more than one data-parallel copy: extra copies add no throughput. To give a reward model more than one GPU, split it with `env.reward_model.automodel_cfg.tensor_parallel_size`, `context_parallel_size`, or `pipeline_parallel_size` instead.
+
 ### Complete GRPO Training with Reward Model Environments
 
 See [examples/run_grpo.py](../../examples/run_grpo.py) with [examples/configs/grpo_rm_1B.yaml](../../examples/configs/grpo_rm_1B.yaml) for a complete example of using the reward model environment with GRPO training.
 
 ```bash
 uv run examples/run_grpo.py --config examples/configs/grpo_rm_1B.yaml
+```
+
+For the SingleController, use [examples/configs/grpo_rm_1B_megatron_single_controller.yaml](../../examples/configs/grpo_rm_1B_megatron_single_controller.yaml):
+
+```bash
+uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
 ```
 
 ## NeMo Gym Code Generation Sandbox
@@ -192,7 +204,7 @@ NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh
 | `OPENSANDBOX_DOMAIN` | The OpenSandbox endpoint, for example `https://opensandbox.example.com`. If unset, the provider uses an in-cluster address that works only inside the OpenSandbox Kubernetes cluster. |
 | `OPENSANDBOX_API_KEY` | Your OpenSandbox access key. If unset, the config fails to load. Only NeMo Gym reads it, so it stays out of the configuration NeMo RL logs. |
 
-To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths` and grade `code_gen` with Gym's local provider:
+To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths`, grade `code_gen` with Gym's local provider, and route its Environment Server through `legacy_agent`. The bundled `code_gen` Environment Server grades in a sandbox with no network access, which the local provider cannot apply:
 
 ```yaml
 env:
@@ -202,6 +214,14 @@ env:
         code_gen:
           sandbox_provider: {local: {}}
           sandbox_config: {image: local}
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
 ```
 
 The local provider runs the model's code directly on the host, without isolation. Use it only for tests.

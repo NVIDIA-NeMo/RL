@@ -509,7 +509,7 @@ def start_host_memory_monitoring(collection_interval: float) -> None:
     the process that wrote it, and ``RayWorkerGroup`` writes it from the driver.
     Owning the monitor anywhere else reports the right memory under the wrong
     label -- the single-controller entry points build their worker groups on
-    the driver (``examples/run_grpo_single_controller.py``,
+    the driver (``examples/run_single_controller.py``,
     ``examples/run_sft_v2.py``) but their ``Logger`` inside the controller
     actor, whose copy of the map would never be anything but empty.
 

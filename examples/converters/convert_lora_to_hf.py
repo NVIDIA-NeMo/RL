@@ -24,7 +24,7 @@ Usage (requires mcore extra):
 
     # Export adapter only (recommended when you want PEFT format)
     uv run --extra mcore python examples/converters/convert_lora_to_hf.py \
-        --base-ckpt ~/.cache/huggingface/nemo_rl/zai-org/GLM-5/iter_0000000 \
+        --base-ckpt ~/.cache/huggingface/nemo_rl/zai-org/GLM-5__mbridge_<version>/iter_0000000 \
         --adapter-only \
         --adapter-ckpt results/dpo_glm5/step_5/policy/weights/iter_0000000 \
         --hf-model-name zai-org/GLM-5 \
@@ -32,7 +32,7 @@ Usage (requires mcore extra):
 
     # Merge base model + adapter and export a full HF checkpoint
     uv run --extra mcore python examples/converters/convert_lora_to_hf.py \
-        --base-ckpt ~/.cache/huggingface/nemo_rl/zai-org/GLM-5/iter_0000000 \
+        --base-ckpt ~/.cache/huggingface/nemo_rl/zai-org/GLM-5__mbridge_<version>/iter_0000000 \
         --adapter-ckpt results/dpo_glm5/step_5/policy/weights/iter_0000000 \
         --hf-model-name zai-org/GLM-5 \
         --hf-ckpt-path ./merged_hf_model
@@ -98,6 +98,14 @@ def _build_megatron_model_with_lora(
     hf_model_name: str,
 ):
     """Build a single-rank Megatron model with LoRA weights loaded for export flows."""
+    # Megatron-core's restricted DCP metadata unpickler rejects the pathlib classes
+    # Python 3.13 pickles; this script never imports nemo_rl, which installs the fix.
+    from nemo_rl.models.megatron.dcp_metadata import (
+        install_dcp_metadata_allowlist_patch,
+    )
+
+    install_dcp_metadata_allowlist_patch()
+
     from megatron.bridge import AutoBridge
     from megatron.bridge.peft.lora import LoRA
     from megatron.bridge.training.checkpointing import (

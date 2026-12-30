@@ -320,6 +320,7 @@ class MultiAPIServerPool:
         from nemo_rl.models.generation.vllm.config import resolve_vllm_video_config
         from nemo_rl.models.generation.vllm.vllm_worker_async import (
             VllmAsyncGenerationWorkerImpl,
+            _apply_engine_start_settings,
             _AsyncLLMHTTPClient,
         )
         from nemo_rl.telemetry.setup import init_telemetry_worker, shutdown_telemetry
@@ -359,14 +360,7 @@ class MultiAPIServerPool:
                 client_count=count,
                 client_index=index,
             )
-            budget_ms = host.cfg["vllm_cfg"].get("output_loop_yield_budget_ms")
-            if budget_ms is not None:
-                # Keep the optional output-loop patch local to generation workers.
-                from nemo_rl.models.generation.vllm.patches import (
-                    install_output_loop_yield,
-                )
-
-                install_output_loop_yield(engine, reader_budget_s=budget_ms / 1000)
+            _apply_engine_start_settings(engine, host.cfg["vllm_cfg"])
             host.llm = engine
             connection.send(("ok", None))
 
@@ -392,26 +386,25 @@ class MultiAPIServerPool:
                             ):
                                 raise RuntimeError("HTTP API server failed to start")
                             await asyncio.sleep(0.05)
+                        result = host._peer_control_url
+                    elif name == "peers":
+                        host.set_generation_cut_peers(args[0])
                     elif name == "capture":
                         if not ray.is_initialized():
                             ray.init(
                                 address="auto", namespace=namespace, log_to_driver=False
                             )
-                        await host.setup_token_capture(
-                            args[0],
-                            args[1],
-                            capture_media=args[2],
-                            top_logprobs=args[3],
-                            prefix_write_max_rows=args[4],
-                            prefix_write_max_tokens=args[5],
-                            prefix_read_max_rows=args[6],
-                        )
+                        await host.setup_token_capture(args[0], args[1], **args[2])
                     elif name == "version":
                         await host.set_rollout_weight_version(args[0])
                     elif name == "progress":
                         result = await host.captured_call_progress()
                     elif name == "snapshot":
                         result = host.get_data_plane_snapshot()
+                    elif name == "flush":
+                        await host.flush_obsolete_generation_cut_rows_async(args[0])
+                    elif name == "counts":
+                        result = host.get_generation_prefix_counts()
                     elif name == "stop":
                         if host.http_server is not None:
                             host.http_server.should_exit = True

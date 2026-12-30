@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Iterable
 from typing import Any, Dict
 
 # Side-effect import: installs the resolver hook that routes FP8-native Mistral 3.5
@@ -25,7 +26,9 @@ from nemo_automodel._transformers.auto_model import (
 from nemo_automodel.components.moe.megatron.token_dispatcher import (
     MoEFlexTokenDispatcher,
 )
-from torch import nn
+from torch import Tensor, nn
+
+from nemo_rl.models.policy.utils import is_shared_frozen_lora_param
 
 # Add an entry whenever a model's architecture isn't loadable via
 # NeMoAutoModelForCausalLM (e.g. VLMs using ForConditionalGeneration /
@@ -55,6 +58,23 @@ def resolve_model_class(model_name: str) -> Any:
         model_name: Model type to resolve.
     """
     return AUTOMODEL_FACTORY.get(model_name.lower(), NeMoAutoModelForCausalLM)
+
+
+def reference_model_state_items(
+    model: nn.Module, *, lora_enabled: bool
+) -> Iterable[tuple[str, Tensor]]:
+    """Yield the entries to copy for reference scoring.
+
+    LoRA shares frozen base parameters, while buffers such as router bias can change.
+    """
+    if not lora_enabled:
+        return model.state_dict().items()
+
+    return (
+        (name, value.detach())
+        for name, value in model.state_dict(keep_vars=True).items()
+        if not is_shared_frozen_lora_param(value, lora_enabled)
+    )
 
 
 # Per-dispatch tensors that Automodel's flex token-dispatch managers (DeepEP,

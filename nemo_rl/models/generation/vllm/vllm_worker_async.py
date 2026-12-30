@@ -15,14 +15,18 @@
 import asyncio
 import contextvars
 import copy
+import functools
 import gc
 import logging
 import secrets
+import socket
+import sys
 import threading
 import time
 import uuid
 import warnings
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any, AsyncGenerator, Optional, cast
 
@@ -48,8 +52,8 @@ from nemo_rl.data.captured_media import (
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.prefix_writer_actor import (
-    RayPrefixWriterClient,
-    create_prefix_writer,
+    PrefixWriterPool,
+    create_prefix_writer_pool,
 )
 from nemo_rl.data_plane.tq_token_sink import MediaMetadataIntegrityError
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -66,6 +70,7 @@ from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     verify_right_padding,
 )
 from nemo_rl.models.generation.openai_server_utils import (
@@ -93,9 +98,13 @@ from nemo_rl.models.generation.vllm.collective_rpc import (
 )
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    VllmSpecificArgs,
     parse_nvfp4_pertoken_rollout,
 )
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
+from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
@@ -111,6 +120,43 @@ from nemo_rl.telemetry.setup import shutdown_telemetry
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
+
+# Thread caps for token-capture TQ I/O. Writes keep the default executor's
+# size: more threads only queue more puts on TQ's single client loop per process.
+_CAPTURE_READ_THREADS = 64
+_CAPTURE_WRITE_THREADS = 32
+
+
+def _tune_actor_interpreter(vllm_cfg: VllmSpecificArgs) -> None:
+    """Apply the actor_gil_switch_interval_ms and actor_gc_* settings to this process."""
+    applied = []
+    interval_ms = vllm_cfg.get("actor_gil_switch_interval_ms")
+    if interval_ms is not None:
+        sys.setswitchinterval(interval_ms / 1000)
+        applied.append(f"switchinterval={sys.getswitchinterval()}s")
+    threshold = vllm_cfg.get("actor_gc_threshold")
+    if threshold is not None:
+        gc.set_threshold(*threshold)
+        applied.append(f"gc_threshold={gc.get_threshold()}")
+    if vllm_cfg.get("actor_gc_freeze"):
+        gc.collect()
+        gc.freeze()
+        applied.append(f"gc_frozen={gc.get_freeze_count()}")
+    if applied:
+        LOGGER.info("generation actor interpreter: %s", " ".join(applied))
+
+
+def _apply_engine_start_settings(engine: Any, vllm_cfg: VllmSpecificArgs) -> None:
+    """Apply the settings that need a started engine, in the owner and every child frontend."""
+    budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
+    if budget_ms is not None:
+        # Keep vLLM's output loops from monopolizing this process's event loop
+        # under a generation backlog (see install_output_loop_yield).
+        from nemo_rl.models.generation.vllm.patches import install_output_loop_yield
+
+        install_output_loop_yield(engine, reader_budget_s=budget_ms / 1000)
+    # After engine startup, so a GC freeze covers the engine's long-lived objects.
+    _tune_actor_interpreter(vllm_cfg)
 
 
 # The captured model call the current HTTP request serves. Set when capture
@@ -364,7 +410,15 @@ class VllmAsyncGenerationWorkerImpl(
     VllmAsyncCheckpointEngineRpcMixin,
     BaseVllmGenerationWorker,
 ):
-    _prefix_writer: RayPrefixWriterClient | None
+    _prefix_writer: PrefixWriterPool | None
+    _packed_capture_hook: PackedCaptureLogprobs | None
+    # token_capture.forest.invalidate_rewritten_history, set by
+    # setup_token_capture: a rewritten-history call is served but fails capture.
+    _invalidate_rewritten_history: bool = False
+    # Token-capture I/O pools, created by _init_token_capture_state. An instance
+    # built without it runs capture I/O on the event loop's default executor.
+    _capture_read_executor: Optional[ThreadPoolExecutor] = None
+    _capture_write_executor: Optional[ThreadPoolExecutor] = None
 
     def __init__(
         self,
@@ -438,6 +492,10 @@ class VllmAsyncGenerationWorkerImpl(
         self._http_engine_client = None
         # API server pool for multiple HTTP API servers
         self._api_server_pool = None
+        # With several HTTP frontends, each also listens on a loopback control
+        # URL so the one Gym's cut call reaches can ask the others for theirs.
+        self._peer_control_url: str | None = None
+        self._generation_cut_peer_urls: list[str] = []
 
         # Token capture state
         self._init_token_capture_state()
@@ -456,6 +514,7 @@ class VllmAsyncGenerationWorkerImpl(
         # In-flight captured calls, by request and by Gym's model-call ID.
         self._capture_registry = CaptureRegistry()
         self._capture_sink: Any | None = None
+        self._packed_capture_hook: PackedCaptureLogprobs | None = None
         # Generation-prefix cuts and restores; a no-op unless setup_token_capture
         # enables them.
         self._prefix_recovery: PrefixRecovery | NoPrefixRecovery = NoPrefixRecovery()
@@ -475,12 +534,21 @@ class VllmAsyncGenerationWorkerImpl(
         # Pixtral: the staging column's pinned dtype, which captured pixels are
         # cast to. None for Omni, whose pixels already arrive in it.
         self._capture_cast_pixel_dtype: torch.dtype | None = None
+        # Capture TQ I/O gets its own pools instead of the default executor, so
+        # a backlog of staging writes cannot hold up the prefix reads that admit
+        # new turns. Each thread mostly waits on a TQ future.
+        self._capture_read_executor = ThreadPoolExecutor(
+            max_workers=_CAPTURE_READ_THREADS, thread_name_prefix="nrl-capture-read"
+        )
+        self._capture_write_executor = ThreadPoolExecutor(
+            max_workers=_CAPTURE_WRITE_THREADS, thread_name_prefix="nrl-capture-write"
+        )
         # TQTokenSource installed by setup_token_capture. The media path reads
         # parent-chain rows through it directly; prefix resolution goes through
         # the shared ChainPrefixCache below.
         self._staging_source: Any | None = None
         self._capture_dp_client: Any | None = None
-        self._prefix_writer: RayPrefixWriterClient | None = None
+        self._prefix_writer: PrefixWriterPool | None = None
         # Resolved staging-chain prefixes, shared implementation with the Megatron
         # preparer. Installed by setup_token_capture; fetch runs on executor threads.
         # Deferred import: tq_token_sink pulls in the data-plane stack.
@@ -528,8 +596,6 @@ class VllmAsyncGenerationWorkerImpl(
         is never closed and re-opened, so there is zero gap where another process
         could steal the port.
         """
-        import socket
-
         from nemo_rl.distributed.virtual_cluster import _get_node_ip_local
 
         self._reserved_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -600,10 +666,7 @@ class VllmAsyncGenerationWorkerImpl(
             # the stat logger feeds its per-engine load signal.
             llm_kwargs.setdefault(
                 "kv_events_config",
-                dynamo_kv_events_config(
-                    dynamo_cfg(self.cfg),
-                    prefix_caching=llm_kwargs["enable_prefix_caching"],
-                ),
+                dynamo_kv_events_config(dynamo_cfg(self.cfg), llm_kwargs),
             )
             self.stat_loggers.append(SnapshotStatLogger)
 
@@ -639,19 +702,7 @@ class VllmAsyncGenerationWorkerImpl(
                 self.llm_async_engine_args, stat_loggers=self.stat_loggers
             )
 
-        # Keep vLLM's output loops from monopolizing this actor's event loop under a
-        # generation backlog (see install_output_loop_yield).
-        output_loop_yield_budget_ms = self.cfg["vllm_cfg"].get(
-            "output_loop_yield_budget_ms"
-        )
-        if output_loop_yield_budget_ms is not None:
-            from nemo_rl.models.generation.vllm.patches import (
-                install_output_loop_yield,
-            )
-
-            install_output_loop_yield(
-                self.llm, reader_budget_s=output_loop_yield_budget_ms / 1000
-            )
+        _apply_engine_start_settings(self.llm, self.cfg["vllm_cfg"])
 
         # vLLM Metrics Logger
         # Metrics logger only enabled for per-actor, model-owner only
@@ -816,7 +867,11 @@ class VllmAsyncGenerationWorkerImpl(
                 self._setup_vllm_server()
             )
             if self._api_server_pool is not None:
-                await self._api_server_pool.command("start")
+                child_urls = await self._api_server_pool.command("start")
+                assert self._peer_control_url is not None
+                control_urls = [self._peer_control_url, *child_urls]
+                await self._api_server_pool.command("peers", control_urls)
+                self.set_generation_cut_peers(control_urls)
 
     def announce_dynamo_chat_settings_to(self, queue: RayQueue) -> None:
         """Have this engine send ``queue`` its chat settings before it loads.
@@ -890,7 +945,9 @@ class VllmAsyncGenerationWorkerImpl(
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> MediaColumnSpec | None:
         """Host ledger-authoritative token capture in this worker.
 
@@ -907,13 +964,14 @@ class VllmAsyncGenerationWorkerImpl(
         """
         if not self.is_model_owner:
             return None
-        if generation_prefix_cuts_enabled and self._api_server_pool is not None:
-            raise ValueError(
-                "Multiple HTTP API servers do not support generation-prefix cuts"
-            )
         if self._prefix_writer is not None:
             raise RuntimeError(
                 "Token capture with a prefix writer is already installed"
+            )
+        packed_logprobs = self.cfg["vllm_cfg"].get("packed_capture_logprobs")
+        if packed_logprobs and self._http_engine_client is None:
+            raise ValueError(
+                "Packed captured logprobs require an async HTTP API server"
             )
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
@@ -997,6 +1055,7 @@ class VllmAsyncGenerationWorkerImpl(
             else:
                 raise ValueError(f"Unsupported media capture family {media_family!r}")
         self._capture_media = capture_media
+        self._invalidate_rewritten_history = invalidate_rewritten_history
         self._hash_captured_media = capture_media and generation_prefix_cuts_enabled
         self._capture_sink = sink
         if generation_prefix_cuts_enabled and self._http_engine_client is None:
@@ -1047,11 +1106,11 @@ class VllmAsyncGenerationWorkerImpl(
                     write_limits=PREFIX_WRITE_LIMITS,
                 ),
             )
-        # Prefix PUTs go through a CPU writer actor on this node. A local data
-        # plane lives inside each process, so there the worker writes itself.
+        # Cut rows are built and written by CPU writer actors on this node. A
+        # local data plane lives inside each process, so there the worker does it.
         if generation_prefix_cuts_enabled and dp_cfg["impl"] == "transfer_queue":
             try:
-                writer = await create_prefix_writer(dp_cfg)
+                writer = await create_prefix_writer_pool(dp_cfg, count=prefix_writers)
             except BaseException:
                 self._prefix_recovery.shutdown()
                 raise
@@ -1061,16 +1120,38 @@ class VllmAsyncGenerationWorkerImpl(
                 writer.close()
                 raise
             self._prefix_writer = writer
+        if packed_logprobs:
+
+            async def install_packed_capture() -> None:
+                if self._packed_capture_hook is not None:
+                    self._packed_capture_hook.close()
+                self._packed_capture_hook = PackedCaptureLogprobs(
+                    self._http_engine_client.output_processor,
+                    lambda: _CAPTURED_MODEL_CALL.get() is not None,
+                    history_factory=PackedSelectedLogprobs,
+                )
+
+            await self._http_engine_client._run_on_engine_loop(install_packed_capture)
         if self._api_server_pool is not None:
             await self._api_server_pool.command(
                 "capture",
                 dp_cfg,
                 staging_partition,
-                capture_media,
-                top_logprobs,
-                prefix_write_max_rows,
-                prefix_write_max_tokens,
-                prefix_read_max_rows,
+                {
+                    "capture_media": capture_media,
+                    "media_family": media_family,
+                    "top_logprobs": top_logprobs,
+                    "generation_prefix_cuts_enabled": generation_prefix_cuts_enabled,
+                    "generation_cut_control_token": generation_cut_control_token,
+                    "generation_cut_control_timeout_s": (
+                        generation_cut_control_timeout_s
+                    ),
+                    "prefix_write_max_rows": prefix_write_max_rows,
+                    "prefix_write_max_tokens": prefix_write_max_tokens,
+                    "prefix_writers": prefix_writers,
+                    "prefix_read_max_rows": prefix_read_max_rows,
+                    "invalidate_rewritten_history": invalidate_rewritten_history,
+                },
             )
         if not capture_media:
             return None
@@ -1090,6 +1171,12 @@ class VllmAsyncGenerationWorkerImpl(
             return None
         return self._capture_dp_client.snapshot(reset_step_window=True)
 
+    def set_generation_cut_peers(self, control_urls: Sequence[str]) -> None:
+        """Keep the other HTTP frontends' control URLs, given every frontend's."""
+        self._generation_cut_peer_urls = [
+            url for url in control_urls if url != self._peer_control_url
+        ]
+
     async def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version stamped on subsequent captured calls."""
         if self._api_server_pool is not None:
@@ -1100,7 +1187,7 @@ class VllmAsyncGenerationWorkerImpl(
         """Collect each frontend's capture counters and reset its step window.
 
         Returns:
-            One snapshot per frontend, plus the prefix writer actor's, with
+            One snapshot per frontend, plus each prefix writer actor's, with
             data-plane observability enabled.
         """
         snapshots = []
@@ -1108,10 +1195,8 @@ class VllmAsyncGenerationWorkerImpl(
         if local_snapshot is not None:
             snapshots.append(local_snapshot)
         if self._prefix_writer is not None:
-            # The writer actor owns its own client; prefix PUTs count there.
-            writer_snapshot = await self._prefix_writer.get_data_plane_snapshot()
-            if writer_snapshot is not None:
-                snapshots.append(writer_snapshot)
+            # Each writer actor owns its own client; prefix PUTs count there.
+            snapshots.extend(await self._prefix_writer.get_data_plane_snapshots())
         if self._api_server_pool is not None:
             snapshots.extend(
                 snapshot
@@ -1178,6 +1263,7 @@ class VllmAsyncGenerationWorkerImpl(
         generation_cut_routed_experts: torch.Tensor | None = None,
         generation_cut_sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         resumed_generation_token_ids: list[int] | None = None,
+        rewritten_history: bool = False,
     ) -> None:
         """Admit one ledger-forwarded call into the capture layer.
 
@@ -1232,6 +1318,9 @@ class VllmAsyncGenerationWorkerImpl(
             routed_experts_dtype=self._cut_routes_dtype,
             restored_routed_experts=generation_cut_routed_experts,
             restored_sampler_topk=generation_cut_sampler_topk,
+            rewritten_history=(
+                self._invalidate_rewritten_history and rewritten_history
+            ),
         )
         self._capture_registry.add(request, state)
         # Counted once Gym's begin_call has accepted a restored cut.
@@ -1246,7 +1335,7 @@ class VllmAsyncGenerationWorkerImpl(
         verify_retained_media: bool = False,
         restored: CapturedMedia | None = None,
     ) -> CapturedMedia | None:
-        """Run off-loop: resolve retained geometry and snapshot processed pixels."""
+        """Resolve retained geometry and snapshot processed pixels (blocking TQ reads)."""
         if admission is None:
             return None
         if not self._capture_media:
@@ -1420,6 +1509,38 @@ class VllmAsyncGenerationWorkerImpl(
     def _fetch_chain_prefix(self, staging_chain: list[str]) -> list[int]:
         """Resolve a staging chain through the shared, cached TQ read."""
         return self._chain_prefix.fetch(staging_chain)
+
+    async def _run_capture_io(
+        self,
+        executor: Optional[ThreadPoolExecutor],
+        fn: Any,
+        /,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """``asyncio.to_thread`` on a capture pool, keeping the caller's contextvars.
+
+        ``executor=None`` runs on the event loop's default executor.
+        """
+        call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+        return await asyncio.get_running_loop().run_in_executor(executor, call)
+
+    async def _capture_request_media_async(
+        self, engine_prompt: dict[str, Any], **kwargs: Any
+    ) -> CapturedMedia | None:
+        """Snapshot media on the read pool; inline when media capture is off.
+
+        Without media capture the snapshot only checks the prompt, so it does not
+        queue for a thread on every call.
+        """
+        if not self._capture_media:
+            return self._capture_request_media(engine_prompt, **kwargs)
+        return await self._run_capture_io(
+            self._capture_read_executor,
+            self._capture_request_media,
+            engine_prompt,
+            **kwargs,
+        )
 
     def _resolve_admission_prefix(self, admission: Any) -> list[int]:
         """Resolve a ``CaptureAdmission`` to the flat prefix the engine prompt starts with."""
@@ -1614,7 +1735,9 @@ class VllmAsyncGenerationWorkerImpl(
                 sampler_topk_token_ids=sampler_topk[0],
                 sampler_topk_logprobs=sampler_topk[1],
             )
-        if self._capture_top_logprobs > 0 and sampler_topk is None:
+        if state.rewritten_history:
+            coords = self.token_capture.fail_call(call, reason="rewritten_history")
+        elif self._capture_top_logprobs > 0 and sampler_topk is None:
             coords = self.token_capture.fail_call(
                 call, reason="missing sampler top-k tensors"
             )
@@ -1782,12 +1905,25 @@ class VllmAsyncGenerationWorkerImpl(
         uvicorn_logger.addFilter(No200Filter())
 
         if reserved_sock is not None:
-            # Hand the pre-bound listening socket directly to uvicorn's asyncio
+            sockets = [reserved_sock]
+            if self.cfg["vllm_cfg"].get("http_api_server_count", 1) > 1:
+                # Frontends share reserved_sock, so a request to it reaches any
+                # one of them; this socket reaches this frontend alone.
+                control_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                control_sock.bind(("127.0.0.1", 0))
+                control_sock.listen(128)
+                control_sock.setblocking(False)
+                self._peer_control_url = (
+                    f"http://127.0.0.1:{control_sock.getsockname()[1]}"
+                )
+                sockets.append(control_sock)
+
+            # Hand the pre-bound listening sockets directly to uvicorn's asyncio
             # server via server.serve(sockets=). No close-and-rebind needed.
             def _run_with_socket() -> None:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
-                loop.run_until_complete(server.serve(sockets=[reserved_sock]))
+                loop.run_until_complete(server.serve(sockets=sockets))
 
             thread = threading.Thread(target=_run_with_socket, daemon=True)
         else:
@@ -1815,16 +1951,25 @@ class VllmAsyncGenerationWorkerImpl(
             ),
         )
 
-    def _rollout_max_new_tokens(self, input_length: int) -> int:
+    def _rollout_max_new_tokens(
+        self, input_length: int, max_new_tokens_for_sample: Optional[int] = None
+    ) -> int:
         """Token budget for one rollout prompt; 0 means nothing fits.
 
-        The configured cap, clipped to the context window and to speculative
-        decoding's lookahead.
+        The configured cap, clipped to the rollout's own cap, the context window
+        and speculative decoding's lookahead.
         """
         max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
         allowed_new_tokens = max(
             0, min(self.cfg["max_new_tokens"], max_model_len - input_length)
         )
+        if max_new_tokens_for_sample is not None and allowed_new_tokens > 0:
+            (allowed_new_tokens,) = per_request_output_limits(
+                [max_new_tokens_for_sample],
+                [input_length],
+                configured_max_new_tokens=allowed_new_tokens,
+                max_model_len=max_model_len,
+            )
         spec_cfg = self.cfg.get("vllm_kwargs", {}).get("speculative_config") or {}
         spec_lookahead = int(spec_cfg.get("num_speculative_tokens", 0))
         if allowed_new_tokens > 0 and spec_lookahead > 0:
@@ -1846,6 +1991,8 @@ class VllmAsyncGenerationWorkerImpl(
         stop_strings: Optional[list[str]],
         request_id: str,
         device: torch.device,
+        max_new_tokens_for_sample: Optional[int] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1857,13 +2004,18 @@ class VllmAsyncGenerationWorkerImpl(
                 configured ones.
             request_id: The vLLM request ID.
             device: Where to place the routed-experts tensor.
+            max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
+                the configured limit.
+            sampling_params: Per-request override for temperature, top-p, and top-k.
 
         Returns:
             The result, and vLLM's final RequestOutput (None when no new token fits).
             The final output supplies finish and usage metadata to Dynamo
             (``dynamo/vllm_adapter.py``).
         """
-        max_new_tokens = self._rollout_max_new_tokens(len(prompt_token_ids))
+        max_new_tokens = self._rollout_max_new_tokens(
+            len(prompt_token_ids), max_new_tokens_for_sample
+        )
         if max_new_tokens == 0:
             return RolloutResult.nothing_generated(), None
         sampling_params = self._build_sampling_params(
@@ -1872,6 +2024,7 @@ class VllmAsyncGenerationWorkerImpl(
                 [stop_strings] if stop_strings else None
             ),
             max_new_tokens=max_new_tokens,
+            sampling_params=sampling_params,
         )
         final_output = None
         async for output in self.llm.generate(
@@ -1880,7 +2033,11 @@ class VllmAsyncGenerationWorkerImpl(
             final_output = output
         if final_output is None:
             raise RuntimeError(f"No output received for request {request_id}")
-        validate_rollout_prompt(prompt_token_ids, final_output.prompt_token_ids)
+        validate_rollout_prompt(
+            prompt_token_ids,
+            final_output.prompt_token_ids,
+            expanded_placeholder_token_id=self._expanded_placeholder_token_id,
+        )
         result = rollout_result(
             final_output,
             input_length=len(prompt_token_ids),
@@ -1926,6 +2083,7 @@ class VllmAsyncGenerationWorkerImpl(
         prompt = self._tokenize_prompt_with_bos(
             format_prompt_for_vllm_generation(data, 0)
         )
+        (max_new_tokens_for_sample,) = data.get("max_new_tokens_for_sample") or [None]
         result, _ = await self._serve_rollout(
             prompt,
             prompt_token_ids=input_ids[:input_length].tolist(),
@@ -1933,6 +2091,10 @@ class VllmAsyncGenerationWorkerImpl(
             stop_strings=(data.get("stop_strings") or [None])[0],
             request_id=str(uuid.uuid4()),
             device=input_ids.device,
+            max_new_tokens_for_sample=max_new_tokens_for_sample,
+            sampling_params=data["sampling_params"][0]
+            if "sampling_params" in data
+            else None,
         )
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 
@@ -2283,12 +2445,27 @@ class VllmAsyncGenerationWorkerImpl(
         Returns once the delete is done: TQ must not clear rows while the
         snapshot is saved.
         """
-        await self._prefix_recovery.flush(epoch)
+        if self._api_server_pool is None:
+            await self._prefix_recovery.flush(epoch)
+        else:
+            await asyncio.gather(
+                self._prefix_recovery.flush(epoch),
+                self._api_server_pool.command("flush", epoch),
+            )
         return True
 
     def get_generation_prefix_counts(self) -> dict[str, int]:
         """Generation-prefix restore and progress-read counts; see PrefixRecovery."""
         return self._prefix_recovery.counts()
+
+    async def get_generation_prefix_counts_per_frontend(
+        self,
+    ) -> list[dict[str, int]]:
+        """Each HTTP frontend's generation-prefix counts, this one first."""
+        counts = [self.get_generation_prefix_counts()]
+        if self._api_server_pool is not None:
+            counts.extend(await self._api_server_pool.command("counts"))
+        return counts
 
     async def resume_generation_async(self) -> bool:
         """Resume vLLM generation after an in-flight weight update."""
@@ -2304,7 +2481,7 @@ class VllmAsyncGenerationWorkerImpl(
         await self.llm.resume_generation()
         return True
 
-    async def sleep_async(self):
+    async def sleep_async(self, sleep_level: int = 1) -> None:
         """Async version of sleep."""
         assert self.llm is not None, (
             "Attempting to sleep with either an uninitialized vLLM or non-model-owner"
@@ -2323,7 +2500,7 @@ class VllmAsyncGenerationWorkerImpl(
         # the receiver and sends data=None, causing an assertion error.
         if hasattr(self.llm, "reset_mm_cache"):
             await self.llm.reset_mm_cache()
-        await self.llm.sleep(level=1)
+        await self.llm.sleep(level=sleep_level)
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -2355,6 +2532,10 @@ class VllmAsyncGenerationWorkerImpl(
             if prefix_writer is not None:
                 prefix_writer.close()
                 self._prefix_writer = None
+            packed_hook = getattr(self, "_packed_capture_hook", None)
+            if packed_hook is not None:
+                packed_hook.close()
+                self._packed_capture_hook = None
             # Waiting for a wedged TQ write here would make actor shutdown hang.
             prefix_recovery = getattr(self, "_prefix_recovery", None)
             if prefix_recovery is not None:
@@ -2363,6 +2544,12 @@ class VllmAsyncGenerationWorkerImpl(
             if self._api_server_pool is not None:
                 await self._api_server_pool.command("stop")
                 self._api_server_pool.stop_children()
+            for executor in (
+                self._capture_read_executor,
+                self._capture_write_executor,
+            ):
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
             if self.server_thread is not None:
                 self.http_server.should_exit = True
                 await asyncio.to_thread(self.server_thread.join)

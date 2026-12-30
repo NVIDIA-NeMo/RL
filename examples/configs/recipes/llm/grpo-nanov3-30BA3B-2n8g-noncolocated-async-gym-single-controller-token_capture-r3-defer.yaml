@@ -17,6 +17,8 @@ policy:
     backend: vllm
     refit_transport: null
     max_new_tokens: 1024
+    vllm_kwargs:
+      tokenizer: ${policy.tokenizer.name}
 
 token_capture:
   defer_routed_experts_to_policy: true

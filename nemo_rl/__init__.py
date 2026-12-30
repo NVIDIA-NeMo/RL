@@ -64,6 +64,12 @@ megatron_path = (
 if megatron_path.exists() and str(megatron_path) not in sys.path:
     sys.path.append(str(megatron_path))
 
+from nemo_rl.models.megatron.dcp_metadata import (  # noqa: E402
+    install_dcp_metadata_allowlist_patch,
+)
+
+install_dcp_metadata_allowlist_patch()
+
 from nemo_rl.package_info import (
     __contact_emails__,
     __contact_names__,

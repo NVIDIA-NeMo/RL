@@ -1,0 +1,38 @@
+defaults: ./ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.yaml
+checkpointing:
+  checkpoint_dir: results/ppo-nanov3-30BA3B-3n4g-megatron-gym-single-controller-forest
+policy:
+  # vLLM loads its tokenizer from model_name and the Base checkpoint has no chat template.
+  model_name: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
+  megatron_cfg:
+    expert_model_parallel_size: 8
+    bias_activation_fusion: false
+    freeze_moe_router: true
+    moe_router_enable_expert_bias: true
+    moe_router_bias_update_rate: 0.001
+  generation:
+    vllm_cfg:
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.5
+      reasoning_parser_plugin: nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py
+      http_server_serving_chat_kwargs:
+        tool_parser: qwen3_coder
+        reasoning_parser: nano_v3
+value:
+  # DP8: the base recipe's micro-batch of 2 does not divide its global batch of 8.
+  train_micro_batch_size: 1
+  megatron_cfg:
+    expert_model_parallel_size: 8
+    bias_activation_fusion: false
+    moe_router_dtype: fp32
+    moe_router_enable_expert_bias: true
+    moe_router_bias_update_rate: 0.001
+    moe_permute_fusion: true
+    moe_token_dispatcher_type: alltoall
+logger:
+  log_dir: logs/ppo-nanov3-30BA3B-3n4g-megatron-gym-single-controller-forest
+  wandb:
+    name: ppo-nanov3-30BA3B-3n4g-megatron-gym-single-controller-forest
+cluster:
+  num_nodes: 3
+  gpus_per_node: 4

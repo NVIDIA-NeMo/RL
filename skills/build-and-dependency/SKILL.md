@@ -79,6 +79,19 @@ git commit -s -m "build: add <package> dependency"
 
 ---
 
+## Bumping uv
+
+The repo runs on one exact uv version. Change all of these in one PR:
+
+1. `required-version` under `[tool.uv]` in `pyproject.toml`.
+2. `ARG UV_VERSION` in `docker/Dockerfile` and `docker/Dockerfile.ngc_pytorch`.
+3. The two install commands in `docs/about/installation.md`.
+4. `uv.lock`: run `uv lock` with the new uv.
+
+`tests/unit/test_dependency_pins.py` fails if the first three disagree.
+
+---
+
 ## Bumping Megatron-Bridge (and Megatron-LM)
 
 `megatron-bridge` is installed directly from the submodule's own `pyproject.toml` (`[tool.uv.sources]` points at `3rdparty/Megatron-Bridge-workspace/Megatron-Bridge`), and `megatron-core` at the Megatron-LM checkout nested inside it. Their dependency lists — including `megatron-core[dev,mlm]` — flow transitively, so there is **no mirrored dependency list to maintain** in NeMo RL.

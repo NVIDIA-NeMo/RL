@@ -106,6 +106,7 @@ class _RequestCaptureState:
         "_terminal_stop_reason",
         "_observation_error",
         "_uncuttable_reason",
+        "_rewritten_history",
     )
 
     def __init__(
@@ -120,8 +121,12 @@ class _RequestCaptureState:
         routed_experts_dtype: torch.dtype | None = None,
         restored_routed_experts: torch.Tensor | None = None,
         restored_sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rewritten_history: bool = False,
     ) -> None:
         self._call = call
+        # Served, but its capture fails at the terminal write, masking the
+        # rollout (token_capture.forest.invalidate_rewritten_history).
+        self._rewritten_history = rewritten_history
         self._prompt_token_ids = list(prompt_token_ids)
         # Backend-owned opaque state that must survive until the terminal row
         # is staged. vLLM uses this for its processed-media snapshot; the first
@@ -176,6 +181,10 @@ class _RequestCaptureState:
     @property
     def media(self) -> Any | None:
         return self._media
+
+    @property
+    def rewritten_history(self) -> bool:
+        return self._rewritten_history
 
     @property
     def resumed_generation_token_ids(self) -> list[int]:

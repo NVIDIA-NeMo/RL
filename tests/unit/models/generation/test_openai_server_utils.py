@@ -17,8 +17,10 @@ import pytest
 
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
+    ThinkTagIds,
     replace_prefix_tokens,
     splice_prefix_tokens,
+    thinking_marker_ids,
 )
 
 
@@ -208,3 +210,143 @@ def test_replace_prefix_tokens_qwen3_think_shift_picks_assistant_eos_not_user_eo
 
     assert result == [11, 12, 99, 99, 99, 55, 2, 70, 71, 2, 40, 41]
     assert 70 in result and 71 in result
+
+
+@pytest.mark.parametrize(
+    ("sampled", "rendered", "expected"),
+    [
+        ([71, 80], [71, 88, 72], [72, 99]),
+        # Qwen3 history separates the closing tag from the turn end.
+        ([71, 80], [71, 88, 72, 198, 198], [99]),
+        ([71, 80, 72], [71, 88, 72], [99]),
+        ([71, 80, 72, 99], [71, 88, 72], []),
+        ([71, 80, 72, 83], [71, 88, 72, 83], [99]),
+        ([71, 80], [71, 88], [99]),
+        ([71, 80, 99, 70, 83], [71, 88, 72], [99]),
+        ([71, 80, 99, 70, 71, 83], [71, 88, 99, 70, 71, 88, 72], [72, 99]),
+    ],
+)
+def test_thinking_boundary(
+    sampled: list[int], rendered: list[int], expected: list[int]
+) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 70, "<think>": 71, "</think>": 72, "<|im_end|>": 99}
+
+    prefix = [70, 42, *sampled]
+    history = [70, 42, *rendered, 99]
+    suffix = [70, 84, 99, 70, 42, 71]
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=thinking_marker_ids(Tokenizer()),
+        model_prefix_token_ids=prefix,
+        template_prefix_token_ids=history,
+        template_token_ids=history + suffix,
+        eos_token_id={99, 100},
+    )
+    assert splice.token_ids == prefix + expected + suffix
+    assert splice.model_cut_end - splice.template_cut_start == len(
+        splice.token_ids
+    ) - len(history + suffix)
+
+
+@pytest.mark.parametrize("with_tokenizer", [False, True])
+def test_no_marker_inference_from_ids_alone(with_tokenizer: bool) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 10, "<think>": 12, "</think>": 13, "<|im_end|>": 11}
+
+    splice = splice_prefix_tokens(
+        tokenizer=Tokenizer() if with_tokenizer else None,
+        model_prefix_token_ids=[10, 12, 80],
+        template_prefix_token_ids=[10, 12, 80, 13, 11],
+        template_token_ids=[10, 12, 80, 13, 11, 10],
+        eos_token_id=11,
+    )
+    assert splice.token_ids == [10, 12, 80, 11, 10]
+
+
+@pytest.mark.parametrize("separator", [[], [198], [198, 198]])
+@pytest.mark.parametrize("history_end", [[72, 99], [99], [72, 100]])
+def test_local_and_remote_splices_agree_at_last_history_stop(
+    separator: list[int], history_end: list[int]
+) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 70, "<think>": 71, "</think>": 72, "<|im_end|>": 99}
+
+    tokenizer = Tokenizer()
+    prefix = [70, 42, 71, 80]
+    template = [70, 42, 71, 88, 72, 99, *separator, 70, 83, 99]
+    history = [70, 42, 71, 88, *history_end, *separator]
+
+    def splice(local: bool) -> PrefixSplice:
+        return splice_prefix_tokens(
+            tokenizer=tokenizer if local else None,
+            thinking_markers=thinking_marker_ids(tokenizer),
+            model_prefix_token_ids=prefix,
+            template_prefix_token_ids=history,
+            template_token_ids=template,
+            eos_token_id={99, 100},
+        )
+
+    cut = 4 if history_end == [72, 99] else 5
+    assert (
+        splice(True) == splice(False) == PrefixSplice(prefix + template[cut:], 4, cut)
+    )
+
+
+def test_thinking_close_uses_backend_stop_without_chatml_tokens() -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<think>": 71, "</think>": 72}
+
+    ids = thinking_marker_ids(Tokenizer())
+    assert ids == ThinkTagIds(open=71, close=72, turn_end=None)
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=ids,
+        model_prefix_token_ids=[71, 80],
+        template_prefix_token_ids=[71, 88, 72, 100],
+        template_token_ids=[71, 88, 72, 100, 83],
+        eos_token_id={99, 100},
+    )
+    assert splice.token_ids == [71, 80, 72, 100, 83]
+
+
+def test_thinking_close_must_be_present_in_full_render() -> None:
+    # Only the history render keeps </think>. Copying token 88 from the full
+    # render would append ordinary content to the sampled prefix.
+    prefix = [70, 42, 71, 80]
+    suffix = [70, 83, 99, 70, 42, 71]
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=ThinkTagIds(open=71, close=72, turn_end=99),
+        model_prefix_token_ids=prefix,
+        template_prefix_token_ids=[70, 42, 71, 88, 72, 99],
+        template_token_ids=[70, 42, 88, 99, *suffix],
+        eos_token_id=99,
+    )
+    assert splice == PrefixSplice(prefix + [99] + suffix, len(prefix), 3)
+
+
+class _NoAddedVocab:
+    def get_added_vocab(self) -> dict[str, int]:
+        raise NotImplementedError
+
+
+class _NoThinkingTokens:
+    def get_added_vocab(self) -> dict[str, int]:
+        return {"<|im_start|>": 10, "<|im_end|>": 11}
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [
+        pytest.param(_NoAddedVocab(), id="not-implemented"),
+        pytest.param(_NoThinkingTokens(), id="no-thinking-tokens"),
+        pytest.param(object(), id="no-get-added-vocab"),
+    ],
+)
+def test_tokenizer_without_thinking_markers(tokenizer: object) -> None:
+    assert thinking_marker_ids(tokenizer) is None

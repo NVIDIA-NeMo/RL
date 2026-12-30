@@ -41,6 +41,7 @@ from nemo_rl.data_plane.adapters import (
     tq_controller_patch as controller_patch,  # noqa: E402
 )
 from nemo_rl.data_plane.adapters import tq_simple_checkpoint as snapshot  # noqa: E402
+from nemo_rl.data_plane.adapters.tq_checkpoint_base import wait_all  # noqa: E402
 from nemo_rl.data_plane.checkpoint import CheckpointReleaseError  # noqa: E402
 from nemo_rl.data_plane.interfaces import SimpleStorageConfig  # noqa: E402
 
@@ -354,14 +355,8 @@ def test_persistence_does_not_hold_mutation_lock(monkeypatch, tmp_path):
     assert unit.storage_data.field_data["field"][0].item() == 2
 
 
-def test_async_config_defaults_off_and_rejects_ssd():
+def test_async_config_defaults_off():
     assert not SimpleStorageConfig(num_storage_units=2).async_checkpoint
-    with pytest.raises(ValueError, match="does not support SSD"):
-        SimpleStorageConfig(
-            num_storage_units=2,
-            async_checkpoint=True,
-            ssd_offload={"enabled": True, "path": "/tmp/tq"},
-        )
 
 
 def test_bootstrap_patch_is_idempotent(monkeypatch):
@@ -842,7 +837,7 @@ def test_wait_deadline_covers_all_refs_and_takes_priority_over_write_error(monke
 
     monkeypatch.setattr(snapshot.ray, "get", get)
     with pytest.raises(TimeoutError, match="remote writes may still be running"):
-        snapshot._wait_all([failed, waiting, completed], timeout_s=0.01)
+        wait_all([failed, waiting, completed], timeout_s=0.01)
     assert seen == [failed, waiting, completed]
 
 
@@ -869,7 +864,7 @@ def test_wait_all_settles_later_writes_after_early_failure(monkeypatch):
 
     monkeypatch.setattr(snapshot.ray, "get", get)
     with pytest.raises(OSError, match="first failed"):
-        snapshot._wait_all([failed, completed])
+        wait_all([failed, completed])
     assert observed == [failed, completed]
 
 

@@ -14,6 +14,7 @@
 
 import importlib.util
 import sys
+from multiprocessing.synchronize import Barrier
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -125,6 +126,7 @@ def _run_requested_none_group_drift(
     rank: int,
     world_size: int,
     init_method: str,
+    lifecycle_barrier: Barrier,
 ) -> None:
     torch.distributed.init_process_group(
         "gloo",
@@ -133,6 +135,8 @@ def _run_requested_none_group_drift(
         world_size=world_size,
     )
     try:
+        # Keep Gloo peers alive without adding collectives to the provider check.
+        lifecycle_barrier.wait(timeout=10)
         provider = build_dspark_provider(
             body=_CheckpointIdentity(),
             target_vocab_size=9,
@@ -155,17 +159,19 @@ def _run_requested_none_group_drift(
         else:
             with pytest.raises(ValueError, match="objective TP group must match"):
                 provider.objective_stats(**inputs)
+        lifecycle_barrier.wait(timeout=10)
     finally:
         torch.distributed.destroy_process_group()
 
 
 def _assert_requested_none_group_drift_terminates(tmp_path: Path) -> None:
     context = torch.multiprocessing.get_context("spawn")
+    lifecycle_barrier = context.Barrier(2)
     init_method = f"file://{tmp_path / 'requested-none-group-drift.init'}"
     processes = [
         context.Process(
             target=_run_requested_none_group_drift,
-            args=(rank, 2, init_method),
+            args=(rank, 2, init_method, lifecycle_barrier),
         )
         for rank in range(2)
     ]

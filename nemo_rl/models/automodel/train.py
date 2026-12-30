@@ -53,7 +53,11 @@ from nemo_rl.algorithms.loss import (
     SequencePackingLossWrapper,
     prepare_loss_input,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    LossFunction,
+    LossInputType,
+)
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -73,6 +77,7 @@ from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.r3_trace import r3_trace_enabled, trace_train_replay_coverage
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function
@@ -178,28 +183,54 @@ def prepare_model_forward(
             model_context_factory=nullcontext,
         )
 
-    # Automodel's generic CP prep reads ``batch["labels"]`` unconditionally and
-    # shards it alongside input_ids/position_ids (see ``shard_batch_load_balanced``).
-    # NeMo-RL computes its own masked losses from the returned logits, so pass an
-    # all-ignore placeholder purely to satisfy that contract and drop it again
-    # before the forward. ``pop`` tolerates a strategy that consumed it itself.
-    model_batch["labels"] = torch.full_like(processed_inputs.input_ids, -100)
-
-    cp_sharder = ContextParallelSharder(
+    cp_sharder, model_context_factory, model_batch = shard_model_batch_for_cp(
         model,
-        device_mesh,
         model_batch,
+        device_mesh=device_mesh,
         padding_token_id=padding_token_id,
         num_chunks=1,
     )
-    model_context_factory, model_batch = cp_sharder.shard(model_batch)
-    model_batch.pop("labels", None)
     return PreparedModelForward(
         model_batch=model_batch,
         cp_size=cp_size,
         cp_sharder=cp_sharder,
         model_context_factory=model_context_factory,
     )
+
+
+def shard_model_batch_for_cp(
+    model: nn.Module,
+    model_batch: dict[str, Any],
+    *,
+    device_mesh: Optional[DeviceMesh],
+    padding_token_id: int,
+    num_chunks: int,
+) -> tuple[
+    ContextParallelSharder, Callable[[], AbstractContextManager[Any]], dict[str, Any]
+]:
+    """Prepare CP inputs and return their sharder, context factory, and batch.
+
+    Inputs must not share storage with loss-side data: Automodel pads or shards
+    them in place, possibly on context entry. num_chunks is the number of
+    pipeline microbatches, or 1 without PP.
+    """
+    # Automodel's generic CP prep reads ``batch["labels"]`` unconditionally and
+    # shards it alongside input_ids/position_ids (see ``shard_batch_load_balanced``).
+    # NeMo-RL computes its own masked losses from the returned logits, so pass an
+    # all-ignore placeholder purely to satisfy that contract and drop it again
+    # before the forward. ``pop`` tolerates a strategy that consumed it itself.
+    model_batch["labels"] = torch.full_like(model_batch["input_ids"], -100)
+
+    cp_sharder = ContextParallelSharder(
+        model,
+        device_mesh,
+        model_batch,
+        padding_token_id=padding_token_id,
+        num_chunks=num_chunks,
+    )
+    model_context_factory, model_batch = cp_sharder.shard(model_batch)
+    model_batch.pop("labels", None)
+    return cp_sharder, model_context_factory, model_batch
 
 
 def model_forward(
@@ -342,9 +373,6 @@ def forward_with_post_processing_fn(
             - metrics: Dictionary of metrics from post-processing
             - processed_microbatch: The ProcessedMicrobatch that was processed
     """
-    # Extract the processed components
-    data_dict = processed_mb.data_dict
-    processed_inputs = processed_mb.processed_inputs
     cp_sharder = prepared.cp_sharder
     if prepared.cp_size > 1 and cp_sharder is None:
         raise RuntimeError(
@@ -356,6 +384,40 @@ def forward_with_post_processing_fn(
     # Extract logits from model outputs
     logits = extract_logits(model, outputs)
     del outputs
+
+    result, metrics = post_process_logits(
+        logits,
+        post_processing_fn,
+        processed_mb,
+        cp_sharder=cp_sharder,
+        global_valid_seqs=global_valid_seqs,
+        global_valid_toks=global_valid_toks,
+        sampling_params=sampling_params,
+        sequence_dim=sequence_dim,
+    )
+
+    del logits
+    return result, metrics, processed_mb
+
+
+def post_process_logits(
+    logits: torch.Tensor,
+    post_processing_fn: PostProcessingFunction,
+    processed_mb: ProcessedMicrobatch,
+    *,
+    cp_sharder: Optional[ContextParallelSharder],
+    global_valid_seqs: Optional[torch.Tensor],
+    global_valid_toks: Optional[torch.Tensor],
+    sampling_params: Optional[TrainingSamplingParams],
+    sequence_dim: int,
+) -> Tuple[Any, dict[str, Any]]:
+    """Apply sampling parameters and compute (result, metrics) from logits.
+
+    Shared by the regular forward path and the pipeline loss callback.
+    Temperature scaling modifies logits in place.
+    """
+    data_dict = processed_mb.data_dict
+    processed_inputs = processed_mb.processed_inputs
 
     # Draft co-training distills against the policy's raw logits; stash them
     # before the (in-place) temperature scaling below mutates the tensor.
@@ -439,8 +501,31 @@ def forward_with_post_processing_fn(
             f"Unknown post-processing function type: {type(post_processing_fn)}"
         )
 
-    del logits
-    return result, metrics, processed_mb
+    return result, metrics
+
+
+def scale_metrics_for_global_batches(
+    metrics: dict[str, Any], num_global_batches: int
+) -> None:
+    """Average additive metrics over global batches in place, leaving min/max and per-row outputs unchanged."""
+    for k in metrics.keys():
+        if "_min" in k or "_max" in k or k in ROW_OUTPUT_KEYS:
+            continue
+
+        metrics[k] /= num_global_batches
+
+
+def backward_loss_scale(
+    post_processing_fn: "LossPostProcessor", *, dp_size: int, cp_size: int
+) -> float:
+    """Scale applied to the loss before backward.
+
+    FSDP averages gradients over its DP mesh (dp_size * cp_size), while loss
+    normalization expects their sum, so cancel that average here. Replicated CP
+    losses send each local model contribution to cp_size loss consumers; divide
+    by that fanout to avoid overcounting. Partitioned losses have a fanout of 1.
+    """
+    return dp_size * cp_size / post_processing_fn.cp_gradient_fanout
 
 
 def automodel_forward_backward(
@@ -520,6 +605,8 @@ def automodel_forward_backward(
     else:
         capture_ctx = nullcontext()
 
+    should_trace_replay = not forward_only and r3_trace_enabled()
+    replay_counts: list[torch.Tensor] = []
     with capture_ctx:
         for mb_idx, processed_mb in enumerate(data_iterator):
             # Call optional callback at start of microbatch
@@ -536,10 +623,10 @@ def automodel_forward_backward(
             )
 
             replay_context = microbatch_replay_context(
-                router_replay_gates, processed_mb
+                router_replay_gates, processed_mb, cp_sharder=prepared.cp_sharder
             )
             with (
-                replay_context,
+                replay_context as keep_live,
                 prepared.model_context_factory(),
                 autocast_context_factory(),
             ):
@@ -565,13 +652,7 @@ def automodel_forward_backward(
                 if isinstance(post_processing_fn, LossPostProcessor):
                     # skip the update for dummy batches
                     if not is_dummy:
-                        ## scale by the number of global batches so we get the correct
-                        ## value when summing metrics across all microbatches
-                        for k in metrics.keys():
-                            if "_min" in k or "_max" in k:
-                                continue
-
-                            metrics[k] /= num_global_batches
+                        scale_metrics_for_global_batches(metrics, num_global_batches)
                     else:
                         # Zero out loss for dummy batches
                         result = result * 0
@@ -581,22 +662,18 @@ def automodel_forward_backward(
                         ## NOTE: invalid samples should be multiplied
                         ## by zero in the loss function to prevent them
                         ## from affecting the gradient calculation
-
-                        # FSDP averages gradients over its DP mesh (dp_size * cp_size),
-                        # while loss normalization expects their sum, so cancel that
-                        # average here. Replicated CP losses send each local model
-                        # contribution to cp_size loss consumers; divide by that fanout
-                        # to avoid overcounting. Partitioned losses have a fanout of 1.
-                        loss = (
-                            result
-                            * dp_size
-                            * cp_size
-                            / post_processing_fn.cp_gradient_fanout
+                        loss = result * backward_loss_scale(
+                            post_processing_fn, dp_size=dp_size, cp_size=cp_size
                         )
                         loss.backward()
 
+            if should_trace_replay and keep_live is not None and not is_dummy:
+                replay_counts.append(keep_live.numel() - keep_live.sum())
+
             results.append((result, metrics))
 
+    if replay_counts:
+        trace_train_replay_coverage(int(torch.stack(replay_counts).sum()))
     return results
 
 
@@ -717,7 +794,6 @@ class LossPostProcessor:
         local_vocab_group = None
         if (
             chunk_size is not None
-            and token_layout is None
             and self.loss_fn.input_type == LossInputType.LOGPROB
             and not need_top_k_or_top_p_filtering(self.sampling_params)
             and not isinstance(logits, DTensor)
