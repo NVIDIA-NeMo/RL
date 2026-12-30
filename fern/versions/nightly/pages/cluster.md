@@ -149,11 +149,11 @@ sbatch ray.sub \
   <tbody>
     <tr>
       <td><code>RAY_STRICT_SETUP</code> (0)</td>
-      <td>By default, each node attempts <code>SETUP_COMMAND</code> before starting Ray and continues on failure. Set this to <code>1</code> to log the host and setup exit status and stop the job before Ray starts on a node where the setup script is missing or exits nonzero.</td>
+      <td>By default, each node attempts <code>SETUP_COMMAND</code> before starting Ray and continues on failure. Set this to <code>1</code> to log the host and setup exit status and stop Ray from starting on a node where the setup script is missing or exits nonzero. A strict setup failure on a worker retry also ends an interactive session or fails the batch job, even if the driver exits successfully.</td>
     </tr>
     <tr>
       <td><code>CC_RAY_BIN</code> (ray)</td>
-      <td>Ray executable inside the container, used for startup, retry cleanup and readiness checks. Use one path or command name, without arguments. For Nsight profiling with a separate virtual environment, point to its <code>bin/ray</code> and see <code>RAY_PATCH_CUSTOM_NSIGHT</code> below.</td>
+      <td>Ray executable inside the container, used for startup, retry cleanup and readiness checks. Use one path or command name, without arguments. If you override it, check that the selected Ray and Python versions match the driver and workers. Rebuilding the image does not update a mounted virtual environment. For Nsight profiling with a separate virtual environment, point to its <code>bin/ray</code> and see <code>RAY_PATCH_CUSTOM_NSIGHT</code> below.</td>
     </tr>
     <tr>
       <td><code>RAY_PATCH_CUSTOM_NSIGHT</code> (0)</td>
@@ -193,7 +193,7 @@ sbatch ray.sub \
     </tr>
     <tr>
       <td><code>BASE_LOG_DIR=$SLURM_SUBMIT_DIR</code></td>
-      <td>Base directory for Ray logs and startup markers. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)). Relative paths resolve from the batch script’s working directory, not <code>CONTAINER_WORKDIR</code>.</td>
+      <td>Base directory for Ray logs and startup markers. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)). Relative paths resolve from the batch script’s working directory, not <code>CONTAINER_WORKDIR</code>. If that path contains <code>%</code>, set an absolute log directory without <code>%</code> to avoid Slurm filename substitutions.</td>
     </tr>
     <tr>
       <td><code>LOKI_PUSH_URL</code></td>

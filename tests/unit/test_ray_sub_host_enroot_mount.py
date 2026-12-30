@@ -105,9 +105,7 @@ def _run_validation(knob):
 def test_knob_defaults_to_unset_and_the_block_precedes_the_container_mounts():
     text = RAY_SUB.read_text()
     assert "NRL_MOUNT_HOST_ENROOT=${NRL_MOUNT_HOST_ENROOT:-}" in text
-    assert text.index(BLOCK_START) < text.index(
-        'COMMON_SRUN_ARGS+=" --container-mounts=$MOUNTS"'
-    )
+    assert text.index(BLOCK_START) < text.index('"--container-mounts=$MOUNTS"')
 
 
 def test_unset_and_zero_leave_the_mounts_untouched(tmp_path):
