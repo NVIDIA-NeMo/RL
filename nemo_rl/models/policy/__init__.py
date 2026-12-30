@@ -536,12 +536,8 @@ class MegatronConfig(TypedDict):
     # (MCore inference_moe_nvfp4_recipe). Only 'per_token'; None keeps BF16 experts.
     # Requires inference_grouped_gemm_backend='flashinfer' and BF16 (no fp8_cfg).
     inference_moe_nvfp4_recipe: NotRequired[Literal["per_token"] | None]
-    # Training forward of each MoE layer runs generation's FlashInfer MXFP8 or
-    # per-token NVFP4 expert kernel; the backward comes from the TE recompute pass
-    # (straight-through estimator). Requires transformer_impl='inference_optimized',
-    # inference_grouped_gemm_backend='flashinfer', batch_invariant_mode, and
-    # activation_checkpointing with recompute_granularity='selective' and 'moe' in
-    # recompute_modules. Generation never sets it.
+    # Training MoE forward runs generation's FlashInfer expert kernel, backward from TE
+    # recompute; needs zero_train_gen_mismatch, which checks the prerequisites.
     moe_training_matches_inference: NotRequired[bool]
     # Setup clears a single router group (num_groups=1) to None on every model:
     # InferenceTopKRouter requires None, and training must route the same way.

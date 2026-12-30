@@ -509,6 +509,24 @@ def test_validate_accepts_flashinfer_with_training_matches_inference(precision):
     assert _validate(_training_matches_inference_config(precision)).violations == []
 
 
+def test_validate_rejects_training_matches_inference_without_zero_kl():
+    config = _training_matches_inference_config("nvfp4")
+    config["megatron_cfg"]["zero_train_gen_mismatch"] = False
+    assert any(
+        "requires policy.megatron_cfg.zero_train_gen_mismatch=true" in v
+        for v in _validate(config).violations
+    )
+
+
+def test_validate_mismatch_names_both_values():
+    config = _training_matches_inference_config("nvfp4")
+    _set_generation(config, "expert_model_parallel_size", 2)
+    assert any(
+        "expert_model_parallel_size (training 4, generation 2)" in v
+        for v in _validate(config).violations
+    )
+
+
 def test_validate_rejects_flashinfer_nvfp4_without_training_matches_inference():
     config = _training_matches_inference_config("nvfp4")
     config["megatron_cfg"]["moe_training_matches_inference"] = False

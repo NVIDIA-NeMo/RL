@@ -108,13 +108,19 @@ def validate_zero_train_gen_mismatch(
 ) -> ZeroTrainGenValidation:
     """Run all zero-KL gates; return violations and non-fatal warnings.
 
-    ``generation_only`` is for a dedicated generation policy, whose
-    ``megatron_cfg`` is the merged inference config: the training-only
-    ``moe_training_matches_inference`` is cleared there, so the checks on the
-    training side's value are left to the driver, which sees the full config.
+    ``generation_only`` skips the gate on the training-side flag, which the merged
+    inference ``megatron_cfg`` of a dedicated generation policy has cleared.
     """
     out = ZeroTrainGenValidation()
-    if not config["megatron_cfg"].get("zero_train_gen_mismatch"):
+    megatron_cfg = config["megatron_cfg"]
+    if not megatron_cfg.get("zero_train_gen_mismatch"):
+        if megatron_cfg.get("moe_training_matches_inference"):
+            out.violations.append(
+                "policy.megatron_cfg.moe_training_matches_inference=true requires "
+                "policy.megatron_cfg.zero_train_gen_mismatch=true (got "
+                f"{megatron_cfg.get('zero_train_gen_mismatch')!r}): only the zero-KL "
+                "checks compare it with generation's backend, EP size and NVFP4 recipe."
+            )
         return out
 
     _validate_required_values(config, out)
@@ -653,6 +659,7 @@ def _validate_training_matches_inference(
             "training model, so generation keeps the expert weights quantized at its "
             "first forward. Use non-colocated generation."
         )
+    # Training-side checks repeat MCore's TransformerConfig ones to fail before GPUs.
     if megatron_cfg.get("transformer_impl") != "inference_optimized":
         out.violations.append(
             f"{prefix} policy.megatron_cfg.transformer_impl='inference_optimized' "
@@ -710,7 +717,12 @@ def _validate_training_matches_inference(
     if mismatched:
         out.violations.append(
             f"{prefix} the same training and generation values for: "
-            f"{', '.join(mismatched)}."
+            + ", ".join(
+                f"{key} (training {megatron_cfg.get(key)!r}, "
+                f"generation {inference_cfg.get(key)!r})"
+                for key in mismatched
+            )
+            + "."
         )
 
 

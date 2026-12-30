@@ -3,9 +3,6 @@
 # quantizes the experts to NVFP4, and each training MoE forward runs the same kernel on
 # the same quantization (moe_training_matches_inference). Training runs TP2 x EP4 on one
 # node; generation runs TP2 x EP4 on the other.
-#
-# Requires Megatron-LM PRs #7798 and #8691 and flashinfer-python>=0.7.0 (the per-token
-# NVFP4 Relu2 MoE kernels), all included on main.
 # Launch with:
 #   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/grpo-nanov3-30BA3B-2n4g-megatron_generation-noncolocated-async-gym-single-controller-token_capture-zero-kl-nvfp4-flashinfer.yaml
