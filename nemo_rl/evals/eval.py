@@ -16,7 +16,8 @@ import asyncio
 import json
 import os
 from collections import Counter
-from itertools import combinations
+from fractions import Fraction
+from math import comb
 from typing import Literal, NotRequired, Optional, TypedDict, cast
 
 import ray
@@ -201,33 +202,40 @@ def eval_cons_k(
         cons_k_score: float
     """
 
-    def majority_vote(answers: list[str | None]) -> str | None:
-        """Find the most common answer in the list of answers."""
-        if not answers:
-            return None
-        # To fix@rayentian: How to deal with the case that there are multiple most common answers? Now we just return the first one.
-        return Counter(answers).most_common(1)[0][0]
-
     def eval_single_cons_k(
         chunk_rewards: torch.Tensor, chunk_answers: list[str | None], n: int, k: int
     ) -> float:
+        """Mean majority-vote score over all C(n, k) subsets, from per-answer counts.
+
+        None (failed extraction) does not vote; a tie splits the credit equally.
+        """
         if chunk_answers is None or n == 0 or k > n:
             return 0.0
 
-        total_subsets = 0
-        correct_subsets = 0
-        # For each subset of k answers, we vote for the most common answer.
-        # If the most common answer is the same as the gold answer, we consider the subset as correct.
-        for subset_indices in combinations(range(n), k):
-            subset_answers = [chunk_answers[i] for i in subset_indices]
-            majority_answer = majority_vote(subset_answers)
-            reward_idx = chunk_answers.index(majority_answer)
-            reward = chunk_rewards[reward_idx].item()
-            total_subsets += 1
-            if reward == 1.0:
-                correct_subsets += 1
+        counts = Counter(answer for answer in chunk_answers if answer is not None)
+        num_abstain = n - sum(counts.values())
+        expected_correct = Fraction(0)
+        for answer, count in counts.items():
+            if chunk_rewards[chunk_answers.index(answer)].item() != 1.0:
+                continue
+            others = [c for other, c in counts.items() if other != answer]
+            for votes in range(1, min(count, k) + 1):
+                rest = k - votes
+                # (subset size, answers tied with `answer`) -> ways to draw it from `others`
+                ways = Counter({(0, 0): 1})
+                for other_count in others:
+                    next_ways = Counter()
+                    for (size, tied), num in ways.items():
+                        for drawn in range(min(other_count, votes, rest - size) + 1):
+                            key = (size + drawn, tied + (drawn == votes))
+                            next_ways[key] += num * comb(other_count, drawn)
+                    ways = next_ways
+                expected_correct += comb(count, votes) * sum(
+                    Fraction(num * comb(num_abstain, rest - size), tied + 1)
+                    for (size, tied), num in ways.items()
+                )
 
-        return correct_subsets / total_subsets
+        return float(expected_correct / comb(n, k))
 
     assert len(extracted_answers) == len(rewards), (
         "The number of extracted answers must be the same as the number of rewards"
