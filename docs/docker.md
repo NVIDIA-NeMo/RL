@@ -122,3 +122,19 @@ To build without any custom setup commands, set `CUSTOM_SETUP_FNAME` to empty:
 ```sh
 docker buildx build --build-arg CUSTOM_SETUP_FNAME= -f docker/Dockerfile --tag <registry>/nemo-rl:latest .
 ```
+
+## Packages Left Out of the Image
+
+The image does not ship the LGPL-licensed packages `pycountry`, `soxr` and `num2words`. Install them inside the container before you need them:
+
+```sh
+bash tools/install_excluded_deps.sh
+```
+
+| Package | Needed for | Symptom when missing |
+|---------|------------|----------------------|
+| `pycountry` | Serving a vision-language model with vLLM | `ModuleNotFoundError: No module named 'pycountry'` |
+| `soxr` | Resampling audio through librosa or mistral-common | `ModuleNotFoundError: No module named 'soxr'` |
+| `num2words` | The SmolVLM processor | An error asking you to install `num2words` |
+
+The script covers the base environment and every worker environment that already exists, so run it again after a new worker environment is created. `tools/install_audio_deps.sh` calls it for you.

@@ -8,6 +8,9 @@
 # Safe to call multiple times.
 set -euo pipefail
 
+# Audio and VLM paths also need soxr and pycountry, which are excluded for their licence.
+bash "$(dirname "${BASH_SOURCE[0]}")/install_excluded_deps.sh"
+
 if ! uv run --no-sync python -c '
 from importlib.metadata import version
 
