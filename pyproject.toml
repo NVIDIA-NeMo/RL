@@ -598,8 +598,8 @@ override-dependencies = [
   # decord2 is pulled transitively by sglang → qwen-vl-utils[decord] on aarch64 Linux.
   # NeMo-RL no longer calls any decord API (replaced by torchvision/torchaudio).
   "decord2; sys_platform == 'never'",
-  # LGPL-licensed packages are not shipped; tools/install_excluded_deps.sh installs
-  # pycountry, soxr and num2words on demand. sglang declares easydict but never imports it.
+  # LGPL-licensed packages are not shipped; tools/install_excluded_deps.sh installs them
+  # (and num2words) on demand. sglang needs easydict only for remote model code.
   "pycountry; sys_platform == 'never'",
   "soxr; sys_platform == 'never'",
   "easydict; sys_platform == 'never'",

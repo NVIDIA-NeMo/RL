@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-PACKAGES = ("num2words", "pycountry", "soxr")
+PACKAGES = ("easydict", "num2words", "pycountry", "soxr")
 
 # Appends the environment each uv call targets and the packages it is asked to install.
 FAKE_UV = """#!/bin/bash

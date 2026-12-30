@@ -163,7 +163,7 @@ docker buildx build --build-arg CUSTOM_SETUP_FNAME= -f docker/Dockerfile --tag <
 
 ## Packages Left Out of the Image
 
-The image does not ship the LGPL-licensed packages `pycountry`, `soxr` and `num2words`. Install them inside the container before you need them:
+The image does not ship the LGPL-licensed packages `pycountry`, `soxr`, `num2words` and `easydict`. Install them inside the container before you need them:
 
 ```sh
 bash tools/install_excluded_deps.sh
@@ -174,5 +174,6 @@ bash tools/install_excluded_deps.sh
 | `pycountry` | Serving a vision-language model with vLLM | `ModuleNotFoundError: No module named 'pycountry'` |
 | `soxr` | Resampling audio through librosa or mistral-common | `ModuleNotFoundError: No module named 'soxr'` |
 | `num2words` | The SmolVLM processor | An error asking you to install `num2words` |
+| `easydict` | Remote model code served by SGLang, such as DeepSeek-OCR | `ModuleNotFoundError: No module named 'easydict'` |
 
 The script covers the base environment and every worker environment that already exists, so run it again after a new worker environment is created. `tools/install_audio_deps.sh` calls it for you.
