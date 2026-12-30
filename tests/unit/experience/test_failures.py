@@ -34,6 +34,7 @@ from ray import cloudpickle as ray_cloudpickle
 from yarl import URL
 
 from nemo_rl.environments.nemo_gym import (
+    _GYM_VALIDATION_PREFIX_BYTES,
     NemoGym,
     _gym_failure_row_error,
     _typed_gym_failure,
@@ -459,7 +460,7 @@ class TestGymFailureRowsKeepTheirRow:
         assert type(undecodable) is RolloutDataFailure
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("padding", [0, 2100])
+    @pytest.mark.parametrize("stream", ["short", "truncated", "open", "broken"])
     @pytest.mark.parametrize(
         ("status_or_code", "expected", "reason"),
         [
@@ -477,15 +478,19 @@ class TestGymFailureRowsKeepTheirRow:
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
-        padding: int,
+        stream: str,
         status_or_code: int | str,
         expected: type[Exception],
         reason: str,
     ) -> None:
-        """Exercise Gym's collector with the status or code on either side of its cutoff."""
+        """Exercise Gym's collector on short, truncated, open and interrupted 422 bodies."""
         # Gym is optional outside the marked tests.
         from nemo_gym.client import ServerClient
         from nemo_gym.config import BaseServerConfig
+        from nemo_gym.rollouts.rollout_collection import (
+            _MAX_FAILURE_BODY_CHARS,
+            _truncated_body,
+        )
 
         _fake_gym_startup(monkeypatch, start=MagicMock(), ports=[11000])
 
@@ -503,6 +508,7 @@ class TestGymFailureRowsKeepTheirRow:
             )
 
         monkeypatch.setattr(ServerClient, "load_from_global_config", classmethod(load))
+        padding = _MAX_FAILURE_BODY_CHARS if stream == "truncated" else 0
         private = "PRIVATE" + "x" * padding
         if isinstance(status_or_code, int):
             headers = CIMultiDictProxy(CIMultiDict({"X-Test": private}))
@@ -511,15 +517,22 @@ class TestGymFailureRowsKeepTheirRow:
             )
             inner = aiohttp.ClientResponseError(request, (), status=status_or_code)
             detail = f'WebArenaRolloutError("WebArena seed failed: {inner!r}")'
-            marker = b"status="
+            marker = "status="
         else:
             detail = {"message": private, "code": status_or_code}
-            marker = b'"code"'
+            marker = '"code"'
         body = json.dumps({"detail": detail}).encode()
-        assert (body.index(marker) > 2000) == bool(padding)
+        kept = _truncated_body(body)
+        assert kept is not None and (marker not in kept) == bool(padding)
         response = MagicMock(status=422, ok=False, content=asyncio.StreamReader())
-        response.content.feed_data(body)
-        response.content.feed_eof()
+        if stream == "open":
+            response.content.feed_data(body.ljust(_GYM_VALIDATION_PREFIX_BYTES))
+        elif stream == "broken":
+            response.content.set_exception(aiohttp.ClientPayloadError("PRIVATE"))
+            expected, reason = RolloutDataFailure, "HTTP 422"
+        else:
+            response.content.feed_data(body)
+            response.content.feed_eof()
         response.raise_for_status.side_effect = (
             TestTheRayActorBoundary._realistic_response_error(422)
         )
@@ -531,7 +544,8 @@ class TestGymFailureRowsKeepTheirRow:
         actor._forest_training = True
         rows = [{"_rowidx": 3, "agent_ref": {"name": "agent"}}]
 
-        (item,) = [item async for item in actor._stream_rollouts(rows, "timing/t")]
+        async with asyncio.timeout(5):
+            (item,) = [item async for item in actor._stream_rollouts(rows, "timing/t")]
 
         post.assert_awaited_once()
         assert post.await_args.kwargs["_resend_after_disconnect"] is False
@@ -584,14 +598,12 @@ class TestGymFailureRowsKeepTheirRow:
             ),
             (
                 422,
-                b'{"detail":[{"msg":"WebArena seed failed: status=500","input":"'
-                + b"x" * 2100
-                + b'"}]}',
+                b'{"detail":[{"msg":"WebArena seed failed: status=500","input":"<pad>"}]}',
                 RolloutDataFailure,
             ),
             (
                 422,
-                b'{"detail":"WebArena seed failed: status=500 ' + b"x" * 2100 + b'"}',
+                b'{"detail":"WebArena seed failed: status=500 <pad>"}',
                 GymTransportError,
             ),
             (503, b"unavailable", GymTransportError),
@@ -617,8 +629,14 @@ class TestGymFailureRowsKeepTheirRow:
         self, status, body, expected
     ):
         """Fail if Gym renames a ``_ng_failure_*`` key this mapping reads."""
-        from nemo_gym.rollout_collection import _agent_request_failure_row
+        from nemo_gym.rollouts.rollout_collection import (
+            _MAX_FAILURE_BODY_CHARS,
+            _agent_request_failure_row,
+        )
 
+        padded = body is not None and b"<pad>" in body
+        if padded:
+            body = body.replace(b"<pad>", b"x" * _MAX_FAILURE_BODY_CHARS)
         if status is None:
             error: BaseException = aiohttp.ServerDisconnectedError()
         else:
@@ -630,9 +648,10 @@ class TestGymFailureRowsKeepTheirRow:
             )
             error.response_content = body
 
-        failure = _gym_failure_row_error(
-            {"_rowidx": 0}, _agent_request_failure_row(error, status)
-        )
+        row = _agent_request_failure_row(error, status)
+        if padded:
+            assert len(row["_ng_failure_response_body"]) < len(body)
+        failure = _gym_failure_row_error({"_rowidx": 0}, row)
 
         assert type(failure) is expected
         if status == 422 and expected is GymTransportError:

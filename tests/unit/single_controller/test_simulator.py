@@ -315,6 +315,14 @@ def test_validate_rejects_the_training_data_dump() -> None:
         )
 
 
+def test_validate_rejects_group_reward_logging() -> None:
+    with pytest.raises(NotImplementedError, match="log_group_rewards"):
+        validate_simulator_config(
+            _master_config(async_rl=AsyncRLConfig(log_group_rewards=True)),
+            SimulatorConfig(),
+        )
+
+
 def test_validate_rejects_the_refit_actor() -> None:
     async_rl = AsyncRLConfig(refit_actor=RefitActorConfig(enabled=True))
     with pytest.raises(NotImplementedError, match="refit_actor"):

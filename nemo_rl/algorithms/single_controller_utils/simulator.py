@@ -329,6 +329,10 @@ def validate_simulator_config(
             "async_rl.log_full_train_data dumps the rows the advantage stage "
             "prepares for training, which rollout_only does not run."
         )
+    if master_config.async_rl.log_group_rewards:
+        raise NotImplementedError(
+            "rollout_only skips the advantage stage. Set async_rl.log_group_rewards=false."
+        )
     if master_config.async_rl.refit_actor.enabled:
         raise NotImplementedError(
             "async_rl.refit_actor.enabled moves a real weight transfer into its "
