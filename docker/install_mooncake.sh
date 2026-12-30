@@ -16,8 +16,9 @@
 # Rebuild the Go c-shared library bundled in mooncake-transfer-engine wheels
 # (libetcd_wrapper.so) with a patched Go toolchain and patched dependencies.
 #
-# Why: the upstream wheels ship libetcd_wrapper.so compiled with an older Go
-# toolchain and etcd/grpc/x-net/x-text versions that carry known CVEs. The library
+# Why: upstream wheels up to 0.3.13.post1 ship libetcd_wrapper.so compiled with an
+# older Go toolchain and etcd/grpc/x-net/x-text versions that carry known CVEs.
+# 0.3.14 ships the versions pinned below, so for it the rebuild changes no version. The library
 # is a tiny standalone Go module (mooncake-common/etcd/ in the Mooncake repo), so
 # rather than rebuild the whole wheel this script rebuilds only that module from the
 # matching upstream source tag and overwrites every installed copy in place.
@@ -29,19 +30,19 @@
 #   all pick up the patched file through the shared inode, whereas patching in a
 #   later layer would make overlayfs copy every path up separately.
 #
-# TODO: delete this script once upstream Mooncake wheels ship with these (or newer)
-# versions.
+# TODO(#5937): drop the rebuild and keep only the license step; the pinned 0.3.14
+# wheel already ships these versions.
 set -euo pipefail
 # Without this a failure inside a $(...) command substitution would not abort the script.
 shopt -s inherit_errexit
 
-GO_VERSION=1.26.6
-GO_AMD64_SHA256=708effb774be8237570d0add163225abbdfaf4fca28b2611df167beba4feef89
-GO_ARM64_SHA256=d0507e9e9d7fe012aae570108cbd76c15de879e17130ab8cb90d4d7445cb1f2e
-ETCD_VERSION=3.5.33
-GO_TEXT_VERSION=0.41.0
+GO_VERSION=1.26.10
+GO_AMD64_SHA256=ccfe7ae822d2c2f41f4fe7c956199967a4dac22d0ee0d2b2bfdb440aab3b20c5
+GO_ARM64_SHA256=3f4227ce7b206a513e794f1393adb473a07b46e94d18bd15d1c684bbb7319797
+ETCD_VERSION=3.5.34
+GO_TEXT_VERSION=0.42.0
 # gRPC 1.83.2 requires x/net >= 0.58.0.
-GO_NET_VERSION=0.58.0
+GO_NET_VERSION=0.60.0
 GRPC_VERSION=1.83.2
 
 # Mooncake wheel versions this script knows how to patch, with the sha256 of the
@@ -50,6 +51,7 @@ GRPC_VERSION=1.83.2
 declare -A MOONCAKE_SOURCE_SHA256=(
     [0.3.11.post1]=13bf6529362b3587e150e6b25cc0085d52a6d8b300b2c1912f2b280fed2baa57
     [0.3.13.post1]=5c6ca3413c054cb3486e68775528ee7ffc305069c2656cf790c7637adee15308
+    [0.3.14]=28dd92364faae0ffe15aebf70301c3d00d8b3820222f8c8dfc4ec67b78cd5baf
 )
 
 if (($# == 0)); then
@@ -316,7 +318,7 @@ for lib in "${libs[@]}"; do
 
     new_lib="$(build_wrapper "${version}" "${soname}")"
 
-    # The C++ side (engine.so, store.so, mooncake_master) is linked against this
+    # The C++ side (engine.so, the store extension, mooncake_master) is linked against this
     # library's C API, so refuse to replace it with anything that exports a different one.
     if ! diff <(exported_api "${lib}") <(exported_api "${new_lib}") >&2; then
         echo "${lib}: rebuilt library exports a different C API" >&2
