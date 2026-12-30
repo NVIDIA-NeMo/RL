@@ -5402,15 +5402,22 @@ class MegatronPolicyWorkerImpl(
             and getattr(ckpt_cfg, "use_persistent_ckpt_worker", False)
             and getattr(ckpt_cfg, "ckpt_assume_constant_structure", False)
             and not getattr(ckpt_cfg, "async_ckpt_use_cpu_shm", False)
-            and colocated_cfg.get("enabled", False)
+            and (
+                colocated_cfg.get("enabled", False)
+                or (
+                    self.cfg["offload_policy_before_refit"]
+                    and self.offload_optimizer_for_refit
+                    and not self.optimizer_cpu_offload
+                )
+            )
         )
 
     def finalize_async_save(self):
-        """Finalize an async write and release unsafe colocated CUDA IPC caches.
+        """Finalize an async write and release CUDA IPC caches before offload.
 
         NVRx constant-structure saves cache CUDA tensor handles in the persistent
-        writer. That is safe while model/optimizer storage stays fixed, but a
-        colocated policy replaces that storage during CPU offload. In that case,
+        writer. Even non-colocated refits can replace optimizer storage during
+        CPU offload, leaving the writer holding the old allocation. In that case,
         close the completed writer and invalidate its training-side cache; NVRx
         starts a fresh persistent writer lazily for the next checkpoint.
         """
@@ -5450,7 +5457,7 @@ class MegatronPolicyWorkerImpl(
             self._async_checkpoint_cuda_cache_active
             and self._requires_nvrx_cuda_cache_release()
         ):
-            # The colocated CUDA IPC cache must be released with the write; keep
+            # The CUDA IPC cache must be released with the write; keep
             # the blocking path for that case.
             self.finalize_async_save()
             return True
