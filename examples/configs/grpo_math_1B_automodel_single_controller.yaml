@@ -3,6 +3,7 @@
 #
 # Supported scope: text GRPO, full-parameter FSDP2 with TP=1 (CP>=1),
 # fixed or dynamic microbatches, and full-batch or streaming SC dispatch.
+# Sequence packing requires full-parameter GRPO, BF16, CP=PP=1 and dynamic batching disabled.
 # Expert parallelism uses AutoModel's existing MoE mesh and dispatcher.
 # Model-specific recipes inherit this file and override workload/resource sizes.
 defaults: grpo_math_1B.yaml
@@ -10,8 +11,6 @@ defaults: grpo_math_1B.yaml
 grpo:
   # SC uses async_rl instead of the legacy async_grpo configuration.
   async_grpo: null
-  # Periodic validation is disabled for this recipe.
-  val_period: 0
 
 policy:
   # One rollout batch must correspond to one optimizer update.

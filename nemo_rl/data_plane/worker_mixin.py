@@ -1466,7 +1466,7 @@ class TQWorkerMixin:
 
     @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")
-    def finish_train_step_presharded(self) -> dict[str, Any]:
+    def finish_train_step_presharded(self, *, skipped_rows: int = 0) -> dict[str, Any]:
         """Close a logical train step. No fetch — pure lifecycle.
 
         Backend all-reduces accumulated ``local_valid_seqs/toks``,
@@ -1488,7 +1488,8 @@ class TQWorkerMixin:
         they report a per-step rate instead of accumulating silently for
         the worker's lifetime.
         """
-        result = self.finish_train_step()  # type: ignore[attr-defined]
+        kwargs = {"skipped_rows": skipped_rows} if skipped_rows else {}
+        result = self.finish_train_step(**kwargs)  # type: ignore[attr-defined]
         result["is_replica_leader"] = bool(self._is_replica_leader())
         result["route_fallback_counts"] = dict(self._route_fallback_counts)
         self._route_fallback_counts = Counter()

@@ -504,7 +504,7 @@ def test_dynamic_gbs6_dp2_mbs2_commits_once(worker):
     batch = Mock(size=3)
     batch.to.return_value = batch
     worker.train_microbatch(batch)
-    assert worker._train_step_state.local_rows == 3
+    assert worker._train_step_state.global_rows == 6
     assert worker.scheduler.last_epoch == 0
     worker.finish_train_step()
     assert worker.scheduler.last_epoch == 1
@@ -662,6 +662,37 @@ def test_dispatch_requires_begin(worker):
         dispatch(worker)
 
 
+@pytest.mark.parametrize("aux,bias", [(0.01, 0.0), (0.0, 0.001)])
+def test_packed_router_rejection(worker, aux, bias):
+    gate = _real_gate()
+    gate.aux_loss_coeff, gate.bias_update_factor = aux, bias
+    worker.model.add_module("gate", gate)
+    with pytest.raises(ValueError, match="zero MoE router auxiliary"):
+        worker.configure_sequence_packing()
+
+
+def test_sequence_packing_rejects_native_qwen3_moe(worker):
+    from nemo_automodel.components.models.qwen3_moe.model import Qwen3MoeForCausalLM
+
+    model = Qwen3MoeForCausalLM.__new__(Qwen3MoeForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(model_type="qwen3_moe")
+    worker.model = model
+    with pytest.raises(ValueError, match="unsupported for native Qwen3 MoE"):
+        worker.configure_sequence_packing()
+
+
+def test_sequence_packing_rejects_native_qwen3_next(worker: Any) -> None:
+    from nemo_automodel.components.models.qwen3_next.model import Qwen3NextForCausalLM
+
+    model = Qwen3NextForCausalLM.__new__(Qwen3NextForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(model_type="qwen3_next")
+    worker.model = model
+    with pytest.raises(ValueError, match="unsupported for native Qwen3-Next"):
+        worker.configure_sequence_packing()
+
+
 @pytest.mark.parametrize(
     "minimum,maximum,dynamic,gbs,mbs",
     [
@@ -760,6 +791,66 @@ def partial_batch(worker: Any, *, masked: bool = False) -> None:
     )
     batch.to = lambda *args: batch
     worker.train_microbatch(batch)
+
+
+def test_packed_finish_counts_filtered_rows(worker, monkeypatch):
+    worker.enable_seq_packing = True
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda tensor, **kw: tensor.mul_(2)
+    )
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    monkeypatch.setattr(worker, "_is_replica_leader", lambda: True)
+    worker.finish_train_step_presharded(skipped_rows=2)
+    assert worker.scheduler.last_epoch == 1
+
+
+@pytest.mark.parametrize(
+    "second_dispatch,error,message",
+    [
+        (None, RuntimeError, "complete train batch"),
+        ((2, 1), ValueError, "1 empty DP ranks"),
+        ((3, 0), ValueError, "at most 4 samples per step"),
+    ],
+    ids=["incomplete_finish", "empty_rank", "cumulative_overflow"],
+)
+def test_packed_step_rejects_invalid_rows_and_can_abort(
+    worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    second_dispatch: tuple[int, int] | None,
+    error: type[Exception],
+    message: str,
+) -> None:
+    worker.enable_seq_packing = True
+    reductions = iter([(2, 0)] + ([second_dispatch] if second_dispatch else []))
+
+    def reduce_sizes(sizes: torch.Tensor, **kwargs: Any) -> None:
+        assert sizes.tolist() == [1, 0]
+        assert kwargs.get("op", torch.distributed.ReduceOp.SUM) == (
+            torch.distributed.ReduceOp.SUM
+        )
+        sizes.copy_(torch.tensor(next(reductions)))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce_sizes)
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    assert worker._train_step_state.global_rows == 2
+    assert worker.model.weight.grad is not None
+    with pytest.raises(error, match=message):
+        if second_dispatch is None:
+            worker.finish_train_step()
+        else:
+            partial_batch(worker)
+    assert worker._train_step_state.failed
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
+    torch.testing.assert_close(worker.model.weight, before)
+    worker.abort_train_step()
+    assert worker._train_step_state is None
+    assert worker.model.weight.grad is None
+    worker.begin_train_step(Mock())
+    worker.abort_train_step()
 
 
 def test_sc_lora_rejects_dynamic_router_bias(

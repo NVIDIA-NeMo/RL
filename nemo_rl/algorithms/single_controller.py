@@ -4150,8 +4150,13 @@ class SingleControllerActor:
                                 ),
                             )
                         else:
+                            finish_kwargs = (
+                                {"skipped_rows": len(untrained_sample_ids)}
+                                if untrained_sample_ids
+                                else {}
+                            )
                             policy_result = await asyncio.to_thread(
-                                self._trainer.finish_train_step
+                                self._trainer.finish_train_step, **finish_kwargs
                             )
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False

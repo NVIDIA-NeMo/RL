@@ -3935,7 +3935,7 @@ def test_train_pump_skips_empty_chunk_and_trains_later_valid_chunk(
     trainer.train_microbatches_from_meta.assert_called_once_with(
         valid_meta, train_fields=ctrl._train_fields
     )
-    trainer.finish_train_step.assert_called_once_with()
+    trainer.finish_train_step.assert_called_once_with(skipped_rows=1)
     assert ctrl._train_steps == 1
 
 

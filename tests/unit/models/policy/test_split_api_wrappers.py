@@ -422,6 +422,30 @@ class TestTQPolicySplitFanout:
         train_meta = mock_shard.call_args.args[0]
         assert train_meta.fields == [*DP_TRAIN_FIELDS, ROUTED_EXPERTS_FIELD]
 
+    @pytest.mark.parametrize(
+        "automodel,packed", [(True, True), (True, False), (True, None), (False, True)]
+    )
+    def test_filtered_rows_reach_only_packed_automodel(self, automodel, packed):
+        policy, group = _make_tq_policy()
+        policy.cfg["automodel_cfg"] = {"enabled": automodel}
+        if packed is not None:
+            policy.cfg["sequence_packing"] = {"enabled": packed}
+        with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
+            mock_ray.get.return_value = [
+                {
+                    "global_loss": 1.0,
+                    "grad_norm": 0.5,
+                    "all_mb_metrics": {"loss": [1.0]},
+                }
+            ]
+            policy.finish_train_step(skipped_rows=4)
+        call = group.run_all_workers_single_data.call_args
+        assert call.args == ("finish_train_step_presharded",)
+        if automodel and packed:
+            assert call.kwargs["skipped_rows"] == 4
+        else:
+            assert "skipped_rows" not in call.kwargs
+
     def test_finish_dedupes_replica_twins(self):
         """TP/CP twins return identical metric copies; aggregating without
         the is_replica_leader filter inflates every per-token metric."""

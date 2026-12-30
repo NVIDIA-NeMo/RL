@@ -38,9 +38,13 @@ uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" 
 
 uv run tests/json_dump_tb_logs.py "$RUN_DIR/logs" \
     --output_path "$RUN_DIR/metrics.json" --error-on-conflicts --allow-conflicts-prefix rollout/
+# Compare trainer logprobs with rollout logprobs kept in sample order.
 uv run tests/check_metrics.py "$RUN_DIR/metrics.json" \
     'set(data["train/policy_train_dispatches"]) == {"1", "2"}' \
     'sorted(data["train/policy_train_dispatches"].values()) == [2, 2]' \
     'all_finite(data["train/loss"])' \
-    'all_finite(data["train/grad_norm"])'
+    'all_finite(data["train/grad_norm"])' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'max(data["train/gen_kl_error"]) < 0.002' \
+    'max(data["train/num_masked_seqs_by_logprob_error"]) == 0'
 echo "PASS: AutoModel SC streaming ($RUN_DIR)"

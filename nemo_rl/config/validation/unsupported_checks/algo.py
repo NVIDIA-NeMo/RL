@@ -540,7 +540,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
         unsupported = {
             # policy
-            "policy.sequence_packing.enabled": packing_enabled,
+            "policy.automodel_cfg.lora_cfg.enabled": packing_enabled and lora_enabled,
+            "grpo.use_dynamic_sampling": packing_enabled and dapo,
             "policy.automodel_cfg.tensor_parallel_size": (
                 automodel["tensor_parallel_size"] != 1
             ),
@@ -561,6 +562,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 and "expert_weight_format" in lora
                 and lora.get("expert_weight_format") != "unquantized"
             ),
+            "policy.is_vlm with sequence packing": is_vlm and packing_enabled,
             "policy.is_vlm with LoRA": is_vlm and lora_enabled,
             "policy.is_vlm with non-vLLM generation": is_vlm and backend != "vllm",
             "policy.is_vlm with context_parallel_size > 1": (
@@ -571,7 +573,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             ),
             "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
-            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+            "policy.precision": (
+                policy["precision"] != "bfloat16"
+                if packing_enabled
+                else policy["precision"] not in ("bfloat16", "float32")
+            ),
             # algorithm and rollouts
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
@@ -602,7 +608,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     "in_order sampling and no prompt drops, or switch to Megatron. "
                     "For VLM, use full-batch, full-parameter GRPO with CP=1 and vLLM. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
-                    "AutoModel DAPO requires PP=1."
+                    "AutoModel DAPO requires PP=1. Sequence packing requires "
+                    "full-parameter BF16 text GRPO without dynamic sampling."
                 ),
             )
 

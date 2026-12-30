@@ -131,13 +131,17 @@ def _check_automodel(
 
     # sequence packing
     if packing_enabled:
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER and precision != "bfloat16":
+            raise ValueError(
+                f"{path}.sequence_packing requires precision='bfloat16' in SingleController."
+            )
         if precision is not None and precision not in ("float16", "bfloat16"):
             raise ValueError(
                 f"{path}.sequence_packing requires precision='float16' or 'bfloat16' "
                 "because FlashAttention does not support float32 inputs."
             )
 
-        # packing relies on FlashAttention 2 honoring cu_seqlens at document boundaries
+        # Hugging Face models use FlashAttention 2 for packed document boundaries.
         if attn_implementation != "flash_attention_2":
             raise ValueError(
                 f"{path}.sequence_packing requires attn_implementation='flash_attention_2', "

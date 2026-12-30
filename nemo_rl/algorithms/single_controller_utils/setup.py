@@ -2310,7 +2310,10 @@ def setup_single_controller(
             validate_automodel_grpo_chunk_alignment(master_config, policy_dp)
             automodel = master_config.policy.get("automodel_cfg")
             if automodel and automodel["enabled"]:
-                if (
+                packing = master_config.policy.get("sequence_packing")
+                if packing and packing["enabled"]:
+                    trainer.run_all_workers_single_data("configure_sequence_packing")
+                elif (
                     master_config.async_rl.min_groups_for_streaming_train
                     < algo_cfg.num_prompts_per_step
                     or policy_config["dynamic_batching"]["enabled"]

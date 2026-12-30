@@ -24,12 +24,12 @@ AutoModel supports text GRPO on dense and MoE models with full-parameter trainin
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, draft training, PPO, distillation, and token capture remain unsupported.
+CPU offload, HSDP, draft training, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
 
-Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. Disable LoRA and sequence packing for vision-language models.
 The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
@@ -82,6 +82,18 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 
 See the [AutoModel full-batch design](/design-docs/automodel-single-controller-full-batch) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
 
+### AutoModel sequence packing
+
+Sequence packing groups text samples by token budget within each full-batch or streaming dispatch. It applies to policy training and policy/reference logprobs. Use full-parameter BF16 GRPO with TP=CP=PP=1. Disable dynamic batching, dynamic sampling, router replay, MoE auxiliary loss and expert bias updates. Native Qwen3 MoE and native Qwen3-Next do not support packing. Native Qwen3.5 dense and MoE use Transformer Engine attention with fused RoPE disabled to preserve sample boundaries.
+
+| Setting | Effect |
+| --- | --- |
+| `policy.sequence_packing.enabled` | Enables sequence packing for the policy. |
+| `policy.sequence_packing.train_mb_tokens` | Token budget for forming each training pack. |
+| `policy.sequence_packing.logprob_mb_tokens` | Independent token budget for each policy or reference logprob pack. |
+
+Dense models process the valid tokens in each pack. With expert parallelism, workers align each microbatch to the largest corresponding planned pack across ranks. HybridEP rounds that width up to a multiple of both 64 and the combine chunk size (`NUM_OF_TOKENS_PER_CHUNK_COMBINE_API`, default 64). For example, a 6,101-token maximum requires 6,144 slots with 64-token alignment, even with an 8,960-token budget. Allow memory for rounding when choosing a budget.
+
 ### AutoModel LoRA
 
 For full-batch or streaming GRPO, use the [LoRA exemplar](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml) on one training GPU and one rollout GPU:
@@ -106,6 +118,7 @@ The `in_order` sampler accepts the same lookahead settings as full-batch dispatc
 The trainer processes ready prompt groups while the remaining groups generate. The optimizer and scheduler advance once per trained step, followed by one refit.
 With static batching, the sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
 With dynamic batching, chunks need only align to the DP split. Each dispatch is divided into synchronized token-budget microbatches.
+With sequence packing, chunks align to the DP split and each dispatch forms its own packs.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
@@ -744,6 +757,8 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - On validation steps, SingleController drains admitted training rollouts before refit and resumes dispatch after validation.
 
 ### Training-time validation
+
+The AutoModel SC exemplar inherits validation every 10 training steps and uses the training dataset's validation split. For training-only datasets without a validation split, set `grpo.val_period: 0` and keep `val_at_start` and `val_at_end` disabled.
 
 Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows use the environment reward and response text, skipping token capture and training postprocessing. Validation pauses training rollout dispatch and waits for in-flight rollouts, adding wall-clock time on validation steps. For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
 

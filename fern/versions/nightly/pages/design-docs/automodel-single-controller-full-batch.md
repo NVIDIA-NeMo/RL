@@ -19,11 +19,15 @@ Supported expert layouts, model architectures, and weight-refit formats remain s
 
 The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
 
-Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+Vision-language GRPO requires full-batch execution, TP=1, PP=1, CP=1, and disaggregated async vLLM. Disable LoRA and sequence packing for vision-language models.
 The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
-AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, draft training, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. HSDP, CPU offload, draft training, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
 Setup validates the configuration before allocation and checks MoE gates after loading the model.
+
+Sequence packing supports full-parameter BF16 text GRPO with TP=CP=PP=1 and fixed prompt counts. Packing is disabled for native Qwen3-Next because its linear attention does not preserve sample boundaries.
+Native Qwen3 MoE is also excluded because its attention layer does not receive packed document offsets.
+Native Qwen3.5 dense and MoE models use Transformer Engine attention with fused RoPE disabled.
 
 ## Configuration entrypoint
 
@@ -126,7 +130,11 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 If the controller skips a step after training begins, `abort_train_step` discards the accumulated gradients.
-DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment.
+For static and dynamic batching, DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment.
+For sequence packing, a collective sum counts rows and empty ranks. Ranks may have different row counts, and each must have at least one row. The cumulative number of trained rows must stay within GBS.
+When filtering masks every response token in a streaming chunk, the controller skips that chunk and records its sample IDs.
+At commit, the number of trained rows plus the number of explicitly skipped rows must equal GBS. Only trained tokens and sequences contribute to gradient normalization.
+A step with no valid training tokens cannot update the policy.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
@@ -204,7 +212,7 @@ See [Checkpointing and Replay Recovery](/guides/single-controller#checkpointing-
 
 Streaming accumulates partial dispatches and normalizes across the complete step before clipping and committing. Full-batch execution retains its one-dispatch constraint. Both modes use the same four lifecycle methods and existing numerical primitives.
 Lookahead and sampler selection remain controller concerns.
-Dynamic batching requires equal positive rows across DP ranks and a shared token-budget schedule per dispatch. Packing requires separate qualification.
+Dynamic batching requires equal positive rows across DP ranks and a shared token-budget schedule per dispatch.
 Broader parallelism and model features receive capability-specific tests rather than dense-versus-MoE implementations.
 
 ## Matched training curves

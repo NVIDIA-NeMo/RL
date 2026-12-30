@@ -5387,6 +5387,7 @@ def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
     raw = load_config(
         repo_root / "examples/configs/grpo_math_1B_automodel_single_controller.yaml"
     )
+    raw.grpo.val_period = 0  # The mocked data loader only supplies training data.
     raw.grpo.use_dynamic_sampling = True
     raw.grpo.num_generations_per_prompt = 2
     raw.policy.dynamic_batching.enabled = dynamic

@@ -115,7 +115,6 @@ def test_rejects_unsupported_lora_refit(
         ("policy.generation.backend", "megatron"),
         ("policy.generation.colocated.enabled", True),
         ("policy.generation.vllm_cfg.async_engine", False),
-        ("policy.sequence_packing.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
@@ -151,6 +150,20 @@ def test_rejects_vlm_with_lora(config: dict[str, Any]) -> None:
         "num_prompts_per_step"
     ]
     with pytest.raises(ValueError, match=r"policy\.is_vlm with LoRA"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_vlm_full_batch_rejects_sequence_packing(config):
+    policy = config["policy"]
+    policy["is_vlm"] = True
+    policy["tokenizer"]["use_processor"] = True
+    policy["sequence_packing"]["enabled"] = True
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
+    with pytest.raises(ValueError, match=r"policy\.is_vlm with sequence packing"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
@@ -261,6 +274,84 @@ def test_megatron_unchanged(config):
     check_unsupported_feature(
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_sequence_packing_supported(config, streaming):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+    assert resolve_grpo_chunk_alignment(master, policy_dp=2) == 1
+    validate_automodel_grpo_chunk_alignment(master, policy_dp=2)
+
+
+def test_sequence_packing_rejects_pipeline_parallelism(config):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_packing_rejects_lora(config):
+    policy = config["policy"]
+    policy["sequence_packing"]["enabled"] = True
+    policy["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    policy["generation"]["lora_refit_mode"] = "merged"
+    with pytest.raises(ValueError, match=r"policy\.automodel_cfg\.lora_cfg\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("precision", ["float16", "float32"])
+def test_packed_precision_guidance(config, precision):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["precision"] = precision
+    with pytest.raises(ValueError, match="requires precision='bfloat16'"):
+        check_policy(MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("train_budget,logprob_budget", [(9000, 9000), (8960, 9024)])
+def test_hybridep_independent_packing_budgets(config, train_budget, logprob_budget):
+    policy = config["policy"]
+    policy["sequence_packing"].update(
+        enabled=True, train_mb_tokens=train_budget, logprob_mb_tokens=logprob_budget
+    )
+    policy["automodel_cfg"]["automodel_kwargs"] = {
+        "backend": {
+            "_target_": "nemo_automodel.components.models.common.utils.BackendConfig",
+            "dispatcher": "hybridep",
+        }
+    }
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_policy(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("policy.automodel_cfg.tensor_parallel_size", 2),
+        ("grpo.use_dynamic_sampling", True),
+        ("policy.precision", "float32"),
+    ],
+)
+def test_packing_unsupported_combinations(config, path, value):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    raw = OmegaConf.create(config)
+    OmegaConf.update(raw, path, value, merge=False)
+    with pytest.raises(ValueError, match=path):
+        check_unsupported_feature(
+            MasterConfig(**OmegaConf.to_container(raw, resolve=True)),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+        )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
