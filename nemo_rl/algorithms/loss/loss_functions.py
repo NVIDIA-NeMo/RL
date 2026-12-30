@@ -164,6 +164,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     sequence_level_importance_ratios: bool = False
     # Actor bounds apply to finite weights. Nonfinite weights become zero
     # before plain TIS applies its own floor, which can raise that zero.
+    # Full-vocabulary distillation skips the actor loss and its diagnostics,
+    # so neither bound applies in that mode.
     actor_importance_sampling_ratio_min: float = Field(
         default=0.0, ge=0, allow_inf_nan=False
     )

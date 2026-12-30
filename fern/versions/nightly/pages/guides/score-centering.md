@@ -53,6 +53,7 @@ loss_fn:
   normalization: global_token_mean
   sequence_level_importance_ratios: false
   use_importance_sampling_correction: false
+  is_correction_gating: ratio
   truncated_importance_sampling_type: null
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_ratio: null
@@ -92,6 +93,8 @@ With replay, `p` is the trainer's distribution renormalized over the sampler's k
 - The head holds all of `p`, so the estimator has no tail (`rho = 0`) and is exact for every IS mode and for both token- and sequence-level loss.
 - The sampled token and the head are scored in one pass over `S_q`.
 
+Reset any inherited `binary_kl` or `tv` gate to `ratio`, even with correction disabled. Both divergence gates require `seq-mask-tis`, which score centering does not support.
+
 With importance sampling correction enabled, score centering requires `actor_importance_sampling_ratio_min: 0.0` and `actor_importance_sampling_ratio_max: null`. These defaults are separate from the truncation bounds. Reset any actor bounds inherited from your base configuration.
 
 To enable TIS, use:
@@ -99,6 +102,7 @@ To enable TIS, use:
 ```yaml
 loss_fn:
   use_importance_sampling_correction: true
+  is_correction_gating: ratio
   truncated_importance_sampling_type: tis
   truncated_importance_sampling_ratio_min: 0.5
   truncated_importance_sampling_ratio: 2.0

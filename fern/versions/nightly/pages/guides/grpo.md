@@ -684,7 +684,7 @@ Passing the gate does not cap individual token importance weights. To bound them
 
 ICE-POP and adaptive PPO clip filter raw ratios before applying the actor bounds. For example, with `truncated_importance_sampling_type: icepop`, a ratio of `100` fails the `[0.5, 5.0]` filter even if `actor_importance_sampling_ratio_max` is `2.0`.
 
-`is_oob_ratio` counts the fraction of rows rejected by the selected sequence statistic or the fraction of tokens filtered by ICE-POP or adaptive PPO clip. Plain `tis` instead reports the fraction of actor-bounded weights outside the TIS range, then clamps them to that range. The actor and TIS ranges must overlap.
+`is_oob_ratio` uses the sample loss weights. Sequence gating reports the rejected share of the total row weight. ICE-POP and adaptive PPO clip report the filtered share of the total token weight. Plain `tis` measures the share outside the TIS range after applying actor bounds and before clamping to the TIS range. The actor and TIS ranges must overlap.
 
 ##### Adaptive PPO clip
 
@@ -954,15 +954,15 @@ Assuming other tokens have near-zero divergence, this single token's metrics wit
 Ideally, all KL divergence metrics should be close to 0, with values below 1e-3 considered acceptable. Investigate any metric that shows spikes above this threshold.
 
 ### Sampling Importance Ratio
-`sampling_importance_ratio` reports the mean actor importance weight between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$, not the clipped PPO/GRPO policy ratio. The metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled.
+`sampling_importance_ratio` reports the mean actor importance weight between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$, not the clipped PPO/GRPO policy ratio. The actor loss reports it when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. Full-vocabulary distillation skips the actor loss and this metric.
 
-For raw token ratios, the metric is $\frac{1}{|T|}\sum_{t \in T}\frac{\pi_{\text{training}}(t)}{\pi_{\text{inference}}(t)}$, where $T$ is the set of valid tokens.
+For raw token ratios with equal positive sample weights and no support filtering, the metric is $\frac{1}{|T|}\sum_{t \in T}\frac{\pi_{\text{training}}(t)}{\pi_{\text{inference}}(t)}$, where $T$ is the set of valid tokens in the global batch.
 
 Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), the raw ratio measures the bias between your inference backend and training framework rather than the variance, since it does not take the absolute value of the error. With some noise, the raw ratio should hover around 1.
 
 Full metrics apply actor weight bounds even when [Importance Sampling Correction](#importance-sampling-correction) is off; in that case the weights do not affect the loss. With correction on, the metric also reflects truncation and filtering. Setting `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes only **retained finite weights** at `1.0`. Filtered tokens contribute zero and still count in the mean.
 
-For example, suppose two rows have the same number of valid tokens. If `seq-mask-tis` keeps one row and rejects the other, their token weights are `1` and `0`, so `sampling_importance_ratio` is `0.5`. Use the KL or probability-error metrics to diagnose raw inference/trainer mismatch when weights are bounded.
+For example, take two equally weighted rows with the same number of valid tokens, all supported by the policy. With both actor bounds set to `1.0`, if `seq-mask-tis` keeps one row and rejects the other, their token weights are `1` and `0`, so `sampling_importance_ratio` is `0.5`. Halving the rejected row's sample weight changes the mean to `2/3` and `is_oob_ratio` to `1/3`. Use the KL or probability-error metrics to diagnose raw inference/trainer mismatch when weights are bounded.
 
 ### Entropy
 This feature is controlled by the parameter `approx_entropy`. It estimates the entropy of the policy distribution, which can be used to encourage exploration and prevent premature convergence during training. We roughly approximate the entropy of the LLM's distribution throughout training by calculating:
@@ -1065,7 +1065,9 @@ where $V$ is the set of participating rollouts selected by `grpo.masked_reward_p
 
 `flash_reinforce` subtracts the mean reward across participating rows in the rollout batch, even if that batch feeds multiple optimizer updates. This works with one response per prompt (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. Keep dynamic sampling off so homogeneous groups still participate. In SingleController async training, set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` so the estimator sees the entire batch.
 
-To reproduce the FlashREINFORCE objective from Equations 9–11 of the paper (batch-centered advantage, sequence-mean reduction, mean binary-KL sequence trust-region gate, and detached per-token importance ratios):
+If a custom sampler allows a short final step, return all eligible groups for that step in one aligned selection. Otherwise FlashREINFORCE centers each selection separately.
+
+This configuration reproduces the policy gradient from Equations 9–11 of the paper. With `force_on_policy_ratio: true`, the policy ratio equals one in the forward pass. The reported actor loss can therefore differ from the formula above even when the gradients match.
 
 ```yaml
 grpo:

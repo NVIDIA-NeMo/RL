@@ -1861,13 +1861,17 @@ def test_icepop_gates_raw_ratio_before_actor_bounds(
     torch.testing.assert_close(curr_lp.grad, torch.tensor([[-expected_weight]]))
 
 
-def test_clipped_pg_loss_reports_is_oob_ratio_tis():
+@pytest.mark.parametrize("actor_max,expected_oob", [(None, 1.0 / 3.0), (1.5, 0.0)])
+def test_clipped_pg_loss_reports_is_oob_ratio_tis(
+    actor_max: float | None, expected_oob: float
+) -> None:
     device = "cpu"
     data, _, seq_len, _ = _setup_clipped_pg_test_data(device=device)
 
     cfg = ClippedPGLossConfig(
         reference_policy_kl_penalty=0.0,
         use_importance_sampling_correction=True,
+        actor_importance_sampling_ratio_max=actor_max,
         truncated_importance_sampling_type="tis",
         truncated_importance_sampling_ratio=2.0,
     )
@@ -1885,7 +1889,8 @@ def test_clipped_pg_loss_reports_is_oob_ratio_tis():
         global_valid_toks=torch.sum(data["sample_mask"] * data["token_mask"]),
     )
 
-    assert metrics["is_oob_ratio"] == pytest.approx(1.0 / 3.0)
+    # TIS counts after the actor cap: the raw ratio of 3 may already be 1.5.
+    assert metrics["is_oob_ratio"] == pytest.approx(expected_oob)
 
 
 @pytest.mark.parametrize("tis_type", ["tis", "icepop", "seq-mask-tis"])
@@ -2069,8 +2074,12 @@ def test_seq_mask_tis_preserves_nan_on_kept_row(gating: str) -> None:
     assert torch.isnan(loss)
 
 
-def test_seq_mask_tis_pinned_weights_include_rejected_row_in_mean() -> None:
+@pytest.mark.parametrize("rejected_weight", [1.0, 0.5])
+def test_seq_mask_tis_pinned_weights_include_rejected_row_in_mean(
+    rejected_weight: float,
+) -> None:
     data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=3, device="cpu")
+    data["sample_mask"] = torch.tensor([1.0, rejected_weight])
     data["advantages"][:, 1:] = 1.0
     data["generation_logprobs"][:, 1:] = torch.tensor([[0.5], [0.2]]).log()
     loss_fn = ClippedPGLossFn(
@@ -2089,14 +2098,15 @@ def test_seq_mask_tis_pinned_weights_include_rejected_row_in_mean() -> None:
     loss, metrics = loss_fn(
         next_token_logprobs=torch.full((2, 2), math.log(0.4)),
         data=data,
-        global_valid_seqs=torch.tensor(2.0),
-        global_valid_toks=torch.tensor(4.0),
+        global_valid_seqs=torch.tensor(1.0 + rejected_weight),
+        global_valid_toks=torch.tensor(2.0 * (1.0 + rejected_weight)),
     )
 
     # Raw row ratios 0.8 and 2.0 become token weights [1, 1] and [0, 0].
-    assert metrics["is_oob_ratio"] == pytest.approx(0.5)
-    assert metrics["sampling_importance_ratio"] == pytest.approx(0.5)
-    torch.testing.assert_close(loss, torch.tensor(-0.5))
+    kept_share = 1.0 / (1.0 + rejected_weight)
+    assert metrics["is_oob_ratio"] == pytest.approx(1.0 - kept_share)
+    assert metrics["sampling_importance_ratio"] == pytest.approx(kept_share)
+    torch.testing.assert_close(loss, torch.tensor(-kept_share))
 
 
 @pytest.mark.parametrize("tis_type", ["icepop", "seq-mask-tis"])
@@ -2337,7 +2347,7 @@ def test_binary_kl_gating_preserves_extreme_logprob_tail_without_flooring():
 
 
 def test_binary_kl_gating_zero_complement_boundaries():
-    """Exact prob=1 tokens (logprob=0) yield KL=0 when matched and +inf when mismatched."""
+    """At trainer probability one, KL is zero for a match and infinite otherwise."""
     data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=3, device="cpu")
     token_mask = torch.tensor([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
     data["token_mask"] = token_mask

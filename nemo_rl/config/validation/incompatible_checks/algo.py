@@ -166,8 +166,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise ValueError(
                     f"loss_fn.is_correction_gating={gating!r} requires "
                     f"loss_fn.truncated_importance_sampling_ratio_min <= 0 or null, got {tis_min}. "
-                    "For Forest with Reinforce++, keep a positive minimum and set "
-                    "loss_fn.is_correction_gating=ratio."
+                    "For Forest with Reinforce++, set loss_fn.is_correction_gating=ratio "
+                    "and restore both ratio bounds, for example "
+                    "loss_fn.truncated_importance_sampling_ratio_min=0.999 and "
+                    "loss_fn.truncated_importance_sampling_ratio=1.002."
                 )
 
         # truncated importance sampling
