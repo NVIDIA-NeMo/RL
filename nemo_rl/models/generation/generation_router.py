@@ -262,9 +262,8 @@ class GenerationRouterImpl:
         the run survives. A wedged backend trips the client timeout, which aiohttp
         reports as **504** -- and 504 is in NeMo-Gym's rate-limit retry subset, where
         ``_request_with_retry`` raises its own ceiling on every attempt. That is an
-        unbounded retry loop at ``backend_timeout_s`` per turn: exactly the hang
-        ``_check_status_is_not_retried_by_gym`` exists to prevent, reintroduced through
-        the error path that validator never covered.
+        unbounded retry loop at ``backend_timeout_s`` per turn. Config validation only
+        checks the status returned when no backend is healthy.
 
         500 instead, because it is in Gym's *bounded* retry set: Gym re-sends this one
         HTTP call, the next _pick_backend lands on a healthy shard, and a multi-turn

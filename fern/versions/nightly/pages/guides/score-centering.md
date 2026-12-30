@@ -209,6 +209,8 @@ The SGLang L1 suite runs two native Megatron training steps with 16 candidates p
 
 The AutoModel L1 suite runs two native training steps with score centering, sampler replay and packed vLLM logprobs. It checks that the captured candidates account for the sampled distribution and that replayed probabilities agree with vLLM.
 
+The [native AutoModel nightly test](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/llm/grpo-qwen3-0.6b-1n8g-automodel-single-controller-score-centering.sh) runs 50 steps of GRPO with Qwen3-0.6B on GSM8K. It checks candidate coverage and replay error across weight updates and requires finite losses and gradients with at least one nonzero gradient norm.
+
 For the Megatron and NeMo Gym test, run the following command in the configured NeMo-RL GPU environment.
 
 ```bash

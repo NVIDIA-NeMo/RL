@@ -694,6 +694,98 @@ jobs:
         TRTLLM_BUILD_JOBS=8
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
 
+  # The Rubin (VR200) image: the same Dockerfile with the Rubin package set. Build only; CI has no Rubin GPU.
+  build-container-rubin:
+    name: Build Rubin container (x86_64)
+    if: >-
+      ${{
+        always() &&
+        needs.pre-flight.result == 'success' &&
+        needs.org-member-pre-flight.result == 'success' &&
+        needs.pre-flight.outputs.test_level != 'none' &&
+        needs.pre-flight.outputs.image_tag == '' &&
+        (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
+        (
+          needs.cicd-wait-in-queue.result == 'success' ||
+          !startsWith(github.ref, 'refs/heads/pull-request/')
+        ) &&
+        !cancelled()
+      }}
+    needs: [pre-flight, prepare-megatron-lock, org-member-pre-flight, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: $/.github/workflows/_build_container.yml
+    with:
+      build-ref: ${{ needs.pre-flight.outputs.test_sha }}
+      image-name: ${{ vars.CI_CONTAINER_NAME }}
+      dockerfile: docker/Dockerfile
+      platform: linux/amd64
+      registry: ${{ needs.org-member-pre-flight.outputs.registry }}
+      runner: ${{ startsWith(needs.org-member-pre-flight.outputs.runner_prefix, 'ephe-v2-') && format('{0}-a{1}', needs.org-member-pre-flight.outputs.runner_prefix, github.run_attempt) || needs.org-member-pre-flight.outputs.runner_prefix }}
+      target: release
+      tag-suffix: -rubin
+      build-contexts: |
+        nemo-rl=.
+      uv-cache-tag: ${{ vars.UV_BUILD_CACHE == 'enabled' && 'uv-cache' || '' }}
+      megatron-lm-commit: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+      megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
+      build-args: |
+        MAX_JOBS=4
+        NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
+        BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.10-cuda13.4-devel-ubuntu24.04
+        SKIP_TRTLLM_BUILD=1
+        VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
+
+  # The Rubin (VR200) image: the same Dockerfile with the Rubin package set. Build only; CI has no Rubin GPU.
+  build-container-rubin-arm64:
+    name: Build Rubin container (arm64)
+    if: >-
+      ${{
+        always() &&
+        needs.pre-flight.result == 'success' &&
+        needs.org-member-pre-flight.result == 'success' &&
+        needs.gb200-config.result == 'success' &&
+        needs.pre-flight.outputs.test_level != 'none' &&
+        needs.pre-flight.outputs.image_tag == '' &&
+        needs.org-member-pre-flight.outputs.is_member == 'true' &&
+        vars.DISABLE_GB200_TESTS != 'true' &&
+        needs.pre-flight.outputs.test_platform != 'h100' &&
+        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        needs.pre-flight.outputs.gb200_functional_test_count != '0' &&
+        (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
+        (
+          needs.cicd-wait-in-queue.result == 'success' ||
+          !startsWith(github.ref, 'refs/heads/pull-request/')
+        ) &&
+        !cancelled()
+      }}
+    needs: [pre-flight, prepare-megatron-lock, org-member-pre-flight, gb200-config, cicd-wait-in-queue]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: $/.github/workflows/_build_container.yml
+    with:
+      build-ref: ${{ needs.pre-flight.outputs.test_sha }}
+      image-name: ${{ vars.CI_CONTAINER_NAME }}
+      dockerfile: docker/Dockerfile
+      platform: linux/arm64
+      registry: ${{ needs.gb200-config.outputs.registry }}
+      runner: ${{ vars.GB200_RUNNER }}
+      target: release
+      tag-suffix: -rubin
+      build-contexts: |
+        nemo-rl=.
+      uv-cache-tag: ${{ vars.UV_BUILD_CACHE == 'enabled' && 'uv-cache' || '' }}
+      megatron-lm-commit: ${{ needs.pre-flight.outputs.megatron_lm_commit }}
+      megatron-lock-artifact: ${{ needs.prepare-megatron-lock.outputs.artifact_name }}
+      build-args: |
+        MAX_JOBS=4
+        NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
+        BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.10-cuda13.4-devel-ubuntu24.04
+        SKIP_TRTLLM_BUILD=1
+        VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
+
   # CPU-only config and test-suite checks (recipe configs resolve, nightly GPU-hour
   # budget, schema validation). They are the most frequent cause of red unit runs and
   # need no GPU, so they run on a GitHub-hosted runner in parallel with the container
@@ -1086,6 +1178,8 @@ jobs:
       - sphinx-build
       - build-container
       - build-container-gb200
+      - build-container-rubin
+      - build-container-rubin-arm64
       - cpu-config-tests
       - cicd-unit-tests
       - unit-test-script-check
@@ -1113,6 +1207,8 @@ jobs:
                 ) &&
                 (needs.build-container.result == 'success' || needs.build-container.result == 'skipped') &&
                 (needs.build-container-gb200.result == 'success' || needs.build-container-gb200.result == 'skipped') &&
+                (needs.build-container-rubin.result == 'success' || needs.build-container-rubin.result == 'skipped') &&
+                (needs.build-container-rubin-arm64.result == 'success' || needs.build-container-rubin-arm64.result == 'skipped') &&
                 (
                   (
                     (
@@ -1206,6 +1302,8 @@ jobs:
       - sphinx-build
       - build-container
       - build-container-gb200
+      - build-container-rubin
+      - build-container-rubin-arm64
       - cpu-config-tests
       - cicd-unit-tests
       - unit-test-script-check

@@ -23,6 +23,7 @@ import torch
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneCheckpointBarrier,
+    PostWriteEnrichmentError,
     TQReplayBuffer,
 )
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -37,6 +38,7 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
+from nemo_rl.models.generation.rollout_result import RolloutResult
 
 
 def test_pack_payload_preserves_category_on_masked_and_valid_rows() -> None:
@@ -650,7 +652,68 @@ def test_pack_payload_stamps_violation_counts_on_tags() -> None:
     ]
 
 
-def test_commit_staged_candidates_with_multiturn_payload() -> None:
+@pytest.fixture
+def sampler_buffer():
+    client = create_autospec(DataPlaneClient, instance=True)
+    buffer = TQReplayBuffer(
+        client,
+        partition_id="rollout_data",
+        staging_partition_id="staging",
+        pad_value_dict={"token_ids": 0, "input_ids": 0},
+        include_message_violation_fields=False,
+    )
+    buffer.set_data_plane_checkpoint_barrier(DataPlaneCheckpointBarrier())
+    return buffer, client
+
+
+@pytest.mark.parametrize("missing", [True, False], ids=["missing", "wrong_length"])
+def test_invalid_staged_candidates_abort_before_publication(sampler_buffer, missing):
+    buffer, client = sampler_buffer
+    completion = _completion(0, 1.0, with_routes=False)
+    completion.message_log[1]["sampler_staging_key"] = "turn"
+    if missing:
+        client.get_samples.side_effect = KeyError("turn")
+    else:
+        # One staged row for a two-token assistant turn.
+        client.get_samples.return_value = {
+            field: torch.zeros(1, 1, 4) for field in SAMPLER_TOPK_FIELDS
+        }
+    group_id = buffer.reserve(weight_version=1)
+    with pytest.raises(
+        PostWriteEnrichmentError, match="staged sampler candidates"
+    ) as exc:
+        asyncio.run(buffer.commit(group_id, _record([completion]), 1, 1))
+    assert isinstance(exc.value.__cause__, KeyError if missing else ValueError)
+    client.put_samples.assert_not_called()
+
+
+def test_commit_empty_sampler_turn(sampler_buffer):
+    buffer, client = sampler_buffer
+    result = RolloutResult.nothing_generated(top_logprobs=4)
+    assert result.sampler_topk is not None
+    completion = _completion(0, 1.0, with_routes=False)
+    completion.message_log.pop()  # The prompt leaves no room for a response.
+    turn = completion.message_log[1]
+    turn.update(
+        token_ids=torch.tensor(result.token_ids, dtype=torch.long),
+        generation_logprobs=torch.tensor(result.logprobs),
+        sampler_staging_key="empty",
+    )
+    client.get_samples.return_value = {
+        field: torch.nested.as_nested_tensor([tensor], layout=torch.jagged)
+        for field, tensor in zip(SAMPLER_TOPK_FIELDS, result.sampler_topk, strict=True)
+    }
+    group_id = buffer.reserve(weight_version=1)
+    asyncio.run(buffer.commit(group_id, _record([completion]), 1, 1))
+    client.put_samples.assert_called_once()
+    fields = client.put_samples.call_args.kwargs["fields"]
+    for field in SAMPLER_TOPK_FIELDS:
+        assert turn[field].shape == (0, 4)
+        (prompt,) = fields[field].unbind()
+        assert prompt.shape == (2, 4) and not prompt.any()
+
+
+def test_commit_staged_candidates_with_multiturn_payload(sampler_buffer) -> None:
     multi = _completion(route_start=0, reward=1.0, with_routes=False)
     multi.message_log[1]["sampler_staging_key"] = "first"
     multi.message_log.append(
@@ -662,15 +725,7 @@ def test_commit_staged_candidates_with_multiturn_payload() -> None:
             "sampler_staging_key": "second",
         }
     )
-    client = create_autospec(DataPlaneClient, instance=True)
-    buffer = TQReplayBuffer(
-        client,
-        partition_id="rollout_data",
-        staging_partition_id="staging",
-        pad_value_dict={"token_ids": 0, "input_ids": 0},
-        include_message_violation_fields=False,
-    )
-    buffer.set_data_plane_checkpoint_barrier(DataPlaneCheckpointBarrier())
+    buffer, client = sampler_buffer
     staged = {
         SAMPLER_TOPK_TOKEN_IDS_FIELD: torch.tensor(
             [[20, 22], [21, 23], [42, 43]], dtype=torch.int32

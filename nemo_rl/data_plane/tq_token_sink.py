@@ -43,7 +43,8 @@ import json
 import logging
 import math
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -419,6 +420,26 @@ def _call_dp(dp_client: Any, method_name: str, **kwargs: Any) -> Any:
     return method(**kwargs)
 
 
+_STAGING_DRAIN_TIMEOUT_S = 30.0
+
+
+async def drain_cancelled_staging(completion: Awaitable[Any]) -> None:
+    """Wait for a cancelled request's PUT before cleanup, without pinning a shard."""
+    pending = asyncio.gather(completion, return_exceptions=True)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _STAGING_DRAIN_TIMEOUT_S
+    while not pending.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            logging.getLogger(__name__).warning(
+                "Timed out draining sampler staging after cancellation. A late PUT may leave an orphan row."
+            )
+            return
+        # A second cancellation must neither cancel the PUT nor reset the deadline.
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((pending,), timeout=remaining)
+
+
 async def stage_sampler_topk(
     store: TQStagingStore, key: str, sampler_topk: tuple[torch.Tensor, torch.Tensor]
 ) -> None:
@@ -432,13 +453,7 @@ async def stage_sampler_topk(
     try:
         await asyncio.shield(write)
     except asyncio.CancelledError:
-        # A sibling can cancel this turn again while the PUT runs in a thread.
-        while not write.done():
-            try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError:
-                continue
-        write.result()
+        await drain_cancelled_staging(write)
         raise
 
 
