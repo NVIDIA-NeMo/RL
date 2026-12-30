@@ -2985,6 +2985,13 @@ def _resolve_logprob_skip_flags(
     )
 
 
+def _mask_empty_responses(train_data: BatchedDataDict) -> None:
+    """Exclude rows with no next-token loss from sequence losses and sample counts."""
+    has_response_tokens = train_data["token_mask"][:, 1:].bool().any(dim=-1)
+    # The dataset weights may share this tensor and still decide who votes.
+    train_data["sample_mask"] = train_data["sample_mask"] * has_response_tokens
+
+
 def compute_and_apply_seq_logprob_error_masking(
     train_data: BatchedDataDict,
     rewards: torch.Tensor,
@@ -3017,11 +3024,7 @@ def compute_and_apply_seq_logprob_error_masking(
         min_seq_mult_prob_error, max/mean/min_seq_mult_prob_error_after_mask,
         num_masked_seqs, masked_correct_pct
     """
-    # Rows without response loss tokens must not contribute to
-    # sequence-normalized losses or valid-sample counts.
-    train_data["sample_mask"] = train_data["sample_mask"] * train_data["token_mask"][
-        :, 1:
-    ].bool().any(dim=-1)
+    _mask_empty_responses(train_data)
 
     # Compute sequence-level logprob error metrics (always)
     token_mask = train_data["token_mask"][:, 1:]
@@ -3888,6 +3891,7 @@ def _grpo_train_impl(
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
+                    _mask_empty_responses(train_data)
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.
@@ -5698,6 +5702,7 @@ def async_grpo_train(
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
+                    _mask_empty_responses(train_data)
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.

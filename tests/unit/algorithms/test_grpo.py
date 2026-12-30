@@ -6332,6 +6332,37 @@ def _run_grpo_train_step_on_batch(
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+@pytest.mark.parametrize(
+    "policy,expected", [("exclude", 0.0), ("include", 0.5), ("exclude_infra", 0.5)]
+)
+def test_flash_reinforce_empty_response_without_logprob_pass(
+    mock_grpo_components: dict[str, Any], train_func: Any, policy: str, expected: float
+) -> None:
+    """A prompt-only row has no loss; only the dataset-weight policies count its reward."""
+    cfg = mock_grpo_components["master_config"]
+    cfg.grpo.adv_estimator = AdvEstimatorConfig(name="flash_reinforce")
+    cfg.grpo.masked_reward_policy = policy
+    cfg.grpo.seq_logprob_error_threshold = None
+    cfg.grpo.skip_reference_policy_logprobs_calculation = True
+    cfg.loss_fn.force_on_policy_ratio = True
+    cfg.loss_fn.reference_policy_kl_penalty = 0.0
+    batch = _two_row_rollout_batch(
+        mock_grpo_components, total_reward=[1.0, 0.0], loss_multiplier=[0.25, 0.75]
+    )
+    batch["message_log"][1].pop()
+    trained = _run_grpo_train_step_on_batch(
+        mock_grpo_components, train_func, batch, num_generations_per_prompt=1
+    )
+    mock_grpo_components["policy"].get_logprobs.assert_not_called()
+    assert trained["token_mask"].sum(dim=1).tolist() == [2, 0]
+    torch.testing.assert_close(
+        trained["advantages"][0][trained["token_mask"][0].bool()],
+        torch.full((2,), expected),
+    )
+    torch.testing.assert_close(trained["sample_mask"], torch.tensor([0.25, 0.0]))
+
+
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 @pytest.mark.parametrize("policy", ["exclude", "include"])
 def test_grpo_train_fractional_loss_weights_vote_fully_in_statistics(
     mock_grpo_components, train_func, monkeypatch, policy

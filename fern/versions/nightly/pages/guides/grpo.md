@@ -1063,6 +1063,8 @@ $$
 
 where $V$ is the set of participating rollouts selected by `grpo.masked_reward_policy`, $\bar{D}_i$ is the mean sampled-token divergence (`is_correction_gating: binary_kl` or `tv`), and $w_{i,t}$ is the token importance weight bounded by `actor_importance_sampling_ratio_{min,max}`.
 
+The loss above assumes unit sample weights. $B$ counts valid responses in the optimizer batch before divergence gating. A rejected response contributes zero to the numerator but stays in the denominator. With unequal sample weights, the loss averages response losses by weight, while each rollout in $V$ still votes once in the reward mean.
+
 `flash_reinforce` subtracts the mean reward across participating rows in the rollout batch, even if that batch feeds multiple optimizer updates. This works with one response per prompt (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. Keep dynamic sampling off so homogeneous groups still participate. In SingleController async training, set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` so the estimator sees the entire batch.
 
 If a custom sampler allows a short final step, return all eligible groups for that step in one aligned selection. Otherwise FlashREINFORCE centers each selection separately.
