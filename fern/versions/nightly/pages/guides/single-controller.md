@@ -522,7 +522,7 @@ Field definitions:
 
 `policy.logprob_max_physical_rows_per_dispatch` independently caps policy and reference logprob dispatches. If omitted, it inherits the training cap; explicit `null` disables the logprob cap.
 
-For **automatic splitting**, each cap must be a positive multiple of the policy DP size. Under static batching, multiply the DP size by the corresponding training microbatch or logprob batch size instead. When no logprob batch size or call override is set, the splitter uses the training microbatch size. `train/policy_train_dispatches` counts completed worker dispatches across the step, which can exceed the number of sampler chunks.
+For **automatic splitting**, each cap must be a positive multiple of the policy DP size. Under static batching, multiply the DP size by the corresponding training microbatch or logprob batch size instead. Without a call override, Megatron needs `policy.logprob_batch_size`; AutoModel falls back to `policy.train_micro_batch_size` if the logprob batch size is omitted. `train/policy_train_dispatches` counts completed worker dispatches across the step, which can exceed the number of sampler chunks.
 
 **SFT v2** only supports the training cap. Producer-placed batches are not split: the cap can be any positive row count. If the combined physical rows across DP ranks exceed it, dispatch fails before sending backward work to workers. Leave both caps unset or `null` on other training entry points and on non-policy models.
 
