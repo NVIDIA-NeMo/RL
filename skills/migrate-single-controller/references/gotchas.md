@@ -55,3 +55,13 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Applies to:** Non-colocated SGLang configs (`policy.generation.backend: sglang`, `colocated.enabled: false`) inheriting from `examples/configs/grpo_math_1B_sglang.yaml` (which defaults `needs_offload: true`, `cpu_weight_backup: true`).
 - **Trap:** Static CPU validation passes and step 1 succeeds, but SC calls `resume_memory_occupation(tags=['weights'])` during refit without prior offload, crashing SGLang with `KeyError: 'weights'`.
 - **Fix:** Explicitly set `policy.generation.sglang_cfg.sglang_server_config.needs_offload: false` and `cpu_weight_backup: false` (matching `examples/configs/grpo_math_1B_sglang_single_controller.yaml`).
+
+### 10. Lowering `max_inflight_prompts` Also Throttles Validation Concurrency
+- **Applies to:** Configs with validation enabled where `async_rl.max_inflight_prompts` is lowered (e.g., to match a small `grpo.num_prompts_per_step`) or where validation (`n=1`) has more generation replicas than `max_inflight_prompts` (default `32`).
+- **Trap:** `async_rl.max_inflight_val_prompts` defaults to `None`, which falls back to `async_rl.max_inflight_prompts` (`nemo_rl/algorithms/single_controller.py`). Lowering `max_inflight_prompts` (e.g., to `2` or `4`) silently starves validation across the remaining generation replicas.
+- **Fix:** When lowering `max_inflight_prompts` (or when validation needs higher concurrency to saturate generation), explicitly set `async_rl.max_inflight_val_prompts` (e.g., `32` or `>=` generation replica count).
+
+### 11. Multi-Mini-Step v1 Configs (`P * G > GBS`) Require Explicit Batch-Semantics Choice
+- **Applies to:** Legacy v1 configs where `grpo.num_prompts_per_step * grpo.num_generations_per_prompt > policy.train_global_batch_size` (multiple optimizer steps per GRPO step in v1).
+- **Trap:** SingleController enforces `num_prompts_per_step * num_generations_per_prompt == train_global_batch_size` (one optimizer step per SC step). Silently changing either side alters optimization or refit cadence.
+- **Fix:** Stop and ask the user to choose: (a) shrink `grpo.num_prompts_per_step` to `GBS / G` and scale step-based settings (`max_num_steps`, `val_period`, `save_period`, `lr_warmup_iters`, and launcher `MAX_STEPS` / `STEPS_PER_RUN`) by the same factor to preserve `GBS`, total samples, and total optimizer updates (with more frequent refits), or (b) raise `policy.train_global_batch_size` to `P * G` to keep the original step count (fewer optimizer updates).
