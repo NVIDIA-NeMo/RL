@@ -164,17 +164,20 @@ def test_prefetch_config_composes_with_gym_parser(config_path, monkeypatch):
     """
     pytest.importorskip("nemo_gym")
     monkeypatch.delenv("CCC_SANDBOX_IMAGE", raising=False)
+    # The parser and supervisor are only available with the Gym extra.
     from nemo_gym.global_config import (
         GlobalConfigDictParser,
         GlobalConfigDictParserConfig,
     )
     from nemo_gym.sandbox.config import resolve_provider_config
+    from nemo_gym.server_runtime.supervisor.server_supervisor import _configured_servers
 
     nemo_gym_config = OmegaConf.to_container(load_config(config_path), resolve=True)[
         "env"
     ]["nemo_gym"]
     nemo_gym_config["error_on_agent_without_environment_server"] = True
-    merged = GlobalConfigDictParser().parse(
+    parser = GlobalConfigDictParser()
+    merged = parser.parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(nemo_gym_config),
             skip_load_from_cli=True,
@@ -182,6 +185,23 @@ def test_prefetch_config_composes_with_gym_parser(config_path, monkeypatch):
             offline=True,
         )
     )
+    # Gym builds one venv per implementation directory. The dry run must still
+    # cover the training adapters when it omits their verifier sandboxes.
+    prefetched = {server.dir_path for server in _configured_servers(merged)}
+    _, bundled = parser.load_extra_config_paths(
+        [
+            path
+            for path in nemo_gym_config["config_paths"]
+            if path.startswith(
+                ("resources_servers/math_with_judge/", "resources_servers/code_gen/")
+            )
+        ]
+    )
+    for config in bundled:
+        for server in _configured_servers(config):
+            if "verifier_sandbox" in server.config:
+                assert server.dir_path in prefetched, f"Missing venv for {server.name}"
+
     # Server blocks sit at <instance>.<server type>.<server name>.
     for instance_name, instance in merged.items():
         if not isinstance(instance, Mapping):

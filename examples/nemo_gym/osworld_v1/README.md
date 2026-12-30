@@ -61,6 +61,8 @@ validated run used 128 sandboxes with 16 prompt groups in flight).
 - Four homogeneous 8-GPU nodes for full OpenSandbox or AgentENV training, two 8-GPU nodes for the OpenSandbox smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
 - An OpenSandbox deployment with `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY` set, a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
+  - [OpenSandbox 1.2.1 on Kubernetes](https://github.com/alibaba/OpenSandbox/blob/db708c218771a8d311356f0e96552c15df6e097a/server/opensandbox_server/services/k8s/kubernetes_service.py#L661-L672) rejects `poolRef` with the per-VM network policy Gym sends by default. This combination is unsupported unless the pool operator verifies that every VM already enforces equivalent or stricter egress restrictions (deny by default, allow only the run's model hosts).
+  - Only for such a pool, set `env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.sandbox_provider_overrides.opensandbox.create.network_rule` to `inherit` in the OSWorld profile. Gym then sends no per-VM policy; the pool must enforce isolation.
 - The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles with Ray `>=2.58`.
 
 Verify the required Gym profile is present in the checkout:

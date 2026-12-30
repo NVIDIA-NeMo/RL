@@ -1187,6 +1187,11 @@ def test_forest_objective_accepts_ppo_gae_only() -> None:
         validate_forest_objective(
             PPOConfig(use_dynamic_sampling=True), ClippedPGLossConfig()
         )
+    for gating in ("binary_kl", "tv"):
+        with pytest.raises(ValueError, match=r"loss_fn\.is_correction_gating"):
+            validate_forest_objective(
+                PPOConfig(), ClippedPGLossConfig(is_correction_gating=gating)
+            )
 
 
 @pytest.mark.parametrize("forest", [False, True])

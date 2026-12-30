@@ -469,6 +469,31 @@ class TestGymFailureRowsKeepTheirRow:
         assert type(failure) is expected
         assert "environment server failed the episode" in str(failure)
 
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, RolloutDataFailure), (False, GymTransportError)],
+    )
+    def test_unscored_flat_verifier_failure_preserves_retry_class(
+        self, terminal: bool, expected: type[Exception]
+    ) -> None:
+        """A partial generation is diagnostic evidence, not a graded rollout."""
+        reply = {
+            "_ng_failure_class": "provider_setup_failed",
+            "_ng_failure_kind": "provider_setup_failed",
+            "_ng_failure_terminal": terminal,
+            "_ng_failure_stage": "verification",
+            "_ng_failure_message": "Verifier sandbox could not start",
+            "_ng_failure_partial_response": {"id": "partial"},
+        }
+        failure = _gym_failure_row_error({"_rowidx": 0}, reply)
+        assert type(failure) is expected
+        assert "Verifier sandbox could not start" in str(failure)
+
+        task = {"task_id": {"taskset": "code", "task_id": "0"}, "task_input": {}}
+        assert type(_gym_failure_row_error(task, reply)) is (
+            GymTerminalEpisodeFailure if terminal else GymTransportError
+        )
+
     def test_a_refusal_as_the_run_s_last_row_still_closes_the_run(self):
         """The run's timing rides on the refusal when no completed row is left."""
         actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
@@ -541,6 +566,9 @@ class TestGymFailureRowsKeepTheirRow:
             "mask_sample": True,
             "failure_kind": "judge_failed",
             "_ng_failure_class": "judge_failed",
+            "_ng_failure_kind": "judge_failed",
+            "_ng_failure_terminal": True,
+            "_ng_failure_stage": "verification",
             "_ng_failure_judge_error": "judge returned no verdict",
         }
         assert _gym_failure_row_error({"_rowidx": 0}, judge_failed) is None

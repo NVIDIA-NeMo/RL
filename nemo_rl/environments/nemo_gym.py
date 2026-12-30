@@ -640,9 +640,9 @@ def _gym_failure_row_error(
     error status, including a reply whose body broke off, is transport-shaped unless
     the reply arrived but was not JSON.
 
-    Only Gym's no-rollout classes are failures. A row that ran can carry a class
-    too, such as the ``judge_failed`` row Gym's judge failsafe scores zero and masks;
-    it is post-processed like any other.
+    Gym's flat episode adapter reports unscored failures under their specific
+    kind. A scored row can carry a class too, such as the ``judge_failed`` row
+    Gym's judge failsafe scores zero and masks; it is post-processed like any other.
 
     Returns None for a row that ran.
     """
@@ -661,7 +661,18 @@ def _gym_failure_row_error(
         NG_TERMINAL_KEY,
     )
 
-    if result[NG_FAILURE_CLASS_KEY] not in _NO_RESULT_FAILURE_CLASSES:
+    failure_class = result[NG_FAILURE_CLASS_KEY]
+    # single_agent_turn_legacy echoes the failure kind as the class and keeps
+    # any partial response under a separate diagnostic key.
+    flat_failure = (
+        failure_class is not None
+        and failure_class == result.get("_ng_failure_kind")
+        and NG_TERMINAL_KEY in result
+        and "_ng_failure_stage" in result
+        and "response" not in result
+        and "reward" not in result
+    )
+    if failure_class not in _NO_RESULT_FAILURE_CLASSES and not flat_failure:
         return None
     status = result.get("_ng_failure_http_status")
     body = result.get("_ng_failure_response_body")
@@ -671,8 +682,10 @@ def _gym_failure_row_error(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    if result[NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS:
+    if failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS or flat_failure:
         detail = f"NeMo-Gym environment server failed the episode: {message}"
+        if flat_failure:
+            detail += f" (kind={failure_class}, stage={result['_ng_failure_stage']})"
         if result.get(NG_TERMINAL_KEY):
             if is_nemo_gym_task(row):
                 return GymTerminalEpisodeFailure(detail)

@@ -192,19 +192,8 @@ NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh
 | `OPENSANDBOX_DOMAIN` | The OpenSandbox endpoint, for example `https://opensandbox.example.com`. If unset, the provider uses an in-cluster address that works only inside the OpenSandbox Kubernetes cluster. |
 | `OPENSANDBOX_API_KEY` | Your OpenSandbox access key. If unset, the config fails to load. Only NeMo Gym reads it, so it stays out of the configuration NeMo RL logs. |
 
-To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths` and grade `code_gen` with Gym's local provider:
-
-```yaml
-env:
-  nemo_gym:
-    code_gen:
-      resources_servers:
-        code_gen:
-          sandbox_provider: {local: {}}
-          sandbox_config: {image: local}
-```
-
-The local provider runs the model's code directly on the host, without isolation. Use it only for tests.
+For a local test with Docker, replace the OpenSandbox entry in `env.nemo_gym.config_paths` with `nemo_gym/sandbox/providers/docker/configs/docker.yaml` and set `CODE_GEN_SANDBOX_IMAGE` to the verifier image built from Gym's `resources_servers/code_gen/sandbox`.
+Keep the bundled `code_gen` environment server: it lends the verifier a sandbox with networking disabled (`no_network`). Gym's `local` provider cannot supply that isolation.
 
 ## Registering Custom Environments
 

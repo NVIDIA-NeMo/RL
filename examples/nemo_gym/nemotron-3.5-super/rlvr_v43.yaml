@@ -96,22 +96,9 @@ env:
       resources_servers:
         competitive_coding_challenges:
           test_batch_size: 4
-          # Set CCC_SANDBOX_IMAGE to a verifier image that OpenSandbox can pull.
-          # Set CCC_TEST_FILE to the same full metadata file the Gym server will read.
-          # Set OUT to a fresh output directory. From the pinned Gym root, run this
-          # command before launch and repeat it whenever the metadata changes:
-          # python -m resources_servers.competitive_coding_challenges.split_problem_metadata "$CCC_TEST_FILE" "$OUT"
-          # Make the contents of $OUT available at /data/ccc in each CCC sandbox.
-          # Include them in the image or uncomment this read-only mount and replace
-          # the host path with the split directory on the OpenSandbox workers.
-          # sandbox_config:
-          #   provider_options:
-          #     volumes:
-          #       - name: ccc-data
-          #         host:
-          #           path: /path/to/split-problems
-          #         mountPath: /data/ccc
-          #         readOnly: true
+          # Set CCC_SANDBOX_IMAGE and CCC_TEST_FILE. Split the metadata into a fresh
+          # directory after each change and expose its contents read-only at /data/ccc.
+          # See “Sandbox setup” in Gym's resources_servers/competitive_coding_challenges/README.md.
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml

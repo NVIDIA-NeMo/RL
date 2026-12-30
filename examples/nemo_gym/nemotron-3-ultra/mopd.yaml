@@ -816,7 +816,7 @@ reward_penalties:
 #   - general    = Student RLVR output (also the MOPD student)
 #   - rlhf       = RLHF Teacher output            (genrm_* agents)
 #   - ifbench    = IFBench Teacher output         (instruction_following, abstention, multichallenge)
-#   - reasoning  = Reasoning Teacher output       (math, mcqa, equivalence, code, lc_judge)
+#   - reasoning  = Reasoning Teacher output       (math, mcqa, equivalence, code)
 #   - swe        = SWE Teacher output             (swe_*, terminal_multi_harness_*, droid_*, structured_outputs_v3, freeform/citation)
 #
 # Agents below map to one of these five teacher slots. Production also has

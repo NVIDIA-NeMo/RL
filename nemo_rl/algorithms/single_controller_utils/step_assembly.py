@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ShortfallCredit:
+    """Keep the lost prompt index with its charge until sampler selection settles."""
+
     target_step: Optional[int]
     charged_step: int
     allow_short: bool
