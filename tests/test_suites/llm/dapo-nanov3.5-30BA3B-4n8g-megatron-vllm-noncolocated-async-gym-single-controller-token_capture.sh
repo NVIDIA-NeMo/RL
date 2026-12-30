@@ -21,7 +21,11 @@ GPUS_PER_NODE=8
 STEPS_PER_RUN=10
 MAX_STEPS=5
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
-# Five steps cover a refit with requests in flight and a checkpoint save.
+# ~25 min startup (30B-MoE load + CUDA-graph warmup + nemo_gym servers) plus
+# ~17 min/step on OpenMathReasoning, and dynamic sampling generates extra groups
+# to replace the filtered ones. Five steps cover a refit with requests in flight
+# and a checkpoint save through the finalizer. Calibrated against job 21912385
+# (six steps in ~115 min including startup).
 NUM_MINUTES=130  # Initial 4-node budget; calibrate against a completed run.
 # ===== END CONFIG =====
 
@@ -29,8 +33,24 @@ exit_if_max_steps_reached
 
 cd $PROJECT_ROOT
 
-uv run examples/nemo_gym/prepare_dapo17k.py \
-    3rdparty/Gym-workspace/Gym/data/math_with_judge/dapo17k_train.jsonl
+# Prepare the NeMo-Gym math_with_judge (OpenMathReasoning) taskset. math_with_judge
+# downloads from the HF repo nvidia/Nemotron-RL-math-OpenMathReasoning, so CI can
+# materialize it; the recipe reads the train rows written here. Mirrors the
+# workplace_assistant prep in grpo_async_gym.sh but needs no tool trimming.
+cd 3rdparty/Gym-workspace/Gym
+if [[ ! -f env.yaml ]]; then
+    if [[ -z "${HF_TOKEN:-}" ]]; then
+        echo "[ERROR] HF_TOKEN is not set"
+        exit 1
+    fi
+    echo "hf_token: $HF_TOKEN" >> env.yaml
+fi
+uv run ng_prepare_data "+config_paths=[resources_servers/math_with_judge/configs/math_with_judge.yaml]" \
+    +output_dirpath=data/math_with_judge \
+    +mode=train_preparation \
+    +should_download=true \
+    +data_source=huggingface
+cd -
 
 # Token capture is only wired up on the SingleController path.
 uv run examples/run_single_controller.py \

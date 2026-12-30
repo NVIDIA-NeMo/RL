@@ -1,8 +1,10 @@
 # DAPO SingleController token-capture Gym nightly: the capture sibling of the
 # #4588 dynamic-sampling nightly it inherits. Same Lightning-30B model, Megatron
 # training, vLLM generation, DAPO reward shaping/scaling, dynamic sampling and 4n8g
-# topology. DAPO-Math-17k runs through NeMo-Gym's math_with_judge instead of
-# the built-in math environment because token capture requires Gym rollouts.
+# topology. The only difference: the math task runs through NeMo-Gym (math_with_judge
+# / OpenMathReasoning) instead of #4588's built-in math env, because token capture is
+# only wired up on the Gym rollout path. Math keeps the reward variance the
+# zero-variance filter needs so it does not saturate.
 # Launch with:
 #   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-async-gym-single-controller-token_capture.yaml
@@ -13,7 +15,9 @@ policy:
   generation:
     vllm_cfg:
       expose_http_server: true
-# Use math-verify without a model judge to keep rewards binary.
+# Route the DAPO math task through NeMo-Gym for capture (OpenMathReasoning via
+# math_with_judge, HF-downloadable so CI can ng_prepare_data it). Judge off:
+# math-verify alone scores the rows, keeping the reward binary.
 env:
   _override_: true
   math:
@@ -30,7 +34,6 @@ env:
           judge_model_server:
             name: policy_model
           should_use_judge: false
-          format_tolerant_answer_extraction: true
     policy_model:
       responses_api_models:
         vllm_model:
@@ -49,7 +52,7 @@ data:
     system_prompt_file: null
   train:
     env_name: nemo_gym
-    data_path: 3rdparty/Gym-workspace/Gym/data/math_with_judge/dapo17k_train.jsonl
+    data_path: 3rdparty/Gym-workspace/Gym/data/math_with_judge/train.jsonl
     processor: nemo_gym_data_processor
     dataset_name: NemoGymDataset
     prompt_file: null
@@ -59,7 +62,7 @@ data:
   # train rows to avoid depending on a second materialized file.
   validation:
     env_name: nemo_gym
-    data_path: 3rdparty/Gym-workspace/Gym/data/math_with_judge/dapo17k_train.jsonl
+    data_path: 3rdparty/Gym-workspace/Gym/data/math_with_judge/train.jsonl
     processor: nemo_gym_data_processor
     dataset_name: NemoGymDataset
     prompt_file: null
