@@ -253,7 +253,7 @@ class RenderedPrompt(Protocol):
     @property
     def template_token_ids(self) -> list[int]: ...
 
-    # The render up to the last assistant turn, when a prefix will be spliced.
+    # Separate history for splicing or a late system check. The fast bridge omits it.
     @property
     def history_token_ids(self) -> Optional[list[int]]: ...
 
@@ -389,13 +389,12 @@ async def prepare_prompt(
             the context.
         thinking_markers: Marker IDs resolved once by the local or remote renderer.
         tokenizer: Optional tokenizer for error diagnostics.
-        bridge: Continue captured tokens using turn-close boundaries instead of
-            rendering and splicing the historical prefix.
+        bridge: Use the captured turn boundary when no separate history is needed.
 
     Raises:
         VLLMValidationError: A generating call's prompt leaves no room for
-            output. Raised before any media check, so the length error is the
-            one the call answers with.
+            output or the inline parent cannot be aligned. The bridge rejects
+            unsupported media before this budget check.
     """
     prefix = rendered.required_prefix_token_ids
     serving = rendered.serving_admission
@@ -412,7 +411,8 @@ async def prepare_prompt(
         )
     splice = None
     prompt_token_ids = rendered.template_token_ids
-    if bridge and prefix:
+    history = rendered.history_token_ids
+    if bridge and prefix and history is None:
         suffix = bridge_suffix(
             parent_token_ids=list(prefix),
             rendered_token_ids=rendered.template_token_ids,
@@ -424,13 +424,26 @@ async def prepare_prompt(
             len(prefix),
             len(rendered.template_token_ids) - len(suffix),
         )
-    elif not bridge and prefix is not None:
-        # The render includes the history whenever a prefix will be spliced.
-        assert rendered.history_token_ids is not None
+    elif prefix is not None and (not bridge or prefix):
+        assert history is not None
+        if (
+            bridge
+            and prefix
+            and not (serving is not None and serving.mode == "token_in")
+        ):
+            # The current template determines the splice point, even if tools changed.
+            full_ends = sum(token in turn_end_token_ids for token in prompt_token_ids)
+            history_ends = sum(token in turn_end_token_ids for token in history)
+            parent_ends = sum(token in turn_end_token_ids for token in prefix)
+            if not 0 < history_ends <= full_ends or parent_ends > full_ends:
+                raise VLLMValidationError(
+                    "Cannot align the inline parent with the rendered history",
+                    parameter="required_prefix_token_ids",
+                )
         splice = splice_prefix_tokens(
             tokenizer=tokenizer,
             model_prefix_token_ids=list(prefix),
-            template_prefix_token_ids=rendered.history_token_ids,
+            template_prefix_token_ids=history,
             template_token_ids=rendered.template_token_ids,
             eos_token_id=turn_end_token_ids,
             thinking_markers=thinking_markers,

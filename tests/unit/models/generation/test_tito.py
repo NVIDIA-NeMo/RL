@@ -19,6 +19,7 @@ from nemo_rl.models.generation.openai_server_utils import splice_prefix_tokens
 from nemo_rl.models.generation.tito import (
     QUALIFICATION_HISTORY,
     QUALIFICATION_OBSERVATIONS,
+    QUALIFICATION_TOOLS,
     TitoBridgeError,
     bridge_suffix,
     qualify_bridge,
@@ -145,6 +146,10 @@ _NO_CLOSE_TEMPLATE = (
     "{% for message in messages %}{{ message.role }}: {{ message.content }}\n"
     "{% endfor %}"
 )
+_NO_ASSISTANT_CLOSE_TEMPLATE = (
+    "{% for message in messages %}{{ message.role }}: {{ message.content }}"
+    "{% if message.role != 'assistant' %}<|im_end|>{% endif %}\n{% endfor %}"
+)
 _HISTORY_AFTER_CLOSE_TEMPLATE = (
     "{% for message in messages %}<|im_start|>{{ message.role }}\n"
     "{{ message.content }}<|im_end|>\n{% endfor %}"
@@ -161,6 +166,7 @@ _DROPS_OBSERVATIONS_TEMPLATE = (
     "chat_template,match",
     [
         (_NO_CLOSE_TEMPLATE, "does not close an assistant turn"),
+        (_NO_ASSISTANT_CLOSE_TEMPLATE, "does not close an assistant turn"),
         (_HISTORY_AFTER_CLOSE_TEMPLATE, "repeat the history"),
         (_DROPS_OBSERVATIONS_TEMPLATE, "do not hold the appended messages"),
     ],
@@ -173,5 +179,31 @@ def test_qualification_rejects_a_template_the_bridge_cannot_continue(
             tokenizer=tokenizer,
             chat_template=chat_template,
             template_kwargs={},
+            turn_close_token_ids=closes,
+        )
+
+
+def test_qualification_checks_tool_template_as_well_as_default(
+    tokenizer, closes, monkeypatch
+):
+    monkeypatch.setattr(
+        tokenizer,
+        "chat_template",
+        {
+            "default": tokenizer.chat_template,
+            "tool_use": _DROPS_OBSERVATIONS_TEMPLATE,
+        },
+    )
+    qualify_bridge(
+        tokenizer=tokenizer,
+        chat_template=None,
+        template_kwargs={},
+        turn_close_token_ids=closes,
+    )
+    with pytest.raises(ValueError, match="do not hold the appended messages"):
+        qualify_bridge(
+            tokenizer=tokenizer,
+            chat_template=None,
+            template_kwargs={"tools": QUALIFICATION_TOOLS},
             turn_close_token_ids=closes,
         )

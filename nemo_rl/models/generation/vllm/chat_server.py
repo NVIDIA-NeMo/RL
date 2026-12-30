@@ -85,7 +85,11 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     restore_reply_usage,
     wrap_parser_for_restore,
 )
-from nemo_rl.models.generation.tito import TitoRootRejected, qualify_bridge
+from nemo_rl.models.generation.tito import (
+    QUALIFICATION_TOOLS,
+    TitoRootRejected,
+    qualify_bridge,
+)
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
@@ -312,14 +316,9 @@ class NeMoRLOpenAIServingMixin:
         admission,
         bridge=False,
     ) -> "RenderedChat":
-        """Render a chat call and decide how its capture prefix is served.
+        """Render history separately for prefix splicing and late system checks.
 
-        The steps every host of the chat path shares, before any TQ read: the
-        render with the checkpoint's template and processor, the historical
-        render used to verify and splice a candidate prefix, and the capture
-        decision. A chat request renders with an output budget
-        of 1, so vLLM's pre-tokenization length check passes; start_capture sets the
-        budget clamped to the final prompt.
+        A verified bridge can skip it unless a template may close interrupted reasoning.
         """
         request_max_tokens = None
         if isinstance(request, ChatCompletionRequest):
@@ -383,8 +382,18 @@ class NeMoRLOpenAIServingMixin:
             ),
             -1,
         )
-        needs_history = not bridge or any(
-            message["role"] == "system" for message in messages[last_assistant + 1 :]
+        # Only replay-verified parents have evidence of matching render settings.
+        needs_history = (
+            not bridge
+            or not managed_capture
+            or any(
+                message["role"] == "system"
+                for message in messages[last_assistant + 1 :]
+            )
+            or (
+                self._thinking_markers is not None
+                and self._thinking_markers.close in engine_prompt["prompt_token_ids"]
+            )
         )
         history_token_ids = None
         if needs_history and (
@@ -526,6 +535,15 @@ class NeMoRLOpenAIServingMixin:
                 and not getattr(request, "ng_measure_only", False)
             ):
                 raise TitoRootRejected(root_reason)
+            serving = rendered.serving_admission
+            if getattr(request, "truncate_prompt_tokens", None) is not None and (
+                rendered.required_prefix_token_ids
+                or (serving is not None and serving.mode == "token_in")
+            ):
+                raise VLLMValidationError(
+                    "Prompt truncation cannot preserve the parent boundary on a TITO continuation",
+                    parameter="truncate_prompt_tokens",
+                )
             if rendered.engine_prompt.get("mm_placeholders"):
                 raise VLLMValidationError(
                     "The token-in/token-out interface does not support multimodal prompts",
@@ -568,7 +586,7 @@ class RenderedChat:
     """
 
     template_token_ids: list[int]
-    # The render up to the last assistant turn, when a prefix will be spliced.
+    # Separate history for splicing or a late system check. The fast bridge omits it.
     history_token_ids: Optional[list[int]]
     # The request's own prefix (Gym's echo) after the capture decision.
     required_prefix_token_ids: Optional[list[int]]
@@ -978,25 +996,42 @@ def build_chat_server(
     if cfg["vllm_cfg"].get("tito_interface"):
         if type(engine_client.renderer) is not HfRenderer:
             raise ValueError(
-                "vllm_cfg.tito_interface requires vLLM's Hugging Face renderer"
+                "vllm_cfg.tito_interface requires vLLM's Hugging Face renderer, "
+                f"got {type(engine_client.renderer).__name__}"
             )
-        from vllm.renderers.hf import resolve_chat_template
+        from vllm.renderers.hf import (
+            resolve_chat_template,
+            resolve_chat_template_content_format,
+        )
 
         tokenizer = engine_client.renderer.get_tokenizer()
-        template = resolve_chat_template(
-            tokenizer,
-            chat_template=serving_chat_kwargs["chat_template"],
-            tools=None,
-            model_config=engine_client.model_config,
-        )
-        qualify_bridge(
-            tokenizer=tokenizer,
-            chat_template=template,
-            template_kwargs=renderer_kwargs["default_chat_template_kwargs"],
-            turn_close_token_ids=turn_end_token_ids(
-                model_stop_token_ids(model_config, cfg), tokenizer
-            ),
-        )
+        # Tools may select a different template even for the same tokenizer.
+        for tools in (None, QUALIFICATION_TOOLS):
+            template = resolve_chat_template(
+                tokenizer,
+                chat_template=serving_chat_kwargs["chat_template"],
+                tools=tools,
+                model_config=engine_client.model_config,
+            )
+            content_format = resolve_chat_template_content_format(
+                chat_template=serving_chat_kwargs["chat_template"],
+                tools=tools,
+                given_format=serving_chat_kwargs["chat_template_content_format"],
+                tokenizer=tokenizer,
+                model_config=engine_client.model_config,
+            )
+            qualify_bridge(
+                tokenizer=tokenizer,
+                chat_template=template,
+                template_kwargs={
+                    **renderer_kwargs["default_chat_template_kwargs"],
+                    "tools": tools,
+                },
+                content_format=content_format,
+                turn_close_token_ids=turn_end_token_ids(
+                    model_stop_token_ids(model_config, cfg), tokenizer
+                ),
+            )
     online_renderer = NeMoRLOnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
@@ -1080,6 +1115,9 @@ def register_routes(
         return _error_response(failure, headers)
 
     class HostedChatCompletionRequest(NeMoRLChatCompletionRequest):
+        # Only /tokenize may bypass capture and root rejection.
+        ng_measure_only: Literal[False] = False
+
         def to_sampling_params(self, *args, **kwargs):
             sampling_params = super().to_sampling_params(*args, **kwargs)
             if self.ng_capture is not None:

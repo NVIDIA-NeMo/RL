@@ -7089,17 +7089,30 @@ def _setup_tito_interface(monkeypatch, *, reject_root_reasons=(), vllm_cfg=None)
     return worker, serving_chat.kwargs["online_renderer"], qualify, register
 
 
-def _tito_preprocess(monkeypatch, online, request, engine_prompt):
+def _tito_preprocess(monkeypatch, online, request, engine_prompt, *, history=None):
     """Run the chat preprocessing over a stubbed full-history rendering."""
     monkeypatch.setattr(
         sys.modules["vllm.renderers.online_renderer"].OnlineRenderer,
         "preprocess_chat",
-        AsyncMock(return_value=([{"role": "user", "content": "new"}], [engine_prompt])),
+        AsyncMock(
+            side_effect=[
+                ([{"role": "user", "content": "new"}], [engine_prompt]),
+                ([], [{"prompt_token_ids": history}]),
+            ]
+        ),
         raising=False,
     )
+    request.model_copy = MagicMock(return_value=request)
     return asyncio.run(
         online.preprocess_chat(
-            request, [{"role": "user", "content": "new"}], None, "string", None
+            request,
+            [
+                {"role": "assistant", "content": "old"},
+                {"role": "user", "content": "new"},
+            ],
+            None,
+            "string",
+            None,
         )
     )
 
@@ -7107,6 +7120,11 @@ def _tito_preprocess(monkeypatch, online, request, engine_prompt):
 def test_tito_interface_qualifies_the_template_and_serves_the_core_route(monkeypatch):
     worker, _, qualify, register = _setup_tito_interface(monkeypatch)
 
+    without_tools, with_tools = qualify.call_args_list
+    assert without_tools.kwargs["template_kwargs"]["tools"] is None
+    assert (
+        with_tools.kwargs["template_kwargs"]["tools"][0]["function"]["name"] == "bash"
+    )
     assert qualify.call_args.kwargs["turn_close_token_ids"] == {9}
     assert qualify.call_args.kwargs["chat_template"] == "chat-template"
     assert register.call_args.kwargs["worker"] is worker
@@ -7162,11 +7180,49 @@ def test_tito_interface_rejects_capture_features_it_does_not_carry(unsupported):
         )
 
 
+def test_tito_generation_cannot_claim_measurement_exemption(monkeypatch):
+    _, _, handler = _setup_fake_vllm_chat_handler(monkeypatch)
+    request_type = handler.__annotations__["request"]
+    messages = [{"role": "user", "content": "hello"}]
+    request_type(messages=messages)
+    with pytest.raises(ValidationError, match="ng_measure_only"):
+        request_type(messages=messages, ng_measure_only=True)
+
+
+@pytest.mark.parametrize("captured", [True, False])
+def test_tito_rejects_truncation_before_reading_parent(monkeypatch, captured):
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    admission = types.SimpleNamespace(
+        mode="token_in", request_replay=None, root_reason=None
+    )
+    worker._capture_admission = MagicMock(return_value=admission if captured else None)
+    worker._resolve_admission_prefix = MagicMock()
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None if captured else [1, 9],
+        truncate_prompt_tokens=11,
+    )
+    with pytest.raises(
+        sys.modules["vllm.exceptions"].VLLMValidationError,
+        match="truncate_prompt_tokens",
+    ):
+        _tito_preprocess(
+            monkeypatch,
+            online,
+            request,
+            {"prompt_token_ids": [1, 9, 7, 9]},
+            history=[1, 9],
+        )
+    worker._resolve_admission_prefix.assert_not_called()
+    worker._begin_request_capture.assert_not_called()
+
+
 def test_tito_chat_root_submits_the_full_rendering(monkeypatch):
     worker, online, _, _ = _setup_tito_interface(monkeypatch)
     worker._capture_admission = MagicMock(return_value=None)
     request = types.SimpleNamespace(
-        required_prefix_token_ids=None, parallel_tool_calls=None
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        truncate_prompt_tokens=11,
     )
     engine_prompt = {"prompt_token_ids": [1, 5, 9, 7, 8]}
 
@@ -7207,7 +7263,7 @@ def test_tito_chat_continuation_bridges_onto_the_parent_tokens(monkeypatch, capt
     )
     engine_prompt = {"prompt_token_ids": [1, 5, 6, 9, 7, 8]}
 
-    _tito_preprocess(monkeypatch, online, request, engine_prompt)
+    _tito_preprocess(monkeypatch, online, request, engine_prompt, history=[1, 5, 6, 9])
 
     assert engine_prompt["prompt_token_ids"] == [1, 2, 9, 7, 8]
     worker._begin_request_capture.assert_called_once_with(
@@ -7224,17 +7280,77 @@ def test_tito_chat_continuation_bridges_onto_the_parent_tokens(monkeypatch, capt
     )
 
 
-def test_tito_chat_rejects_a_history_that_does_not_reach_the_parent(monkeypatch):
-    from nemo_rl.models.generation.tito import TitoBridgeError
+@pytest.mark.parametrize(
+    "parent,history",
+    [
+        ([1, 9, 2, 9, 3, 9], [2, 9, 3, 9]),
+        ([2, 9, 3, 9], [1, 9, 2, 9, 3, 9]),
+    ],
+)
+@pytest.mark.parametrize("captured", [True, False])
+def test_tito_splices_at_current_history_when_tools_change(
+    monkeypatch, parent, history, captured
+):
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    admission = types.SimpleNamespace(
+        mode="token_in",
+        request_replay=None,
+        root_reason=None,
+        parent_call_id="call-1",
+        prev_len=len(parent),
+        generation_cut=None,
+    )
+    worker._capture_admission = MagicMock(return_value=admission if captured else None)
+    worker._resolve_admission_prefix = MagicMock(return_value=parent)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None if captured else parent
+    )
+    prompt = {"prompt_token_ids": history + [7, 9, 8]}
+    _tito_preprocess(monkeypatch, online, request, prompt, history=history)
+    assert prompt["prompt_token_ids"] == parent + [7, 9, 8]
 
+
+@pytest.mark.parametrize("separator", [[], [6]])
+def test_tito_capture_preserves_only_adjacent_thinking_close(monkeypatch, separator):
+    from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
+
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    online._thinking_markers = ThinkTagIds(open=3, close=5, turn_end=9)
+    parent = [1, 9, 3, 4]
+    admission = types.SimpleNamespace(
+        mode="token_in",
+        request_replay=None,
+        root_reason=None,
+        parent_call_id="call-1",
+        prev_len=len(parent),
+        generation_cut=None,
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    worker._resolve_admission_prefix = MagicMock(return_value=parent)
+    request = types.SimpleNamespace(required_prefix_token_ids=None)
+    history = parent + [5, *separator, 9]
+    prompt = {"prompt_token_ids": history + [7, 8]}
+    _tito_preprocess(monkeypatch, online, request, prompt, history=history)
+    assert prompt["prompt_token_ids"] == parent + ([] if separator else [5]) + [9, 7, 8]
+
+
+def test_tito_chat_rejects_a_history_that_does_not_reach_the_parent(monkeypatch):
     worker, online, _, _ = _setup_tito_interface(monkeypatch)
     worker._capture_admission = MagicMock(return_value=None)
     request = types.SimpleNamespace(
         required_prefix_token_ids=[1, 9, 2, 9], parallel_tool_calls=None
     )
 
-    with pytest.raises(TitoBridgeError):
-        _tito_preprocess(monkeypatch, online, request, {"prompt_token_ids": [1, 9, 7]})
+    with pytest.raises(
+        sys.modules["vllm.exceptions"].VLLMValidationError, match="inline parent"
+    ):
+        _tito_preprocess(
+            monkeypatch,
+            online,
+            request,
+            {"prompt_token_ids": [1, 9, 7]},
+            history=[1, 9],
+        )
 
     worker._begin_request_capture.assert_not_called()
 

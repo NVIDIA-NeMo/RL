@@ -1248,6 +1248,20 @@ def test_system_suffix_checks_rendered_prefix_before_capture(
         assert resolve.call_count == int(not rewrite_history)
         assert begin.call_args.kwargs["rewritten_history"] == rewrite_history
     assert renders == [3, 3, 2]
+    if bridge and rewrite_history:
+        from typing import get_args
+
+        from nemo_gym.models.token_capture.staging.records import RootReason
+
+        from nemo_rl.models.generation.tito import TitoRootRejected
+
+        assert "worker_rooted" in get_args(RootReason)
+        renderer._host.cfg["vllm_cfg"]["tito_reject_root_reasons"] = ["worker_rooted"]
+        begin.reset_mock()
+        with pytest.raises(TitoRootRejected, match="worker_rooted"):
+            asyncio.run(renderer.preprocess_chat(request, messages, None, None, {}))
+        resolve.assert_not_called()
+        begin.assert_not_called()
 
 
 @pytest.mark.nemo_gym

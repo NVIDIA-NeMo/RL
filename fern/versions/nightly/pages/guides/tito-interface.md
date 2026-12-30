@@ -68,7 +68,9 @@ The route answers with HTTP 400 and generates nothing when:
 | Parent selected by Gym's capture ledger | The parent's tokens, then the rendered tokens after the parent's turn close. |
 | Parent tokens sent inline (`required_prefix_token_ids`, or token fields on the last assistant message) | The same, with the inline tokens as the parent. |
 
-The parent's turn close is found by counting turn-close tokens, so reasoning that the template drops from earlier turns does not move it. If the rendered history has fewer turn closes than the parent, the request fails instead of falling back to the rendered text.
+The server locates a captured parent's turn close by counting turn-close tokens. For inline parents and stored parents without verified replay settings, it renders the history with the current tools and template before splicing, so a tool change does not shift the next message. A separate render also verifies late system messages and preserves a closing thinking tag immediately before the turn end after interrupted reasoning.
+
+Omit `truncate_prompt_tokens` on continuations. Truncating the prompt can remove the boundary between the parent and the new messages. Only `/tokenize` accepts `ng_measure_only: true`.
 
 Requests with media fail on this path.
 
@@ -80,7 +82,7 @@ At startup the server replays fixed conversations through the chat template and 
 - do not depend on what the parent generated,
 - start with the template's turn close when the parent ended without one.
 
-A template that fails any of these stops the server from starting. The turn-close tokens are the configured `stop_token_ids`, the model's generation EOS, and the tokenizer's EOS.
+The server runs these checks both with and without tools. A template that fails any check stops the server from starting. The turn-close tokens are the configured `stop_token_ids`, the model's generation EOS, and the tokenizer's EOS.
 
 ## Measuring roots
 

@@ -15,7 +15,7 @@
 
 The core accepts token IDs and returns token IDs. A chat adapter in front of it
 renders messages, continues a captured parent with the tokens of the appended
-messages and parses the reply. Those tokens come from :func:`bridge_suffix`. See
+messages and parses the reply. See
 ``fern/versions/nightly/pages/guides/tito-interface.md``.
 """
 
@@ -26,6 +26,20 @@ from pydantic import BaseModel, Field, PositiveInt, StrictInt
 
 TITO_GENERATE_ROUTE = "/v1/tito/generate"
 
+QUALIFICATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a command",
+            "parameters": {
+                "type": "object",
+                "properties": {"cmd": {"type": "string"}},
+                "required": ["cmd"],
+            },
+        },
+    }
+]
 QUALIFICATION_HISTORY: list[dict[str, Any]] = [
     {"role": "system", "content": "Fix the repository."},
     {"role": "user", "content": "Run the tests."},
@@ -195,6 +209,7 @@ def qualify_bridge(
     chat_template: str | None,
     template_kwargs: dict[str, Any],
     turn_close_token_ids: Collection[int],
+    content_format: str = "string",
 ) -> None:
     """Reject a chat template that :func:`bridge_suffix` cannot continue exactly.
 
@@ -206,7 +221,8 @@ def qualify_bridge(
     Args:
         tokenizer: The server's Hugging Face tokenizer.
         chat_template: The server's chat template; ``None`` uses the tokenizer's.
-        template_kwargs: The server's default chat-template keyword arguments.
+        template_kwargs: Template arguments including the tools used for this probe.
+        content_format: The message content format resolved by the serving renderer.
         turn_close_token_ids: Every token ID that can end a turn.
 
     Raises:
@@ -217,6 +233,11 @@ def qualify_bridge(
     def render(
         messages: list[dict[str, Any]], *, add_generation_prompt: bool
     ) -> list[int]:
+        if content_format == "openai":
+            messages = [
+                {**message, "content": [{"type": "text", "text": message["content"]}]}
+                for message in messages
+            ]
         return _render(
             tokenizer,
             messages,
@@ -225,9 +246,22 @@ def qualify_bridge(
             add_generation_prompt=add_generation_prompt,
         )
 
+    # A template that closes only user turns would otherwise borrow the user's close.
+    answer = "The build succeeded."
+    plain = render(
+        [*QUALIFICATION_HISTORY[:-1], {"role": "assistant", "content": answer}],
+        add_generation_prompt=False,
+    )
+    if answer not in tokenizer.decode(_closed_turn(plain, closes)[:-1]):
+        raise ValueError("the chat template does not close an assistant turn")
+
     reasoning_history = [
         *QUALIFICATION_HISTORY[:-1],
-        {**QUALIFICATION_HISTORY[-1], "reasoning_content": _QUALIFICATION_REASONING},
+        {
+            **QUALIFICATION_HISTORY[-1],
+            "reasoning": _QUALIFICATION_REASONING,
+            "reasoning_content": _QUALIFICATION_REASONING,
+        },
     ]
     parent = _closed_turn(
         render(QUALIFICATION_HISTORY, add_generation_prompt=False), closes
