@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
@@ -627,7 +628,7 @@ def _validate_backend(
         _validate_training_matches_inference(config, inference_cfg, out)
 
 
-def _grouped_gemm_backend(cfg: dict[str, Any]) -> Any:
+def _grouped_gemm_backend(cfg: Mapping[str, Any]) -> Any:
     backend = cfg.get("inference_grouped_gemm_backend")
     return getattr(backend, "value", backend)
 
@@ -660,10 +661,11 @@ def _validate_training_matches_inference(
             "fp8_recipe='mxfp8') or policy.megatron_cfg.inference_moe_nvfp4_recipe: "
             "the FlashInfer BF16 kernel is not batch invariant."
         )
-    recompute_modules = megatron_cfg.get("recompute_modules") or []
+    recompute_modules = megatron_cfg.get("recompute_modules")
     if not (
         megatron_cfg.get("activation_checkpointing")
         and megatron_cfg.get("recompute_granularity") == "selective"
+        and isinstance(recompute_modules, (list, tuple))
         and "moe" in recompute_modules
     ):
         out.violations.append(
