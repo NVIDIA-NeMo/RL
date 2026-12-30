@@ -10,13 +10,15 @@ grpo:
   num_prompts_per_step: 2
   num_generations_per_prompt: 1
   val_num_generations_per_prompt: 4
-  max_rollout_turns: 100
   max_num_epochs: 1
-  max_num_steps: 0
   val_period: 0
   val_at_start: true
   resume_mode: never
   val_at_end: false
+  # GRPO requires a positive scheduler horizon. Stop before training even if
+  # all four rollouts per task score zero. Gym owns the 100-step episode.
+  stop_at_validation_metric: accuracy
+  stop_at_validation_threshold: -1.0
   max_val_samples: null
   async_grpo:
     enabled: false

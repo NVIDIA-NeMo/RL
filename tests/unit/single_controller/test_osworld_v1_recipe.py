@@ -21,7 +21,10 @@ import pytest
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig as LegacyGRPOConfig
-from nemo_rl.algorithms.grpo import _resolve_grpo_checkpoint
+from nemo_rl.algorithms.grpo import (
+    _resolve_grpo_checkpoint,
+    _validation_early_stop_message,
+)
 from nemo_rl.algorithms.single_controller_utils.config import (
     forest_execution_row_multiple,
     validate_single_controller_config,
@@ -178,6 +181,13 @@ def test_osworld_eval_recipe_uses_current_grpo_config(
     )
     assert config.grpo.val_at_start
     assert config.grpo.val_at_resume is checkpoint
+    # Neither evaluator may enter training, even on an all-failed shard.
+    assert _validation_early_stop_message(
+        {"accuracy": 0.0},
+        config.grpo.stop_at_validation_threshold,
+        config.grpo.stop_at_validation_metric,
+        initial=True,
+    )
     if checkpoint:
         assert config.checkpointing.load_optimizer is False
     assert not raw["token_capture"]["forest"]["enabled"]
@@ -230,7 +240,7 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     gym = _resolve_gym_config(config)
     agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert agent.asset_input_jsonl == "/data/eval.jsonl"
-    assert agent.max_steps == config.grpo.max_rollout_turns == 100
+    assert agent.max_steps == 100
     assert agent.max_tokens == config.policy["generation"]["max_new_tokens"] == 16384
     assert agent.temperature == config.policy["generation"]["val_temperature"] == 0.6
     assert agent.top_p == config.policy["generation"]["val_top_p"] == 1.0

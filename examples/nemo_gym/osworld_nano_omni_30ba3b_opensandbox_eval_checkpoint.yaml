@@ -5,13 +5,10 @@ defaults: osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml
 
 grpo:
   # Match the training scheduler horizon while loading optimizer-embedded
-  # Megatron checkpoints. Early stop below makes this evaluation-only.
+  # Megatron checkpoints. Inherit the SFT evaluator's initial validation stop.
   max_num_steps: 300
-  val_at_start: true
   val_at_resume: true
   resume_mode: required
-  stop_at_validation_metric: accuracy
-  stop_at_validation_threshold: -1.0
 
 checkpointing:
   enabled: true
