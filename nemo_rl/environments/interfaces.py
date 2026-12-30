@@ -76,6 +76,11 @@ class EnvironmentInterface(abc.ABC, Generic[MetadataT]):
                     {"role": "user", "content": "code result"},
                     {"role": "assistant", "content": "model response"},
                   ]
+                  A rollout decodes a response's content with skip_special_tokens=True,
+                  so it also gives each assistant message its "token_ids", the message's
+                  tokens in the rollout's sequence, for an environment that needs the
+                  special tokens, such as thinking tags a tokenizer marks special.
+                  run_env_eval sends role and content only.
         metadata:     batch of whatever the environment needs to keep track of. I.e.
                       math solutions, code unit tests, or agent states. Can be None if episode terminated.
 
