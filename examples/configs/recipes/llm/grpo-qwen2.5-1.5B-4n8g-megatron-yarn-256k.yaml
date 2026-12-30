@@ -2,9 +2,21 @@ defaults: ../../grpo_math_1B_megatron.yaml
 grpo:
   max_num_steps: 100
   num_prompts_per_step: 2
+  async_grpo: null
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_val_prompts: 32
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+data_plane:
+  enabled: true
 checkpointing:
   checkpoint_dir: results/grpo-qwen2.5-1.5B-4n8g-megatron-yarn-256k
   save_period: 20
+  save_data_plane: true
 policy:
   train_global_batch_size: 32
   train_micro_batch_size: 1
@@ -12,6 +24,14 @@ policy:
   make_sequence_length_divisible_by: 64
   megatron_cfg:
     context_parallel_size: 16
+  generation:
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 2
+        gpus_per_node: 8
   hf_config_overrides:
     # With YaRN, max_position_embeddings is the scaled length (the Transformers
     # convention). vLLM derives its max_model_len limit from it.

@@ -58,23 +58,23 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
-| DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 16n8g | [`grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml`](../../../../examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml) |
+| DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 20n8g | [`grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml`](../../../../examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml) |
 
 The associated [`grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.sh`](../../../../tests/test_suites/llm/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly.txt`](../../../../tests/test_suites/nightly.txt).
 
 ### 3. Launch
 
-From a 16-node allocation with 8 H100 GPUs per node, launch the standard GRPO entry point:
+From a 20-node allocation with 8 H100 GPUs per node (16 training nodes + 4 generation nodes), launch the SingleController entry point:
 
 ```bash
-uv run examples/run_grpo.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml
 ```
 
 The recipe defaults to `DeepSeek-V4-Flash-0731`. To run Flash Base with the same configuration, override the model and tokenizer:
 
 ```bash
-uv run examples/run_grpo.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml \
   policy.model_name=deepseek-ai/DeepSeek-V4-Flash-Base \
   policy.tokenizer.name=deepseek-ai/DeepSeek-V4-Flash-Base

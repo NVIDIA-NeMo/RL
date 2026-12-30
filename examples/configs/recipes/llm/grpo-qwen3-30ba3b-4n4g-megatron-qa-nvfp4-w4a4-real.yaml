@@ -2,12 +2,22 @@ defaults: ../../../../examples/modelopt/qa_grpo_qwen3_30ba3b_megatron.yaml
 grpo:
   max_num_steps: 300
   val_at_end: true
+  async_grpo: null
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_val_prompts: 32
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 checkpointing:
   enabled: true
   checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real
   save_period: 30
   keep_top_k: 1
   checkpoint_must_save_by: 00:03:45:00
+  save_data_plane: true
 policy:
   quant_cfg: examples/modelopt/quant_configs/nvfp4_experts.yaml
   megatron_cfg:
@@ -17,8 +27,15 @@ policy:
   generation:
     quant_cfg: null
     real_quant: true
+    vllm_cfg:
+      async_engine: true
     vllm_kwargs:
       moe_backend: auto
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 2
+        gpus_per_node: 4
 logger:
   log_dir: logs/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real
   wandb:
@@ -28,3 +45,5 @@ logger:
     log_dir: tb_logs-grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real
 cluster:
   segment_size: 2
+data_plane:
+  enabled: true

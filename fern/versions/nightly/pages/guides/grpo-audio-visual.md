@@ -26,7 +26,7 @@ This installs system FFmpeg (required by `torchcodec` at runtime) and pins `torc
 Run GRPO training with the provided config:
 
 ```text
-uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2.yaml
+uv run examples/run_single_controller.py --config examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2.yaml
 ```
 
 Config: `examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2.yaml`
@@ -39,14 +39,14 @@ Key hyperparameters:
 | Train dataset | PhilipC/IntentTrain (problem_type = "multiple choice") |
 | Validation dataset | PhilipC/IntentBench (problem_type = "multiple choice") |
 | Modalities per prompt | video (8 frames, `<\|VIDEO\|>` placeholder) + audio (16 kHz mono, `<\|AUDIO\|>` placeholder) — independent multimodal items, no `use_audio_in_video` alignment |
-| GPUs | 8 x 1 node, Megatron backend, `tensor_model_parallel_size=2` (data parallel = 4) |
+| GPUs | 8 x 2 nodes (1 node Megatron training with `tensor_model_parallel_size=2`, data parallel = 4; 1 node disaggregated async vLLM generation) |
 | Learning rate | 1e-6 |
 | KL penalty | 0.01 |
 | Generations per prompt | 8 |
-| Prompts per step | 32 |
+| Prompts per step | 4 |
 | Train global / micro batch | 32 / 1 |
-| Max steps | 1000 |
-| Save period | 20 |
+| Max steps | 8000 |
+| Save period | 160 |
 | Reward | format (0.2) + exact_alnum (0.8) |
 
 The dataset class downloads `PhilipC/IntentTrain` and `PhilipC/IntentBench` via `huggingface_hub.snapshot_download` and extracts each `videos.zip` once into the corresponding HuggingFace cache directory. Re-instantiating the dataset on a machine that already has the archives extracted is a no-op.
@@ -66,7 +66,7 @@ Only `problem_type == "multiple choice"` samples are used. The allow-list is con
 
 ## 2. Convert Checkpoint (Megatron to HF)
 
-Checkpoints are saved under `results/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2` (`checkpointing.checkpoint_dir`), one every `save_period=20` steps. Convert a checkpoint from Megatron to Hugging Face format before evaluating:
+Checkpoints are saved under `results/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2` (`checkpointing.checkpoint_dir`), one every `save_period=160` steps. Convert a checkpoint from Megatron to Hugging Face format before evaluating:
 
 ```text
 uv run --extra mcore python examples/converters/convert_megatron_to_hf.py \
