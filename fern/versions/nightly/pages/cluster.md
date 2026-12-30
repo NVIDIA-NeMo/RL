@@ -193,7 +193,7 @@ sbatch ray.sub \
     </tr>
     <tr>
       <td><code>BASE_LOG_DIR=$SLURM_SUBMIT_DIR</code></td>
-      <td>Base directory for Ray logs and startup markers. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)). Relative paths resolve from the batch script’s working directory, not <code>CONTAINER_WORKDIR</code>. If that path contains <code>%</code>, set an absolute log directory without <code>%</code> to avoid Slurm filename substitutions.</td>
+      <td>Base directory for Ray logs and startup markers. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)). Relative paths resolve from the batch script’s working directory, not <code>CONTAINER_WORKDIR</code>. If the resolved path contains <code>%</code> or a backslash, set an absolute log directory without either character so Slurm writes separate worker logs in the intended directory.</td>
     </tr>
     <tr>
       <td><code>LOKI_PUSH_URL</code></td>
