@@ -1097,8 +1097,9 @@ class AsyncRolloutImpl:
             **calculate_single_metric(assistant_tokens, n, "gen_tokens_per_sample"),
             **calculate_single_metric(env_tokens, n, "env_tokens_per_sample"),
             # max_gen_tokens_per_turn: Diagnostic for long single generations
-            "max_gen_tokens_per_turn/max": max(max_gen_tokens_per_turn),
-            "max_gen_tokens_per_turn/mean": sum(max_gen_tokens_per_turn) / n,
+            **calculate_single_metric(
+                max_gen_tokens_per_turn, n, "max_gen_tokens_per_turn"
+            ),
             "max_gen_tokens_per_turn/p95": pct(max_gen_tokens_per_turn, 95),
             # truncated metrics
             "truncation_rate": sum(truncated) / n,
