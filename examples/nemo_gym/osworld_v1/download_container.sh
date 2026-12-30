@@ -20,9 +20,15 @@ if [[ $# != 2 || -z "${1:-}" || "${2:-}" != *.sqsh ]]; then
   exit 2
 fi
 
-output_dir="$(dirname -- "$2")"
+# Preserve trailing newlines in both the supplied parent and any symlink target.
+IFS= read -r -d '' output_dir < <(dirname -z -- "$2") || exit 2
+if [[ "$2" == *[[:space:]]* ]]; then
+  echo "Pyxis container paths cannot contain whitespace: $2" >&2
+  exit 2
+fi
 mkdir -p -- "$output_dir"
-destination="$(readlink -e -- "$output_dir")/${2##*/}"
+IFS= read -r -d '' parent < <(readlink -ez -- "$output_dir") || exit 2
+destination="$parent/${2##*/}"
 if [[ "$destination" == *[[:space:]]* ]]; then
   echo "Pyxis container paths cannot contain whitespace: $destination" >&2
   exit 2

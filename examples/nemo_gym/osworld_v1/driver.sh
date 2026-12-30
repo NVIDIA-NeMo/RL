@@ -16,13 +16,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
+  echo "Use eval_driver.sh for OSWORLD_EVAL_MODE=$OSWORLD_EVAL_MODE" >&2
+  exit 2
+fi
 source "$SCRIPT_DIR/runtime_env.sh"
 
-OVERRIDES=(
-  "grpo.max_num_steps=${OSWORLD_GRPO_MAX_STEPS:-300}"
-  "${OSWORLD_LOGGER_OVERRIDES[@]}"
-  "checkpointing.checkpoint_must_save_by=${OSWORLD_CHECKPOINT_MUST_SAVE_BY:-00:03:40:00}"
-)
+if [[ -n "${OSWORLD_GRPO_MAX_STEPS:-}" ]]; then
+  OVERRIDES+=("grpo.max_num_steps=$OSWORLD_GRPO_MAX_STEPS")
+fi
 case "${OSWORLD_DISCARD_REPLAY_ON_RESUME:-0}" in
   0) ;;
   # Let SingleController validate the snapshot before regenerating prompts.
@@ -116,11 +118,6 @@ if [[ -n "${OSWORLD_TRAIN_GLOBAL_BATCH_SIZE:-}" ]]; then
     "policy.train_global_batch_size=$OSWORLD_TRAIN_GLOBAL_BATCH_SIZE"
   )
 fi
-if [[ -n "${OSWORLD_GENERATION_BATCH_SIZE:-}" ]]; then
-  OVERRIDES+=(
-    "policy.generation_batch_size=$OSWORLD_GENERATION_BATCH_SIZE"
-  )
-fi
 if [[ -n "${OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH:-}" ]]; then
   OVERRIDES+=(
     "policy.train_max_physical_rows_per_dispatch=$OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH"
@@ -134,5 +131,5 @@ fi
 
 exec "$OSWORLD_DRIVER_PYTHON" \
   examples/run_single_controller.py \
-  --config examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml \
+  --config "$CONFIG" \
   "${OVERRIDES[@]}"

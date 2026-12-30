@@ -16,7 +16,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-RL_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
+IFS= read -r -d '' RL_ROOT < <(readlink -ez -- "$SCRIPT_DIR/../../..") || exit 2
 RAY_SUB="$RL_ROOT/ray.sub"
 
 usage() {
@@ -44,14 +44,34 @@ if [[ ! -r "$ENV_FILE" ]]; then
   exit 2
 fi
 
+# The shared file supplies site settings, not a replacement for the CLI request.
+readonly requested_dry_run="${OSWORLD_SUBMIT_DRY_RUN-0}"
+readonly requested_driver="${OSWORLD_DRIVER_SCRIPT:-driver.sh}"
+readonly requested_mode="${OSWORLD_EVAL_MODE:-}"
+readonly requested_shard="${OSWORLD_GRPO_VAL_DATA_OVERRIDE:-}"
 set -a
 source "$ENV_FILE"
 set +a
-if [[ -n "${OSWORLD_GRPO_VAL_DATA_OVERRIDE:-}" ]]; then
-  export OSWORLD_GRPO_VAL_DATA="$OSWORLD_GRPO_VAL_DATA_OVERRIDE"
+case "$requested_dry_run:${OSWORLD_SUBMIT_DRY_RUN-0}" in
+  0:0) OSWORLD_SUBMIT_DRY_RUN=0 ;;
+  1:0|0:1|1:1) OSWORLD_SUBMIT_DRY_RUN=1 ;;
+  *) echo "OSWORLD_SUBMIT_DRY_RUN must be 0 or 1" >&2; exit 2 ;;
+esac
+case "${NRL_FORCE_REBUILD_VENVS:-}" in
+  ""|0|[Ff][Aa][Ll][Ss][Ee]) ;;
+  *)
+    echo "Unset NRL_FORCE_REBUILD_VENVS: OSWorld runs the driver from a prebuilt worker venv. Use a matching NeMo RL image (see DEPLOYMENT.md)." >&2
+    exit 2
+    ;;
+esac
+if [[ "$requested_driver" == eval_driver.sh ]]; then
+  export OSWORLD_EVAL_MODE="$requested_mode"
+  if [[ -n "$requested_shard" ]]; then
+    export OSWORLD_GRPO_VAL_DATA="$requested_shard"
+  fi
 fi
 
-OSWORLD_DRIVER_SCRIPT="${OSWORLD_DRIVER_SCRIPT:-driver.sh}"
+OSWORLD_DRIVER_SCRIPT="$requested_driver"
 OSWORLD_JOB_NAME="${OSWORLD_JOB_NAME:-osw-v1-b8k8}"
 case "$OSWORLD_DRIVER_SCRIPT" in
   driver.sh)
@@ -108,13 +128,31 @@ for name in "${required_vars[@]}"; do
   fi
 done
 
-canonical_file() {
-  local path="$1"
-  if [[ ! -f "$path" ]]; then
-    echo "Required file does not exist: $path" >&2
+validate_mount_path() {
+  if [[ "$1" == *[,:[:space:]]* ]]; then
+    echo "Pyxis mount paths cannot contain commas, colons, or whitespace: $1" >&2
     exit 2
   fi
-  readlink -f "$path"
+}
+
+canonical_path() {
+  # A command substitution would strip trailing newlines, even on a symlink target.
+  local resolved
+  if ! IFS= read -r -d '' resolved < <(readlink -ez -- "$1"); then
+    echo "Cannot resolve path: $1" >&2
+    return 2
+  fi
+  validate_mount_path "$resolved"
+  printf '%s\n' "$resolved"
+}
+
+canonical_file() {
+  local path="$1"
+  if [[ ! -f "$path" || ! -r "$path" ]]; then
+    echo "Required file is missing or unreadable: $path" >&2
+    exit 2
+  fi
+  canonical_path "$path"
 }
 
 canonical_dir() {
@@ -123,13 +161,20 @@ canonical_dir() {
     echo "Required directory does not exist: $path" >&2
     exit 2
   fi
-  readlink -f "$path"
+  canonical_path "$path"
 }
 
+create_dir() {
+  validate_mount_path "$1"
+  mkdir -p -- "$1"
+  canonical_dir "$1"
+}
+
+validate_mount_path "$RL_ROOT"
 export CONTAINER
 CONTAINER="$(canonical_file "$CONTAINER")"
-if [[ ! -s "$CONTAINER" || "$CONTAINER" == *[[:space:]]* ]]; then
-  echo "CONTAINER must be a nonempty image with no whitespace in its path: $CONTAINER" >&2
+if [[ ! -s "$CONTAINER" ]]; then
+  echo "CONTAINER must be a nonempty image: $CONTAINER" >&2
   exit 2
 fi
 if [[ ! "$OSWORLD_CONTAINER_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
@@ -143,21 +188,31 @@ NANO_OMNI_CHAT_TEMPLATE="$(canonical_file "$NANO_OMNI_CHAT_TEMPLATE")"
 if [[ "$OSWORLD_DRIVER_SCRIPT" != "eval_driver.sh" ]]; then
   export OSWORLD_GRPO_TRAIN_DATA
   OSWORLD_GRPO_TRAIN_DATA="$(canonical_file "$OSWORLD_GRPO_TRAIN_DATA")"
-fi
-if [[ "$OSWORLD_DRIVER_SCRIPT" == "eval_driver.sh" ]]; then
+  if [[ ! -s "$OSWORLD_GRPO_TRAIN_DATA" ]]; then
+    echo "Training data is empty: $OSWORLD_GRPO_TRAIN_DATA" >&2
+    exit 2
+  fi
+else
   export OSWORLD_GRPO_VAL_DATA
   OSWORLD_GRPO_VAL_DATA="$(canonical_file "$OSWORLD_GRPO_VAL_DATA")"
+  if [[ ! -s "$OSWORLD_GRPO_VAL_DATA" ]]; then
+    echo "Evaluation data is empty: $OSWORLD_GRPO_VAL_DATA" >&2
+    exit 2
+  fi
 fi
 if [[ "$OSWORLD_DRIVER_SCRIPT" == "eval_driver.sh" && "${OSWORLD_EVAL_MODE:-}" == "checkpoint" ]]; then
   export OSWORLD_EVAL_CHECKPOINT_DIR
   OSWORLD_EVAL_CHECKPOINT_DIR="$(canonical_dir "$OSWORLD_EVAL_CHECKPOINT_DIR")"
 fi
 
-test -r "$NANO_OMNI_MODEL_NAME/config.json"
-if [[ "$OSWORLD_DRIVER_SCRIPT" != "eval_driver.sh" ]]; then
-  test -s "$OSWORLD_GRPO_TRAIN_DATA"
+if [[ ! -f "$NANO_OMNI_MODEL_NAME/config.json" || ! -r "$NANO_OMNI_MODEL_NAME/config.json" || ! -s "$NANO_OMNI_MODEL_NAME/config.json" ]]; then
+  echo "Missing, unreadable or empty model configuration: $NANO_OMNI_MODEL_NAME/config.json" >&2
+  exit 2
 fi
-test -r "$RAY_SUB"
+if [[ ! -f "$RAY_SUB" || ! -r "$RAY_SUB" ]]; then
+  echo "Cannot read Ray launcher: $RAY_SUB" >&2
+  exit 2
+fi
 MEGATRON_BRIDGE_ROOT="$RL_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
 if [[ ! -f "$MEGATRON_BRIDGE_ROOT/src/megatron/bridge/__init__.py" ]] \
   || [[ ! -f "$MEGATRON_BRIDGE_ROOT/3rdparty/Megatron-LM/megatron/core/__init__.py" ]]; then
@@ -167,12 +222,11 @@ if [[ ! -f "$MEGATRON_BRIDGE_ROOT/src/megatron/bridge/__init__.py" ]] \
 fi
 
 OSWORLD_CHAIN_LENGTH="${OSWORLD_CHAIN_LENGTH:-1}"
-OSWORLD_GRPO_MAX_STEPS="${OSWORLD_GRPO_MAX_STEPS:-300}"
 if ! [[ "$OSWORLD_CHAIN_LENGTH" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_CHAIN_LENGTH must be a positive integer" >&2
   exit 2
 fi
-if ! [[ "$OSWORLD_GRPO_MAX_STEPS" =~ ^[1-9][0-9]*$ ]]; then
+if [[ -n "${OSWORLD_GRPO_MAX_STEPS:-}" && ! "$OSWORLD_GRPO_MAX_STEPS" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_GRPO_MAX_STEPS must be a positive integer" >&2
   exit 2
 fi
@@ -189,7 +243,7 @@ if (( OSWORLD_NUM_NODES - dedicated_head < required_gpu_nodes )); then
   echo "$OSWORLD_DRIVER_SCRIPT requires at least $required_gpu_nodes GPU nodes (OSWORLD_NUM_NODES=$OSWORLD_NUM_NODES, DEDICATED_RAY_HEAD=$dedicated_head)" >&2
   exit 2
 fi
-export OSWORLD_CHAIN_LENGTH OSWORLD_GRPO_MAX_STEPS
+export OSWORLD_CHAIN_LENGTH
 
 OSWORLD_CHAIN_DEPENDENCY="${OSWORLD_CHAIN_DEPENDENCY:-afterok}"
 case "$OSWORLD_CHAIN_DEPENDENCY" in
@@ -214,34 +268,30 @@ if [[ "$actual_container_sha256" != "${OSWORLD_CONTAINER_SHA256,,}" ]]; then
   exit 2
 fi
 
-mkdir -p "$OSWORLD_RESULTS_ROOT"
-OSWORLD_RESULTS_ROOT="$(readlink -f "$OSWORLD_RESULTS_ROOT")"
+OSWORLD_RESULTS_ROOT="$(create_dir "$OSWORLD_RESULTS_ROOT")"
 export OSWORLD_RESULTS_ROOT
 
 timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
 run_name="${OSWORLD_RUN_NAME:-${OSWORLD_RUN_PREFIX:-osworld-v1-cc-b8k8}-$timestamp}"
-if [[ "$run_name" == */* ]]; then
-  echo "OSWORLD_RUN_NAME must not contain '/': $run_name" >&2
+if [[ "$run_name" == */* || "$run_name" == . || "$run_name" == .. ]]; then
+  echo "OSWORLD_RUN_NAME must name a single child directory: $run_name" >&2
   exit 2
 fi
 series_root="${OSWORLD_SERIES_ROOT:-$OSWORLD_RESULTS_ROOT/$run_name}"
+validate_mount_path "$series_root"
 if [[ "$OSWORLD_DRIVER_SCRIPT" == eval_driver.sh && -z "${OSWORLD_SERIES_ROOT:-}" && -z "${OSWORLD_RUN_NAME:-}" ]]; then
   # Independent eval shards can start in the same second.
   series_root="$(mktemp -d "$series_root.XXXXXXXX")"
 fi
-mkdir -p "$series_root/segments"
-series_root="$(readlink -f "$series_root")"
+series_root="$(create_dir "$series_root")"
+mkdir -p -- "$series_root/segments"
 export OSWORLD_SERIES_ROOT="$series_root"
 
-checkpoint_dir="${OSWORLD_CHECKPOINT_DIR:-$series_root/checkpoints}"
-cache_root="${OSWORLD_CACHE_ROOT:-$OSWORLD_RESULTS_ROOT/.cache}"
-runtime_lib_dir="${OSWORLD_RUNTIME_LIB_DIR:-$cache_root/runtime-libs}"
-gym_venv_dir="${OSWORLD_GYM_VENV_DIR:-$cache_root/gym-venvs}"
-mkdir -p "$checkpoint_dir" "$cache_root" "$runtime_lib_dir" "$gym_venv_dir"
-export OSWORLD_CHECKPOINT_DIR="$(readlink -f "$checkpoint_dir")"
-export OSWORLD_CACHE_ROOT="$(readlink -f "$cache_root")"
-export OSWORLD_RUNTIME_LIB_DIR="$(readlink -f "$runtime_lib_dir")"
-export OSWORLD_GYM_VENV_DIR="$(readlink -f "$gym_venv_dir")"
+OSWORLD_CHECKPOINT_DIR="$(create_dir "${OSWORLD_CHECKPOINT_DIR:-$series_root/checkpoints}")"
+OSWORLD_CACHE_ROOT="$(create_dir "${OSWORLD_CACHE_ROOT:-$OSWORLD_RESULTS_ROOT/.cache}")"
+OSWORLD_RUNTIME_LIB_DIR="$(create_dir "${OSWORLD_RUNTIME_LIB_DIR:-$OSWORLD_CACHE_ROOT/runtime-libs}")"
+OSWORLD_GYM_VENV_DIR="$(create_dir "${OSWORLD_GYM_VENV_DIR:-$OSWORLD_CACHE_ROOT/gym-venvs}")"
+export OSWORLD_CHECKPOINT_DIR OSWORLD_CACHE_ROOT OSWORLD_RUNTIME_LIB_DIR OSWORLD_GYM_VENV_DIR
 
 copy_runtime_lib() {
   local library="$1"
@@ -295,24 +345,14 @@ for script in \
   bash -n "$script"
 done
 
-validate_mount_path() {
-  if [[ "$1" == *[,:[:space:]]* ]]; then
-    echo "Pyxis mount paths cannot contain commas, colons, or whitespace: $1" >&2
-    exit 2
-  fi
-}
-
-validate_mount_path "$RL_ROOT"
 declare -A identity_mounts=()
 mount_specs=("$RL_ROOT:/opt/nemo-rl")
 add_identity_mount() {
   local path="$1"
   local mounted_path
   if [[ ! -d "$path" ]]; then
-    path="$(dirname "$path")"
+    path="$(dirname -- "$path")"
   fi
-  path="$(readlink -f "$path")"
-  validate_mount_path "$path"
   for mounted_path in "${!identity_mounts[@]}"; do
     if [[ "$path" == "$mounted_path" || "$path" == "$mounted_path/"* ]]; then
       return
@@ -342,12 +382,17 @@ add_identity_mount "$OSWORLD_CACHE_ROOT"
 add_identity_mount "$OSWORLD_RUNTIME_LIB_DIR"
 add_identity_mount "$OSWORLD_GYM_VENV_DIR"
 if [[ -n "${OSWORLD_UV_BIN_DIR:-}" ]]; then
-  export OSWORLD_UV_BIN_DIR="$(readlink -f "$OSWORLD_UV_BIN_DIR")"
+  OSWORLD_UV_BIN_DIR="$(canonical_dir "$OSWORLD_UV_BIN_DIR")"
+  export OSWORLD_UV_BIN_DIR
+  if [[ ! -f "$OSWORLD_UV_BIN_DIR/uv" || ! -x "$OSWORLD_UV_BIN_DIR/uv" ]]; then
+    echo "Missing uv executable: $OSWORLD_UV_BIN_DIR/uv" >&2
+    exit 2
+  fi
   add_identity_mount "$OSWORLD_UV_BIN_DIR"
 fi
 if [[ -n "${OSWORLD_HF_HOME:-}" ]]; then
-  mkdir -p "$OSWORLD_HF_HOME"
-  export OSWORLD_HF_HOME="$(readlink -f "$OSWORLD_HF_HOME")"
+  OSWORLD_HF_HOME="$(create_dir "$OSWORLD_HF_HOME")"
+  export OSWORLD_HF_HOME
   add_identity_mount "$OSWORLD_HF_HOME"
 fi
 
@@ -362,11 +407,12 @@ export RAY_STRICT_SETUP=1
 export CONTAINER_WORKDIR="${OSWORLD_CONTAINER_WORKDIR:-/opt/nemo-rl}"
 export SETUP_COMMAND="bash '$OSWORLD_EXECUTION_ROOT/node_setup.sh'"
 export COMMAND="bash '$OSWORLD_EXECUTION_ROOT/$OSWORLD_DRIVER_SCRIPT'"
-export OSWORLD_POOL_REF="${OSWORLD_POOL_REF:-osworld-kvm}"
-export OSWORLD_MAX_STEPS="${OSWORLD_MAX_STEPS:-150}"
-export OSWORLD_MAX_PARALLEL_ROLLOUTS="${OSWORLD_MAX_PARALLEL_ROLLOUTS:-8}"
-export OSWORLD_CHECKPOINT_MUST_SAVE_BY="${OSWORLD_CHECKPOINT_MUST_SAVE_BY:-00:03:40:00}"
-export OSWORLD_SEED="${OSWORLD_SEED:-42}"
+# OmegaConf's oc.env defaults only apply when the variable is absent.
+for name in OSWORLD_POOL_REF OSWORLD_MAX_STEPS OSWORLD_MAX_PARALLEL_ROLLOUTS OSWORLD_CHECKPOINT_MUST_SAVE_BY; do
+  if [[ -z "${!name:-}" ]]; then
+    unset "$name"
+  fi
+done
 
 exclude_args=()
 if [[ -n "${OSWORLD_EXCLUDE_NODES:-}" ]]; then
@@ -381,7 +427,7 @@ if [[ -n "${OSWORLD_REAPER_COMMENT:-}" ]]; then
   comment_args+=(--comment="$OSWORLD_REAPER_COMMENT")
 fi
 
-if [[ "${OSWORLD_SUBMIT_DRY_RUN:-0}" == "1" ]]; then
+if [[ "$OSWORLD_SUBMIT_DRY_RUN" == "1" ]]; then
   printf 'container=%s\ncontainer_sha256=%s\n' "$CONTAINER" "$actual_container_sha256"
   printf 'dry_run=ok\nseries_root=%s\ncheckpoint_dir=%s\nmounts=%s\n' \
     "$series_root" "$OSWORLD_CHECKPOINT_DIR" "$MOUNTS"
@@ -415,14 +461,20 @@ if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
       echo "Invalid Slurm job IDs in $writers" >&2
       exit 2
     fi
-    if ! states="$(squeue -h -j "$job_ids" -t all -o '%i %T' 2>&1)"; then
+    # A successful queue query can still emit warnings on stderr.
+    queue_stderr="$(mktemp -- "$series_root/.squeue.XXXXXXXX")"
+    trap 'rm -f -- "$queue_stderr"' EXIT
+    if ! states="$(squeue -h -j "$job_ids" -t all -o '%i %T' 2>"$queue_stderr")"; then
       # Slurm reports a purged single job as invalid rather than an empty list.
-      if [[ "$job_ids" != *,* && "$states" == *"Invalid job id specified"* ]]; then
+      diagnostic="$(<"$queue_stderr")"
+      if [[ "$job_ids" != *,* && "$diagnostic" == *"Invalid job id specified"* ]]; then
         states=""
       else
-        echo "Cannot determine checkpoint writer status: $states" >&2
+        echo "Cannot determine checkpoint writer status: $diagnostic" >&2
         exit 2
       fi
+    elif [[ -s "$queue_stderr" ]]; then
+      cat "$queue_stderr" >&2
     fi
     declare -A active=()
     while read -r job state; do
@@ -506,8 +558,13 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
   printf '%s\t%s\t%s\t%s\t%s\n' \
     "$segment_name" "$job_id" "$dependency_label" "$segment_root" "$writer_dir" \
     | tee -a "$submission_manifest"
-  previous_job="$job_id"
+  # Cancelling a pending afterany segment must not release another writer early.
+  if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh && "$OSWORLD_CHAIN_DEPENDENCY" == afterany && -n "$previous_job" ]]; then
+    previous_job="$job_id:$previous_job"
+  else
+    previous_job="$job_id"
+  fi
 done
 
 printf 'series_root=%s\ncheckpoint_dir=%s\nlast_job=%s\n' \
-  "$series_root" "$OSWORLD_CHECKPOINT_DIR" "$previous_job"
+  "$series_root" "$OSWORLD_CHECKPOINT_DIR" "$job_id"

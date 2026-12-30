@@ -39,6 +39,9 @@ def checkout(tmp_path: Path) -> Path:
     scripts.mkdir(parents=True)
     for script in (REPO_ROOT / SCRIPTS).glob("*.sh"):
         shutil.copy(script, scripts)
+    runtime = scripts / "runtime_env.sh"
+    runtime.write_text(runtime.read_text().replace("/opt/nemo-rl", str(checkout)))
+    shutil.copyfile(REPO_ROOT / ".python-version", checkout / ".python-version")
     shutil.copyfile(REPO_ROOT / "ray.sub", checkout / "ray.sub")
     bridge = checkout / "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
     for entry in (
@@ -89,30 +92,57 @@ def checkout(tmp_path: Path) -> Path:
         """\
 test "$RAY_STRICT_SETUP" = 1
 test "$CC_RAY_BIN" = "$OSWORLD_DRIVER_VENV/bin/ray"
+root=/opt/nemo-rl/examples/nemo_gym/osworld_v1
+test "$SETUP_COMMAND" = "bash '$root/node_setup.sh'"
+test "${OSWORLD_EVAL_MODE:-}" = "$TEST_EVAL_MODE"
+driver=driver.sh
+if [[ -n "$TEST_EVAL_MODE" ]]; then
+  driver=eval_driver.sh
+  echo "$OSWORLD_GRPO_VAL_DATA" >> shards
+fi
+test "$COMMAND" = "bash '$root/$driver'"
 test "$OSWORLD_RESULTS_DIR" = "$OSWORLD_RUN_ROOT/exp_001"
 test -d "$OSWORLD_RUN_ROOT"
+echo "$OSWORLD_DRIVER_VENV" > driver_venv
 echo "$OSWORLD_RESULTS_DIR $*" >> submissions
-echo "${JOB_ID:-41};test"
+echo "${JOB_ID:-$((40 + $(wc -l < submissions)))};test"
 """,
     )
     _executable(
         tmp_path / "squeue",
-        'echo "${JOB_STATES:-41 RUNNING}"\nexit "${QUEUE_EXIT:-0}"\n',
+        """\
+while [[ "$1" != -j ]]; do shift; done
+while read -r job state; do
+  if [[ ",$2," == *",$job,"* ]]; then echo "$job $state"; fi
+done <<< "${JOB_STATES:-41 RUNNING}"
+if [[ -n "${QUEUE_DIAGNOSTIC:-}" ]]; then echo "$QUEUE_DIAGNOSTIC" >&2; fi
+exit "${QUEUE_EXIT:-0}"
+""",
     )
     return checkout
 
 
 def _submit(
-    checkout: Path, shard: str | None = None, *, eval_mode: str = "sft", **env: str
+    checkout: Path,
+    shard: str | None = None,
+    *,
+    eval_mode: str | None = None,
+    **env: str,
 ) -> subprocess.CompletedProcess[str]:
     root = checkout.parent
     args = ["submit.sh", str(root / "osworld.env")]
-    if shard:
-        args = ["submit_eval.sh", eval_mode, args[1], str(root / shard)]
+    if shard is not None or eval_mode is not None:
+        eval_mode = eval_mode or "sft"
+        args = ["submit_eval.sh", eval_mode, args[1]]
+        if shard is not None:
+            args.append(str(root / shard) if shard else "")
+    path = f"{root}:{os.defpath}"
+    for tool in ("sbatch", "squeue"):
+        assert shutil.which(tool, path=path) == str(root / tool)
     return subprocess.run(
         ["bash", str(checkout / SCRIPTS / args[0]), *args[1:]],
         cwd=checkout,
-        env={"PATH": f"{root}:{os.defpath}", **env},
+        env={**env, "PATH": path, "TEST_EVAL_MODE": eval_mode or ""},
         capture_output=True,
         text=True,
         timeout=30,
@@ -120,6 +150,8 @@ def _submit(
 
 
 def _import_image(checkout: Path, image: Path) -> subprocess.CompletedProcess[str]:
+    path = f"{checkout.parent}:{os.defpath}"
+    assert shutil.which("enroot", path=path) == str(checkout.parent / "enroot")
     return subprocess.run(
         [
             "bash",
@@ -128,7 +160,7 @@ def _import_image(checkout: Path, image: Path) -> subprocess.CompletedProcess[st
             str(image),
         ],
         cwd=checkout,
-        env={"PATH": f"{checkout.parent}:{os.defpath}"},
+        env={"PATH": path},
         capture_output=True,
         text=True,
         timeout=30,
@@ -181,6 +213,115 @@ def test_incomplete_import_is_not_published(
     assert result.returncode != 0
     assert not result.stdout
     assert not list(image.parent.iterdir())
+
+
+@pytest.mark.parametrize("via_symlink", [False, True])
+def test_image_parent_newline_never_redirects_import(
+    tmp_path: Path, checkout: Path, via_symlink: bool
+) -> None:
+    _executable(tmp_path / "enroot", "touch attempted-import\n")
+    parent = tmp_path / "out\n"
+    parent.mkdir()
+    if via_symlink:
+        (tmp_path / "alias").symlink_to(parent)
+        parent = tmp_path / "alias"
+    result = _import_image(checkout, parent / "nightly.sqsh")
+    assert result.returncode == 2
+    assert "whitespace" in result.stderr
+    assert not (checkout / "attempted-import").exists()
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "caller,setting,valid",
+    [("1", "0", True), ("0", "1", True), ("yes", "0", False), ("1", "2", False)],
+)
+def test_dry_run_from_either_source_never_submits(
+    tmp_path: Path, checkout: Path, caller: str, setting: str, valid: bool
+) -> None:
+    with (tmp_path / "osworld.env").open("a") as env:
+        env.write(f"OSWORLD_SUBMIT_DRY_RUN={setting}\n")
+    result = _submit(checkout, OSWORLD_SUBMIT_DRY_RUN=caller)
+    if valid:
+        assert result.returncode == 0, result.stderr
+        assert "dry_run=ok" in result.stdout
+    else:
+        assert result.returncode == 2
+        assert "OSWORLD_SUBMIT_DRY_RUN" in result.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize(
+    "key,is_file,via_symlink",
+    [
+        ("OSWORLD_GRPO_VAL_DATA", True, False),
+        ("OSWORLD_GRPO_VAL_DATA", True, True),
+        ("OSWORLD_EVAL_CHECKPOINT_DIR", False, False),
+        ("OSWORLD_EVAL_CHECKPOINT_DIR", False, True),
+        ("NANO_OMNI_MODEL_NAME", False, True),
+        ("OSWORLD_RESULTS_ROOT", False, False),
+        ("OSWORLD_CACHE_ROOT", False, True),
+        ("OSWORLD_HF_HOME", False, True),
+    ],
+)
+def test_submission_rejects_newlines_before_path_substitution(
+    tmp_path: Path, checkout: Path, key: str, is_file: bool, via_symlink: bool
+) -> None:
+    requested = tmp_path / "target\n"
+    for path in (requested, tmp_path / "target"):
+        if is_file:
+            path.write_text("{}\n")
+        else:
+            path.mkdir()
+    if via_symlink:
+        (tmp_path / "alias").symlink_to(requested)
+        requested = tmp_path / "alias"
+    with (tmp_path / "osworld.env").open("a") as env:
+        env.write(f"{key}={shlex.quote(str(requested))}\n")
+    result = _submit(
+        checkout,
+        None if is_file else "inputs/train.jsonl",
+        eval_mode="checkpoint",
+        OSWORLD_EVAL_CHECKPOINT_DIR=str(tmp_path / "results"),
+        OSWORLD_SUBMIT_DRY_RUN="1",
+    )
+    assert result.returncode == 2
+    assert "whitespace" in result.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize(
+    "relative",
+    ["inputs/model/config.json", "inputs/train.jsonl", "ray.sub", "empty.jsonl"],
+)
+def test_dry_run_identifies_missing_or_empty_input(
+    tmp_path: Path, checkout: Path, relative: str
+) -> None:
+    path = (checkout if relative == "ray.sub" else tmp_path) / relative
+    if relative.endswith(".jsonl"):
+        path.write_bytes(b"")
+    else:
+        path.unlink()
+    shard = relative if relative == "empty.jsonl" else None
+    result = _submit(checkout, shard, OSWORLD_SUBMIT_DRY_RUN="1")
+    assert result.returncode == 2
+    assert str(path) in result.stderr
+    assert not (checkout / "submissions").exists()
+
+
+def test_invalid_uv_override_and_unsafe_rebuild_fail_before_submission(
+    tmp_path: Path, checkout: Path
+) -> None:
+    directory = tmp_path / "missing/bin"
+    for _ in range(2):
+        result = _submit(checkout, OSWORLD_UV_BIN_DIR=str(directory))
+        assert result.returncode == 2
+        assert str(directory) in result.stderr
+        directory.mkdir(parents=True, exist_ok=True)
+    result = _submit(checkout, NRL_FORCE_REBUILD_VENVS="True")
+    assert result.returncode == 2
+    assert "NRL_FORCE_REBUILD_VENVS" in result.stderr
+    assert not (checkout / "submissions").exists()
 
 
 @pytest.mark.parametrize("pin", ["", "not-a-sha256"])
@@ -272,12 +413,15 @@ def test_eval_preflight_requires_published_checkpoint_after_dependency(
     scripts = checkout / SCRIPTS
     (scripts / "runtime_env.sh").write_text(
         """\
+CONFIG="$OSWORLD_EVAL_CONFIG"
+OVERRIDES=("grpo.resume_mode=$RESUME_MODE")
+python_version="$(<"$OSWORLD_RL_ROOT/.python-version")"
 OSWORLD_COMPONENT_PYTHON=/opt/python
 function /opt/python() { :; }
 uv() { echo "$OSWORLD_COMPONENT_PYTHON"; }
 OSWORLD_DRIVER_PYTHON=driver
 driver() {
-  if (( $# > 1 )); then "$PYTHON" -BP "$@"; fi
+  if [[ "$1" == - && "${2:-}" == "$CONFIG" ]]; then "$PYTHON" -BP "$@"; fi
 }
 """
     )
@@ -287,16 +431,25 @@ driver() {
     (package / "utils").symlink_to(REPO_ROOT / "nemo_rl/utils")
     (package / "algorithms/grpo.py").write_text(
         "from omegaconf import DictConfig as MasterConfig\n"
+        "class GRPOConfig: model_fields = {'resume_mode': None}\n"
     )
     (package / "config.py").write_text(
         "class EntryPoint: GRPO = 'grpo'\n"
         "def validate_config(config, *, entrypoint, config_type): return config_type(config)\n"
     )
     config = tmp_path / "eval.yaml"
-    config.write_text("checkpointing:\n  checkpoint_dir: ${oc.env:RECIPE_ROOT}\n")
+    config.write_text(
+        "grpo:\n  resume_mode: auto\n"
+        "data:\n  use_multiple_dataloader: false\n"
+        "checkpointing:\n  checkpoint_dir: ${oc.env:RECIPE_ROOT}\n"
+    )
 
     def preflight(
-        path: Path, mode: str = "checkpoint"
+        path: Path,
+        mode: str = "checkpoint",
+        *,
+        resume: str | None = None,
+        requested: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(scripts / "node_setup.sh")],
@@ -309,7 +462,8 @@ driver() {
                 "OSWORLD_GYM_ROOT": str(REPO_ROOT / "3rdparty/Gym-workspace/Gym"),
                 "OSWORLD_EVAL_MODE": mode,
                 "OSWORLD_EVAL_CONFIG": str(config),
-                "OSWORLD_EVAL_CHECKPOINT_DIR": str(root),
+                "OSWORLD_EVAL_CHECKPOINT_DIR": str(requested or path),
+                "RESUME_MODE": resume or ("never" if mode == "sft" else "required"),
                 "RECIPE_ROOT": str(path),
             },
             text=True,
@@ -319,6 +473,13 @@ driver() {
 
     sft = preflight(root, mode="sft")
     assert sft.returncode == 0, sft.stderr
+    assert "osworld-v1-eval-config-ok" in sft.stdout
+    assert (
+        "requires grpo.resume_mode=never"
+        in preflight(root, "sft", resume="required").stderr
+    )
+    assert "requires grpo.resume_mode=required" in preflight(root, resume="auto").stderr
+    assert "does not match" in preflight(root, requested=tmp_path / "other").stderr
     for path in (root / "missing", root):
         rejected = preflight(path)
         assert rejected.returncode != 0
@@ -330,6 +491,8 @@ driver() {
     (weights / "latest_checkpointed_iteration.txt").write_text("0")
     assert "No published step_N" in preflight(root).stderr
     published = staged.rename(root / "step_7")
+    assert "train_dataloader.pt" in preflight(root).stderr
+    (published / "train_dataloader.pt").write_bytes(b"cursor")
     ready = preflight(root)
     assert ready.returncode == 0, ready.stderr
     assert "No published step_N" in preflight(published).stderr
@@ -491,7 +654,7 @@ def test_training_requires_dependency_on_active_checkpoint_writer(
 
 
 @pytest.mark.parametrize(
-    "failure", [None, "sync", "probe", "install", "runtime", "parallel"]
+    "failure", [None, "sync", "probe", "install", "runtime", "parallel", "ray_mismatch"]
 )
 def test_osworld_prepare_reconciles_cached_components_before_marking_ready(
     tmp_path: Path, failure: str | None
@@ -507,10 +670,23 @@ def test_osworld_prepare_reconciles_cached_components_before_marking_ready(
     shutil.copyfile(gym_source / setup_helper, gym / setup_helper)
 
     _executable(bin_dir / "uv", 'test "$1" = --version\n')
+    (bin_dir / "ray.py").write_text(
+        "import os\n"
+        '__version__ = "2.59.1" if os.environ["TEST_FAILURE"] == "ray_mismatch" else "2.58.0"\n'
+    )
     driver = bin_dir / "driver-python"
     _executable(
         driver,
-        f'if [[ "$1" == -c ]]; then echo 2.58.0; else exec {shlex.quote(sys.executable)} "$@"; fi\n',
+        f"""\
+if [[ "$1" != -c ]]; then exec {shlex.quote(sys.executable)} "$@"; fi
+if [[ "$2" == *server_venv_requirements* ]]; then
+  if [[ "$NEMO_LENS_ENABLED" == 1 ]]; then
+    printf '%s\\n' "nemo-lens[sdk] @ file:///lens" "opentelemetry-api==1.40.0"
+  fi
+else
+  echo 2.58.0
+fi
+""",
     )
 
     locked_env = gym / "nemo_gym/server_runtime/supervisor/_locked_env.py"
@@ -527,6 +703,9 @@ relative = project.relative_to(os.environ["OSWORLD_GYM_ROOT"])
 assert Path(args["--venv"]) == Path(os.environ["NEMO_GYM_VENV_DIR"]) / relative / ".venv"
 assert args["--python"] == os.environ["OSWORLD_COMPONENT_PYTHON"]
 assert args["--constraint"] == "ray==2.58.0"
+requirements = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == "--requirement"]
+expected = ["nemo-lens[sdk] @ file:///lens", "opentelemetry-api==1.40.0"]
+assert requirements == (expected if os.environ["NEMO_LENS_ENABLED"] == "1" else [])
 with open(os.environ["TEST_LOG"], "a") as log:
     print("sync", project.name, (project / "uv.lock").read_text().strip(), file=log)
 if project.name == "vllm_model" and os.environ["TEST_FAILURE"] == "sync":
@@ -558,6 +737,9 @@ test ! -e "$venv/.nemo-gym-setup-complete"
 if flock -n "$venv.setup.lock" true; then exit 90; fi
 if [[ "$1" == -c ]]; then
   echo "probe {relative.name}" >> "$TEST_LOG"
+  if [[ {relative.name} == osworld_agent ]]; then
+    PYTHONPATH={shlex.quote(str(bin_dir))} "$OSWORLD_COMPONENT_PYTHON" -S "$@"
+  fi
   if [[ {relative.name} == vllm_model && "$TEST_FAILURE" == probe ]]; then exit 8; fi
 else
   test "$1" = "$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/runtime_dependencies.py"
@@ -591,6 +773,7 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
                 "OSWORLD_COMPONENT_PYTHON": sys.executable,
                 "OSWORLD_GYM_ROOT": str(gym),
                 "NEMO_GYM_VENV_DIR": str(venv_root),
+                "NEMO_LENS_ENABLED": "1" if failure is None else "0",
                 "TEST_LOG": str(log),
                 "TEST_FAILURE": fail or "",
             },
@@ -622,11 +805,14 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
     if failure:
         code, count, component = {
             "install": (9, 2, "osworld_agent"),
+            "ray_mismatch": (1, 3, "osworld_agent"),
             "runtime": (10, 4, "osworld_agent"),
             "sync": (7, 5, "vllm_model"),
             "probe": (8, 6, "vllm_model"),
         }[failure]
         assert first.returncode == code, first.stderr
+        if failure == "ray_mismatch":
+            assert "2.59.1 does not match cluster Ray 2.58.0" in first.stderr
         assert log.read_text().splitlines() == expected_events[:count]
         assert not markers[component].exists()
         if component == "vllm_model":
@@ -712,6 +898,28 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
         assert not result.stdout
         return
     args = result.stdout.splitlines()
+    if driver == "driver.sh":
+        assert args[:3] == [
+            "examples/run_single_controller.py",
+            "--config",
+            "examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml",
+        ]
+        assert not any(
+            arg.startswith(
+                (
+                    "grpo.max_num_steps=",
+                    "grpo.seed=",
+                    "checkpointing.checkpoint_must_save_by=",
+                )
+            )
+            for arg in args
+        )
+    else:
+        assert args[:3] == [
+            "examples/nemo_gym/run_grpo_nemo_gym.py",
+            "--config",
+            "examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml",
+        ]
     assert ("++checkpointing.load_replay_buffer=false" in args) == (discard == "1")
     assert [arg for arg in args if arg.startswith("logger.wandb_enabled=")] == (
         [f"logger.wandb_enabled={wandb}"] if wandb else []

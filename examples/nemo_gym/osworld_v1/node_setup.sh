@@ -19,10 +19,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/runtime_env.sh"
 cd "$OSWORLD_RL_ROOT"
 
-test -f "nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
-test -f "$OSWORLD_GYM_ROOT/resources_servers/osworld/app.py"
-test -f "$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/app.py"
-test -x "$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/install_optional_runtime_deps.sh"
+require_file() {
+  if [[ ! -f "$1" || ! -r "$1" ]]; then
+    echo "Missing or unreadable file: $1" >&2
+    exit 2
+  fi
+}
+
+require_file "$CONFIG"
+if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
+  require_file examples/nemo_gym/run_grpo_nemo_gym.py
+else
+  # The driver validates the training recipe once all launch overrides are available.
+  require_file examples/run_single_controller.py
+fi
+require_file nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py
+require_file "$OSWORLD_GYM_ROOT/resources_servers/osworld/app.py"
+require_file "$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/app.py"
+installer="$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/install_optional_runtime_deps.sh"
+if [[ ! -x "$installer" ]]; then
+  echo "Missing or non-executable installer: $installer" >&2
+  exit 2
+fi
 
 case "$OSWORLD_COMPONENT_PYTHON" in
   /root/*|/opt/*) ;;
@@ -32,32 +50,40 @@ case "$OSWORLD_COMPONENT_PYTHON" in
     ;;
 esac
 
-"$OSWORLD_COMPONENT_PYTHON" -c \
-  'import sys; assert sys.version_info[:3] == (3, 13, 14), sys.version'
-resolved_uv_python="$(uv python find 3.13.14)"
-"$resolved_uv_python" -c \
-  'import sys; assert sys.version_info[:3] == (3, 13, 14), sys.version'
+resolved_uv_python="$(uv python find "$python_version")"
+for py in "$OSWORLD_COMPONENT_PYTHON" "$OSWORLD_DRIVER_PYTHON" "$resolved_uv_python"; do
+  "$py" -c '
+import platform
+import sys
+if platform.python_version() != sys.argv[1]:
+    raise RuntimeError(f"{sys.executable}: expected Python {sys.argv[1]}, found {sys.version}")
+' "$python_version"
+done
 
-"$OSWORLD_DRIVER_PYTHON" - <<'PY'
+"$OSWORLD_DRIVER_PYTHON" - "$OSWORLD_RL_ROOT" "$OSWORLD_GYM_ROOT" <<'PY'
+import sys
+import tomllib
 from pathlib import Path
 
 import nemo_gym
 import nemo_rl
 import ray
 import transfer_queue
+from packaging.requirements import Requirement
 
-expected = (
-    (nemo_rl, Path("/opt/nemo-rl")),
-    (nemo_gym, Path("/opt/nemo-rl/3rdparty/Gym-workspace/Gym")),
-)
-for module, root in expected:
+rl_root, gym_root = map(Path, sys.argv[1:])
+for module, root in ((nemo_rl, rl_root), (nemo_gym, gym_root)):
     source = Path(module.__file__).resolve()
     if not source.is_relative_to(root):
         raise RuntimeError(f"{module.__name__} imported from unexpected path: {source}")
 
-ray_version = tuple(int(part) for part in ray.__version__.split(".")[:2])
-if ray_version < (2, 58):
-    raise RuntimeError(f"Expected Ray >=2.58, found {ray.__version__}")
+# The agent requires Gym's Ray extra and must join the driver's cluster.
+rl = tomllib.loads((rl_root / "pyproject.toml").read_text())["project"]
+gym = tomllib.loads((gym_root / "pyproject.toml").read_text())["project"]
+for deps in (rl["dependencies"], gym["optional-dependencies"]["ray"]):
+    req = next(r for r in map(Requirement, deps) if r.name == "ray")
+    if ray.__version__ not in req.specifier:
+        raise RuntimeError(f"Expected {req}, found Ray {ray.__version__}")
 
 print(
     "osworld-v1-node-preflight-ok",
@@ -81,62 +107,68 @@ print("osworld-v1-reasoning-parser-preflight-ok", plugin_path)
 PY
 
 if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
-  test -f examples/nemo_gym/run_grpo_nemo_gym.py
-  case "$OSWORLD_EVAL_MODE" in
-    sft)
-      eval_config=examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml
-      ;;
-    checkpoint)
-      eval_config=examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_checkpoint.yaml
-      ;;
-    *)
-      echo "OSWORLD_EVAL_MODE must be sft or checkpoint" >&2
-      exit 2
-      ;;
-  esac
-  "$OSWORLD_DRIVER_PYTHON" - "${OSWORLD_EVAL_CONFIG:-$eval_config}" <<'PY'
+  "$OSWORLD_DRIVER_PYTHON" - "$CONFIG" "${OVERRIDES[@]}" <<'PY'
+import json
 import os
 import sys
+from pathlib import Path
 
 from omegaconf import OmegaConf
 
-from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.utils.checkpoint_storage import make_storage
-from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
-from nemo_rl.utils.path_utils import as_path
+from nemo_rl.utils.config import load_config, parse_hydra_overrides, register_omegaconf_resolvers
 
 register_omegaconf_resolvers()
 config_path = sys.argv[1]
-resolved = OmegaConf.to_container(load_config(config_path), resolve=True)
-if not isinstance(resolved, dict):
-    raise TypeError("OSWorld evaluation recipe did not resolve to a mapping")
+cfg = parse_hydra_overrides(load_config(config_path), sys.argv[2:])
+resolved = OmegaConf.to_container(cfg, resolve=True)
 config = validate_config(resolved, entrypoint=EntryPoint.GRPO, config_type=MasterConfig)
-if os.environ["OSWORLD_EVAL_MODE"] == "checkpoint":
-    # A dependency may publish the first step after submission. Without one,
-    # GRPO would evaluate the initial policy instead of resuming.
+mode = os.environ["OSWORLD_EVAL_MODE"]
+expected = {"sft": "never", "checkpoint": "required"}[mode]
+# Older GRPO accepts extra keys but ignores resume_mode when loading weights.
+if "resume_mode" not in GRPOConfig.model_fields:
+    raise RuntimeError("OSWorld evaluation requires a checkout with grpo.resume_mode support")
+if config.grpo.resume_mode != expected:
+    raise ValueError(
+        f"{mode} evaluation requires grpo.resume_mode={expected}, "
+        f"got {config.grpo.resume_mode} in {config_path}"
+    )
+if mode == "checkpoint":
     root = config.checkpointing.checkpoint_dir
-    steps = make_storage(root).published_steps() if root else []
+    requested = os.environ["OSWORLD_EVAL_CHECKPOINT_DIR"]
+    if not root or Path(root).resolve() != Path(requested).resolve():
+        raise ValueError(
+            f"checkpointing.checkpoint_dir={root!r} does not match "
+            f"OSWORLD_EVAL_CHECKPOINT_DIR={requested!r} in {config_path}"
+        )
+    # A dependency may publish the first step after submission. Check here
+    # so a missing step fails before Ray starts.
+    steps = make_storage(root).published_steps()
     if not steps:
         raise ValueError(
             f"No published step_N checkpoint under {root!r}. "
             "Set OSWORLD_EVAL_CHECKPOINT_DIR to the parent of the step directories."
         )
-    latest = as_path(steps[-1][1])
+    latest = Path(steps[-1][1])
     weights = latest / "policy" / "weights"
-    if (
-        not (latest / "training_info.json").is_file()
-        or not weights.is_dir()
-        or not any(weights.iterdir())
-    ):
+    metadata = latest / "training_info.json"
+    if not metadata.is_file() or not weights.is_dir() or not any(weights.iterdir()):
         raise ValueError(
             f"Incomplete checkpoint {latest}: expected training_info.json "
             "and nonempty policy/weights"
         )
+    try:
+        training_info = json.loads(metadata.read_text())
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid {metadata}: {error}") from error
+    if not isinstance(training_info, dict):
+        raise ValueError(f"Expected a JSON object in {metadata}")
+    if not config.data["use_multiple_dataloader"]:
+        cursor = latest / "train_dataloader.pt"
+        if not cursor.is_file() or not cursor.stat().st_size:
+            raise ValueError(f"Incomplete checkpoint: expected nonempty {cursor}")
 print("osworld-v1-eval-config-ok", config_path)
 PY
-else
-  # The driver validates the resolved training config with all launch overrides.
-  test -f examples/run_single_controller.py
-  test -f examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml
 fi

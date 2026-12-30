@@ -13,7 +13,6 @@
 # limitations under the License.
 """Opt-in MSC checkpoint storage; ordinary filesystem paths remain unchanged."""
 
-import glob
 import json
 import os
 import re
@@ -98,10 +97,12 @@ class LocalStorage:
         return str(final_path)
 
     def published_steps(self) -> list[tuple[int, str]]:
-        steps = [
-            (_parse_step(Path(d).name), d) for d in glob.glob(str(self.root / "step_*"))
-        ]
-        return sorted((step, d) for step, d in steps if step is not None)
+        # Only the child names are a pattern; the run directory may contain brackets.
+        return sorted(
+            (step, str(step_dir))
+            for step_dir in self.root.glob("step_*")
+            if (step := _parse_step(step_dir.name)) is not None
+        )
 
 
 @dataclass

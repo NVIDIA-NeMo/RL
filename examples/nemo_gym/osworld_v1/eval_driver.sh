@@ -15,27 +15,13 @@
 
 set -euo pipefail
 
+: "${OSWORLD_EVAL_MODE:?OSWORLD_EVAL_MODE must be sft or checkpoint}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/runtime_env.sh"
 "$SCRIPT_DIR/prepare_gym_agent.sh"
 cd "$OSWORLD_RL_ROOT"
 
-case "${OSWORLD_EVAL_MODE:-}" in
-  sft)
-    CONFIG="${OSWORLD_EVAL_CONFIG:-examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml}"
-    ;;
-  checkpoint)
-    : "${OSWORLD_EVAL_CHECKPOINT_DIR:?}"
-    CONFIG="${OSWORLD_EVAL_CONFIG:-examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_checkpoint.yaml}"
-    ;;
-  *)
-    echo "OSWORLD_EVAL_MODE must be sft or checkpoint" >&2
-    exit 2
-    ;;
-esac
-
 exec "$OSWORLD_DRIVER_PYTHON" \
   examples/nemo_gym/run_grpo_nemo_gym.py \
   --config "$CONFIG" \
-  "${OSWORLD_LOGGER_OVERRIDES[@]}" \
-  "policy.generation.vllm_cfg.reasoning_parser_plugin=$OSWORLD_RL_ROOT/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
+  "${OVERRIDES[@]}"

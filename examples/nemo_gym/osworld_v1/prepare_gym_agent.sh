@@ -43,8 +43,21 @@ test -r "$runtime_checker"
 test -x "$runtime_installer"
 uv --version
 
-# Components are installed from their committed uv.lock files; Ray must match the
-# cluster exactly, so the driver's version is passed as an inherited constraint.
+# Gym can reuse these venvs without syncing them again, including for tracing.
+requirements="$("$OSWORLD_DRIVER_PYTHON" -c '
+from nemo_gym.telemetry.setup import server_venv_requirements
+for requirement in server_venv_requirements():
+    print(requirement)
+')"
+requirement_args=()
+while IFS= read -r requirement; do
+  if [[ -n "$requirement" ]]; then
+    requirement_args+=(--requirement "$requirement")
+  fi
+done <<< "$requirements"
+
+# Gym tries the component lock first. If its Ray version or telemetry packages
+# conflict with the driver's, Gym resolves again with the inherited requirements.
 sync_component() {
   local component_dir="$1"
   local venv="$2"
@@ -52,7 +65,7 @@ sync_component() {
   local sync install="" probe runtime_check=""
   printf -v sync '%q ' "$OSWORLD_DRIVER_PYTHON" "$locked_env" \
     --project "$component_dir" --venv "$venv" --python "$OSWORLD_COMPONENT_PYTHON" \
-    --constraint "ray==$driver_ray_version"
+    --constraint "ray==$driver_ray_version" "${requirement_args[@]}"
   if [[ "$component_dir" == "$agent_dir" ]]; then
     # The optional installer can sync the same venv. Keep it and both final
     # probes under Gym's lock, before the setup-complete marker is published.

@@ -19,6 +19,7 @@ set -euo pipefail
 : "${OSWORLD_CACHE_ROOT:?}"
 : "${OSWORLD_RUNTIME_LIB_DIR:?}"
 : "${OSWORLD_CHECKPOINT_DIR:?}"
+: "${OSWORLD_DRIVER_VENV:?}"
 : "${NANO_OMNI_MODEL_NAME:?}"
 : "${NANO_OMNI_CHAT_TEMPLATE:?}"
 if [[ -z "${OPENSANDBOX_BASE_URL:-}" && -n "${OPENSANDBOX_DOMAIN:-}" ]]; then
@@ -35,20 +36,21 @@ export OSWORLD_RL_ROOT=/opt/nemo-rl
 export OSWORLD_GYM_ROOT="$OSWORLD_RL_ROOT/3rdparty/Gym-workspace/Gym"
 OSWORLD_BRIDGE_ROOT="$OSWORLD_RL_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
 
-export OSWORLD_DRIVER_VENV="${OSWORLD_DRIVER_VENV:-/opt/ray_venvs/nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker}"
 export OSWORLD_DRIVER_PYTHON="$OSWORLD_DRIVER_VENV/bin/python"
+python_version="$(<"$OSWORLD_RL_ROOT/.python-version")"
+managed_python="cpython-$python_version-linux-x86_64-gnu/bin/python3"
 OSWORLD_MANAGED_PYTHON_ROOT=""
 for candidate_root in \
   /opt/uv/python \
   /root/.local/share/uv/python; do
-  if [[ -x "$candidate_root/cpython-3.13.14-linux-x86_64-gnu/bin/python3" ]]; then
+  if [[ -x "$candidate_root/$managed_python" ]]; then
     OSWORLD_MANAGED_PYTHON_ROOT="$candidate_root"
     break
   fi
 done
 if [[ -z "${OSWORLD_COMPONENT_PYTHON:-}" ]]; then
   for candidate in \
-    "${OSWORLD_MANAGED_PYTHON_ROOT:+$OSWORLD_MANAGED_PYTHON_ROOT/cpython-3.13.14-linux-x86_64-gnu/bin/python3}" \
+    "${OSWORLD_MANAGED_PYTHON_ROOT:+$OSWORLD_MANAGED_PYTHON_ROOT/$managed_python}" \
     /opt/nemo_rl_venv/bin/python \
     "$OSWORLD_DRIVER_PYTHON"; do
     if [[ -n "$candidate" && -x "$candidate" ]]; then
@@ -60,13 +62,12 @@ fi
 : "${OSWORLD_COMPONENT_PYTHON:?No container-owned Python runtime found}"
 
 export PATH="$OSWORLD_DRIVER_VENV/bin:$PATH"
-# Gym component locks require a newer uv than the container ships.
+# Older site images can use a compatible uv from this directory.
 if [[ -n "${OSWORLD_UV_BIN_DIR:-}" ]]; then
   test -x "$OSWORLD_UV_BIN_DIR/uv"
   export PATH="$OSWORLD_UV_BIN_DIR:$PATH"
 fi
 export PYTHONPATH="$OSWORLD_RL_ROOT:$OSWORLD_GYM_ROOT:$OSWORLD_BRIDGE_ROOT/src:$OSWORLD_BRIDGE_ROOT/3rdparty/Megatron-LM"
-export NEMO_GYM_PYTHON="$OSWORLD_COMPONENT_PYTHON"
 unset UV_PYTHON
 if [[ -n "$OSWORLD_MANAGED_PYTHON_ROOT" ]]; then
   export UV_PYTHON_INSTALL_DIR="$OSWORLD_MANAGED_PYTHON_ROOT"
@@ -86,8 +87,7 @@ export NEMO_RL_VENV_DIR=/opt/ray_venvs
 export NEMO_GYM_VENV_DIR="${OSWORLD_GYM_VENV_DIR:-$OSWORLD_CACHE_ROOT/gym-venvs}"
 export NEMO_GYM_EXTRA_ROOTS="$OSWORLD_GYM_ROOT:$OSWORLD_RL_ROOT"
 export NRL_FORCE_REBUILD_VENVS=false
-export NRL_IGNORE_VERSION_MISMATCH=1
-export NEMO_LENS_ENABLED=0
+export NEMO_LENS_ENABLED="${NEMO_LENS_ENABLED:-0}"
 
 export NRL_REFIT_BUFFER_MEMORY_RATIO="${NRL_REFIT_BUFFER_MEMORY_RATIO:-0.005}"
 export NRL_REFIT_NUM_BUFFERS="${NRL_REFIT_NUM_BUFFERS:-1}"
@@ -97,21 +97,37 @@ export VLLM_USE_FLASHINFER_SAMPLER="${VLLM_USE_FLASHINFER_SAMPLER:-0}"
 # fully cached deployments can opt back in explicitly.
 export HF_HUB_OFFLINE="${OSWORLD_HF_HUB_OFFLINE:-0}"
 
-export OSWORLD_POOL_REF="${OSWORLD_POOL_REF:-osworld-kvm}"
-export OSWORLD_MAX_STEPS="${OSWORLD_MAX_STEPS:-150}"
-export OSWORLD_MAX_PARALLEL_ROLLOUTS="${OSWORLD_MAX_PARALLEL_ROLLOUTS:-8}"
 export OPENSANDBOX_API_KEY="${OPENSANDBOX_API_KEY:-}"
 
+# Slurm reuses the segment on requeue. Expand the path after Hydra parses '='.
+export OSWORLD_RESULTS_DIR="$OSWORLD_RUN_ROOT/exp_001${SLURM_RESTART_COUNT:+/attempt-$SLURM_RESTART_COUNT}"
 export WANDB_MODE="${WANDB_MODE:-offline}"
-OSWORLD_LOGGER_OVERRIDES=("logger.log_dir=$OSWORLD_RUN_ROOT/exp_001")
+OVERRIDES=('logger.log_dir=${oc.env:OSWORLD_RESULTS_DIR}')
 case "${OSWORLD_WANDB_ENABLED:-}" in
   "") ;;
-  true|false) OSWORLD_LOGGER_OVERRIDES+=("logger.wandb_enabled=$OSWORLD_WANDB_ENABLED") ;;
+  true|false) OVERRIDES+=("logger.wandb_enabled=$OSWORLD_WANDB_ENABLED") ;;
   *)
     echo "OSWORLD_WANDB_ENABLED must be true or false" >&2
     exit 2
     ;;
 esac
+
+# Preflight and the driver must resolve the same recipe, including CLI overrides.
+case "${OSWORLD_EVAL_MODE:-}" in
+  "") CONFIG=examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml ;;
+  sft|checkpoint)
+    if [[ "$OSWORLD_EVAL_MODE" == checkpoint ]]; then
+      : "${OSWORLD_EVAL_CHECKPOINT_DIR:?}"
+    fi
+    CONFIG="${OSWORLD_EVAL_CONFIG:-examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_${OSWORLD_EVAL_MODE}.yaml}"
+    OVERRIDES+=('policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py')
+    ;;
+  *)
+    echo "OSWORLD_EVAL_MODE must be sft or checkpoint" >&2
+    exit 2
+    ;;
+esac
+
 export SWANLAB_MODE="${SWANLAB_MODE:-disabled}"
 export PYTHONDONTWRITEBYTECODE=1
 export HF_HOME="${OSWORLD_HF_HOME:-$OSWORLD_CACHE_ROOT/huggingface}"
@@ -128,7 +144,7 @@ export TORCH_EXTENSIONS_DIR="$OSWORLD_CACHE_ROOT/torch-extensions"
 export TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST:-9.0 10.0}"
 
 mkdir -p \
-  "$OSWORLD_RUN_ROOT/exp_001" \
+  "$OSWORLD_RESULTS_DIR" \
   "$OSWORLD_CHECKPOINT_DIR" \
   "$NEMO_GYM_VENV_DIR" \
   "$HF_HOME" \

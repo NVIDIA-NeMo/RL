@@ -21,9 +21,10 @@ usage() {
   cat <<EOF
 Usage: $0 {sft|checkpoint} [ENV_FILE] [VAL_DATA]
 
-ENV_FILE defaults to $SCRIPT_DIR/.env and must define OSWORLD_GRPO_VAL_DATA.
+ENV_FILE defaults to $SCRIPT_DIR/.env.
+Supply validation data with VAL_DATA or OSWORLD_GRPO_VAL_DATA.
+VAL_DATA takes precedence and can select a single shard.
 Checkpoint evaluation also requires OSWORLD_EVAL_CHECKPOINT_DIR.
-VAL_DATA overrides OSWORLD_GRPO_VAL_DATA, which is useful for parallel shards.
 EOF
 }
 
@@ -47,10 +48,14 @@ case "$1" in
 esac
 
 export OSWORLD_DRIVER_SCRIPT=eval_driver.sh
-export OSWORLD_NUM_NODES=1
-export OSWORLD_JOB_NAME=osw-v1-eval
-export OSWORLD_RUN_PREFIX="osworld-v1-${OSWORLD_EVAL_MODE}-eval"
+export OSWORLD_JOB_NAME="${OSWORLD_JOB_NAME:-osw-v1-eval}"
+export OSWORLD_RUN_PREFIX="${OSWORLD_RUN_PREFIX:-osworld-v1-${OSWORLD_EVAL_MODE}-eval}"
+unset OSWORLD_GRPO_VAL_DATA_OVERRIDE
 if (( $# == 3 )); then
+  if [[ -z "$3" ]]; then
+    echo "VAL_DATA must not be empty when provided" >&2
+    exit 2
+  fi
   export OSWORLD_GRPO_VAL_DATA_OVERRIDE="$3"
 fi
 
