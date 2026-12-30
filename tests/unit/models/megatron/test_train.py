@@ -1051,157 +1051,66 @@ class TestForwardWithPostProcessingFn:
         assert callable(wrapped_fn)
         assert torch.equal(output, mock_model_forward.return_value)
 
-    @patch("megatron.core.transformer.multi_token_prediction.roll_tensor")
-    @patch("nemo_rl.models.megatron.train.get_context_parallel_group")
+    @pytest.mark.parametrize("packed", [False, True])
+    @patch(
+        "nemo_rl.models.megatron.train.get_context_parallel_group", return_value=None
+    )
     @patch("nemo_rl.models.megatron.train.get_capture_context")
     @patch("nemo_rl.models.megatron.train.model_forward")
-    def test_forward_with_draft_model_rolls_input_embeds_before_draft_forward(
-        self,
-        mock_model_forward,
-        mock_get_capture_context,
-        mock_get_cp_group,
-        mock_roll_tensor,
+    def test_draft_shifts_captured_embeddings(
+        self, mock_model_forward, mock_get_capture_context, mock_cp_group, packed
     ):
-        """Draft forward should consume the one-token-shifted input embeddings."""
+        from megatron.core.packed_seq_params import PackedSeqParams
+
         from nemo_rl.models.megatron.data import ProcessedMicrobatch
         from nemo_rl.models.megatron.train import (
             LogprobsPostProcessor,
             forward_with_post_processing_fn,
         )
 
-        output_tensor = torch.randn(2, 3, 5)
-        student_logits = torch.randn(2, 3, 5)
-        hidden_states = torch.randn(3, 1, 4)
-        inputs_embeds = torch.randn(3, 1, 4)
-        shifted_embeds = torch.randn(3, 1, 4)
-        cp_group = MagicMock()
-
-        mock_model_forward.return_value = output_tensor
-        mock_get_cp_group.return_value = cp_group
-        mock_roll_tensor.return_value = (shifted_embeds, None)
-        mock_capture = MagicMock()
-        mock_capture.get_captured_states.return_value = SimpleNamespace(
-            hidden_states=hidden_states,
-            inputs_embeds=inputs_embeds,
-        )
-        mock_get_capture_context.return_value = (nullcontext(), mock_capture)
-
-        data_dict = {"input_ids": torch.tensor([[1, 2, 3]])}
-        attention_mask = torch.ones(1, 3)
-        processed_mb = ProcessedMicrobatch(
-            data_dict=data_dict,
-            input_ids=torch.tensor([[1, 2, 3]]),
-            input_ids_cp_sharded=torch.tensor([[1, 2, 3]]),
-            attention_mask=attention_mask,
-            position_ids=torch.tensor([[0, 1, 2]]),
-            packed_seq_params=None,
-            cu_seqlens_padded=None,
-            original_seq_length=3,
-        )
-        post_processor = LogprobsPostProcessor(
-            cfg={"sequence_packing": {"enabled": False}}
-        )
-        draft_model = MagicMock(return_value=student_logits)
-
-        with patch.object(post_processor, "__call__", return_value=MagicMock()):
-            forward_with_post_processing_fn(
-                data_iterator=iter([processed_mb]),
-                model=MagicMock(),
-                post_processing_fn=post_processor,
-                draft_model=draft_model,
-            )
-
-        mock_roll_tensor.assert_called_once_with(
-            inputs_embeds,
-            shifts=-1,
-            dims=0,
-            cp_group=cp_group,
-        )
-        draft_model.assert_called_once_with(
-            hidden_states=hidden_states,
-            input_embeds=shifted_embeds,
-            attention_mask=attention_mask,
-            packed_seq_params=None,
-        )
-        assert data_dict["student_logits"] is student_logits
-
-    @patch("nemo_rl.models.megatron.train._pack_input_ids")
-    @patch("nemo_rl.models.megatron.train.get_capture_context")
-    @patch("nemo_rl.models.megatron.train.model_forward")
-    def test_forward_with_draft_model_packed_shifts_ids_and_reembeds(
-        self,
-        mock_model_forward,
-        mock_get_capture_context,
-        mock_pack_input_ids,
-    ):
-        """Packed draft forward must shift ids per segment, re-embed, and pass packed_seq_params."""
-        from nemo_rl.models.megatron.data import ProcessedMicrobatch
-        from nemo_rl.models.megatron.train import (
-            LogprobsPostProcessor,
-            forward_with_post_processing_fn,
-        )
-
-        output_tensor = torch.randn(1, 6, 5)
-        student_logits = torch.randn(1, 6, 5)
+        ids = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        boundaries = torch.tensor([0, 3, 6], dtype=torch.int32)
+        packed_seq_params = PackedSeqParams(cu_seqlens_q=boundaries) if packed else None
         hidden_states = torch.randn(6, 1, 4)
-        shifted_input_ids = torch.tensor([[2, 3, 0, 5, 6, 0]])
-        shifted_embeds = torch.randn(6, 1, 4)
-        position_ids = torch.tensor([[0, 1, 2, 0, 1, 2]])
-        packed_seq_params = SimpleNamespace(
-            cu_seqlens_q=torch.tensor([0, 3, 6]),
-            cu_seqlens_q_padded=torch.tensor([0, 3, 6]),
+        embeds = torch.randn(6, 1, 4)
+        shifted_embeds = embeds.roll(-1, dims=0)
+        shifted_embeds[-1] = 0
+        if packed:
+            shifted_embeds[2] = 0
+        capture = MagicMock()
+        capture.get_captured_states.return_value = SimpleNamespace(
+            hidden_states=hidden_states, inputs_embeds=embeds
         )
-
-        mock_model_forward.return_value = output_tensor
-        mock_pack_input_ids.return_value = shifted_input_ids
-        mock_capture = MagicMock()
-        mock_capture.get_captured_states.return_value = SimpleNamespace(
-            hidden_states=hidden_states,
-            inputs_embeds=None,
-        )
-        mock_capture.model.embedding.return_value = shifted_embeds
-        mock_get_capture_context.return_value = (nullcontext(), mock_capture)
-
-        data_dict = {"input_ids": torch.tensor([[1, 2, 3], [4, 5, 6]])}
-        attention_mask = torch.ones(1, 6)
+        mock_get_capture_context.return_value = (nullcontext(), capture)
+        data_dict = {"input_ids": ids}
+        attention_mask = torch.ones_like(ids)
         processed_mb = ProcessedMicrobatch(
             data_dict=data_dict,
-            input_ids=torch.tensor([[1, 2, 3, 4, 5, 6]]),
-            input_ids_cp_sharded=torch.tensor([[1, 2, 3, 4, 5, 6]]),
+            input_ids=ids,
+            input_ids_cp_sharded=ids,
             attention_mask=attention_mask,
-            position_ids=position_ids,
+            position_ids=ids - 1,
             packed_seq_params=packed_seq_params,
-            cu_seqlens_padded=packed_seq_params.cu_seqlens_q_padded,
-            original_seq_length=3,
+            cu_seqlens_padded=boundaries if packed else None,
+            original_seq_length=6,
         )
-        post_processor = LogprobsPostProcessor(
-            cfg={"sequence_packing": {"enabled": True}}
-        )
+        student_logits = torch.randn(1, 6, 5)
         draft_model = MagicMock(return_value=student_logits)
-
-        with patch.object(post_processor, "__call__", return_value=MagicMock()):
-            forward_with_post_processing_fn(
-                data_iterator=iter([processed_mb]),
-                model=MagicMock(),
-                post_processing_fn=post_processor,
-                draft_model=draft_model,
-            )
-
-        mock_pack_input_ids.assert_called_once_with(
-            data_dict["input_ids"],
-            (0, 3, 6),
-            (0, 3, 6),
-            roll_shift=-1,
+        draft_model.config.sequence_parallel = False
+        forward_with_post_processing_fn(
+            data_iterator=iter([processed_mb]),
+            model=MagicMock(),
+            post_processing_fn=LogprobsPostProcessor(
+                cfg={"sequence_packing": {"enabled": packed}}
+            ),
+            draft_model=draft_model,
         )
-        mock_capture.model.embedding.assert_called_once_with(
-            input_ids=shifted_input_ids, position_ids=position_ids
+        capture.model.embedding.assert_not_called()
+        torch.testing.assert_close(
+            draft_model.call_args.kwargs["input_embeds"], shifted_embeds
         )
-        draft_model.assert_called_once_with(
-            hidden_states=hidden_states,
-            input_embeds=shifted_embeds,
-            attention_mask=attention_mask,
-            packed_seq_params=packed_seq_params,
-        )
+        assert draft_model.call_args.kwargs["packed_seq_params"] is packed_seq_params
+        assert draft_model.call_args.kwargs["hidden_states"] is hidden_states
         assert data_dict["student_logits"] is student_logits
 
 

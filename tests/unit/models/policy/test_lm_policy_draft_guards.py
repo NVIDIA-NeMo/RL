@@ -72,6 +72,10 @@ def test_draft_with_fused_linear_logprobs_is_rejected(sequence_packing_enabled):
         )
 
 
+def test_packed_draft_allows_context_parallelism():
+    _check_draft_policy(_draft_config(context_parallel_size=2))
+
+
 def test_automodel_dspark_draft_config_passes_backend_guards():
     policy = {
         "megatron_cfg": {"enabled": False},

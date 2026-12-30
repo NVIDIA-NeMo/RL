@@ -5256,6 +5256,7 @@ class TestDraftSetup:
     def _build_model_provider():
         return SimpleNamespace(
             tensor_model_parallel_size=1,
+            context_parallel_size=2,
             pipeline_model_parallel_size=1,
             expert_tensor_parallel_size=1,
             sequence_parallel=False,
@@ -5422,6 +5423,7 @@ class TestDraftSetup:
             policy_model_chunk=policy_model_chunk,
         )
 
+        assert mock_eagle_model.call_args.kwargs["config"].context_parallel_size == 2
         assert returned_model is draft_model
         mock_copy_lm_head.assert_called_once_with(
             draft_model=draft_model,

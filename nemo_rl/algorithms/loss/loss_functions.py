@@ -105,7 +105,9 @@ class DraftCrossEntropyLossFn(LossFunction):
         self,
         vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
         token_chunk_size: int = DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+        context_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     ):
+        self.context_parallel_group = context_parallel_group
         self.vocab_parallel_group = vocab_parallel_group
         self.token_chunk_size = token_chunk_size
 
@@ -138,13 +140,24 @@ class DraftCrossEntropyLossFn(LossFunction):
     ) -> DraftLossStats:
         """Return raw one-bin EAGLE statistics for deferred normalization."""
         mask = token_mask * data["sample_mask"].unsqueeze(-1)
-        return streaming_vocab_parallel_soft_ce(
+        stats = streaming_vocab_parallel_soft_ce(
             student_logits=student_logits,
             teacher_logits=teacher_logits,
             mask=mask,
             token_chunk_size=self.token_chunk_size,
             tp_group=self.vocab_parallel_group,
         )
+        cp = self.context_parallel_group
+        if cp is not None and cp.size() > 1:
+            from torch.distributed.nn.functional import all_reduce
+
+            # Every CP rank consumes the same loss. The differentiable
+            # sum cancels LossPostProcessor's 1/CP in backward.
+            numerator, count = all_reduce(
+                torch.stack((stats.numerators, stats.counts)), group=cp
+            ).unbind()
+            stats = DraftLossStats(numerator, count.detach(), stats.weights)
+        return stats
 
 
 LossNormalization = Literal["global_token_mean", "sequence_mean", "group_token_mean"]

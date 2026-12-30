@@ -1319,6 +1319,7 @@ def build_draft_model(
         hidden_dropout=0.0,
         attention_softmax_in_fp32=False,
         tensor_model_parallel_size=model_provider.tensor_model_parallel_size,
+        context_parallel_size=model_provider.context_parallel_size,
         pipeline_model_parallel_size=model_provider.pipeline_model_parallel_size,
         expert_tensor_parallel_size=model_provider.expert_tensor_parallel_size,
         sequence_parallel=model_provider.sequence_parallel,
