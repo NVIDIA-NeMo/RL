@@ -1,0 +1,57 @@
+# Megatron generation with zero train/generation KL for
+# grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo.yaml; the zero-KL block follows
+# grpo-nanov3-30BA3B-2n4g-megatron_generation-noncolocated-zero-kl-mxfp8.yaml without FP8,
+# with the BF16 experts backend of grpo-qwen3-30ba3b-2n4g-megatron_generation-noncolocated-zero-kl.yaml.
+# Training uses the alltoall dispatcher of the zero-KL recipes; HybridEP is not validated
+# under batch-invariant mode.
+defaults: ./grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo.yaml
+loss_fn:
+  # Generation and training logprobs match bitwise, so every IS weight is 1.
+  use_importance_sampling_correction: false
+  truncated_importance_sampling_type: null
+  truncated_importance_sampling_ratio: null
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation-zero-kl
+policy:
+  megatron_cfg:
+    zero_train_gen_mismatch: true
+    batch_invariant_mode: true
+    batch_invariant_backend: te_native
+    batch_invariant_collective: ordered
+    attention_backend: flash
+    flash_attention_version: 4
+    moe_permute_fusion: false
+    moe_token_dispatcher_type: alltoall
+    moe_hybridep_prepad_packed_inputs: false
+    use_fused_weighted_squared_relu: true
+    env_vars:
+      CUBLASLT_WORKSPACE_SIZE: '0'
+      CUBLAS_WORKSPACE_CONFIG: :0:0
+      MAMBA_DETERMINISTIC: '1'
+      TRITON_CACHE_AUTOTUNING: '1'
+  generation:
+    backend: megatron
+    refit_transport: mcore
+    mcore_generation_config:
+      refit_backend: nccl
+      transformer_impl: inference_optimized
+      inference_grouped_gemm_backend: vllm
+      inference_moe_token_dispatcher_type: nvls
+      tensor_model_parallel_size: 2
+      expert_model_parallel_size: 16
+      sequence_parallel: true
+      moe_router_dtype: fp32
+      logprobs_mode: raw_logprobs
+      mamba_inference_ssm_states_dtype: float32
+      buffer_size_gb: 40
+      # The MoE scratch and NVLS dispatcher buffers are sized by max_tokens and stay
+      # resident through training, as do the CUDA graphs.
+      max_tokens: 512
+      max_requests: 256
+      enable_chunked_prefill: true
+      enable_prefix_caching: true
+      moe_pad_experts_for_cuda_graph_inference: false
+logger:
+  log_dir: logs/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation-zero-kl
+  wandb:
+    name: grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation-zero-kl
