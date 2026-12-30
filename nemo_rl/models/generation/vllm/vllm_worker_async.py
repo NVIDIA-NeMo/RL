@@ -561,8 +561,9 @@ class VllmAsyncGenerationWorkerImpl(
 
     def is_alive(self) -> Literal[True]:
         """Report HTTP frontend exits to the generation fleet's liveness probe."""
-        if self._api_server_pool is not None:
-            self._api_server_pool.raise_if_unavailable()
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            api_server_pool.raise_if_unavailable()
         return True
 
     async def start_gpu_profiling(self) -> None:
@@ -872,11 +873,12 @@ class VllmAsyncGenerationWorkerImpl(
             self.server_thread, self.base_url, self.http_server = (
                 self._setup_vllm_server()
             )
-            if self._api_server_pool is not None:
-                child_urls = await self._api_server_pool.command("start")
+            api_server_pool = getattr(self, "_api_server_pool", None)
+            if api_server_pool is not None:
+                child_urls = await api_server_pool.command("start")
                 assert self._peer_control_url is not None
                 control_urls = [self._peer_control_url, *child_urls]
-                await self._api_server_pool.command("peers", control_urls)
+                await api_server_pool.command("peers", control_urls)
                 self.set_generation_cut_peers(control_urls)
 
     def announce_dynamo_chat_settings_to(self, queue: RayQueue) -> None:
@@ -1138,8 +1140,9 @@ class VllmAsyncGenerationWorkerImpl(
                 )
 
             await self._http_engine_client._run_on_engine_loop(install_packed_capture)
-        if self._api_server_pool is not None:
-            await self._api_server_pool.command(
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            await api_server_pool.command(
                 "capture",
                 dp_cfg,
                 staging_partition,
@@ -1185,8 +1188,9 @@ class VllmAsyncGenerationWorkerImpl(
 
     async def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version stamped on subsequent captured calls."""
-        if self._api_server_pool is not None:
-            await self._api_server_pool.command("version", int(version))
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            await api_server_pool.command("version", int(version))
         self._rollout_weight_version = int(version)
 
     async def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
@@ -1203,10 +1207,11 @@ class VllmAsyncGenerationWorkerImpl(
         if self._prefix_writer is not None:
             # Each writer actor owns its own client; prefix PUTs count there.
             snapshots.extend(await self._prefix_writer.get_data_plane_snapshots())
-        if self._api_server_pool is not None:
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
             snapshots.extend(
                 snapshot
-                for snapshot in await self._api_server_pool.command("snapshot")
+                for snapshot in await api_server_pool.command("snapshot")
                 if snapshot is not None
             )
         return snapshots
@@ -1223,8 +1228,9 @@ class VllmAsyncGenerationWorkerImpl(
         if self._http_engine_client is not None and self.token_capture is not None:
             capture_enabled = True
             calls.extend(await self._http_engine_client.captured_call_progress())
-        if self._api_server_pool is not None:
-            for progress in await self._api_server_pool.command("progress"):
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            for progress in await api_server_pool.command("progress"):
                 if progress is not None:
                     if progress["weight_version"] != self._rollout_weight_version:
                         raise RuntimeError(
@@ -2433,8 +2439,9 @@ class VllmAsyncGenerationWorkerImpl(
 
     async def pause_generation_async(self, *, clear_cache: bool) -> bool:
         """Pause vLLM generation for an in-flight weight update."""
-        if self._api_server_pool is not None:
-            self._api_server_pool.raise_if_unavailable()
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            api_server_pool.raise_if_unavailable()
 
         assert self.llm is not None, (
             "Attempting to pause generation with either an uninitialized vLLM or non-model-owner"
@@ -2454,12 +2461,13 @@ class VllmAsyncGenerationWorkerImpl(
         Returns once the delete is done: TQ must not clear rows while the
         snapshot is saved.
         """
-        if self._api_server_pool is None:
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is None:
             await self._prefix_recovery.flush(epoch)
         else:
             local_result, pool_result = await asyncio.gather(
                 self._prefix_recovery.flush(epoch),
-                self._api_server_pool.command("flush", epoch),
+                api_server_pool.command("flush", epoch),
                 return_exceptions=True,
             )
             if isinstance(local_result, BaseException):
@@ -2477,14 +2485,16 @@ class VllmAsyncGenerationWorkerImpl(
     ) -> list[dict[str, int]]:
         """Each HTTP frontend's generation-prefix counts, this one first."""
         counts = [self.get_generation_prefix_counts()]
-        if self._api_server_pool is not None:
-            counts.extend(await self._api_server_pool.command("counts"))
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            counts.extend(await api_server_pool.command("counts"))
         return counts
 
     async def resume_generation_async(self) -> bool:
         """Resume vLLM generation after an in-flight weight update."""
-        if self._api_server_pool is not None:
-            self._api_server_pool.raise_if_unavailable()
+        api_server_pool = getattr(self, "_api_server_pool", None)
+        if api_server_pool is not None:
+            api_server_pool.raise_if_unavailable()
 
         assert self.llm is not None, (
             "Attempting to resume generation with either an uninitialized vLLM or non-model-owner"
@@ -2559,9 +2569,11 @@ class VllmAsyncGenerationWorkerImpl(
                 if prefix_recovery is not None:
                     await prefix_recovery.aclose()
                     prefix_recovery.shutdown()
-                if self._api_server_pool is not None:
-                    await self._api_server_pool.command("stop")
-                    self._api_server_pool.stop_children()
+                graceful_stop = True
+                api_server_pool = getattr(self, "_api_server_pool", None)
+                if api_server_pool is not None:
+                    graceful_stop = await api_server_pool.stop()
+                    api_server_pool.stop_children()
                 for executor in (
                     self._capture_read_executor,
                     self._capture_write_executor,
@@ -2578,10 +2590,7 @@ class VllmAsyncGenerationWorkerImpl(
 
                 if self.llm is not None:
                     # Clean up extension resources (e.g., ZMQ sockets)
-                    if (
-                        self._api_server_pool is None
-                        or self._api_server_pool._failure is None
-                    ):
+                    if api_server_pool is None or graceful_stop:
                         await self.llm.collective_rpc("cleanup", args=tuple())
             finally:
                 try:
@@ -2595,10 +2604,11 @@ class VllmAsyncGenerationWorkerImpl(
                         del self.llm
                 finally:
                     self.llm = None
-                    if self._api_server_pool is not None:
+                    api_server_pool = getattr(self, "_api_server_pool", None)
+                    if api_server_pool is not None:
                         try:
-                            self._api_server_pool.stop_children()
-                            self._api_server_pool.close_engines()
+                            api_server_pool.stop_children()
+                            api_server_pool.close_engines()
                         finally:
                             self._api_server_pool = None
 

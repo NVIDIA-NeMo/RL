@@ -135,6 +135,17 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=f"use local vLLM DP=1 or set {path}.vllm_cfg.http_api_server_count=1.",
             )
 
+        # automatic dead-shard restart
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            sc = cast("SingleControllerMasterConfig", config)
+            fleet = sc.async_rl.generation_fleet_health
+            if fleet.enabled and fleet.restart_dead_shards:
+                raise_unsupported_feature(
+                    feature="automatic dead-shard restart",
+                    condition=f"using {path}.vllm_cfg.http_api_server_count > 1",
+                    suggestion="set async_rl.generation_fleet_health.restart_dead_shards=false.",
+                )
+
     # router replay
     if (
         router_replay

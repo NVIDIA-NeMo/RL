@@ -56,19 +56,30 @@ class MultiAPIServerPool:
         self._zmq_listeners: Any = None
         self._command_lock = asyncio.Lock()
         self._failure: BaseException | None = None
+        self._stopping: bool = False
 
-    def raise_if_unavailable(self) -> None:
-        """Raise if the pool already failed or any HTTP frontend process exited."""
-        if self._failure is not None:
-            raise HTTPAPIPoolUnavailableError(
-                f"HTTP API pool failed: {self._failure}"
-            ) from self._failure
+    def _dead_child_message(self) -> str | None:
+        """Return a diagnostic message for the first exited child frontend, if any."""
         for process in self.children:
             if not process.is_alive():
-                raise HTTPAPIPoolUnavailableError(
+                return (
                     f"HTTP API process {process.name} (pid {process.pid}) exited "
                     f"with code {process.exitcode}"
                 )
+        return None
+
+    def raise_if_unavailable(self) -> None:
+        """Raise if the pool is stopping, already failed, or any child exited."""
+        if self._stopping:
+            raise HTTPAPIPoolUnavailableError("HTTP API pool is stopping")
+        if self._failure is not None:
+            if isinstance(self._failure, HTTPAPIPoolUnavailableError):
+                raise self._failure
+            raise HTTPAPIPoolUnavailableError(
+                f"HTTP API pool failed: {self._failure}"
+            ) from self._failure
+        if dead_msg := self._dead_child_message():
+            raise HTTPAPIPoolUnavailableError(dead_msg)
 
     def create_engine(self, engine_args: Any, stat_loggers: list[Any]) -> Any:
         """Launch one shared engine and attach its frontend clients.
@@ -233,65 +244,79 @@ class MultiAPIServerPool:
             Reply payloads in child frontend order.
         """
         async with self._command_lock:
-            is_stop = name == "stop"
-            stop_timeout_s = 60.0
             try:
-                if not is_stop:
-                    self.raise_if_unavailable()
-                live_connections: list[Connection] = []
-                for process, connection in zip(
-                    self.children, self.connections, strict=True
-                ):
-                    if is_stop and not process.is_alive():
-                        continue
-                    try:
-                        connection.send((name, args))
-                    except (EOFError, OSError):
-                        if is_stop:
-                            continue
-                        raise
-                    live_connections.append(connection)
+                self.raise_if_unavailable()
+                for connection in self.connections:
+                    connection.send((name, args))
                 replies = await asyncio.gather(
                     *(
-                        asyncio.to_thread(
-                            self.receive_reply,
-                            connection,
-                            stop_timeout_s if is_stop else 600,
-                        )
-                        for connection in live_connections
-                    ),
-                    return_exceptions=is_stop,
+                        asyncio.to_thread(self.receive_reply, connection, 600)
+                        for connection in self.connections
+                    )
                 )
-                if is_stop:
-                    successful_replies: list[Any] = []
-                    for reply in replies:
-                        if isinstance(reply, asyncio.CancelledError):
-                            raise reply
-                        if isinstance(reply, BaseException):
-                            logger.warning(
-                                "Ignoring error while stopping HTTP API process: %s",
-                                reply,
-                            )
-                            continue
-                        successful_replies.append(reply)
-                    return successful_replies
                 return list(replies)
             except asyncio.CancelledError as error:
                 if self._failure is None:
                     self._failure = error
-                self.stop_children()
-                self.close_engines()
                 raise
             except Exception as error:
-                if self._failure is None:
-                    self._failure = error
-                self.stop_children()
-                self.close_engines()
                 if isinstance(error, HTTPAPIPoolUnavailableError):
+                    unavailable = error
+                elif dead_msg := self._dead_child_message():
+                    unavailable = HTTPAPIPoolUnavailableError(dead_msg)
+                else:
+                    unavailable = HTTPAPIPoolUnavailableError(
+                        f"HTTP API pool failed: {error}"
+                    )
+                if self._failure is None:
+                    self._failure = unavailable
+                if unavailable is error:
                     raise
-                raise HTTPAPIPoolUnavailableError(
-                    f"HTTP API pool failed: {error}"
-                ) from error
+                raise unavailable from error
+
+    async def stop(self, timeout_s: float = 15.0) -> bool:
+        """Request a graceful shutdown of child frontends if the pool is healthy and idle.
+
+        Args:
+            timeout_s: Maximum seconds to wait for each child acknowledgement.
+
+        Returns:
+            ``True`` if graceful stop was attempted, ``False`` if the pool is
+            already failed or busy and callers should take forced teardown.
+        """
+        self._stopping = True
+        if self._failure is not None or self._command_lock.locked():
+            return False
+        async with self._command_lock:
+            if self._failure is not None:
+                return False
+            live_connections: list[Connection] = []
+            for process, connection in zip(
+                self.children, self.connections, strict=True
+            ):
+                if not process.is_alive():
+                    continue
+                try:
+                    connection.send(("stop", ()))
+                except (EOFError, OSError):
+                    continue
+                live_connections.append(connection)
+            replies = await asyncio.gather(
+                *(
+                    asyncio.to_thread(self.receive_reply, connection, timeout_s)
+                    for connection in live_connections
+                ),
+                return_exceptions=True,
+            )
+            for reply in replies:
+                if isinstance(reply, asyncio.CancelledError):
+                    raise reply
+                if isinstance(reply, BaseException):
+                    logger.warning(
+                        "Ignoring error while stopping HTTP API process: %s",
+                        reply,
+                    )
+            return True
 
     def stop_children(self) -> None:
         """Terminate and join child frontends, then close their control pipes."""
@@ -304,21 +329,35 @@ class MultiAPIServerPool:
                     logger.warning(
                         "Failed to terminate HTTP API process %s: %s", process, exc
                     )
+            terminate_deadline = time.monotonic() + 5.0
             for process in self.children:
                 try:
-                    process.join(timeout=10)
+                    remaining = max(0.0, terminate_deadline - time.monotonic())
+                    process.join(timeout=remaining)
                 except Exception as exc:
                     logger.warning(
                         "Failed to join HTTP API process %s: %s", process, exc
                     )
+            killed: list[Any] = []
+            for process in self.children:
                 try:
                     if process.is_alive():
                         process.kill()
-                        process.join(timeout=10)
+                        killed.append(process)
                 except Exception as exc:
                     logger.warning(
                         "Failed to kill HTTP API process %s: %s", process, exc
                     )
+            kill_deadline = time.monotonic() + 5.0
+            for process in killed:
+                try:
+                    remaining = max(0.0, kill_deadline - time.monotonic())
+                    process.join(timeout=remaining)
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to join killed HTTP API process %s: %s", process, exc
+                    )
+        finally:
             for connection in self.connections:
                 try:
                     connection.close()
@@ -326,7 +365,6 @@ class MultiAPIServerPool:
                     logger.warning(
                         "Failed to close HTTP API control connection: %s", exc
                     )
-        finally:
             self.children.clear()
             self.connections.clear()
 

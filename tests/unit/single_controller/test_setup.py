@@ -1857,6 +1857,19 @@ class TestSetup:
         mc.async_rl.generation_fleet_health.enabled = True
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_fleet_health_restart_dead_shards_rejects_multiple_http_api_servers(self):
+        mc = _make_master_config()
+        mc.policy["generation"]["vllm_cfg"].update(
+            async_engine=True, expose_http_server=True, http_api_server_count=2
+        )
+        mc.async_rl.generation_fleet_health.enabled = True
+        mc.async_rl.generation_fleet_health.restart_dead_shards = True
+        with pytest.raises(ValueError, match="restart_dead_shards"):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.async_rl.generation_fleet_health.restart_dead_shards = False
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_raises_when_data_plane_disabled(self):
         mc = _make_master_config(dp_enabled=False)
         with pytest.raises(ValueError, match="data_plane.enabled=True"):
