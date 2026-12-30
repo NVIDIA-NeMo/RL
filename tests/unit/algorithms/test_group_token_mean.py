@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
     ClippedPGLossFn,
@@ -16,10 +17,17 @@ from nemo_rl.algorithms.loss.interfaces import (
     GroupTokenMeanReduction,
     MetricNormalizer,
     group_token_mean_weights,
-    make_objective_reduction,
 )
 from nemo_rl.algorithms.loss.utils import metric_normalizer_scales
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
+from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
+from nemo_rl.algorithms.ppo import PPOConfig
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_common as check_common_compatibility,
+)
+from nemo_rl.config.validation.unsupported_checks.algo import check_common
 from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -343,28 +351,27 @@ def test_group_token_mean_weights_rejects_bad_inputs(override, match) -> None:
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "entrypoint, ppo, opd",
     [
-        {"trainer": "grpo"},
-        {"trainer": "ppo", "algorithm": "ppo"},
-        {"algorithm": "ppo"},
-        {"on_policy_distillation": True},
+        (EntryPoint.GRPO, False, False),
+        (EntryPoint.PPO, True, False),
+        (EntryPoint.SINGLE_CONTROLLER, True, False),
+        (EntryPoint.SINGLE_CONTROLLER, False, True),
     ],
 )
-def test_group_token_mean_validate_setup_rejects_unsupported_paths(overrides) -> None:
-    supported = dict(
-        trainer="single_controller",
-        algorithm="grpo",
-        megatron_enabled=True,
-        on_policy_distillation=False,
+def test_group_token_mean_rejects_unsupported_paths(entrypoint, ppo, opd):
+    config = MasterConfig.model_construct(
+        policy={"megatron_cfg": {"enabled": True}},
+        grpo=None if ppo else GRPOConfig(),
+        ppo=PPOConfig() if ppo else None,
+        loss_fn=ClippedPGLossConfig(normalization="group_token_mean"),
+        on_policy_distillation=OnPolicyDistillationConfig(enabled=opd),
     )
-    reduction = make_objective_reduction("group_token_mean")
-    reduction.validate_setup(**supported)
-    with pytest.raises(ValueError, match="group_token_mean requires"):
-        reduction.validate_setup(**{**supported, **overrides})
-    make_objective_reduction("global_token_mean").validate_setup(
-        **{**supported, **overrides}
-    )
+    with pytest.raises(ValueError, match="group_token_mean.*SingleController GRPO"):
+        check_common(config, entrypoint=entrypoint)
+
+    config.loss_fn.normalization = "global_token_mean"
+    check_common(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize(
@@ -374,26 +381,17 @@ def test_group_token_mean_validate_setup_rejects_unsupported_paths(overrides) ->
             {"sequence_level_importance_ratios": True},
             "sequence_level_importance_ratios",
         ),
-        ({"opd_full": True}, "OPD-full or NLL"),
-        ({"positive_example_nll_weight": 0.1}, "OPD-full or NLL"),
+        ({"positive_example_nll_weight": 0.1}, "positive_example_nll_weight"),
         ({"seq_logprob_error_in_loss": True}, "masks finalized before training"),
     ],
 )
-def test_group_token_mean_validate_loss_options_rejects_each_option(
+def test_group_token_mean_rejects_incompatible_loss_options(
     override: dict[str, Any], match: str
 ) -> None:
-    supported = dict(
-        sequence_level_importance_ratios=False,
-        opd_full=False,
-        positive_example_nll_weight=0.0,
-        seq_logprob_error_in_loss=False,
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(), loss_fn=ClippedPGLossConfig(normalization="group_token_mean")
     )
-    make_objective_reduction("group_token_mean").validate_loss_options(**supported)
+    check_common_compatibility(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    config.loss_fn = config.loss_fn.model_copy(update=override)
     with pytest.raises(ValueError, match=match):
-        make_objective_reduction("group_token_mean").validate_loss_options(
-            **{**supported, **override}
-        )
-    # The base reductions place no such restriction.
-    make_objective_reduction("global_token_mean").validate_loss_options(
-        **{**supported, **override}
-    )
+        check_common_compatibility(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

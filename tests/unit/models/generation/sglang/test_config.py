@@ -60,6 +60,32 @@ def test_worker_outlines_cache_default_and_opt_in(monkeypatch, setting, expected
     assert args["disable_outlines_disk_cache"] is expected
 
 
+@pytest.mark.parametrize("backend", [None, "triton"])
+def test_worker_forwards_optional_moe_runner_backend(monkeypatch, backend):
+    config = load_config(
+        Path(__file__).resolve().parents[5]
+        / "examples/configs/grpo_math_1B_sglang.yaml"
+    ).policy.generation
+    if backend is not None:
+        config.sglang_cfg.moe_runner_backend = backend
+    monkeypatch.setattr(sglang_worker, "_apply_sglang_compat_patches", lambda: None)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    worker_class = sglang_worker.SGLangGenerationWorker.__ray_metadata__.modified_class
+    worker = worker_class(gpus_per_node=1, sglang_cfg=config, rank=0, base_gpu_id=0)
+
+    args = worker._compute_server_args(
+        dist_init_addr="127.0.0.1:1500",
+        nccl_port=1501,
+        host="127.0.0.1",
+        port=1502,
+    )
+
+    if backend is None:
+        assert "moe_runner_backend" not in args
+    else:
+        assert args["moe_runner_backend"] == backend
+
+
 def test_fault_tolerance_validates_nested_settings_without_mutation():
     values = {
         "use_fault_tolerance": True,

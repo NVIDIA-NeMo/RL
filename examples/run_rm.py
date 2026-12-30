@@ -15,17 +15,18 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.rm import MasterConfig, rm_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_preference_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import load_config, parse_hydra_overrides
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args():
@@ -56,16 +57,13 @@ def main():
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(config)
-    config = MasterConfig.model_validate(config)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(config, entrypoint=EntryPoint.RM, config_type=MasterConfig)
     print("Applied CLI overrides")
 
     # Print config
     print("Final config:")
     pprint.pprint(config)
-
-    assert config.policy["reward_model_cfg"]["enabled"]
 
     config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
     print(f"📊 Using log directory: {config.logger.log_dir}")

@@ -484,7 +484,6 @@ if [[ "${ENABLE_MTP_INFERENCE}" == "1" ]]; then
 ++policy.generation.vllm_cfg.enable_prefix_caching=true \
 ++policy.generation.vllm_kwargs.enable_chunked_prefill=true \
 ++policy.generation.vllm_kwargs.max_num_batched_tokens=${MAX_NUM_BATCHED_TOKENS} \
-++policy.generation.vllm_kwargs.mamba_cache_mode=align \
 ~policy.generation.vllm_kwargs.compilation_config.cudagraph_capture_sizes \
 ++policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=${NUM_SPECULATIVE_TOKENS} \
 ++policy.generation.vllm_kwargs.speculative_config.method=mtp"
@@ -584,7 +583,7 @@ if (( NUM_EXTERNAL_SERVICE_NODES > 0 )); then
 fi
 
 # =============================================================================
-# NeMo Skills sandbox (for math_formal_lean, ns_tools, etc.)
+# NeMo Skills sandbox
 # =============================================================================
 export SANDBOX_CONTAINER
 export SANDBOX_COMMAND="${SANDBOX_COMMAND:-/start-with-nginx.sh}"

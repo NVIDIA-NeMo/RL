@@ -78,7 +78,7 @@ loss_fn:
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_type: tis
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  normalization: global_token_mean
   force_on_policy_ratio: true
   use_kl_in_reward: false
 
@@ -106,6 +106,7 @@ policy:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
 
   megatron_cfg:
@@ -262,7 +263,6 @@ policy:
 
     vllm_kwargs:
       mamba_ssm_cache_dtype: "float32"
-      mamba_cache_mode: align
       compilation_config:
         cudagraph_mode: PIECEWISE
         cudagraph_capture_sizes: [1,2,4,8,16,32,64]
@@ -309,14 +309,6 @@ env:
           agent_server:
             type: responses_api_agents
             name: genrm_simple_agent_reasoning_off
-    single_step_tool_use_with_argument_comparison_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: single_step_tool_use_with_argument_comparison_agent
 
     uv_venv_dir: "${oc.env:PERSISTENT_CACHE}/gym_venvs"  # overridden by super_launch.sh to $GYM_VENV_DIR
     skip_venv_if_present: true

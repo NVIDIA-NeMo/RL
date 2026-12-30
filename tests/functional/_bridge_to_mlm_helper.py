@@ -107,6 +107,13 @@ def main() -> None:
         help="Output path for the MLM-format iter directory.",
     )
     args = parser.parse_args()
+    # Megatron-core's restricted DCP metadata unpickler rejects the pathlib classes
+    # Python 3.13 pickles; this script never imports nemo_rl, which installs the fix.
+    from nemo_rl.models.megatron.dcp_metadata import (
+        install_dcp_metadata_allowlist_patch,
+    )
+
+    install_dcp_metadata_allowlist_patch()
     bridge_to_mlm(args.bridge_iter_dir, args.mlm_iter_dir)
     print(f"Wrote MLM-format iter directory to {args.mlm_iter_dir}")
 

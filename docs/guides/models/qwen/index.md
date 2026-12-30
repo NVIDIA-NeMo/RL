@@ -7,6 +7,7 @@ For the full list of supported Qwen models, see [Model Support](../../../about/m
 ## Version Guides
 
 - **[Qwen3.8](qwen3-8.md)** — initial dense `Qwen3.8-27B` text-only GRPO support on the Megatron backend, with a low-cost functional nightly recipe.
+- **[Qwen3.8-Flash-Next](qwen3-8-flash-next.md)** — 180B text-only GRPO support on the SingleController path with AutoModel (FSDP2 + EP) training and disaggregated vLLM inference.
 - **[Qwen3.5](qwen3-5.md)** — LLM and VLM recipes for `Qwen3.5-9B-Base`, `Qwen3.5-35B-A3B-Base`, and `Qwen3.5-397B-A17B` on the Megatron and AutoModel backends. This guide covers backend and parallelism support, example recipes, and the `flash-linear-attention` performance notes.
 
 Subpages for other Qwen versions are added as distinct, recipe-backed guidance accumulates. Until then, the GRPO, evaluation, and recipe YAML files remain the source of truth for those models.
@@ -17,6 +18,7 @@ Subpages for other Qwen versions are added as distinct, recipe-backed guidance a
 ```{toctree}
 :hidden:
 
+qwen3-8-flash-next.md
 qwen3-5.md
 qwen3-8.md
 ```

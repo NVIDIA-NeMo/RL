@@ -28,8 +28,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from omegaconf import OmegaConf
-from pydantic import ValidationError
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
 from nemo_rl.algorithms.advantage_estimator import (
@@ -50,16 +48,38 @@ from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.single_controller_utils import (
     AsyncRLConfig,
     MasterConfig,
-    is_ppo_run,
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
-    algo_config,
-    logprob_passes_required,
+    ForestConfig,
     validate_single_controller_config,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import (
+    get_algo_config,
+    is_ppo_run,
+    skip_policy_logprob,
+)
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_single_controller as check_single_controller_compatibility,
+)
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.incompatible_checks.generation import (
+    check_generation as check_generation_compatibility,
+)
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
-from nemo_rl.models.value.config import ValueResourcesConfig
+from nemo_rl.models.value.config import (
+    PrivilegedValueConfig,
+    PrivilegedValueConfigDisabled,
+    ValueResourcesConfig,
+)
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig
@@ -127,7 +147,9 @@ def _make_master_config(
         },
         grpo=None
         if ppo is not None
-        else GRPOConfig.model_construct(max_num_steps=max_num_steps, **_STEP_CONFIG),
+        else GRPOConfig.model_construct(
+            async_grpo=None, max_num_steps=max_num_steps, **_STEP_CONFIG
+        ),
         policy={
             "train_global_batch_size": _GLOBAL_BATCH_SIZE,
             "train_micro_batch_size": 1,
@@ -138,7 +160,10 @@ def _make_master_config(
             "generation": {
                 "backend": "vllm",
                 "vllm_cfg": {"http_api_server_count": 1},
-                "colocated": {"enabled": False, "resources": {}},
+                "colocated": {
+                    "enabled": False,
+                    "resources": {"gpus_per_node": 8, "num_nodes": 1},
+                },
             },
         },
         checkpointing=CheckpointingConfig(
@@ -168,7 +193,9 @@ def _ppo_master_config(**kwargs) -> MasterConfig:
     kwargs.setdefault(
         "ppo",
         PPOConfig.model_construct(
-            max_num_steps=kwargs.get("max_num_steps", 100), **_STEP_CONFIG
+            async_ppo=None,
+            max_num_steps=kwargs.get("max_num_steps", 100),
+            **_STEP_CONFIG,
         ),
     )
     kwargs.setdefault(
@@ -189,34 +216,19 @@ def _colocated_megatron_ppo_config(
 
 
 class TestAlgorithmBlockValidator:
-    """Exactly-one-block, enforced at construction so no reader sees a bad pair."""
-
-    @staticmethod
-    def _resolved(name: str) -> dict:
-        from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
-
-        register_omegaconf_resolvers()
-        repo_root = Path(__file__).parents[3]
-        raw = load_config(repo_root / "examples/configs" / name)
-        resolved = OmegaConf.to_container(raw, resolve=True)
-        assert isinstance(resolved, dict)
-        return resolved
-
     def test_rejects_a_config_with_no_algorithm_block(self):
-        resolved = self._resolved("grpo_math_1B_megatron_single_controller.yaml")
-        del resolved["grpo"]
+        config = _make_master_config(megatron_enabled=True)
+        config.grpo = None
 
-        with pytest.raises(ValidationError, match="At least one algorithm block"):
-            MasterConfig(**resolved)
+        with pytest.raises(ValueError, match="Exactly one of grpo or ppo must be set"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_a_config_with_both_blocks(self):
-        resolved = self._resolved("ppo_math_1B_megatron_single_controller.yaml")
-        resolved["grpo"] = self._resolved(
-            "grpo_math_1B_megatron_single_controller.yaml"
-        )["grpo"]
+        config = _ppo_master_config(megatron_enabled=True)
+        config.grpo = GRPOConfig()
 
-        with pytest.raises(ValidationError, match="Only one algorithm block"):
-            MasterConfig(**resolved)
+        with pytest.raises(ValueError, match="Exactly one of grpo or ppo must be set"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestIsPPORun:
@@ -240,24 +252,73 @@ class TestAlgoConfigSelection:
     def test_returns_the_ppo_block_on_a_ppo_run(self):
         mc = _ppo_master_config()
 
-        assert algo_config(mc) is mc.ppo
+        assert get_algo_config(mc) is mc.ppo
 
     def test_returns_the_grpo_block_otherwise(self):
         mc = _make_master_config()
 
-        assert algo_config(mc) is mc.grpo
+        assert get_algo_config(mc) is mc.grpo
+
+
+@pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
+@pytest.mark.parametrize("real_quant", [False, True])
+def test_single_controller_real_quant_support(make_config, real_quant: bool) -> None:
+    mc = make_config(megatron_enabled=True)
+    mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    mc.policy["generation"].update(
+        quant_cfg=None, real_quant=real_quant, real_quant_export_cpu_offload=True
+    )
+    mc.policy["generation"]["vllm_cfg"].update(
+        load_format="dummy", kv_cache_dtype="auto"
+    )
+
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
+def test_single_controller_real_quant_uses_shared_validation(make_config) -> None:
+    mc = make_config(megatron_enabled=True)
+    mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    mc.policy["generation"].update(
+        quant_cfg=None, real_quant=True, refit_transport="nixl"
+    )
+    mc.policy["generation"]["vllm_cfg"].update(
+        load_format="dummy", kv_cache_dtype="auto"
+    )
+
+    with pytest.raises(ValueError, match="refit_transport must be null"):
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestPPOValidation:
+    def test_rejects_legacy_async_ppo(self):
+        mc = _ppo_master_config()
+        mc.ppo.async_ppo = PPOConfig().async_ppo
+        with pytest.raises(ValueError, match="ppo.async_ppo: null"):
+            check_single_controller_compatibility(mc)
+
+    def test_megatron_critic_requires_sequence_packing(self):
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.value["megatron_cfg"]["context_parallel_size"] = 2
+        mc.value["sequence_packing"] = {"enabled": False}
+
+        with pytest.raises(ValueError, match="value.sequence_packing.enabled=true"):
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.value["sequence_packing"]["enabled"] = True
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize(
         ("invalid_setting", "message"),
         [
             ("policy_backend", "policy.megatron_cfg.enabled=true"),
-            ("colocated", "colocated.enabled=false"),
+            ("colocated", "non-colocated generation"),
             ("missing_value_nodes", "value.resources.num_nodes >= 1"),
             ("missing_resources", "value.resources.num_nodes >= 1"),
             ("partial_generation_node", "generation to use full nodes"),
             ("no_policy_node", "at least one full policy node"),
+            ("reward_model_node", "at least one full policy node"),
         ],
     )
     def test_rejects_invalid_dedicated_value_layout(
@@ -275,6 +336,7 @@ class TestPPOValidation:
 
         if invalid_setting == "policy_backend":
             mc.policy["megatron_cfg"]["enabled"] = False
+            mc.policy["automodel_cfg"] = {"enabled": True}
         elif invalid_setting == "colocated":
             mc.policy["generation"]["colocated"]["enabled"] = True
         elif invalid_setting == "missing_value_nodes":
@@ -283,11 +345,18 @@ class TestPPOValidation:
             del mc.value["resources"]
         elif invalid_setting == "partial_generation_node":
             mc.policy["generation"]["colocated"]["resources"]["gpus_per_node"] = 4
+        elif invalid_setting == "reward_model_node":
+            mc.data["train"] = [{"env_name": "reward_model"}]
+            mc.env["reward_model"] = {
+                "resources": {"num_nodes": 1, "gpus_per_node": 8},
+                "automodel_cfg": {"tensor_parallel_size": 8},
+            }
         else:
             mc.cluster = ClusterConfig(num_nodes=2, gpus_per_node=8)
 
         with pytest.raises(ValueError, match=message):
-            validate_single_controller_config(mc)
+            check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize(
         "make_config",
@@ -301,7 +370,9 @@ class TestPPOValidation:
         ids=["base", "colocated_megatron", "colocated_megatron_warmup"],
     )
     def test_accepts_a_well_formed_ppo_config(self, make_config):
-        validate_single_controller_config(make_config())
+        mc = make_config()
+        check_single_controller_compatibility(mc)
+        validate_single_controller_config(mc)
 
     def test_rejects_message_penalties_without_nemo_gym(self):
         mc = _ppo_master_config()
@@ -309,23 +380,23 @@ class TestPPOValidation:
         mc.ppo.invalid_tool_call_advantage = -5.0
 
         with pytest.raises(
-            ValueError, match="active algorithm block require the NeMo-Gym"
+            ValueError, match="ppo.invalid_tool_call_advantage.*NeMo-Gym"
         ):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("missing", ["value", "value_loss_fn"])
     def test_rejects_ppo_without_its_critic_blocks(self, missing):
         mc = _ppo_master_config(**{missing: None})
 
         with pytest.raises(ValueError, match=f"needs `{missing}`"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_value_block_without_ppo_block(self):
         """A value model nothing builds is a silently-downgraded PPO run."""
         mc = _make_master_config(value=_value_config())
 
         with pytest.raises(ValueError, match="the `ppo` block is absent"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_vlm_architecture_signature_uses_media_structure(self):
         from nemo_rl.algorithms.single_controller_utils.config import (
@@ -407,7 +478,7 @@ class TestPPOValidation:
         with pytest.raises(
             ValueError, match="requires model_name for both the policy and critic"
         ):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_vlm_policy_with_a_different_critic_model(self):
         mc = _ppo_master_config()
@@ -484,7 +555,7 @@ class TestPPOValidation:
         mc.ppo.critic_ppo_epochs = critic_epochs
         mc.ppo.adv_estimator.normalize_advantages = False
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_rejects_streaming_with_multiple_policy_epochs(self):
         mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
@@ -492,13 +563,13 @@ class TestPPOValidation:
         mc.ppo.adv_estimator.normalize_advantages = False
 
         with pytest.raises(ValueError, match=r"ppo\.ppo_epochs.*1"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_full_batch_retains_multiple_policy_epochs(self):
         mc = _ppo_master_config()
         mc.ppo.ppo_epochs = 2
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         ("min_groups", "normalize_advantages", "expect_error"),
@@ -525,8 +596,14 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
 
-        with pytest.raises(ValueError, match="Megatron"):
-            validate_single_controller_config(mc)
+        mc.policy["precision"] = "bfloat16"
+        mc.policy["automodel_cfg"] = {
+            "enabled": True,
+            "tensor_parallel_size": 1,
+            "cpu_offload": False,
+        }
+        with pytest.raises(ValueError, match="ppo.*Automodel"):
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("fsdp_key", ["use_custom_fsdp", "use_megatron_fsdp"])
     def test_rejects_streaming_with_megatron_fsdp(self, fsdp_key):
@@ -536,7 +613,7 @@ class TestPPOValidation:
         mc.policy["megatron_cfg"]["distributed_data_parallel_config"] = {fsdp_key: True}
 
         with pytest.raises(ValueError, match="classic Megatron DDP"):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize(
         ("use_distributed_optimizer", "overlap_param_gather", "fp8_param"),
@@ -568,9 +645,9 @@ class TestPPOValidation:
 
         if use_distributed_optimizer and fp8_param:
             with pytest.raises(ValueError, match="MXFP8.*distributed optimizer"):
-                validate_single_controller_config(mc)
+                check_single_controller(mc)
         else:
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     def test_rejects_value_global_batch_size_mismatch(self):
         mc = _ppo_master_config(value=_value_config(train_global_batch_size=4))
@@ -579,7 +656,7 @@ class TestPPOValidation:
             ValueError,
             match=r"must equal value.train_global_batch_size \(4\)",
         ):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "sampler_config",
@@ -596,9 +673,9 @@ class TestPPOValidation:
 
         with pytest.raises(
             ValueError,
-            match=rf"but got '{sampler_config.name}'",
+            match=rf"async_rl.sampler.name='{sampler_config.name}'",
         ):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("warmup_steps", [0, 2])
     def test_accepts_ready_first_with_importance_sampling(
@@ -610,7 +687,7 @@ class TestPPOValidation:
         mc.loss_fn.use_importance_sampling_correction = True
         mc.loss_fn.force_on_policy_ratio = False
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_ready_first_requires_sampling_policy_correction(self) -> None:
         mc = _ppo_master_config()
@@ -619,7 +696,7 @@ class TestPPOValidation:
         mc.loss_fn.force_on_policy_ratio = False
 
         with pytest.raises(ValueError, match="use_importance_sampling_correction=true"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize("ready_first", [False, True])
     def test_forced_ratio_requires_one_policy_epoch(self, ready_first: bool) -> None:
@@ -631,7 +708,21 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 4
 
         with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_reward_kl_requires_policy_logprobs(self) -> None:
+        mc = _ppo_master_config()
+        mc.ppo.ppo_epochs = 1
+        mc.ppo.skip_reference_policy_logprobs_calculation = False
+        mc.loss_fn.force_on_policy_ratio = True
+        mc.loss_fn.use_kl_in_reward = True
+        mc.loss_fn.reference_policy_kl_penalty = 0.01
+
+        with pytest.raises(ValueError, match=r"ppo\.seq_logprob_error_threshold"):
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.ppo.seq_logprob_error_threshold = 1.05
+        check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("ready_first", [False, True])
     def test_accepts_forced_ratio_with_one_policy_epoch(
@@ -644,7 +735,7 @@ class TestPPOValidation:
         mc.loss_fn.force_on_policy_ratio = True
         mc.ppo.ppo_epochs = 1
 
-        validate_single_controller_config(mc)
+        check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @staticmethod
     def _warmup_ckpt_config(*, constant_structure: bool) -> MasterConfig:
@@ -663,12 +754,105 @@ class TestPPOValidation:
         mc = self._warmup_ckpt_config(constant_structure=True)
 
         with pytest.raises(ValueError, match="ckpt_assume_constant_structure=true"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_accepts_varying_ckpt_structure_with_warmup(self):
-        validate_single_controller_config(
-            self._warmup_ckpt_config(constant_structure=False)
+        check_common(
+            self._warmup_ckpt_config(constant_structure=False),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
+
+    @staticmethod
+    def _privileged_config(
+        *,
+        value_seq_len: int = 352,
+        builder: str = "ground_truth_privilege_prefix",
+    ) -> MasterConfig:
+        mc = _ppo_master_config()
+        mc.value["max_total_sequence_length"] = value_seq_len
+        mc.value["privileged_value"] = PrivilegedValueConfig(
+            enabled=True,
+            max_total_tokens=64,
+            prefix_builder_fqn=(
+                f"nemo_rl.algorithms.ppo_utils.{builder}.build_privilege_prefix"
+            ),
+        )
+        return mc
+
+    def test_accepts_a_privileged_value_with_room_for_the_block(self):
+        # policy 32 + budget (64 + 256 template slack)
+        check_single_controller_compatibility(
+            self._privileged_config(value_seq_len=352)
+        )
+
+    def test_rejects_a_privileged_value_without_room_for_the_block(self):
+        mc = self._privileged_config(value_seq_len=351)
+
+        with pytest.raises(ValueError, match="value.max_total_sequence_length"):
+            check_single_controller_compatibility(mc)
+
+    def test_rejects_a_privileged_value_packing_budget_without_room(self):
+        mc = self._privileged_config(value_seq_len=352)
+        mc.value["sequence_packing"] = {
+            "enabled": True,
+            "train_mb_tokens": 352,
+            "logprob_mb_tokens": 351,
+        }
+
+        with pytest.raises(
+            ValueError, match="value.sequence_packing.logprob_mb_tokens"
+        ):
+            check_single_controller_compatibility(mc)
+
+    def test_rejects_a_privileged_value_with_split_value_training(self):
+        mc = self._privileged_config(value_seq_len=352)
+        mc.ppo.value_training_mode = "split"
+
+        with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
+            check_single_controller_compatibility(mc)
+
+    @pytest.mark.parametrize("value_seq_len", [351, 352])
+    @pytest.mark.parametrize("training_mode", ["whole_batch", "split"])
+    def test_forest_privileged_value_preserves_training_constraints(
+        self, value_seq_len: int, training_mode: str
+    ) -> None:
+        mc = self._privileged_config(value_seq_len=value_seq_len)
+        mc.token_capture.enabled = True
+        mc.token_capture.forest = ForestConfig(enabled=True)
+        mc.env["should_use_nemo_gym"] = True
+        mc.ppo.value_training_mode = training_mode
+        for model_config in (mc.policy, mc.value):
+            model_config["megatron_cfg"]["enabled"] = True
+            model_config["sequence_packing"] = {"enabled": False}
+            model_config["logprob_batch_size"] = 1
+        if training_mode == "split":
+            with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
+                check_single_controller_compatibility(mc)
+        elif value_seq_len < 352:
+            with pytest.raises(ValueError, match="value.max_total_sequence_length"):
+                check_single_controller_compatibility(mc)
+        else:
+            check_single_controller_compatibility(mc)
+
+    def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
+        mc = self._privileged_config(builder="no_such_module")
+
+        with pytest.raises(ImportError, match="no_such_module"):
+            validate_single_controller_config(mc)
+
+    def test_runs_the_prefix_builder_kwargs_startup_check(self):
+        # The SWE builder's hook requires caps; the block carries none.
+        mc = self._privileged_config(builder="swe_privilege_prefix")
+
+        with pytest.raises(ValueError, match="caps"):
+            validate_single_controller_config(mc)
+
+    def test_disabled_privileged_value_needs_no_extra_room(self):
+        mc = _ppo_master_config()
+        mc.value["max_total_sequence_length"] = 32
+        mc.value["privileged_value"] = PrivilegedValueConfigDisabled(enabled=False)
+
+        check_single_controller_compatibility(mc)
 
     def test_accepts_dapo_reward_shaping_on_a_ppo_run(self) -> None:
         """SC setup accepts a validated PPO reward-shaping configuration."""
@@ -688,14 +872,30 @@ class TestPPOValidation:
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.env = {"should_use_nemo_gym": use_gym}
         if use_gym:
-            mc.policy["generation"]["vllm_cfg"] = {
-                "async_engine": True,
-                "expose_http_server": True,
-            }
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
             with pytest.raises(ValueError, match="length_penalty requires"):
-                validate_single_controller_config(mc)
+                check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize("use_gym", [False, True])
+    def test_prioritize_later_turns_requires_gym(self, use_gym):
+        mc = _make_master_config()
+        mc.env = {"should_use_nemo_gym": use_gym}
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+            "prioritize_later_turns": True,
+        }
+        mc.policy["generation"]["vllm_kwargs"] = {"scheduling_policy": "priority"}
+        if use_gym:
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        else:
+            with pytest.raises(
+                ValueError, match="prioritize_later_turns requires NeMo-Gym"
+            ):
+                check_generation_compatibility(
+                    mc, entrypoint=EntryPoint.SINGLE_CONTROLLER
+                )
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
     def test_accepts_absent_length_penalty(self, algorithm: str):
@@ -707,28 +907,41 @@ class TestPPOValidation:
 
         validate_single_controller_config(mc)
 
-    def test_ppo_rejects_length_penalty_extra(self):
-        mc = _ppo_master_config()
+    def test_ppo_rejects_length_penalty(self):
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.policy["generation"].update(
+            temperature=1.0,
+            val_temperature=1.0,
+            top_p=1.0,
+            val_top_p=1.0,
+            top_k=None,
+            val_top_k=None,
+        )
         mc.ppo = mc.ppo.model_copy(update={"length_penalty": LengthPenaltyConfig()})
-        with pytest.raises(NotImplementedError, match="length_penalty"):
-            validate_single_controller_config(mc)
+
+        with pytest.raises(ValueError, match="ppo.length_penalty.*SingleController"):
+            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_rejects_automodel_critic(self):
+        mc = _ppo_master_config(
+            megatron_enabled=True, value=_value_config(megatron_enabled=False)
+        )
+        mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.value["automodel_cfg"]["context_parallel_size"] = 1
+
+        with pytest.raises(ValueError, match="Automodel critic.*SingleController PPO"):
+            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_forest_rejects_length_penalty(self):
-        # Forest discards the scored response before length is measured, so
-        # grpo.length_penalty is deferred to a follow-up and rejected at setup.
+        # Forest discards the scored response before length is measured.
         mc = _make_master_config()
-        mc.env = {"should_use_nemo_gym": True}
-        mc.policy["generation"]["vllm_cfg"] = {
-            "async_engine": True,
-            "expose_http_server": True,
-        }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
-        mc.token_capture.forest_training = True
-        with pytest.raises(
-            ValueError, match="Forest training does not support grpo.length_penalty"
-        ):
-            validate_single_controller_config(mc)
+        mc.token_capture.forest = ForestConfig(enabled=True)
+        with pytest.raises(ValueError, match="grpo.length_penalty.*Forest training"):
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
     def test_accepts_overlong_filtering(self, algorithm: str):
@@ -736,13 +949,6 @@ class TestPPOValidation:
         getattr(mc, algorithm).overlong_filtering = True
 
         validate_single_controller_config(mc)
-
-    def test_rejects_automodel_critic(self):
-        """Only the Megatron value worker carries TQWorkerMixin."""
-        mc = _ppo_master_config(value=_value_config(megatron_enabled=False))
-
-        with pytest.raises(ValueError, match=r"value\.megatron_cfg\.enabled=true"):
-            validate_single_controller_config(mc)
 
     @pytest.mark.parametrize(
         "field", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
@@ -753,7 +959,17 @@ class TestPPOValidation:
         setattr(mc.async_rl.rollout_failure, field, 1)
 
         with pytest.raises(ValueError, match=r"max_skipped_prompts=0"):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
+
+    def test_warmup_window_below_the_steady_window_is_rejected(self):
+        mc = _ppo_master_config()
+        mc.ppo.policy_training_start_step = 1
+        mc.async_rl.sampler.max_lookahead_versions = 2
+        mc.async_rl.sampler.warmup_lookahead_versions = 1
+        with pytest.raises(
+            ValueError, match="greater than or equal to max_lookahead_versions"
+        ):
+            check_single_controller_compatibility(mc)
 
     def test_rejects_warmup_lookahead_on_a_grpo_run(self):
         """GRPO never widens the window, but capacity is still sized for it."""
@@ -761,7 +977,7 @@ class TestPPOValidation:
         mc.async_rl.sampler.warmup_lookahead_versions = 2
 
         with pytest.raises(ValueError, match="PPO critic-warmup knob"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_warmup_lookahead_without_critic_warmup_on_a_ppo_run(self):
         """With policy_training_start_step=0 there is no window to widen."""
@@ -769,15 +985,11 @@ class TestPPOValidation:
         mc.async_rl.sampler.warmup_lookahead_versions = 2
 
         with pytest.raises(ValueError, match="no frozen-policy window to widen"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_a_negative_reference_policy_kl_penalty(self):
-        """ClippedPGLossConfig has no ge= constraint, so the guard is reachable."""
-        mc = _ppo_master_config()
-        mc.loss_fn.reference_policy_kl_penalty = -0.1
-
-        with pytest.raises(ValueError, match="must not be negative"):
-            validate_single_controller_config(mc)
+        with pytest.raises(ValueError, match="reference_policy_kl_penalty"):
+            ClippedPGLossConfig(reference_policy_kl_penalty=-0.1)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -788,7 +1000,7 @@ class TestPPOValidation:
         mc.policy["generation"]["colocated"]["enabled"] = True
 
         with pytest.raises(ValueError, match="colocated.enabled=false"):
-            validate_single_controller_config(mc)
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -798,10 +1010,10 @@ class TestPPOValidation:
         """docs/guides/ppo.md tells async-PPO users to set -1; carried onto SC it
         makes the rollout pump's epoch gate unsatisfiable and the run exits 0."""
         mc = make_config()
-        algo_config(mc).max_num_epochs = epochs
+        get_algo_config(mc).max_num_epochs = epochs
 
         with pytest.raises(ValueError, match="trains zero steps"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -811,10 +1023,10 @@ class TestPPOValidation:
         over-generates. Checked with the filter off too, since the knob is inert
         either way and a user who sets it has sized their run around it."""
         mc = make_config()
-        algo_config(mc).batch_multiplier = 1.5
+        get_algo_config(mc).batch_multiplier = 1.5
 
         with pytest.raises(ValueError, match="batch_multiplier"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_grpo_is_free_to_use_any_sampler(self):
         mc = _make_master_config()
@@ -872,7 +1084,7 @@ class TestDynamicSamplingValidation:
         mc = _dynamic_sampling_config()
         mc.grpo.adv_estimator.name = estimator
         with pytest.raises(ValueError, match="requires grpo.adv_estimator.name='grpo'"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "key", ["invalid_tool_call_advantage", "malformed_thinking_advantage"]
@@ -882,7 +1094,7 @@ class TestDynamicSamplingValidation:
         mc = _dynamic_sampling_config()
         setattr(mc.grpo, key, value)
         with pytest.raises(ValueError, match=f"grpo.{key} to be 0 or null"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize("value", [0.0, None])
     def test_accepts_zero_or_absent_message_advantage_overrides(self, value):
@@ -894,7 +1106,7 @@ class TestDynamicSamplingValidation:
         }
         mc.grpo.invalid_tool_call_advantage = value
         mc.grpo.malformed_thinking_advantage = value
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_accepts_replace_with_a_stamping_sampler(self):
         validate_single_controller_config(_dynamic_sampling_config())
@@ -956,13 +1168,18 @@ class TestDynamicSamplingValidation:
 
         validate_single_controller_config(mc)
 
+    def test_rejects_a_single_generation_per_prompt(self):
+        mc = _dynamic_sampling_config(num_generations_per_prompt=1)
+        with pytest.raises(ValueError, match="num_generations_per_prompt >= 2"):
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_rejects_a_zero_generation_batch_allowance(self):
         mc = _dynamic_sampling_config(max_gen_batches=0)
 
         with pytest.raises(
             ValueError, match="dynamic_sampling_max_gen_batches must be >= 1"
         ):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("mode", "reserve"),
@@ -988,13 +1205,11 @@ class TestDynamicSamplingValidation:
         validate_single_controller_config(_dynamic_sampling_config(sampler=sampler))
 
     def test_ppo_rejects_dynamic_sampling_outright(self):
-        # Removed from the SC `unsupported` list, PPO dynamic sampling is now rejected
-        # by the GRPO-only guard at the top of the dynamic-sampling block instead.
         mc = _ppo_master_config()
         mc.ppo.use_dynamic_sampling = True
 
         with pytest.raises(ValueError, match="GRPO-only"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_ppo_rejects_dynamic_sampling_even_when_grpo_requirements_are_met(self):
         # PPO advantages depend on the critic, so uniform rewards can still train.
@@ -1008,7 +1223,7 @@ class TestDynamicSamplingValidation:
         )
 
         with pytest.raises(ValueError, match="GRPO-only"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
 
 class TestAdvantageEstimatorSelection:
@@ -1477,7 +1692,7 @@ def _in_loss_ppo_config(*, streaming: bool = False) -> MasterConfig:
     mc.ppo.seq_logprob_error_threshold = 2.0
     mc.loss_fn.seq_logprob_error_in_loss = True
     mc.loss_fn.force_on_policy_ratio = True
-    mc.loss_fn.token_level_loss = True
+    mc.loss_fn.normalization = "global_token_mean"
     mc.ppo.adv_estimator.normalize_advantages = False
     return mc
 
@@ -1488,11 +1703,11 @@ class TestInLossSeqFilterForPPO:
         mc.ppo.adv_estimator.normalize_advantages = True
 
         with pytest.raises(ValueError, match="normalize_advantages"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.loss_fn.seq_logprob_error_in_loss = False
         validate_single_controller_config(mc)
-        assert logprob_passes_required(mc, mc.ppo)[0]
+        assert not skip_policy_logprob(mc.loss_fn, mc.ppo)
 
     @pytest.mark.parametrize("streaming", [False, True])
     def test_accepts_one_policy_epoch_and_skips_policy_logprobs(
@@ -1501,22 +1716,21 @@ class TestInLossSeqFilterForPPO:
         mc = _in_loss_ppo_config(streaming=streaming)
 
         validate_single_controller_config(mc)
-        policy_pass, _ = logprob_passes_required(mc, mc.ppo)
-        assert not policy_pass
+        assert skip_policy_logprob(mc.loss_fn, mc.ppo)
 
     def test_rejects_multiple_policy_epochs(self) -> None:
         mc = _in_loss_ppo_config()
         mc.ppo.ppo_epochs = 4
 
         with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_kl_in_reward(self) -> None:
         mc = _in_loss_ppo_config()
         mc.loss_fn.use_kl_in_reward = True
 
         with pytest.raises(ValueError, match="without use_kl_in_reward"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_dynamic_sampling_rejects_weight_fifo():

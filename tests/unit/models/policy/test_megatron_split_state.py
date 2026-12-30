@@ -49,6 +49,7 @@ The bugs these catch:
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -831,7 +832,7 @@ class TestFinish:
         w.model.finish_grad_sync.assert_not_called()
         w.optimizer.step.assert_not_called()
 
-    def test_picks_global_valid_toks_for_token_level_loss(self, mock_module_symbols):
+    def test_picks_global_valid_toks_for_global_token_mean(self, mock_module_symbols):
         """N selection: TOKEN_LEVEL → N = global_valid_toks (not seqs)."""
         from nemo_rl.algorithms.loss.interfaces import LossType
 
@@ -851,22 +852,75 @@ class TestFinish:
         arg = w.model.scale_gradients.call_args.args[0]
         assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
-    def test_group_token_mean_preserves_detached_mtp_normalization_across_dp(
-        self, mock_module_symbols
+    @pytest.mark.parametrize(
+        "sample_weight, expected_grad",
+        [(0.25, 4.0), (1.0, 1.0), pytest.param(0.0, 1.0, id="fully-masked")],
+    )
+    def test_group_token_mean_indexer_gradient_scaling(
+        self, mock_module_symbols, sample_weight: float, expected_grad: float
     ) -> None:
-        # Keep optional MCore test dependencies inside the marked test.
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        worker.model.config.experimental_attention_variant = "dsa"
+        indexer_param = torch.nn.Parameter(torch.ones(4))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
+        worker.model.scale_gradients.side_effect = lambda factor: (
+            indexer_param.main_grad.mul_(factor.item())
+        )
+
+        worker.begin_train_step(loss_fn=_normalization_loss_fn("group_token_mean"))
+        batch = _fake_batch()
+        batch["sample_mask"].zero_()
+        batch["token_mask"].zero_()
+        batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.zeros_like(batch["sample_mask"])
+        if sample_weight > 0:
+            batch["sample_mask"][0] = sample_weight
+            batch["token_mask"][0, 1] = 1.0
+            batch[GROUP_TOKEN_MEAN_WEIGHT][0] = 1.0 / sample_weight
+        worker.train_microbatch(batch)
+        assert worker._train_step_state["local_valid_toks"].item() == sample_weight
+        expected_groups = 1 if sample_weight > 0 else 0
+        assert (
+            worker._train_step_state["local_objective_denominator"].item()
+            == expected_groups
+        )
+
+        worker.finish_train_step()
+
+        expected = torch.full_like(indexer_param.main_grad, expected_grad)
+        torch.testing.assert_close(indexer_param.main_grad, expected)
+
+    @pytest.mark.parametrize("attention_variant", ["dsa", "ssa"])
+    def test_group_token_mean_preserves_auxiliary_token_normalization_across_dp(
+        self,
+        mock_module_symbols,
+        attention_variant: str,
+    ) -> None:
         from nemo_rl.algorithms.loss.interfaces import LossType
         from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
 
         worker = _make_worker(LossType.TOKEN_LEVEL)
         worker.model.config.mtp_num_layers = 2
+        worker.model.config.experimental_attention_variant = attention_variant
         worker.mtp_enabled = True
         mtp_param, policy_param = self._mtp_params()
-        worker.model.parameters.return_value = [mtp_param, policy_param]
+        indexer_param = torch.nn.Parameter(torch.ones_like(policy_param.main_grad))
+        indexer_param.main_grad = torch.ones_like(indexer_param)
+        params = (mtp_param, policy_param, indexer_param)
+        worker.model.parameters.return_value = params
+        worker.model.named_parameters.return_value = [
+            ("decoder.attention.weight", policy_param),
+            ("decoder.attention.indexer.weight", indexer_param),
+        ]
 
         def scale_gradients(factor: torch.Tensor) -> None:
             scale = factor.item()
-            for param in (mtp_param, policy_param):
+            for param in params:
                 param.main_grad.mul_(scale)
 
         worker.model.scale_gradients.side_effect = scale_gradients
@@ -884,7 +938,7 @@ class TestFinish:
         grads_at_finalize = []
         worker._train_step_state["saved_finalize_model_grads_func"] = (
             lambda models, num_tokens: grads_at_finalize.append(
-                (mtp_param.main_grad.clone(), policy_param.main_grad.clone())
+                tuple(param.main_grad.clone() for param in params)
             )
         )
 
@@ -903,13 +957,15 @@ class TestFinish:
             0.5
         )
         # Two chunks contribute 4096 tokens and one group; the other DP rank
-        # contributes 1024 tokens and one group. MTP still uses 1/T, policy 1/G.
-        expected_mtp = torch.full((4,), 1 / 5120)
+        # contributes 1024 tokens and one group. MTP and DSA use 1/T, policy 1/G.
+        expected_aux = torch.full((4,), 1 / 5120)
         expected_policy = torch.full((4,), 1 / 2)
-        torch.testing.assert_close(mtp_param.main_grad, expected_mtp)
+        torch.testing.assert_close(mtp_param.main_grad, expected_aux)
         torch.testing.assert_close(policy_param.main_grad, expected_policy)
-        torch.testing.assert_close(grads_at_finalize[0][0], expected_mtp)
+        torch.testing.assert_close(indexer_param.main_grad, expected_aux)
+        torch.testing.assert_close(grads_at_finalize[0][0], expected_aux)
         torch.testing.assert_close(grads_at_finalize[0][1], expected_policy)
+        torch.testing.assert_close(grads_at_finalize[0][2], expected_aux)
 
     @pytest.mark.parametrize(
         "normalization,draft_loss_weight",
@@ -1153,7 +1209,7 @@ class TestFinish:
         torch.testing.assert_close(grad_seen_by_finalize[0], expected_mtp_grad)
         torch.testing.assert_close(other_param.main_grad, torch.ones(4))
 
-    def test_mtp_grads_need_no_correction_under_token_level_loss(
+    def test_mtp_grads_need_no_correction_under_global_token_mean(
         self, mock_module_symbols
     ):
         from nemo_rl.algorithms.loss.interfaces import LossType
@@ -1380,7 +1436,7 @@ class TestFinish:
 
         real_loss = ClippedPGLossFn(
             ClippedPGLossConfig(
-                token_level_loss=True,
+                normalization="global_token_mean",
                 use_importance_sampling_correction=True,
                 truncated_importance_sampling_type="seq-mask-tis",
                 truncated_importance_sampling_ratio=2.0,
@@ -1415,7 +1471,7 @@ def _in_loss_seq_filter_loss_fn():
         ClippedPGLossConfig(
             seq_logprob_error_in_loss=True,
             force_on_policy_ratio=True,
-            token_level_loss=True,
+            normalization="global_token_mean",
             reference_policy_kl_penalty=0,
         ),
         seq_logprob_error_threshold=2.0,
@@ -2303,3 +2359,105 @@ class TestPrepareForLpInference:
         w.finish_train_step()
         assert self._grad_offload_calls(w) == []
         assert sentinel.call_count == 1
+
+
+class TestReplicatedLogprobResult:
+    @staticmethod
+    def _worker():
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.cfg["logprob_batch_size"] = 1
+        w.timer = MagicMock()
+        return w
+
+    @pytest.mark.parametrize(
+        ("is_leader", "keep_on_gpu"), [(True, False), (False, False), (False, True)]
+    )
+    def test_only_replica_leader_copies_logprobs_to_cpu(self, is_leader, keep_on_gpu):
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=is_leader)
+        worker_logprobs = torch.tensor([[1.0, 2.0, 3.0]])
+
+        with (
+            patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
+            patch(
+                f"{WORKER_MOD}.get_microbatch_iterator",
+                return_value=(iter(()), 1, 1, 4, 4),
+            ),
+            patch(f"{WORKER_MOD}.LogprobsPostProcessor"),
+            patch(f"{WORKER_MOD}._should_use_router_replay", return_value=False),
+            patch(
+                f"{WORKER_MOD}.megatron_forward_backward",
+                return_value=[{"logprobs": worker_logprobs}],
+            ),
+            patch(
+                f"{WORKER_MOD}.parallel_state.is_pipeline_last_stage",
+                return_value=True,
+            ),
+            patch(
+                f"{WORKER_MOD}.broadcast_tensors_from_last_stage",
+                side_effect=lambda tensors: tensors,
+            ) as broadcast,
+            patch(f"{WORKER_MOD}.torch.empty_like") as empty_like,
+        ):
+            cpu_logprobs = MagicMock()
+            empty_like.return_value = cpu_logprobs
+            result = w.get_logprobs(data=MagicMock(), keep_on_gpu=keep_on_gpu)
+
+        broadcast.assert_called_once()
+        if keep_on_gpu:
+            # Warm-up trains on these on every rank, so a non-leader gets them too.
+            torch.testing.assert_close(
+                result["logprobs"], torch.tensor([[1.0, 2.0, 3.0, 0.0]])
+            )
+            empty_like.assert_not_called()
+        elif is_leader:
+            source_logprobs = empty_like.call_args.args[0]
+            torch.testing.assert_close(
+                source_logprobs, torch.tensor([[1.0, 2.0, 3.0, 0.0]])
+            )
+            empty_like.assert_called_once_with(
+                source_logprobs, device="cpu", pin_memory=True
+            )
+            cpu_logprobs.copy_.assert_called_once_with(
+                source_logprobs, non_blocking=False
+            )
+            assert result["logprobs"] is cpu_logprobs
+        else:
+            assert not result
+            empty_like.assert_not_called()
+
+    @pytest.mark.parametrize("is_leader", [False, True])
+    def test_reference_logprobs_follow_the_replica_leader(self, is_leader):
+        from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=is_leader)
+        inner = BatchedDataDict()
+        if is_leader:
+            inner["logprobs"] = torch.tensor([[1.0, 2.0]])
+
+        with (
+            patch.object(w, "use_reference_model", return_value=nullcontext()),
+            patch.object(w, "get_logprobs", return_value=inner),
+        ):
+            result = w.get_reference_policy_logprobs(data=MagicMock())
+
+        if is_leader:
+            torch.testing.assert_close(result["reference_logprobs"], inner["logprobs"])
+        else:
+            assert not result
+
+    def test_reference_logprobs_missing_on_leader_raise(self):
+        from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=True)
+
+        with (
+            patch.object(w, "use_reference_model", return_value=nullcontext()),
+            patch.object(w, "get_logprobs", return_value=BatchedDataDict()),
+            pytest.raises(KeyError, match="logprobs"),
+        ):
+            w.get_reference_policy_logprobs(data=MagicMock())

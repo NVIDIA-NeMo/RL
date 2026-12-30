@@ -16,23 +16,31 @@ from typing import Any, Optional
 
 import torch
 
-from nemo_rl.algorithms.loss.interfaces import MetricNormalizer, ObjectiveReduction
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    ROW_OUTPUTS_KEY,
+    MetricNormalizer,
+    ObjectiveReduction,
+)
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
 
-def skips_policy_logprob_pass(
-    loss_cfg: Any, seq_logprob_error_threshold: Optional[float]
-) -> bool:
-    """Whether the separate policy-logprob forward can be skipped.
+def pop_row_outputs(metrics: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Remove every ``ROW_OUTPUT_KEYS`` entry and join each output's rows in row order.
 
-    ``force_on_policy_ratio`` makes the ratio 1, so previous logprobs are only
-    needed when the sequence-logprob threshold is checked before training.
+    The declared outputs under ``ROW_OUTPUTS_KEY`` come back under their own
+    names, beside the keep mask. A name is in the result only when some
+    microbatch returned it.
     """
-    return bool(
-        loss_cfg.force_on_policy_ratio
-        and (seq_logprob_error_threshold is None or loss_cfg.seq_logprob_error_in_loss)
-    )
+    row_outputs: dict[str, list[Any]] = {}
+    for m in metrics:
+        for key in ROW_OUTPUT_KEYS & m.keys():
+            value = m.pop(key)
+            per_name = value if key == ROW_OUTPUTS_KEY else {key: value}
+            for name, rows in per_name.items():
+                row_outputs.setdefault(name, []).extend(rows)
+    return row_outputs
 
 
 def rescale_loss_metrics(

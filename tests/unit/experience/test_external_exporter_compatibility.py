@@ -260,7 +260,8 @@ def test_gym_opencode_real_sqlite_export_and_episode(
     async def launch(*args: Any, **kwargs: Any) -> tuple:
         observations = _parse_opencode_session(db, "test", kwargs["trajectory"])
         items, usage = parse_opencode_session(db)
-        return items, usage, "test", observations
+        # The last element is Gym's run failure; None means the run completed.
+        return items, usage, "test", observations, None
 
     shell = SimpleNamespace(config=_config(), _run_opencode=launch)
     episode = asyncio.run(

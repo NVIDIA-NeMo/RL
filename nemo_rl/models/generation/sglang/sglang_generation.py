@@ -33,6 +33,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     reject_unenforceable_refit_deadline,
     verify_right_padding,
 )
@@ -74,6 +75,10 @@ class SGLangGeneration(GenerationInterface):
     TODO: one sglang router(router ip, router port) --> different server group(eg: PD, different tp size, ...; each server group multiple engines/servsers with same settings)
     router + [[p, ..., p] [d, ..., d]] or router + [[tp = 2, ... tp = 2], ..., [tp = 8, ..., tp = 8]]
     """
+
+    # The instance built here owns the engines, router and lock; a copy unpickled in
+    # another process does not (see ``__getstate__``). Class default for shutdown().
+    _owns_engines: bool = True
 
     def __init__(
         self,
@@ -473,6 +478,9 @@ class SGLangGeneration(GenerationInterface):
         ray.get([e.end_weight_update.remote() for e in engines])
 
     def shutdown(self) -> bool:
+        if not self._owns_engines:
+            return self._shutdown_client_copy()
+
         ok = True
         if self._health_monitor:
             self._health_monitor.stop()
@@ -534,6 +542,60 @@ class SGLangGeneration(GenerationInterface):
     def __del__(self) -> None:
         self.shutdown()
 
+    def _shutdown_client_copy(self) -> bool:
+        """Release only what this process created: the loop and HTTP client.
+
+        The engines, router, lock and distributed POST actors belong to the
+        driver's instance, whose ``shutdown`` terminates them.
+        """
+        ok = True
+        if self._http_client is not None:
+            try:
+                if self._async_loop is not None:
+                    self._async_loop.run(self._http_client.aclose_local())
+            except Exception as e:
+                logger.warning(f"HTTP client shutdown failed: {e}")
+                ok = False
+            self._http_client = None
+        if self._async_loop is not None:
+            try:
+                self._async_loop.close()
+            except Exception as e:
+                logger.warning(f"AsyncLoopThread close failed: {e}")
+                ok = False
+            self._async_loop = None
+        return ok
+
+    # ------------------------------------------------------------------
+    # Pickling -- the SingleController ships the generation handle into
+    # its actor; the copy drives the same engines over fresh local clients.
+    # ------------------------------------------------------------------
+    def __getstate__(self) -> dict[str, Any]:
+        """Drop the driver's event-loop thread; the copy does not own the engines.
+
+        The engine, router and lock actor handles, the placement group and
+        the config pickle as they are. ``HttpClient`` drops its own
+        loop-bound ``httpx`` client. The health monitor cannot cross
+        processes: its thread would keep restarting engines in this
+        process while the copy still holds the dead handles.
+        """
+        if self._health_monitor is not None:
+            raise NotImplementedError(
+                "SGLangGeneration cannot be pickled with fault tolerance enabled: "
+                "the RolloutHealthMonitor thread and the engines it restarts would "
+                "stay in the driver process while the copy drives stale handles. "
+                "Set sglang_fault_tolerance_config.use_fault_tolerance to false."
+            )
+        state = self.__dict__.copy()
+        state["_async_loop"] = None
+        state["_owns_engines"] = False
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a client copy with its own event-loop thread."""
+        self.__dict__.update(state)
+        self._async_loop = AsyncLoopThread()
+
     def _merge_stop_strings(self, batch_stop_strings) -> list[list[str]]:
         """Merge stop strings from config and batch.
 
@@ -569,6 +631,7 @@ class SGLangGeneration(GenerationInterface):
         greedy: bool,
         max_new_tokens: int,
         stop_strings: list[str] | None = None,
+        override: GenerationSamplingParams | None = None,
     ) -> dict[str, Any]:
         """Build sampling parameters dictionary for SGLang API.
 
@@ -577,26 +640,30 @@ class SGLangGeneration(GenerationInterface):
             max_new_tokens: Max new tokens for this sample (already clamped by caller
                 against ``context_length - input_length - 1``).
             stop_strings: Merged stop strings for this sample.
+            override: Request-local sampling profile for validation.
 
         Returns:
             Dictionary of sampling parameters compatible with SGLang API.
         """
-        temperature = 0.0 if greedy else self.sglang_cfg["temperature"]
-        top_k_cfg = self.sglang_cfg.get("top_k")
-        top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.sglang_cfg)
+            if override is None
+            else override
+        )
+        temperature, top_p, top_k = profile.temperature, profile.top_p, profile.top_k
 
-        # Build sampling params dict first, then patch in optional fields so we
-        # never reference ``sampling_params`` before it's bound.
         sampling_params: dict[str, Any] = {
-            "temperature": temperature,
-            "top_p": self.sglang_cfg.get("top_p", 1.0),
+            "temperature": 0.0 if greedy else temperature,
+            "top_p": top_p,
             "max_new_tokens": max_new_tokens,
             "no_stop_trim": True,
             "spaces_between_special_tokens": False,
         }
 
-        if top_k_val != -1:
-            sampling_params["top_k"] = top_k_val
+        if greedy:
+            sampling_params["top_k"] = 1
+        elif top_k is not None and top_k != -1:
+            sampling_params["top_k"] = top_k
 
         stop_token_ids = self.sglang_cfg.get("stop_token_ids")
         if stop_token_ids is not None:
@@ -673,6 +740,9 @@ class SGLangGeneration(GenerationInterface):
                 continue
 
             sample_sampling_params = self._build_sampling_params(
+                override=data["sampling_params"][i]
+                if "sampling_params" in data
+                else None,
                 greedy=greedy,
                 max_new_tokens=max_new_tokens,
                 stop_strings=stop_strings[i] if i < len(stop_strings) else None,
@@ -864,6 +934,9 @@ class SGLangGeneration(GenerationInterface):
         )
 
         sampling_params = self._build_sampling_params(
+            override=data["sampling_params"][sample_idx]
+            if "sampling_params" in data
+            else None,
             greedy=greedy,
             max_new_tokens=max_new_tokens,
             stop_strings=per_sample_stop_strings,

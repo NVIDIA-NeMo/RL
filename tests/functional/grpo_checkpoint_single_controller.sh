@@ -39,7 +39,7 @@ mkdir -p $EXP_DIR $LOG_DIR $CKPT_DIR $SSD_DIR
 # exemplar's in_order sampler block, hence the '+' append prefix.
 TRAIN_CMD=(
     uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py
+    $PROJECT_ROOT/examples/run_single_controller.py
     policy.model_name=Qwen/Qwen3-0.6B
     grpo.num_prompts_per_step=2
     grpo.num_generations_per_prompt=4

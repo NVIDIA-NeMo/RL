@@ -1,9 +1,8 @@
 #!/bin/bash
 # Functional smoke for the nccl_reshard disaggregated weight-refit path
-# (Megatron train -> vLLM gen on disjoint GPUs).  Runs the default transport
-# with no override: when the real nccl.m2n op is absent (as in the CI
-# container) the dispatcher falls back to the xferdtensor_python exact-transfer
-# reshard -- the same path a user without that op gets.
+# (Megatron train -> vLLM gen on disjoint GPUs).  Runs the default transport,
+# the xferdtensor_python exact-transfer reshard. Native nccl.m2n.reshard is
+# opt-in with NRL_XFERDTENSOR_NCCL=1.
 #
 # 1T1G disaggregated run on 2 GPUs (1 node): Megatron TP1 (train, 1 GPU) ->
 # vLLM TP1 (gen, 1 GPU), non-colocated.  This is sized for the 2-GPU functional

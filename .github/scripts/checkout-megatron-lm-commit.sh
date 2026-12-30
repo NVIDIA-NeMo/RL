@@ -36,10 +36,26 @@ if [[ "$(git -C "$megatron_lm_dir" rev-parse --is-shallow-repository)" == "true"
   fetch_args+=(--unshallow)
 fi
 
+# Runs one git command with GH_TOKEN as its only github.com auth header, so
+# shared runner IPs are not rate limited as anonymous clients. The header lives
+# only in this command's environment; without GH_TOKEN the command is anonymous.
+git_with_github_token() {
+  if [[ -z "${GH_TOKEN:-}" ]]; then
+    git "$@"
+    return
+  fi
+  local auth_header
+  auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+  GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0='' \
+    GIT_CONFIG_KEY_1=http.https://github.com/.extraheader GIT_CONFIG_VALUE_1="$auth_header" \
+    git "$@"
+}
+
 # Fetch every branch directly from NVIDIA/Megatron-LM. Do not fetch the
 # requested SHA: its object must arrive through a branch advertised by the
 # trusted repository.
-git -C "$megatron_lm_dir" fetch "${fetch_args[@]}" "$trusted_repository" \
+git_with_github_token -C "$megatron_lm_dir" fetch "${fetch_args[@]}" "$trusted_repository" \
   "+refs/heads/*:$trusted_ref_namespace/*"
 
 if ! git -C "$megatron_lm_dir" cat-file -e "$megatron_lm_commit^{commit}" 2>/dev/null; then

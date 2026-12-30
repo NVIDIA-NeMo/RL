@@ -36,8 +36,8 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
     # With a few number of steps the logprob can have spikes that can move the average up.
     uv run tests/check_metrics.py $JSON_METRICS \
         'median(data["train/token_mult_prob_error"]) < 1.1' \
-        'ratio_above(data["train/token_mult_prob_error"], 1.1) < 0.1'
-    # ratio_above @ 1.1 was 0.03,0.06,0.05: 3sigma ~=0.1
+        'ratio_above(data["train/token_mult_prob_error"], 1.1) < 0.2'
+    # ratio_above @ 1.1 across 11 runs was 0.05-0.12 (mean=0.075, std=0.027; 4sigma ~= 0.18)
 
     # Clean up checkpoint directory after successful run to save space.
     rm -rf "$CKPT_DIR"

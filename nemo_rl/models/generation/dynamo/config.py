@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration for serving NeMo RL's vLLM workers behind Dynamo.
+"""Configuration for serving NeMo RL's generation workers behind Dynamo.
 
-``policy.generation.dynamo: true`` on any vLLM config is the whole switch;
+``policy.generation.dynamo: true`` on a vLLM or Megatron config is the switch;
 ``policy.generation.dynamo_cfg`` only tunes the frontend, and every field below
 carries its default. NeMo-Gym's chat calls are rendered and parsed with the
 native server's own settings (``vllm_cfg.http_server_serving_chat_kwargs``).
@@ -23,7 +23,7 @@ native server's own settings (``vllm_cfg.http_server_serving_chat_kwargs``).
 import os
 from typing import Annotated, Any, Literal, Mapping
 
-from pydantic import BaseModel, Field, PositiveFloat, PositiveInt, model_validator
+from pydantic import BaseModel, Field, PositiveFloat, PositiveInt
 
 from nemo_rl.telemetry.setup import (
     telemetry_enabled_in_env,
@@ -68,24 +68,6 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
     # the runtime manages.
     extra_env: dict[str, str] = Field(default_factory=dict)
 
-    @model_validator(mode="after")
-    def _chat_is_nemo_rls(self) -> "DynamoFrontendArgs":
-        # NeMo-Gym's chat calls are rendered and parsed by NeMo RL's chat
-        # engine, never by Dynamo's own renderer or chat processor.
-        for flag in (
-            "--dyn-chat-processor",
-            "--dyn-chat-processor-config",
-            "--custom-jinja-template",
-        ):
-            if any(arg.split("=", 1)[0] == flag for arg in self.extra_cli_args):
-                raise ValueError(
-                    f"dynamo_cfg.frontend_args.extra_cli_args may not set {flag}: "
-                    "NeMo RL's chat engine renders and parses chat calls with "
-                    "vllm_cfg.http_server_serving_chat_kwargs, as the native server "
-                    "does."
-                )
-        return self
-
 
 class DynamoCfg(BaseModel, extra="forbid"):
     """``policy.generation.dynamo_cfg``: the managed frontend."""
@@ -101,7 +83,7 @@ class DynamoCfg(BaseModel, extra="forbid"):
 
 
 def dynamo_enabled(generation_config: Mapping[str, Any]) -> bool:
-    """Whether ``policy.generation.dynamo`` is on for a vLLM generation config."""
+    """Whether ``policy.generation.dynamo`` is on, for vLLM or Megatron generation."""
     return bool(generation_config.get("dynamo"))
 
 

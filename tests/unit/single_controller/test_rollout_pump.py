@@ -500,6 +500,33 @@ def test_rollout_pump_charges_shortfall_as_the_sampler_decides(
     assert ctrl._buffer_capacity._value == 2
 
 
+def test_rollout_pump_accumulates_time_held_at_the_admission_gate() -> None:
+    manager = _ScriptedRolloutManager([])
+    ctrl = _pump_controller(
+        manager, [_batch("a"), _batch("b")], on_dropped_prompt="shrink"
+    )
+    # A zero window holds the second batch until the trainer moves.
+    ctrl._sampler = ReadyFirstSampler(ctrl._buffer, max_staleness_versions=0)
+
+    async def exercise() -> None:
+        pump = asyncio.create_task(ctrl._rollout_pump())
+        # Wait until the pump parks, so a slow runner cannot shorten the timed hold.
+        async with asyncio.timeout(5.0):
+            while ctrl._admission_gate_wait_started is None:
+                assert not pump.done(), "the pump never waited at the gate"
+                await asyncio.sleep(0.005)
+        await asyncio.sleep(0.05)
+        ctrl._trainer_version = 1
+        await asyncio.wait_for(pump, timeout=5.0)
+
+    asyncio.run(exercise())
+
+    assert manager.prompts_seen == ["a", "b"]
+    assert ctrl._admission_gate_wait_started is None
+    # The hold covers the 0.05 s sleep; the margin absorbs sleep jitter.
+    assert ctrl._admission_gate_wait_seconds >= 0.04
+
+
 class _ScriptedRolloutManager:
     """Returns a scripted outcome per call, recording which prompt each one saw."""
 
@@ -584,6 +611,42 @@ def _pump_controller(
     ) * num_prompts_per_step
     ctrl._rollout_runtime.sampler_stamps_target_steps = False
     return ctrl
+
+
+def test_validation_drain_allows_admitted_replacement() -> None:
+    async def run():
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        seen = []
+
+        class Manager:
+            async def generate_and_push(self, prompt, **kwargs):
+                name = prompt["message_log"][0]["content"]
+                seen.append(name)
+                if name == "ahead":
+                    entered.set()
+                    await release.wait()
+                    return RolloutOutcome.SKIPPED
+                return RolloutOutcome.COMMITTED
+
+        ctrl = _pump_controller(Manager(), [_batch("ahead"), _batch("spare")])
+        ctrl._validation_complete = asyncio.Event()
+        ctrl._validation_complete.set()
+        ctrl._sampler.restore_dispatch_index(0)
+        pump = asyncio.create_task(ctrl._rollout_pump())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            ctrl._trainer_version = 1
+            drain = asyncio.create_task(ctrl._drain_training_rollouts_for_validation())
+            await asyncio.sleep(0)
+            release.set()
+            await asyncio.wait_for(drain, 2)
+            assert seen == ["ahead", "spare"]
+        finally:
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 def test_filtered_group_can_draw_from_the_next_epoch() -> None:
@@ -1258,6 +1321,7 @@ class TestALostGroupDoesNotStallTheGate:
         ctrl._async_cfg = SimpleNamespace(
             rollout_failure=SimpleNamespace(min_step_batch_fraction=0.5)
         )
+        ctrl._grpo_group_multiple = 1
         return ctrl
 
     @pytest.mark.parametrize(
@@ -1330,6 +1394,7 @@ class TestTargetGroupsForStep:
         )
         ctrl._rollout_runtime.batch_shortfall = dict(shortfall)
         ctrl._dynamic_sampling_enabled = False
+        ctrl._grpo_group_multiple = 1
         return ctrl
 
     def test_an_untouched_step_waits_for_the_configured_batch(self):
@@ -1361,6 +1426,17 @@ class TestTargetGroupsForStep:
         """ceil() with a positive fraction keeps the floor >= 1, so this is caught."""
         ctrl = self._controller(4, {0: 4}, fraction=0.01)
         with pytest.raises(RuntimeError, match="leaving 0"):
+            ctrl._target_groups_for_step(0)
+
+    def test_a_shrunk_step_rounds_down_to_whole_group_multiples(self):
+        """18 prompts, 1 dropped, multiple 3: close on 15 if the floor allows it."""
+        ctrl = self._controller(18, {0: 1}, fraction=0.8)
+        ctrl._grpo_group_multiple = 3
+        assert ctrl._target_groups_for_step(0) == 15
+
+        ctrl = self._controller(18, {0: 1}, fraction=0.9)
+        ctrl._grpo_group_multiple = 3
+        with pytest.raises(RuntimeError, match="so 2 more cannot train"):
             ctrl._target_groups_for_step(0)
 
     def test_a_fraction_of_one_forbids_shrinking_at_all(self):
@@ -1758,7 +1834,8 @@ def test_min_valid_fraction_counts_rollouts_independently_of_segments(
     ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
     ctrl._master_config = SimpleNamespace(
         token_capture=SimpleNamespace(
-            min_valid_fraction_per_group=threshold, forest_training=forest_training
+            min_valid_fraction_per_group=threshold,
+            forest=SimpleNamespace(enabled=forest_training),
         ),
     )
 
@@ -1792,7 +1869,7 @@ def test_below_valid_fraction_outcome_substitutes_or_closes_short(
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=0.8, forest_training=False
+                min_valid_fraction_per_group=0.8, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -1879,7 +1956,7 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=None, forest_training=False
+                min_valid_fraction_per_group=None, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -1969,7 +2046,7 @@ def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=0.8, forest_training=False
+                min_valid_fraction_per_group=0.8, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -2147,7 +2224,7 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
             grpo=GRPOConfig.model_construct(max_num_epochs=1, num_prompts_per_step=1),
             token_capture=SimpleNamespace(
                 min_valid_fraction_per_group=None,
-                forest_training=False,
+                forest=SimpleNamespace(enabled=False),
                 staging_partition="staging",
             ),
         )
@@ -2657,12 +2734,12 @@ def test_rollout_pump_writes_expected_tq_data(
     for tag in tags:
         assert tag["weight_version"] == 0
         assert tag["prompt_idx"] == input_sample["idx"]
-        # Tag schema: recovery identity, the prompt-group key the advantage
-        # stage reduces over, and per-row violation counts.
+        assert tag["rollout_category"] == input_sample["task_name"]
         assert set(tag) == {
             "weight_version",
             "prompt_idx",
             "group_id",
+            "rollout_category",
             "num_invalid_tool_calls",
             "num_malformed_thinking",
             "num_assistant_messages",
