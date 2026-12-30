@@ -25,7 +25,7 @@ from nemo_rl.environments.interfaces import (
     EnvironmentInterface,
     EnvironmentReturn,
 )
-from nemo_rl.environments.utils import chunk_list_to_workers
+from nemo_rl.environments.utils import ENV_ACTOR_MAX_RESTARTS, chunk_list_to_workers
 
 
 class CodeJaccardEnvConfig(BaseModel, extra="allow"):
@@ -144,7 +144,9 @@ class CodeJaccardVerifyWorker:
         return min(1.0, max(0.0, final_score))
 
 
-@ray.remote(max_restarts=-1, max_task_retries=-1)  # pragma: no cover
+@ray.remote(
+    max_restarts=ENV_ACTOR_MAX_RESTARTS, max_task_retries=ENV_ACTOR_MAX_RESTARTS
+)  # pragma: no cover
 class CodeJaccardEnvironment(EnvironmentInterface[CodeJaccardEnvironmentMetadata]):
     """Environment for evaluating code responses using Jaccard similarity."""
 
