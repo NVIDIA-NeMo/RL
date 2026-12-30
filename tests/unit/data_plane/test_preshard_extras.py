@@ -27,6 +27,7 @@ identity preserved across shards).
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from nemo_rl.data_plane import KVBatchMeta
@@ -184,6 +185,23 @@ def test_shard_meta_for_dp_unsorted_round_trip():
     aggregated = torch.tensor([_meta(n).sample_ids.index(k) for k in flat])
     restored = aggregated[torch.tensor(unsorted)]
     assert restored.tolist() == list(range(n))
+
+
+@pytest.mark.parametrize("length,budget", [(17, 16), (17, 18), (18, 18)])
+def test_dynamic_plan_rejects_oversized_sample(length, budget):
+    meta = _meta(2)
+    meta.sequence_lengths = [1, length]
+    with pytest.raises(ValueError, match="Padded sequence length 20 exceeds"):
+        shard_meta_for_dp(
+            meta,
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": budget,
+            },
+        )
 
 
 # ── meta utility helpers ──────────────────────────────────────────────

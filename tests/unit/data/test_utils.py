@@ -29,7 +29,7 @@ import torch
 import yaml
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-from nemo_rl.data.datasets import extract_necessary_env_names
+from nemo_rl.config.utils import get_required_env_names
 from nemo_rl.data.utils import (
     _combine_agent_name_sources,
     get_train_dataset_name,
@@ -111,11 +111,11 @@ def _write_checkpoint(
 
 
 # ---------------------------------------------------------------------------
-# extract_necessary_env_names
+# get_required_env_names
 # ---------------------------------------------------------------------------
 
 
-def test_extract_necessary_env_names_handles_dataset_lists():
+def test_get_required_env_names_handles_dataset_lists():
     data_config = {
         "train": [
             {"dataset_name": "train-a", "env_name": "math"},
@@ -128,7 +128,7 @@ def test_extract_necessary_env_names_handles_dataset_lists():
         "default": {"env_name": "default-env"},
     }
 
-    assert set(extract_necessary_env_names(data_config)) == {
+    assert set(get_required_env_names(data_config)) == {
         "math",
         "reward_model",
         "code",
@@ -136,14 +136,14 @@ def test_extract_necessary_env_names_handles_dataset_lists():
     }
 
 
-def test_extract_necessary_env_names_ignores_missing_or_none_entries():
+def test_get_required_env_names_ignores_missing_or_none_entries():
     data_config = {
         "train": [{"dataset_name": "train"}, None],
         "validation": None,
         "default": None,
     }
 
-    assert extract_necessary_env_names(data_config) == []
+    assert get_required_env_names(data_config) == []
 
 
 def test_setup_response_data_skips_all_validation_sources(

@@ -15,7 +15,7 @@
 import os
 import warnings
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, get_args
 from unittest.mock import patch
@@ -31,10 +31,9 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.utils import CoreEngineProcManager
 
-from nemo_rl.models.generation.vllm.config import (
+from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
-    resolve_vllm_kv_cache_dtype,
 )
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     MXFP8_SCALE_SUFFIX,
@@ -282,10 +281,8 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
     global global_fp8_config
     # Determine if we're using FP8 weights based on precision setting
     use_fp8_weights = vllm_cfg.get("precision") == "fp8"
-    if vllm_cfg.get("is_mx") and not use_fp8_weights:
-        raise ValueError("is_mx=True requires precision='fp8'")
     config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
-    kv_cache_dtype = resolve_vllm_kv_cache_dtype(vllm_cfg)
+    kv_cache_dtype = vllm_cfg["kv_cache_dtype"]
     if kv_cache_dtype == "fp8_per_token_head":
         # vLLM is an optional dependency outside generation workers.
         from vllm.config.cache import CacheDType
@@ -294,19 +291,6 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
             raise ValueError(
                 "fp8_per_token_head requires vLLM with fp8_per_token_head support"
             )
-
-    # Validate configuration: kv_cache_dtype
-    supported_kv_cache_dtypes = [
-        "auto",
-        "fp8",
-        "fp8_e4m3",
-        "fp8_ds_mla",
-        "fp8_per_token_head",
-    ]
-    if kv_cache_dtype not in supported_kv_cache_dtypes:
-        raise ValueError(
-            f"kv_cache_dtype must be one of {supported_kv_cache_dtypes}, but got {kv_cache_dtype}"
-        )
 
     # Sparse MLA canonicalizes every quantized cache to fp8_ds_mla inside the
     # worker. Reject spellings that would make the driver try to synchronize
@@ -321,32 +305,9 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
             f"FP8 KV cache, but got {kv_cache_dtype!r}."
         )
 
-    # Validate configuration: kv_cache_dtype=fp8 requires precision=fp8
-    if kv_cache_dtype.startswith("fp8") and not use_fp8_weights:
-        raise ValueError(
-            f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'. "
-            "FP8 KV cache can only be used together with FP8 model weights."
-        )
-
-    if use_fp8_weights:
-        is_mx = bool(vllm_cfg.get("is_mx"))
-    else:
-        is_mx = False
+    is_mx = bool(vllm_cfg.get("is_mx"))
     quantization_ignore_patterns = vllm_cfg.get("quantization_ignore_patterns")
     if quantization_ignore_patterns is not None:
-        if not is_mx:
-            raise ValueError("quantization_ignore_patterns requires is_mx=True")
-        if isinstance(quantization_ignore_patterns, (str, bytes)) or not isinstance(
-            quantization_ignore_patterns, Sequence
-        ):
-            raise ValueError("quantization_ignore_patterns must be a list of strings")
-        if any(
-            not isinstance(pattern, str) or not pattern.strip()
-            for pattern in quantization_ignore_patterns
-        ):
-            raise ValueError(
-                "quantization_ignore_patterns must contain non-empty strings"
-            )
         quantization_ignore_patterns = [
             pattern.strip() for pattern in quantization_ignore_patterns
         ]
@@ -383,12 +344,6 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
     if is_mx:
         fp8_config_kwargs["is_mx"] = True
         fp8_config_kwargs["refit_prequantize"] = bool(vllm_cfg.get("refit_prequantize"))
-        if vllm_cfg.get("pow2_weight_scaling_factors") is False:
-            raise ValueError("only pow2 weight scaling factors are supported for MXFP8")
-        if vllm_cfg.get("pow2_activation_scaling_factors") is False:
-            raise ValueError(
-                "only pow2 activation scaling factors are supported for MXFP8"
-            )
     else:
         fp8_config_kwargs["is_mx"] = False
         fp8_config_kwargs["use_weight_pow2_scale"] = vllm_cfg.get(
@@ -1406,9 +1361,9 @@ def process_weights_after_loading_moe(self, layer) -> None:
     Preserve parameter storage when the converted layout is compatible, and retain
     weight_loader when the backend requires a different shape or dtype.
 
-    Updated for vLLM >= 0.25, which passes a RoutedExperts module as `layer` and
-    sets up the MoE kernel via make_fp8_moe_kernel(routing_tables=...); 0.29
-    dropped the kernel factory's `layer=` kwarg.
+    vLLM passes a RoutedExperts module as `layer`. The kernel is built once, on
+    the first load, by vLLM's own `_init_moe_kernel`; refits copy into the same
+    storage and keep it.
     """
     from vllm.model_executor.layers.quantization.fp8 import (
         convert_to_fp8_moe_kernel_format,
@@ -1421,10 +1376,10 @@ def process_weights_after_loading_moe(self, layer) -> None:
     w13_input_scale = layer.w13_input_scale
     w2_input_scale = layer.w2_input_scale
 
-    # Use vLLM's backend-specific weight conversion (handles deepgemm,
-    # flashinfer, triton, etc. based on self.fp8_backend).
+    # Use vLLM's weight conversion for the selected experts (vLLM 0.35 picks
+    # it by experts class, not by fp8_backend).
     w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-        fp8_backend=self.fp8_backend,
+        experts_cls=self.experts_cls,
         layer=layer,
         w13=w13,
         w2=w2,
@@ -1460,18 +1415,11 @@ def process_weights_after_loading_moe(self, layer) -> None:
     # but without replace_parameter). Gate on is None, not hasattr, because
     # FusedMoEMethodBase.__init__ always sets moe_kernel=None. Also skips refit
     # calls (finalize_layerwise_reload) which lack set_current_vllm_config context.
+    # vLLM 0.35's _init_moe_kernel also runs the experts' own load hooks
+    # (process_weights_after_loading, keep_constants).
     self.moe_quant_config = self.get_fused_moe_quant_config(layer)
     if self.moe_quant_config and self.moe_kernel is None:
-        from vllm.model_executor.layers.quantization.fp8 import make_fp8_moe_kernel
-
-        assert self.experts_cls is not None
-        self.moe_kernel = make_fp8_moe_kernel(
-            moe_quant_config=self.moe_quant_config,
-            moe_config=self.moe,
-            fp8_backend=self.fp8_backend,
-            experts_cls=self.experts_cls,
-            routing_tables=layer._expert_routing_tables(),
-        )
+        self._init_moe_kernel(layer)
 
 
 def _mxfp8_moe_row_permutations(
@@ -1818,6 +1766,9 @@ def process_weights_after_loading_mxfp8_moe(self, layer) -> None:
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        # The experts' own load hooks, as vLLM 0.35's MXFP8 methods run them.
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.keep_constants(layer)
     else:
         assert self.moe_quant_config is not None
         for kernel_scale, runtime_scale, scale_name in (

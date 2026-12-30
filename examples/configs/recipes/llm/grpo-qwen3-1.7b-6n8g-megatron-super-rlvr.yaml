@@ -42,8 +42,6 @@ policy:
       reasoning_parser_plugin: null
       http_server_serving_chat_kwargs:
         reasoning_parser: deepseek_r1
-    vllm_kwargs:
-      mamba_cache_mode: "none"
 
 data:
   train:
@@ -55,6 +53,7 @@ env:
   nemo_gym:
     uv_venv_dir: "${oc.env:HF_HOME}/gym_venvs"
     num_gpu_nodes: 5
+    server_spinup_timeout_seconds: 1800
     genrm_compare_resources_server:
       resources_servers:
         genrm_compare:

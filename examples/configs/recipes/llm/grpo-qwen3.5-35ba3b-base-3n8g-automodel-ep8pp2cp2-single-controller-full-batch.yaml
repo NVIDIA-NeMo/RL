@@ -1,0 +1,12 @@
+defaults: ./grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2-single-controller-full-batch.yaml
+policy:
+  # HybridEP requires a multiple of 64 tokens per CP rank.
+  make_sequence_length_divisible_by: 128
+  automodel_cfg:
+    context_parallel_size: 2
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2cp2-single-controller-full-batch
+logger:
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2cp2-single-controller-full-batch
+  wandb:
+    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep8pp2cp2-single-controller-full-batch

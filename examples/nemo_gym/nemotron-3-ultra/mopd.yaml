@@ -12,7 +12,7 @@
 # Optional teachers (each defaults to `${_teachers.general}` when unset):
 #   - rlhf       (RLHF Teacher output)
 #   - ifbench    (IFBench Teacher output; also serves omniscience/multichallenge)
-#   - reasoning  (Reasoning Teacher output; also serves ns_tools/code/math/mcqa)
+#   - reasoning  (Reasoning Teacher output; also serves code/math/mcqa)
 #   - swe        (SWE Teacher output; also serves agentic and pivot/tool-use roles)
 #
 # Production MOPD also distinguishes agentic-safety / gdpval / search /
@@ -496,8 +496,6 @@ env:
       - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
       - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
       - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
-      - resources_servers/ns_tools/configs/ns_tools.yaml
-      - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
       # swerl_gen disabled: requires Apptainer/Singularity (not available on aarch64)
       # - resources_servers/swerl_gen/configs/swerl_gen.yaml
       - resources_servers/multichallenge/configs/multichallenge.yaml
@@ -753,11 +751,6 @@ env:
           unit_test_timeout_secs: 10
           debug: false
 
-    math_formal_lean_refinement_agent:
-      responses_api_agents:
-        proof_refinement_agent:
-          max_correction_turns: 2
-
     # swe_agents_train:
     #   responses_api_agents:
     #     swe_agents:
@@ -824,7 +817,7 @@ reward_penalties:
 #   - general    = Student RLVR output (also the MOPD student)
 #   - rlhf       = RLHF Teacher output            (genrm_* agents)
 #   - ifbench    = IFBench Teacher output         (instruction_following, abstention, multichallenge)
-#   - reasoning  = Reasoning Teacher output       (math, mcqa, equivalence, ns_tools, code, lc_judge)
+#   - reasoning  = Reasoning Teacher output       (math, mcqa, equivalence, code, lc_judge)
 #   - swe        = SWE Teacher output             (swe_*, terminal_multi_harness_*, droid_*, structured_outputs_v3, freeform/citation)
 #
 # Agents below map to one of these five teacher slots. Production also has
@@ -846,12 +839,11 @@ on_policy_distillation:
   use_orm_advantage: false
   orm_advantage_weight: 0.0
   teacher_model_by_agent_name:
-    # Reasoning / math / mcqa / equivalence / lc-judge / ns-tools / code
+    # Reasoning / math / mcqa / equivalence / lc-judge / code
     math_with_judge_simple_agent:            ${_teachers.reasoning}
     equivalence_llm_judge_simple_agent:      ${_teachers.reasoning}
     mcqa_simple_agent:                       ${_teachers.reasoning}
     lc_judge_simple_agent:                   ${_teachers.general}
-    ns_tools_simple_agent:                   ${_teachers.reasoning}
     code_gen_simple_agent:                   ${_teachers.reasoning}
     rdkit_chemistry_agent:                   ${_teachers.general}
 

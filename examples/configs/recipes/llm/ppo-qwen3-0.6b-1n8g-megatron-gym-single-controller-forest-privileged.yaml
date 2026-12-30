@@ -1,0 +1,58 @@
+defaults: ./ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.yaml
+checkpointing:
+  checkpoint_dir: results/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged
+value:
+  max_total_sequence_length: ${add:${policy.max_total_sequence_length}, 384}
+  privileged_value:
+    enabled: true
+    max_total_tokens: 128
+data:
+  # Prepare both splits from the repository root with bash examples/nemo_gym/prepare_forest_privileged_data.sh.
+  train:
+    data_path: tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged/data/train.jsonl
+    repeat: 8
+  validation:
+    data_path: tests/test_suites/llm/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged/data/validation.jsonl
+env:
+  _override_: true
+  math: null
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  should_mask_flagged_samples: true
+  nemo_gym:
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/example_multi_step/configs/example_multi_step.yaml
+    - responses_api_agents/browsecomp_agent/configs/browsecomp_agent.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          uses_reasoning_parser: true
+          extra_body:
+            chat_template_kwargs:
+              enable_thinking: true
+    browsecomp_agent:
+      responses_api_agents:
+        browsecomp_agent:
+          resources_server:
+            type: resources_servers
+            name: example_multi_step_resources_server
+          allow_host_execution: true
+          max_steps: 6
+          keep_rounds: 1
+          max_context_tokens: 0
+          nudge_steps: false
+    browsecomp_agent_environment_server:
+      environment_servers:
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: browsecomp_agent
+logger:
+  log_dir: logs/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged
+  wandb:
+    name: ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest-privileged

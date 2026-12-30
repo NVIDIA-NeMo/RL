@@ -63,6 +63,7 @@ for IS_MODE in ${SC_IS_MODES:-off is tis icepop adaptive-ppo-clip}; do
 
     # The parent recipe uses GSPO; explicitly select the supported token-level
     # objective and ordinary logits path. This smoke is not a convergence test.
+    # Captured top-k is packed, which must change only speed, not these checks.
     SC_TEST_EXP_NAME="$EXP_NAME" RUN_CONVERGENCE_CHECKS=0 bash "$BASE_TEST" \
         ++token_capture.enabled=true \
         ++policy.generation.top_logprobs=16 \
@@ -81,6 +82,8 @@ for IS_MODE in ${SC_IS_MODES:-off is tis icepop adaptive-ppo-clip}; do
         policy.generation.top_k=$TOP_K \
         ++policy.generation.sampler_replay.enabled=$REPLAY \
         ++policy.generation.vllm_cfg.logprobs_mode=processed_logprobs \
+        ++policy.generation.vllm_cfg.flat_logprobs=true \
+        ++policy.generation.vllm_cfg.packed_capture_logprobs=true \
         grpo.max_num_steps=3 \
         "${IS_OVERRIDES[@]}"
 

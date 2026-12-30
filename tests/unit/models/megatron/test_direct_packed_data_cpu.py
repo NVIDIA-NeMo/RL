@@ -124,9 +124,9 @@ def test_direct_packed_bundle_uses_mcore_per_document_cp_sharding() -> None:
     group = MagicMock()
 
     def shard(
-        batch: dict[str, torch.Tensor], *, is_hybrid_cp: bool, cp_group: object
+        batch: dict[str, torch.Tensor], *, dynamic_cp: bool, cp_group: object
     ) -> dict[str, torch.Tensor]:
-        assert is_hybrid_cp is False
+        assert dynamic_cp is False
         assert cp_group is group
         assert batch["cu_seqlens"].tolist() == [[0, 4, 8]]
         for name in bundle:

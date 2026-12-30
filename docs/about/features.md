@@ -20,6 +20,7 @@
 - **GB200** - Container support for GB200.
 - **Muon Optimizer** - Muon optimizer support for SFT/RL. See the [Muon guide](../guides/muon-optimizer.md).
 - **SGLang Inference** - SGLang rollout backend. See the [Generation design doc](../design-docs/generation.md).
+- **TensorRT-LLM Inference** - TensorRT-LLM rollout backend with colocated/non-colocated GRPO, online FP8/MXFP8 MoE refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation. See the [Generation design doc](../design-docs/generation.md#tensorrt-llm-backend).
 - **Speculative Decoding** - Eagle3 draft models for rollout acceleration. See the [Eagle3 guide](../guides/eagle3-speculative-decoding.md).
 - **GDPO** - See [Multi-reward support (GDPO)](../guides/environments.md#multi-reward-support-gdpo) and `examples/configs/gdpo_math_1B.yaml`.
 - **Nemotron-Super** - See the [Nemotron 3 Super guide](../guides/models/nemotron/nemotron-3-super.md).

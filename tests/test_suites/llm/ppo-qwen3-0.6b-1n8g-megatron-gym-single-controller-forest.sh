@@ -63,7 +63,7 @@ rm -rf $CKPT_DIR
 
 for run_spec in "run1 2" "run2 4"; do
     read -r run steps <<< "$run_spec"
-    uv run examples/run_grpo_single_controller.py \
+    uv run examples/run_single_controller.py \
         --config $CONFIG_PATH \
         ppo.max_num_steps=$steps \
         logger.log_dir=$LOG_DIR/$run \
@@ -103,7 +103,9 @@ for run_spec in "run1 1" "run2 2"; do
         "len(data[\"train/loss\"]) == ${expected_policy_steps}" \
         'max(data["train/critic/loss"]) < 1.5' \
         'min(data["train/critic/loss"]) >= 0' \
-        'max(data["train/token_mult_prob_error"]) < 1.05'
+        'max(data["train/token_mult_prob_error"]) < 1.05' \
+        'max(data["train/empty_final_answer_rate"]) <= 1' \
+        'max(data["train/unwanted_token_rate"]) <= 1'
 done
 
 # Eight logical rollouts per step. More valid rows requires a context boundary;

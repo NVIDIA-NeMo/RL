@@ -93,7 +93,7 @@ PY
 # The YAML pins the disaggregated split SingleController requires: one GPU
 # trains the frozen-decoder policy, one hosts async vLLM (TP1) with the capture
 # host.
-uv run --no-sync python examples/run_grpo_single_controller.py \
+uv run --no-sync python examples/run_single_controller.py \
     --config examples/nemo_gym/vlm_grpo_nemotron_omni_clevr_vllm_token_capture_single_controller.yaml \
     policy.megatron_cfg.env_vars.TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \
     policy.generation.max_new_tokens=128 \

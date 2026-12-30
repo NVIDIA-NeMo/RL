@@ -46,7 +46,7 @@ uv run ng_prepare_data "+config_paths=[resources_servers/math_with_judge/configs
 cd -
 
 # Token capture is only wired up on the SingleController path.
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir=$LOG_DIR \

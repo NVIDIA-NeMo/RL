@@ -24,6 +24,7 @@ property that matters: "no group has landed" is the symptom, whatever the cause.
 """
 
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,8 @@ import ray.exceptions
 
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
+from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.rollout_manager import RolloutStats
 from nemo_rl.models.generation.fleet_health import (
@@ -61,6 +64,7 @@ def _make_controller(
     stall_timeout_s: float,
     stall_action: str = "warn",
     gym_subprocess_check: bool = False,
+    gym_unhealthy_threshold: int = 1,
     env_handles=None,
     train_steps: int = 0,
     max_num_steps: int = 100,
@@ -77,6 +81,7 @@ def _make_controller(
             stall_timeout_s=stall_timeout_s,
             stall_action=stall_action,
             gym_subprocess_check=gym_subprocess_check,
+            gym_unhealthy_threshold=gym_unhealthy_threshold,
         ),
         generation_fleet_health=SimpleNamespace(
             probe_timeout_s=1.0, probe_interval_s=probe_interval_s
@@ -89,6 +94,7 @@ def _make_controller(
     ctrl._rollout_manager = SimpleNamespace(stats=stats)
     ctrl._inflight_rollouts = inflight
     ctrl._train_steps = train_steps
+    ctrl._validation_completed_prompts = 0
     ctrl._logger = _RecordingLogger()
     ctrl._env_handles = env_handles if env_handles is not None else {}
     # These tests cover stall detection, not fleet health or gym routing.
@@ -96,6 +102,8 @@ def _make_controller(
     ctrl._generation_router = None
     # No fleet health, so nothing ever reaches DEAD and there is nothing to restart.
     ctrl._engine_supervisor = None
+    # A training run; the simulator tests set their own.
+    ctrl._simulator = None
     return ctrl
 
 
@@ -117,12 +125,78 @@ async def _run_ticks(ctrl, ticks: int):
     return await _run_pump(ctrl._stall_watchdog_pump(), ticks)
 
 
+async def _run_full_ticks(ctrl, ticks: int):
+    """Run the watchdog until ``ticks`` ticks have finished, then cancel it.
+
+    A tick logs its metrics first, so the metrics of the tick after ``ticks`` mean
+    that tick ``ticks`` ran to its end. Unlike ``_run_ticks``, the result does not
+    depend on how soon the process is scheduled.
+    """
+    task = asyncio.ensure_future(ctrl._stall_watchdog_pump())
+    # The bound only ends a pump that stopped ticking.
+    async with asyncio.timeout(5.0):
+        while len(ctrl._logger.metrics) <= ticks and not task.done():
+            await asyncio.sleep(0.001)
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    return task
+
+
 async def _run_probe_ticks(ctrl, ticks: int):
     """Run the fleet probe pump for a bounded number of ticks, then cancel it."""
     return await _run_pump(ctrl._gen_fleet_probe_pump(), ticks)
 
 
 class TestStallDetection:
+    @pytest.mark.parametrize("step", [0, 1])
+    def test_stalled_startup_or_final_validation_can_abort(self, step):
+        async def run():
+            ctrl = _make_controller(
+                stats=RolloutStats(),
+                inflight=0,
+                stall_timeout_s=0.0,
+                stall_action="abort",
+                train_steps=step,
+                max_num_steps=1,
+            )
+            pending = asyncio.Event()
+            ctrl._run_validation = pending.wait
+            validation = asyncio.create_task(ctrl._validate_current_step())
+            try:
+                with pytest.raises(RolloutStall):
+                    await asyncio.wait_for(ctrl._stall_watchdog_pump(), timeout=1)
+            finally:
+                validation.cancel()
+                await asyncio.gather(validation, return_exceptions=True)
+            assert not ctrl._validation_in_progress
+
+        asyncio.run(run())
+
+    def test_completed_validation_prompts_reset_idle_time(self):
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=0.0,
+            stall_action="abort",
+            train_steps=1,
+            max_num_steps=1,
+        )
+        ctrl._validation_in_progress = True
+        log_metrics = ctrl._logger.log_metrics
+
+        def log_and_complete_prompt(*args, **kwargs):
+            log_metrics(*args, **kwargs)
+            ctrl._validation_completed_prompts += 1
+
+        ctrl._logger.log_metrics = log_and_complete_prompt
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert len(ctrl._logger.metrics) >= 5
+        assert all(m["rollout/idle_s"] == 0 for m in ctrl._logger.metrics)
+
     def test_no_stall_is_reported_while_groups_keep_landing(self):
         stats = RolloutStats()
 
@@ -341,6 +415,18 @@ class TestGenerationFleetProbe:
             "every policy worker must be told to stand its refit deadline down once a "
             f"generation shard is confirmed gone; saw {ctrl._stood_down}"
         )
+
+    def test_a_simulator_run_has_no_trainer_deadline_to_stand_down(self, capsys):
+        """The no-op trainer has no policy workers, so a confirmed death reports nothing about them."""
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=99)
+        )
+        ctrl = self._with_fleet(monitor, worker_alive=[True, False])
+        ctrl._simulator = SimulatorConfig()
+        asyncio.run(ctrl._probe_generation_fleet())
+        assert monitor.state_of(1) is ShardState.DEAD
+        assert ctrl._stood_down == []
+        assert "refit:" not in capsys.readouterr().out
 
     def test_a_timeout_leaves_the_deadline_armed(self):
         """The frozen case, and the reason this is keyed on DEATH rather than silence.
@@ -590,7 +676,7 @@ class TestEnvHealthCheck:
             gym_subprocess_check=True,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
         assert calls, "health_check should have been polled"
 
     def test_an_unhealthy_environment_is_named_in_the_error(self):
@@ -637,7 +723,7 @@ class TestEnvHealthCheck:
             env_handles={"nemo_gym": _Handle()},
         )
         # Must complete its ticks rather than blowing up.
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
         out = capsys.readouterr().out
         assert "environment health" in out
         assert "nemo_gym" in out
@@ -667,23 +753,46 @@ class TestEnvHealthCheck:
             gym_subprocess_check=True,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 4))
+        asyncio.run(_run_full_ticks(ctrl, 4))
         # The pump kept ticking despite the environment never answering.
         assert len(ctrl._logger.metrics) >= 2, (
             "watchdog stopped ticking while an environment was wedged"
         )
         assert never_resolves, "the health check was never actually polled"
 
-    def test_environments_without_a_health_check_are_skipped(self):
+    def test_environments_other_than_nemo_gym_are_not_asked(self):
         """Only NeMo-Gym has subprocess servers to lose; math envs must not trip this."""
+        asked = []
+
+        class _Handle:
+            health_check = SimpleNamespace(
+                remote=lambda: _completed(asked.append("math"))
+            )
+
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            # Any reported problem would end the pump with an error.
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={"math": _Handle()},
+        )
+        asyncio.run(_run_full_ticks(ctrl, 2))
+        assert asked == [], "an environment other than nemo_gym was asked"
+
+    def test_a_nemo_gym_entry_without_a_health_check_is_reported(self):
+        """An entry that cannot be asked is a problem, not a healthy environment."""
         ctrl = _make_controller(
             stats=RolloutStats(),
             inflight=0,
             stall_timeout_s=1000.0,
             gym_subprocess_check=True,
-            env_handles={"math": SimpleNamespace()},
+            env_handles={"nemo_gym": SimpleNamespace()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        problems = asyncio.run(ctrl._check_env_health(timeout_s=5.0))
+        assert len(problems) == 1, problems
+        assert "instance 'nemo_gym' reported unhealthy" in problems["nemo_gym"]
 
     def test_the_check_can_be_disabled(self):
         class _Handle:
@@ -695,10 +804,211 @@ class TestEnvHealthCheck:
             stats=RolloutStats(),
             inflight=0,
             stall_timeout_s=1000.0,
+            # Any reported problem would end the pump with an error.
+            stall_action="abort",
             gym_subprocess_check=False,
             env_handles={"nemo_gym": _Handle()},
         )
-        asyncio.run(_run_ticks(ctrl, 2))
+        asyncio.run(_run_full_ticks(ctrl, 2))
+
+    def test_an_unhealthy_actor_of_the_second_shard_is_named_by_its_label(self):
+        """The pump reads a shard set under "nemo_gym" and asks each of its actors.
+
+        Only the actor of the second shard is unhealthy. The tests of
+        ``NemoGymShardSet.check_health`` in
+        ``tests/unit/environments/test_nemo_gym_utils.py`` cover how the actors are
+        asked.
+        """
+        healthy = SimpleNamespace(health_check=SimpleNamespace(remote=_completed))
+        unhealthy = SimpleNamespace(
+            health_check=SimpleNamespace(
+                remote=lambda: _failed(
+                    RuntimeError("Process `search` finished unexpectedly!")
+                )
+            )
+        )
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={
+                "nemo_gym": NemoGymShardSet(
+                    handles={"tools": [healthy], "search": [unhealthy]}
+                )
+            },
+        )
+        with pytest.raises(
+            RuntimeError, match="'nemo_gym' instance 'search' reported unhealthy"
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 2))
+
+
+class TestEnvHealthThreshold:
+    """``gym_unhealthy_threshold`` failed checks in a row of one actor end an ``abort`` run."""
+
+    @staticmethod
+    def _scripted(outcomes: list[bool]) -> tuple[SimpleNamespace, list[bool]]:
+        """Build a NeMo-Gym handle whose checks pass (True) or fail (False) in order.
+
+        The last outcome repeats once the list is used up. The second return value
+        records the outcome of every check that was made.
+        """
+        made: list[bool] = []
+
+        def _check():
+            healthy = outcomes[min(len(made), len(outcomes) - 1)]
+            made.append(healthy)
+            return _completed() if healthy else _failed(RuntimeError("subprocess died"))
+
+        return SimpleNamespace(health_check=SimpleNamespace(remote=_check)), made
+
+    @staticmethod
+    def _aborting(handle: object, **kwargs):
+        """Build a controller under ``stall_action="abort"`` that checks ``handle``."""
+        return _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={"nemo_gym": handle},
+            **kwargs,
+        )
+
+    def test_failed_checks_below_the_threshold_only_warn(self, capsys):
+        handle, made = self._scripted([False, False, True])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        # Must complete its ticks rather than blowing up.
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert made[:3] == [False, False, True]
+        out = capsys.readouterr().out
+        for count in (1, 2):
+            assert (
+                f"(consecutive failed checks: {count}, "
+                "run ends at gym_unhealthy_threshold=3)"
+            ) in out
+        # Both failed checks print a warning that names the actor and the reason.
+        named = out.count(
+            "WARNING: environment health -- environment 'nemo_gym' instance "
+            "'nemo_gym' reported unhealthy: subprocess died ("
+        )
+        assert named == 2, out
+
+    def test_the_run_ends_at_the_threshold(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        assert made == [False, False, False]
+
+    def test_a_passing_check_resets_the_count(self):
+        """The run ends at two failures in a row, not at the second failure overall."""
+        handle, made = self._scripted([False, True, False, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=2)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 6))
+
+        assert made == [False, True, False, False]
+
+    def test_a_passing_check_sets_the_count_to_zero(self):
+        """After a passing check the run needs the full threshold of failed checks again."""
+        handle, made = self._scripted([False, False, True, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 8))
+
+        assert made == [False, False, True, False, False, False]
+
+    def test_actors_that_fail_in_one_tick_count_once(self):
+        """Two actors that fail in the same tick each add one to their own count."""
+        tools, tools_made = self._scripted([False])
+        search, search_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=2,
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 4))
+
+        # Each actor failed in both ticks, so each count reached 2 at the second tick.
+        assert tools_made == [False, False]
+        assert search_made == [False, False]
+
+    def test_actors_that_fail_in_turn_do_not_add_up(self):
+        """Each actor needs its own failed checks in a row to end the run."""
+        tools, tools_made = self._scripted([False, True] * 10)
+        search, search_made = self._scripted([True, False] * 10)
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        asyncio.run(_run_full_ticks(ctrl, 10))
+
+        assert len(tools_made) >= 10 and len(search_made) >= 10
+
+    def test_each_count_follows_its_own_actors_problem(self):
+        """The error states each failing actor's own count after that actor's problem."""
+        search, search_made = self._scripted([True, True, False])
+        tools, tools_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"search": [search], "tools": [tools]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        # tools reaches the threshold at the third tick, the first failed check of search.
+        assert tools_made == [False, False, False]
+        assert search_made == [True, True, False]
+        error = str(raised.value)
+        assert (
+            "instance 'search' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 1, gym_unhealthy_threshold=3)"
+        ) in error
+        assert (
+            "instance 'tools' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+        ) in error
+
+    def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=1)
+
+        with pytest.raises(RuntimeError, match="environment health check failed"):
+            asyncio.run(_run_full_ticks(ctrl, 3))
+
+        assert made == [False]
 
 
 def _completed(_value=None):

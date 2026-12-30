@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from nemo_rl.algorithms.single_controller_utils.config import TokenCaptureConfig
+from nemo_rl.algorithms.single_controller_utils.config import ForestConfig
 from nemo_rl.environments.call_selection import (
     SelectionPolicy,
     resolve_selection_policy,
@@ -35,11 +35,9 @@ def test_external_selection_policy(
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     name = "custom_selection:choose"
-    config = TokenCaptureConfig(forest_training=True, selection_policy=name)
+    config = ForestConfig(enabled=True, selection_policy=name)
     select = resolve_selection_policy(config.selection_policy)
     assert select([], {"terminal_response_id": "served-id"}) == ([], "served-id")
-    with pytest.raises(ValueError, match="requires forest_training"):
-        TokenCaptureConfig(selection_policy=name)
 
 
 @pytest.mark.parametrize(
@@ -57,4 +55,4 @@ def test_external_selection_policy(
 )
 def test_bad_selection_policy_fails_in_config(name: str, error: str) -> None:
     with pytest.raises(ValueError, match=error):
-        TokenCaptureConfig(forest_training=True, selection_policy=name)
+        ForestConfig(enabled=True, selection_policy=name)

@@ -14,6 +14,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
+import pytest
 import torch
 
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -24,6 +27,32 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
+
+
+def test_pack_payload_preserves_category_on_masked_and_valid_rows() -> None:
+    _, _, tags = pack_payload(
+        {
+            "input_ids": torch.ones((2, 3), dtype=torch.long),
+            "input_lengths": torch.tensor([3, 3]),
+            "sample_mask": torch.tensor([1.0, 0.0]),
+        },
+        weight_version=3,
+        group_id="group",
+        prompt_idx=4,
+        rollout_category="ifbench/v1",
+    )
+    assert (
+        tags
+        == [
+            {
+                "weight_version": 3,
+                "prompt_idx": 4,
+                "rollout_category": "ifbench/v1",
+                "group_id": "group",
+            }
+        ]
+        * 2
+    )
 
 
 def _routes(start: int, count: int) -> torch.Tensor:
@@ -402,6 +431,110 @@ def test_record_to_train_batch_broadcasts_prompt_loss_multiplier() -> None:
         prompt_idx=17,
     )
     assert torch.equal(fields["sample_mask"], expected)
+
+
+@pytest.mark.parametrize(
+    "policy_failure_kinds, expected",
+    [
+        # exclude_infra: the evaluator error (masked, no kind) and the judge
+        # failure lose their dataset weight; the policy-caused timeout keeps it.
+        (frozenset({"agent_timeout"}), [0.25, 0.0, 0.0, 0.25]),
+        # include/exclude: weights untouched.
+        (None, [0.25, 0.25, 0.25, 0.25]),
+    ],
+)
+def test_record_to_train_batch_zeroes_infra_failure_weights(
+    policy_failure_kinds, expected
+) -> None:
+    completions = [_completion(route_start=10 * i, reward=1.0) for i in range(4)]
+    completions[1].env_extras = {"mask_sample": True}
+    completions[2].env_extras = {"mask_sample": True, "failure_kind": "judge_failed"}
+    completions[3].env_extras = {"mask_sample": True, "failure_kind": "agent_timeout"}
+
+    train_batch = record_to_train_batch(
+        _record(completions, loss_multiplier=0.25),
+        pad_value_dict={"token_ids": 0, "input_ids": 0},
+        include_message_violation_fields=False,
+        policy_failure_kinds=policy_failure_kinds,
+    )
+
+    assert train_batch["sample_mask"].tolist() == expected
+    assert train_batch["is_placeholder"].tolist() == [False] * 4
+    # The raw environment flag is carried unchanged either way.
+    assert train_batch["mask_sample"].tolist() == [False, True, True, True]
+
+
+def test_record_to_train_batch_writes_reward_component_columns() -> None:
+    record = _record(
+        [
+            replace(
+                _completion(route_start=10, reward=1.5),
+                reward_components={"reward/format": 0.5, "reward/correctness": 1.0},
+            ),
+            replace(
+                _completion(route_start=30, reward=0.25),
+                reward_components={"reward/correctness": 0.0, "reward/format": 0.25},
+            ),
+        ]
+    )
+
+    train_batch = record_to_train_batch(
+        record,
+        pad_value_dict={"token_ids": 0, "input_ids": 0},
+        include_message_violation_fields=False,
+    )
+    _, fields, _ = pack_payload(
+        train_batch,
+        weight_version=3,
+        group_id="group",
+        prompt_idx=17,
+    )
+
+    assert torch.equal(fields["reward/correctness"], torch.tensor([1.0, 0.0]))
+    assert torch.equal(fields["reward/format"], torch.tensor([0.5, 0.25]))
+    assert torch.equal(fields["total_reward"], torch.tensor([1.5, 0.25]))
+
+
+def test_record_to_train_batch_omits_reward_components_for_single_reward() -> None:
+    train_batch = record_to_train_batch(
+        _record([_completion(route_start=10, reward=1.0)]),
+        pad_value_dict={"token_ids": 0, "input_ids": 0},
+        include_message_violation_fields=False,
+    )
+
+    assert not [key for key in train_batch if key.startswith("reward/")]
+
+
+@pytest.mark.parametrize(
+    ("components", "match"),
+    [
+        (
+            [{"reward/correctness": 1.0}, {"reward/format": 1.0}],
+            "share the same reward components",
+        ),
+        ([{"reward/correctness": 1.0}, None], "share the same reward components"),
+        ([{"correctness": 1.0}, {"correctness": 0.0}], "start with 'reward/'"),
+    ],
+)
+def test_record_to_train_batch_rejects_invalid_reward_components(
+    components: list[dict[str, float] | None], match: str
+) -> None:
+    record = _record(
+        [
+            replace(
+                _completion(route_start=10 + 20 * i, reward=1.0),
+                reward_components=reward_components,
+            )
+            for i, reward_components in enumerate(components)
+        ]
+    )
+
+    with pytest.raises(ValueError, match=match):
+        record_to_train_batch(
+            record,
+            pad_value_dict={"token_ids": 0, "input_ids": 0},
+            include_message_violation_fields=False,
+        )
 
 
 def _failed_completion() -> Completion:

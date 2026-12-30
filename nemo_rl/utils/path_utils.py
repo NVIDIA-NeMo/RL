@@ -16,10 +16,7 @@
 import os
 import shutil
 from pathlib import Path
-from typing import Any
-
-import multistorageclient as msc
-import torch
+from typing import Any, cast
 
 
 def is_msc_path(path: str | os.PathLike[str]) -> bool:
@@ -49,21 +46,32 @@ def checkpoint_abspath(path: str | os.PathLike[str]) -> str:
 def save_checkpoint_object(value: Any, path: str | os.PathLike[str]) -> None:
     """Save controller checkpoint state beside local or MSC model shards."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         msc.torch.save(value, str(path))
     else:
+        import torch
+
         torch.save(value, path)
 
 
 def load_checkpoint_object(path: str | os.PathLike[str], **kwargs: Any) -> Any:
     """Load controller checkpoint state saved by ``save_checkpoint_object``."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         return msc.torch.load(str(path), **kwargs)
+
+    import torch
+
     return torch.load(path, **kwargs)
 
 
 def path_exists(path: str | os.PathLike[str]) -> bool:
     """``os.path.exists`` that also understands ``msc://`` URLs."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         return msc.os.path.exists(str(path))
     return os.path.exists(path)
 
@@ -71,13 +79,20 @@ def path_exists(path: str | os.PathLike[str]) -> bool:
 def open_path(path: str | os.PathLike[str], mode: str = "r") -> Any:
     """``open`` that also understands ``msc://`` URLs."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         return msc.open(str(path), mode)
     return open(path, mode)
 
 
 def as_path(path: str | os.PathLike[str]) -> Path:
     """``Path(path)``, or the MSC path class for ``msc://`` URLs."""
-    return (msc.Path if is_msc_path(path) else Path)(path)
+    if is_msc_path(path):
+        import multistorageclient as msc
+
+        # MSC implements the pathlib operations used by checkpoint callers.
+        return cast(Path, msc.Path(path))
+    return Path(path)
 
 
 def path_isdir(path: str | os.PathLike[str], strict: bool = True) -> bool:
@@ -86,6 +101,8 @@ def path_isdir(path: str | os.PathLike[str], strict: bool = True) -> bool:
     ``strict=False`` treats a missing MSC prefix as "not a directory" instead of raising.
     """
     if is_msc_path(path):
+        import multistorageclient as msc
+
         return msc.os.path.isdir(str(path), strict=strict)
     return os.path.isdir(path)
 
@@ -93,6 +110,8 @@ def path_isdir(path: str | os.PathLike[str], strict: bool = True) -> bool:
 def listdir(path: str | os.PathLike[str]) -> list[str]:
     """``os.listdir`` that also understands ``msc://`` URLs."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         return [entry.name for entry in msc.Path(str(path)).iterdir()]
     return os.listdir(path)
 
@@ -100,6 +119,8 @@ def listdir(path: str | os.PathLike[str]) -> list[str]:
 def rmtree(path: str | os.PathLike[str]) -> None:
     """``shutil.rmtree`` that also understands ``msc://`` URLs."""
     if is_msc_path(path):
+        import multistorageclient as msc
+
         msc.delete(str(path), recursive=True)
     else:
         shutil.rmtree(path)

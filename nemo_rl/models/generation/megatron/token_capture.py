@@ -47,7 +47,10 @@ from nemo_rl.experience.route_assembly import (
     ROUTE_MISSING_SENTINEL,
     boundary_route_rows,
 )
-from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
+from nemo_rl.models.generation.openai_server_utils import (
+    ThinkTagIds,
+    replace_prefix_tokens,
+)
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 if TYPE_CHECKING:
@@ -132,7 +135,10 @@ class TQMegatronPromptPreparer:
     ``offload_params``.
     """
 
-    def __init__(self, source: TQTokenSource) -> None:
+    def __init__(
+        self, source: TQTokenSource, *, thinking_markers: ThinkTagIds | None = None
+    ) -> None:
+        self._thinking_markers = thinking_markers
         # Same cached chain resolution as the vLLM worker (see ChainPrefixCache).
         self._chain_prefix = ChainPrefixCache(source)
 
@@ -268,6 +274,7 @@ class TQMegatronPromptPreparer:
                 template_prefix_token_ids=template_prefix_token_ids,
                 template_token_ids=prompt,
                 eos_token_id=eos_token_ids,
+                thinking_markers=self._thinking_markers,
             )
         elif admission.staging_chain:
             raise ValueError(

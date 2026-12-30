@@ -22,7 +22,7 @@ token-in/token-out via ``generate(input_ids)`` and never re-templates messages,
 so it has no retokenization drift to correct.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,6 +49,15 @@ class PrefixSplice:
     template_cut_start: int
 
 
+@dataclass(frozen=True, kw_only=True)
+class ThinkTagIds:
+    """Single-token thinking tags and the optional ChatML end used for reward checks."""
+
+    open: int
+    close: int
+    turn_end: int | None
+
+
 def replace_prefix_tokens(
     tokenizer: Any,
     model_prefix_token_ids: list[int],
@@ -56,6 +65,7 @@ def replace_prefix_tokens(
     template_token_ids: list[int],
     *,
     eos_token_id: int | Collection[int],
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Replace a rendered history with the exact previously generated tokens.
 
@@ -68,7 +78,60 @@ def replace_prefix_tokens(
         template_prefix_token_ids=template_prefix_token_ids,
         template_token_ids=template_token_ids,
         eos_token_id=eos_token_id,
+        thinking_markers=thinking_markers,
     ).token_ids
+
+
+def thinking_marker_ids(
+    tokenizer: Any, tags: Sequence[str] = ("<think>", "</think>")
+) -> ThinkTagIds | None:
+    """Resolve the configured opening and closing tags from the added vocabulary."""
+    get_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if not callable(get_vocab):
+        return None
+    try:
+        added = get_vocab()
+    except NotImplementedError:
+        return None
+    if not isinstance(added, Mapping):
+        return None
+    if len(tags) != 2 or not all(tag in added for tag in tags):
+        return None
+    return ThinkTagIds(
+        open=added[tags[0]], close=added[tags[1]], turn_end=added.get("<|im_end|>")
+    )
+
+
+def _needs_thinking_close(
+    *,
+    markers: ThinkTagIds | None,
+    sampled: list[int],
+    history: list[int],
+    rendered: list[int],
+    boundary: int,
+    stops: Collection[int],
+) -> bool:
+    """Keep a template-supplied closing tag only for an open thinking block in the last turn."""
+    if not markers or boundary < 1:
+        return False
+    if rendered[boundary - 1] != markers.close:
+        return False
+    # Compare at the last turn boundary, before any trailing template separators.
+    history_end = next(
+        (i for i in range(len(history) - 1, -1, -1) if history[i] in stops), -1
+    )
+    if history_end < 1 or history[history_end - 1 : history_end + 1] != [
+        markers.close,
+        rendered[boundary],
+    ]:
+        return False
+    # A prior turn's opening tag cannot authorize a close in this one.
+    for token in reversed(sampled):
+        if token in stops or token == markers.close:
+            return False
+        if token == markers.open:
+            return True
+    return False
 
 
 def splice_prefix_tokens(
@@ -78,6 +141,7 @@ def splice_prefix_tokens(
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
     eos_token_id: int | Collection[int],
+    thinking_markers: ThinkTagIds | None = None,
 ) -> PrefixSplice:
     """This is a subroutine used inside the OpenAI-compatible Chat Completion server.
 
@@ -145,6 +209,11 @@ def splice_prefix_tokens(
     and when the model's prefix ends on one of them that exact id is kept in
     place of the template's, so the spliced prompt still starts with the
     model's tokens verbatim.
+
+    After a thinking cutoff, both renders must place the closing tag immediately
+    before the same turn-end token. With intervening separators
+    (as in qwen3_history.jinja) or no explicit thinking_markers, restore only
+    the turn boundary. The tokenizer is used solely for error diagnostics.
     """
     if not model_prefix_token_ids:
         return PrefixSplice(template_token_ids, 0, 0)
@@ -190,6 +259,17 @@ def splice_prefix_tokens(
                 f"Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}"
             )
         raise AssertionError(message)
+
+    if not model_ended_on_eos and _needs_thinking_close(
+        markers=thinking_markers,
+        sampled=model_prefix_token_ids,
+        history=template_prefix_token_ids,
+        rendered=template_token_ids,
+        boundary=template_cut_start,
+        stops=eos_token_ids,
+    ):
+        # Shift the source coordinate too, so later multimodal offsets stay aligned.
+        template_cut_start -= 1
 
     boundary = (
         [model_prefix_token_ids[model_cut_end]]

@@ -1,0 +1,11 @@
+# stacked-pr-updates-check-own-commits-and-lower-prs
+
+> When re-checking an upper PR in a stack, compare only its own commits, pin the base at the merge base, and check lower PRs and hidden stacks for changes that make a staged comment stale
+
+1. **The upper PR's diff can grow without the author touching it.** When its base branch is rebased or gets new commits, GitHub's file list includes the lower PRs' changes. Never review that growth as new work. Compare only the PR's own commits (`range-diff <old-base>..<old-head> <new-base>..<new-head>`). A PR whose base ref moved but whose head did not is unchanged. **Pin the review base at the merge base of the base branch and the head, never the base branch's current tip**: after the lower PR gets fix commits, its tip is no longer this PR's parent, and a diff taken there makes the PR look like it reverts the lower PR's fixes.
+2. **A staged or published comment can go stale because of a lower PR.** Before saying "nothing changed", fetch every lower PR (head, recent commits, replies on threads the upper review depends on). A lower PR can implement the change the upper comment proposes, move the code it anchors on, or fix the bug.
+3. **A hidden stack counts too.** A PR can target `main` and still carry another open PR's commits (check with `merge-base --is-ancestor <other-head> <this-head>`). Comments on those files belong only on the other PR's review. Read the live reviews on the siblings (published and pending) and drop repeats. Note the merge-order risk: if the carrier merges first, its squash lands the other PR's commits without that review's fixes.
+
+**Why:** On #4655 the PR was unchanged for 4 days, but a lower PR implemented what C8 waited for and moved the code C9 pointed at. On #5223 the review base was pinned at the lower PR's newer tip instead of the merge base, so the base snapshot was wrong. #5150 targeted main but carried #5145's commits.
+**How to apply:** on every update check, run `gh pr view <n> --json headRefOid,baseRefOid,commits` for this PR and each lower PR; range-diff only the PR's own commits; for each staged comment, check whether a lower PR has done, moved or obsoleted it, and edit or move the comment before publishing.
+**Seen:** #4655 C8/C9, #5223, #5150

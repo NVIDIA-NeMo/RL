@@ -36,6 +36,9 @@ run_test() {
 
 run_test fast uv run --no-sync bash ./tests/functional/audio_grpo_megatron.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_megatron.sh
+run_test fast uv run --no-sync bash ./tests/functional/grpo_megatron.sh \
+    policy.megatron_cfg.pipeline_model_parallel_size=2 \
+    policy.generation.temperature=0.8
 run_test      uv run --no-sync bash ./tests/functional/grpo_megatron_mbridge_restore.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_megatron_eagle3_online.sh
 

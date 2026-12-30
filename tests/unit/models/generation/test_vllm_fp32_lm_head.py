@@ -19,11 +19,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from nemo_rl.models.generation.vllm.config import (
-    LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR,
-    vllm_fp32_lm_head_enabled,
-)
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
+from nemo_rl.models.generation.vllm.config import vllm_fp32_lm_head_enabled
 from nemo_rl.models.generation.vllm.vllm_worker import _apply_fp32_lm_head
+from tests.unit.models.generation.config_validation import check_generation
 
 
 @pytest.mark.parametrize(
@@ -59,20 +58,31 @@ def test_fp32_lm_head_disabled_leaves_overrides_alone(vllm_cfg):
     assert vllm_kwargs["hf_overrides"] == {"max_position_embeddings": 8192}
 
 
-def test_fp32_lm_head_accepts_a_matching_head_dtype_override():
-    vllm_kwargs = {"hf_overrides": {"head_dtype": "float32"}}
-
-    _apply_fp32_lm_head({"fp32_lm_head": True}, vllm_kwargs)
-
-    assert vllm_kwargs["hf_overrides"] == {"head_dtype": "float32"}
+@pytest.mark.parametrize(
+    ("fp32_lm_head", "head_dtype"), [(True, "float32"), (False, "bfloat16")]
+)
+def test_eval_allows_compatible_head_dtype(fp32_lm_head, head_dtype):
+    check_generation(
+        {
+            "backend": "vllm",
+            "vllm_cfg": {"fp32_lm_head": fp32_lm_head},
+            "vllm_kwargs": {"hf_overrides": {"head_dtype": head_dtype}},
+        },
+        is_eval=True,
+    )
 
 
 @pytest.mark.parametrize("head_dtype", ["model", "bfloat16"])
-def test_fp32_lm_head_rejects_a_conflicting_head_dtype_override(head_dtype):
-    vllm_kwargs = {"hf_overrides": {"head_dtype": head_dtype}}
-
+def test_eval_rejects_conflicting_head_dtype(head_dtype):
     with pytest.raises(ValueError, match="conflicts with hf_overrides.head_dtype"):
-        _apply_fp32_lm_head({"fp32_lm_head": True}, vllm_kwargs)
+        check_generation(
+            {
+                "backend": "vllm",
+                "vllm_cfg": {"fp32_lm_head": True},
+                "vllm_kwargs": {"hf_overrides": {"head_dtype": head_dtype}},
+            },
+            is_eval=True,
+        )
 
 
 @pytest.mark.vllm

@@ -30,7 +30,7 @@ from transformers import PreTrainedTokenizerBase
 from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
-    _get_effort_config,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import (
     MasterConfig as GRPOMasterConfig,
@@ -57,6 +57,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import (
     RolloutGroupResult,
     attach_initial_nemo_gym_image_payloads,
+    get_effort_config,
     run_async_multi_turn_rollout_groups,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -1529,7 +1530,7 @@ class AsyncTrajectoryCollector:
                 max_rollout_turns=None,
                 greedy=False,
                 effort_config=(
-                    _get_effort_config(self.master_config)
+                    get_effort_config(self.master_config.env)
                     if isinstance(self.master_config, GRPOMasterConfig)
                     else None
                 ),
@@ -1542,6 +1543,11 @@ class AsyncTrajectoryCollector:
                 thinking_tags=get_nemo_gym_thinking_tags(self.master_config.env),
                 mask_env_flagged_samples=should_mask_flagged_samples(
                     self.master_config.env
+                ),
+                policy_failure_kinds=exclude_infra_policy_kinds(
+                    self.master_config.grpo
+                    if isinstance(self.master_config, GRPOMasterConfig)
+                    else None
                 ),
                 deduplicate_multimodal_data=self._deduplicate_multimodal_data,
                 debug_payload_metrics=self._debug_payload_metrics,

@@ -14,7 +14,7 @@
 
 import asyncio
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional
 
 import ray
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
@@ -24,7 +24,6 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.held_port import RemoteHeldPortReservation
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
-from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -38,16 +37,11 @@ from nemo_rl.models.generation.megatron.config import (
     dedicated_inference_megatron_cfg,
     merged_inference_megatron_cfg,
 )
-from nemo_rl.models.generation.megatron.dynamo_config import (
-    engine_widths,
-    reject_role_layouts_without_dynamo,
-    validate_megatron_dynamo_generation,
-)
+from nemo_rl.models.generation.megatron.dynamo_config import engine_widths
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
     from nemo_rl.distributed.worker_groups import RayWorkerGroup
@@ -221,76 +215,6 @@ class MegatronGeneration(GenerationInterface):
         return urls, rank_to_port, holders
 
     @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject config the Megatron generation backend cannot honor."""
-        policy_config: PolicyConfig = master_config.policy
-        recompute_kv_cache_after_weight_updates: bool = (
-            master_config.async_rl.recompute_kv_cache_after_weight_updates
-        )
-        if not (
-            "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]
-        ):
-            raise ValueError(
-                "policy.generation.backend='megatron' requires the Megatron trainer "
-                "(policy.megatron_cfg.enabled=true): refit transfers weights via Megatron reshard; "
-                "colocated generation shares the training policy's worker group."
-            )
-
-        mcore_cfg = cast(MCoreGenerationConfig, policy_config["generation"])[
-            "mcore_generation_config"
-        ]
-
-        # Recompute-after-refit is implemented engine-side (kv_cache_management_mode="recompute");
-        # the loop-level flag must agree with that mode, and setup errors on a mismatch.
-        kv_cache_mode = mcore_cfg["kv_cache_management_mode"]
-        if recompute_kv_cache_after_weight_updates != (kv_cache_mode == "recompute"):
-            raise ValueError(
-                "async_rl.recompute_kv_cache_after_weight_updates="
-                f"{recompute_kv_cache_after_weight_updates} conflicts with "
-                "policy.generation.mcore_generation_config."
-                f"kv_cache_management_mode={kv_cache_mode!r}: with "
-                "policy.generation.backend='megatron' the two must agree. Either "
-                "set the flag to true with kv_cache_management_mode='recompute', "
-                "or leave the flag false with 'persist'/'offload'."
-            )
-
-        if master_config.async_rl.generation_fleet_health.enabled:
-            raise NotImplementedError(
-                "async_rl.generation_fleet_health.enabled=true is not supported "
-                f"for the {cls.__name__} generation backend"
-            )
-        if dynamo_enabled(policy_config["generation"]):
-            cls._validate_dynamo_settings(master_config)
-        elif resolve_disagg_layout(policy_config["generation"]).enabled:
-            # Only the Dynamo engine fleet reads the disaggregation block; without
-            # it the run would train plain aggregated engines.
-            raise ValueError(
-                "policy.generation.disaggregation.enabled=true with "
-                "policy.generation.backend='megatron' requires "
-                "policy.generation.dynamo=true: Megatron prefill/decode engines are "
-                "served only behind Dynamo. Set dynamo to true, or set "
-                "disaggregation.enabled to false."
-            )
-        else:
-            reject_role_layouts_without_dynamo(policy_config["generation"])
-
-    @classmethod
-    def _validate_dynamo_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject ``policy.generation.dynamo=true`` until the engine fleet exists.
-
-        The config is checked first so a shape the fleet could never serve is
-        named as such; any config is then refused, because nothing builds
-        prefill/decode engines yet and the run would otherwise train plain
-        aggregated engines.
-        """
-        validate_megatron_dynamo_generation(master_config.policy["generation"])
-        raise NotImplementedError(
-            "policy.generation.dynamo=true is not served by MegatronGeneration yet: "
-            "the Megatron prefill/decode engine fleet is not built. Remove "
-            "policy.generation.dynamo."
-        )
-
-    @classmethod
     def verify_served_addresses(
         cls, served_urls: list[Optional[str]], reserved_urls: list[str]
     ) -> None:
@@ -356,34 +280,6 @@ class MegatronGeneration(GenerationInterface):
         # inference receives a copy because worker setup may modify it.
         self._policy_config = config
         self.cfg: MCoreGenerationConfig = config["generation"]
-        refit_transport = self.cfg.get("refit_transport")
-        if refit_transport not in (None, "mcore", "nccl_reshard"):
-            raise ValueError(
-                "policy.generation.refit_transport must be null, 'mcore', or "
-                f"'nccl_reshard' for Megatron generation, got {refit_transport!r}."
-            )
-        if self.uses_native_refit:
-            refit_backend = self.cfg["mcore_generation_config"].get("refit_backend")
-            if refit_backend not in ("gloo", "nccl", "nccl_m2n", "nvshmem"):
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend "
-                    "must be 'gloo', 'nccl', 'nccl_m2n', or 'nvshmem' when "
-                    f"refit_transport='mcore', got {refit_backend!r}."
-                )
-            if policy is not None and refit_backend == "nccl_m2n":
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend="
-                    "'nccl_m2n' is only supported with non-colocated generation."
-                )
-        else:
-            refit_backend = self.cfg["mcore_generation_config"].get("refit_backend")
-            if refit_backend is not None:
-                raise ValueError(
-                    "policy.generation.mcore_generation_config.refit_backend="
-                    f"{refit_backend!r} is "
-                    f"invalid when refit_transport={refit_transport!r}; it is only "
-                    "read by the native MCore refit (refit_transport='mcore')."
-                )
         # Populated after the first prepare_for_generation (which starts the HTTP server).
         self.dp_openai_server_base_urls: list[Optional[str]] = []
         # Installed by setup via create_weight_synchronizer.
@@ -680,7 +576,7 @@ class MegatronGeneration(GenerationInterface):
             ]
         return True
 
-    def finish_generation(self, *, release_gpu: bool = True) -> bool:
+    def finish_generation(self, *, release_gpu: bool = True, **kwargs: Any) -> bool:
         """Clean up after generation.
 
         When `release_gpu` is False, a colocated engine keeps serving instead of standing down.
@@ -704,7 +600,9 @@ class MegatronGeneration(GenerationInterface):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install MInf's canonical prompt and completion capture hooks.
 
@@ -780,16 +678,30 @@ class MegatronGeneration(GenerationInterface):
             )
         return self._policy.preinit_nvshmem()
 
-    def suspend_for_refit(self) -> None:
-        """Suspend the inference engine for safe weight updates."""
+    def suspend_for_refit(self, *, timeout_s: float | None = None) -> None:
+        """Suspend the inference engine for safe weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's suspend; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("suspend_for_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "suspend_for_refit", timeout_s=timeout_s
+            )
         )
 
-    def resume_after_refit(self) -> None:
-        """Resume the inference engine after weight updates."""
+    def resume_after_refit(self, *, timeout_s: float | None = None) -> None:
+        """Resume the inference engine after weight updates.
+
+        Args:
+            timeout_s: Bound on each worker's resume; ``None`` waits as long
+                as it takes.
+        """
         ray.get(
-            self._policy.worker_group.run_all_workers_single_data("resume_after_refit")
+            self._policy.worker_group.run_all_workers_single_data(
+                "resume_after_refit", timeout_s=timeout_s
+            )
         )
 
     def prepare_refit_info(

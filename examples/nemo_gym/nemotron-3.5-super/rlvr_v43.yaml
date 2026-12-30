@@ -82,6 +82,13 @@ env:
           debug: false
           num_processes: 2048
           unit_test_timeout_secs: 10
+    code_gen_environment_server:
+      environment_servers:
+        single_agent_turn_legacy:
+          # Gym defaults to 8 active episodes per worker, and an episode holds its slot through generation.
+          # 2048 keeps the grading ceiling that num_processes set before this bump.
+          # Each grade can use up to 1 CPU and 6 GiB. Lower it if this job's share is smaller.
+          max_concurrent_episodes: 2048
     code_gen_simple_agent:
       responses_api_agents:
         simple_agent:
@@ -90,6 +97,22 @@ env:
       resources_servers:
         competitive_coding_challenges:
           test_batch_size: 4
+          # Set CCC_SANDBOX_IMAGE to a verifier image that OpenSandbox can pull.
+          # Set CCC_TEST_FILE to the same full metadata file the Gym server will read.
+          # Set OUT to a fresh output directory. From the pinned Gym root, run this
+          # command before launch and repeat it whenever the metadata changes:
+          # python -m resources_servers.competitive_coding_challenges.split_problem_metadata "$CCC_TEST_FILE" "$OUT"
+          # Make the contents of $OUT available at /data/ccc in each CCC sandbox.
+          # Include them in the image or uncomment this read-only mount and replace
+          # the host path with the split directory on the OpenSandbox workers.
+          # sandbox_config:
+          #   provider_options:
+          #     volumes:
+          #       - name: ccc-data
+          #         host:
+          #           path: /path/to/split-problems
+          #         mountPath: /data/ccc
+          #         readOnly: true
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
@@ -111,8 +134,6 @@ env:
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
     - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
     - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
-    - resources_servers/ns_tools/configs/ns_tools.yaml
-    - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
     - resources_servers/jailbreak_detection/configs/jailbreak_detection_nemotron_combined_reward_tp8.yaml
     - resources_servers/over_refusal_detection/configs/over_refusal_detection_nemotron_tp8.yaml
     - resources_servers/multichallenge/configs/multichallenge.yaml

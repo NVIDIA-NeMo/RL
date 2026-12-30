@@ -33,8 +33,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.openai_server_utils import PrefixSplice
 from nemo_rl.models.generation.score_centering import (
     VLLM_LOGPROB_FLOOR,
-    extract_flat_score_centering_samples,
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.metric_names import (
@@ -59,6 +58,8 @@ from nemo_rl.models.generation.vllm.metric_names import (
     PROMPT_TOKENS_KEY,
     REQUEST_SUCCESS_COUNTERS,
 )
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 
@@ -104,6 +105,10 @@ def extract_generation_logprobs(
             "vLLM generation output with token IDs did not include logprobs"
         )
     end = start + len(token_ids)
+    if isinstance(logprobs, PackedSelectedLogprobs):
+        return logprobs.selected_values(
+            token_ids, start=start, stop=end, floor=VLLM_LOGPROB_FLOOR, where=where
+        )
     flat = _flat_logprob_arrays(logprobs)
     published = len(logprobs) if flat is None else min(len(flat[0]), len(flat[1]))
     if published < end:
@@ -127,29 +132,31 @@ def extract_generation_logprobs(
 
 def _flat_logprob_arrays(
     logprobs: Any,
-) -> tuple[list[int], list[int], list[int], list[float]] | None:
-    """Return vLLM ``FlatLogprobs``' arrays, or ``None`` for per-position mappings.
+) -> tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]] | None:
+    """Return vLLM ``FlatLogprobs``' columns, or ``None`` for per-position mappings.
 
     Indexing a ``FlatLogprobs`` position builds a dict of ``Logprob`` objects,
-    one per stored candidate; reading the arrays builds none.
+    one per stored candidate; reading the columns builds none. Since vLLM 0.35
+    the columns are read-only sequence views over numpy arrays, not lists.
     """
-    starts = getattr(logprobs, "start_indices", None)
-    ends = getattr(logprobs, "end_indices", None)
-    candidate_ids = getattr(logprobs, "token_ids", None)
-    values = getattr(logprobs, "logprobs", None)
-    if (
-        isinstance(starts, list)
-        and isinstance(ends, list)
-        and isinstance(candidate_ids, list)
-        and isinstance(values, list)
+    columns = tuple(
+        getattr(logprobs, name, None)
+        for name in ("start_indices", "end_indices", "token_ids", "logprobs")
+    )
+    if all(
+        isinstance(column, Sequence) and not isinstance(column, (str, bytes))
+        for column in columns
     ):
-        return starts, ends, candidate_ids, values
+        return cast(
+            "tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]]",
+            columns,
+        )
     return None
 
 
 def _select_flat_logprobs(
     token_ids: Sequence[int],
-    flat: tuple[list[int], list[int], list[int], list[float]],
+    flat: tuple[Sequence[int], Sequence[int], Sequence[int], Sequence[float]],
     *,
     start: int,
     where: str = "",
@@ -192,49 +199,11 @@ def model_stop_token_ids(model_config: Any, cfg: dict[str, Any]) -> frozenset[in
 
 
 def assert_reload_refit_config_supported(config: VllmConfig) -> None:
-    """Reject pure-config combinations unsupported by vLLM reload refit."""
+    """Check which draft weights the trainer actually sends during reload refit."""
     vllm_cfg = config.get("vllm_cfg")
     if not vllm_cfg or not vllm_cfg.get("refit_with_reload_api"):
         return
 
-    assert not config["colocated"]["enabled"], (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-        "supported yet with colocated vLLM refit. Support for the "
-        "colocated IPC/ZMQ reload-refit path will be added later. Set "
-        "refit_with_reload_api=false for now."
-    )
-    refit_transport = config.get("refit_transport")
-    if refit_transport == "nccl_reshard":
-        raise AssertionError(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is "
-            "explicitly unsupported with "
-            "policy.generation.refit_transport='nccl_reshard'. "
-            "nccl_reshard_refit is its own refit path and does not use "
-            "vLLM's reload_weights API."
-        )
-    if refit_transport == "nixl" or (
-        isinstance(refit_transport, str) and ":" in refit_transport
-    ):
-        raise AssertionError(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-            "supported yet with checkpoint-engine refit "
-            "(update_weights_from_checkpoint_engine). Support for using "
-            "vLLM's reload_weights API with checkpoint-engine transports is "
-            "future work. Set refit_transport=null or set "
-            "refit_with_reload_api=false for now."
-        )
-    assert refit_transport is None, (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is only "
-        "supported with the default non-colocated collective refit path. "
-        f"Got policy.generation.refit_transport={refit_transport!r}. Set "
-        "refit_transport=null or set refit_with_reload_api=false."
-    )
-    assert config.get("quant_cfg") is None, (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is "
-        "explicitly unsupported with policy.generation.quant_cfg set. "
-        "ModelOpt quantized refit requires the ModelOpt weight-loading path. "
-        "Set quant_cfg=null or set refit_with_reload_api=false."
-    )
     assert not config.get("_draft_weights_from_refit"), (
         "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
         "supported yet when policy.draft.enabled=true. Support for Eagle "
@@ -497,8 +466,8 @@ def check_sampling_param(
             f"(val_temperature={generation_config['val_temperature']}, "
             f"val_top_p={generation_config['val_top_p']})"
         )
-    # Train wins a tie: grpo.setup() rejects a val_top_k that differs from top_k
-    # when the two profiles share temperature and top_p.
+    # Training wins ties. Entrypoint validation requires matching top_k values
+    # when both profiles share temperature and top_p.
     profile_top_k = generation_config["top_k" if is_train_sampling else "val_top_k"]
     profile_top_k = -1 if profile_top_k is None else profile_top_k
     if top_k not in (None, profile_top_k):
@@ -625,15 +594,45 @@ def on_policy_sampling(
     }
 
 
-def validate_rollout_prompt(expected: list[int], actual: list[int] | None) -> None:
-    """Reject rollouts generated from a different prompt than the learner's."""
-    if actual != expected:
-        actual_length = None if actual is None else len(actual)
-        raise ValueError(
-            "vLLM processed prompt differs from the learner prompt: "
-            f"expected_length={len(expected)}, actual_length={actual_length}. "
-            "Refusing to train on a different prompt."
-        )
+def validate_rollout_prompt(
+    expected: list[int],
+    actual: list[int] | None,
+    *,
+    expanded_placeholder_token_id: int | None = None,
+) -> None:
+    """Reject changed text, allowing an explicitly declared single media expansion.
+
+    Some models keep one media placeholder token in the learner prompt and
+    expand it inside their forward, while vLLM returns the expanded run of
+    placeholder tokens. With ``expanded_placeholder_token_id`` set, only that
+    one contiguous run may differ; the prefix and suffix must match exactly.
+    Without it, the prompts must be token-identical.
+    """
+    if actual == expected:
+        return
+    if (
+        actual is not None
+        and expanded_placeholder_token_id is not None
+        and expected.count(expanded_placeholder_token_id) == 1
+    ):
+        start = expected.index(expanded_placeholder_token_id)
+        width = len(actual) - len(expected) + 1
+        if (
+            width > 1
+            and actual[:start] == expected[:start]
+            and all(
+                token == expanded_placeholder_token_id
+                for token in actual[start : start + width]
+            )
+            and actual[start + width :] == expected[start + 1 :]
+        ):
+            return
+    actual_length = None if actual is None else len(actual)
+    raise ValueError(
+        "vLLM processed prompt differs from the learner prompt: "
+        f"expected_length={len(expected)}, actual_length={actual_length}. "
+        "Refusing to train on a different prompt."
+    )
 
 
 def format_prompt_for_vllm_generation(
@@ -1024,17 +1023,10 @@ def attach_sampler_topk_logprobs_to_chat_response_choices(
     }
     for choice in getattr(response, "choices", []):
         output = outputs_by_index[choice.index]
-        # vLLM stores sample logprobs as a list of per-position dicts, or as
-        # FlatLogprobs when the request set flat_logprobs.
-        extract = (
-            extract_score_centering_samples
-            if output.logprobs is None or isinstance(output.logprobs, list)
-            else extract_flat_score_centering_samples
-        )
         (
             choice.message.sampler_topk_token_ids,
             choice.message.sampler_topk_logprobs,
-        ) = extract(output, num_candidates=top_k)
+        ) = extract_output_score_centering_samples(output, num_candidates=top_k)
 
     return response
 
@@ -1328,13 +1320,14 @@ GENERATION_WORKER_OVERRIDES = {
 }
 
 
-def resolve_generation_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized vLLM generation worker FQN if ``quant_cfg`` is set, else ``default_cls``.
-
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core generation path
-    stays import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None:
-        return default_cls
-    return GENERATION_WORKER_OVERRIDES.get(default_cls, default_cls)
+def resolve_generation_worker_cls(default_cls: str, config: VllmConfig) -> str:
+    """Resolve the configured generation worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            GENERATION_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None or config.get("real_quant")
+            else None
+        ),
+    )
