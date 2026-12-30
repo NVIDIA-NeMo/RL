@@ -103,6 +103,7 @@ if [[ -n "$TEST_EVAL_MODE" ]]; then
 fi
 test "$COMMAND" = "bash '$root/$driver'"
 test -z "${SBATCH_WAIT:-}"
+test -z "${SBATCH_GRES:-}"
 test "$BASE_LOG_DIR" = "$OSWORLD_RUN_ROOT"
 test -d "$OSWORLD_RUN_ROOT"
 echo "$OSWORLD_DRIVER_VENV" > driver_venv
@@ -130,10 +131,11 @@ def _submit(
     shard: str | None = None,
     *,
     eval_mode: str | None = None,
+    env_file: str | None = None,
     **env: str,
 ) -> subprocess.CompletedProcess[str]:
     root = checkout.parent
-    args = ["submit.sh", str(root / "osworld.env")]
+    args = ["submit.sh", str(root / "osworld.env") if env_file is None else env_file]
     if shard is not None or eval_mode is not None:
         eval_mode = eval_mode or "sft"
         args = ["submit_eval.sh", eval_mode, args[1]]
@@ -253,6 +255,19 @@ def test_dry_run_from_either_source_never_submits(
         assert result.returncode == 2
         assert "OSWORLD_SUBMIT_DRY_RUN" in result.stderr
     assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize("shard", [None, "inputs/train.jsonl"])
+def test_bare_env_filename_uses_local_dry_run(
+    tmp_path: Path, checkout: Path, shard: str | None
+) -> None:
+    # The fixture directory on PATH also holds a valid, non-dry-run osworld.env.
+    settings = (tmp_path / "osworld.env").read_text()
+    (checkout / "osworld.env").write_text(settings + "OSWORLD_SUBMIT_DRY_RUN=1\n")
+    result = _submit(checkout, shard, env_file="osworld.env")
+    assert result.returncode == 0, result.stderr
+    assert not (checkout / "submissions").exists()
+    assert "dry_run=ok" in result.stdout
 
 
 @pytest.mark.parametrize(
@@ -398,6 +413,9 @@ def test_dry_run_rejects_unmountable_checkout(checkout: Path) -> None:
         ({"OSWORLD_RUN_NAME": "trial-%j"}, "Slurm log directories"),
         ({"OSWORLD_RUN_NAME": r"trial\x"}, "Slurm log directories"),
         ({"SBATCH_ARRAY_INX": "0-1"}, "SBATCH_ARRAY_INX"),
+        ({"SBATCH_CLUSTERS": "other"}, "SBATCH_CLUSTERS"),
+        ({"SLURM_CLUSTERS": "other"}, "SLURM_CLUSTERS"),
+        ({"OSWORLD_GRPO_MAX_STEPS": "0"}, "OSWORLD_GRPO_MAX_STEPS"),
         ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "  "}, "empty cluster name"),
         ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "train, ,inference"}, "empty cluster name"),
     ],
@@ -408,6 +426,45 @@ def test_rejects_ambiguous_launch_settings_before_submission(
     result = _submit(checkout, **overrides)
     assert result.returncode == 2 and reason in result.stderr, result.stderr
     assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize("shard", [None, "inputs/train.jsonl"])
+@pytest.mark.parametrize(
+    "settings,allowed",
+    [
+        ({"SLURM_EXPORT_ENV": "NONE"}, False),
+        ({"SLURM_EXPORT_ENV": "ALL", "SRUN_EXPORT_ENV": "PATH"}, False),
+        ({"SLURM_EXPORT_ENV": "NONE", "SRUN_EXPORT_ENV": "ALL"}, True),
+    ],
+)
+def test_require_ray_step_environment(
+    checkout: Path, shard: str | None, settings: dict[str, str], allowed: bool
+) -> None:
+    result = _submit(checkout, shard, **settings)
+    assert result.returncode == (0 if allowed else 2), result.stderr
+    assert (checkout / "submissions").exists() == allowed
+    if not allowed:
+        assert "SRUN_EXPORT_ENV" in result.stderr
+
+
+@pytest.mark.parametrize("gres", [None, "", "gpu:device:8"])
+def test_eval_gres_does_not_inherit_sbatch_settings(
+    checkout: Path, gres: str | None
+) -> None:
+    settings = {} if gres is None else {"OSWORLD_SBATCH_GRES": gres}
+    result = _submit(
+        checkout,
+        "inputs/train.jsonl",
+        SBATCH_CLUSTERS="other",
+        SBATCH_GRES="gpu:1",
+        **settings,
+    )
+    assert result.returncode == 0, result.stderr
+    args = (checkout / "submissions").read_text().split()
+    expected = "gpu:8" if gres is None else gres
+    assert [arg for arg in args if arg.startswith("--gres")] == (
+        [f"--gres={expected}"] if expected else []
+    )
 
 
 def test_default_driver_uses_a_prebuilt_vllm_and_gym_environment(
@@ -601,6 +658,7 @@ checkpointing:
                 "PYTHONPATH": str(checkout),
                 "OSWORLD_RL_ROOT": str(REPO_ROOT),
                 "OSWORLD_GYM_ROOT": str(REPO_ROOT / "3rdparty/Gym-workspace/Gym"),
+                "NEMO_GYM_VENV_DIR": str(tmp_path / "gym-venvs"),
                 "OSWORLD_EVAL_MODE": mode,
                 "OSWORLD_EVAL_CONFIG": str(config),
                 "OSWORLD_EVAL_CHECKPOINT_DIR": str(requested or path),
@@ -618,6 +676,12 @@ checkpointing:
     sft = preflight(root, mode="sft")
     assert sft.returncode == 0, sft.stderr
     assert "osworld-v1-eval-config-ok" in sft.stdout
+    gym_root = tmp_path / "gym-venvs"
+    gym_root.mkdir()
+    gym_alias = tmp_path / "gym-alias"
+    gym_alias.symlink_to(gym_root)
+    matched = preflight(root, "sft", override=f"++env.nemo_gym.uv_venv_dir={gym_alias}")
+    assert matched.returncode == 0, matched.stderr
     assert (
         "requires grpo.resume_mode=never"
         in preflight(root, "sft", resume="required").stderr
@@ -644,6 +708,10 @@ checkpointing:
     alias.symlink_to(tmp_path / "inputs/train.jsonl")
     (tmp_path / "part1.jsonl").write_text('{"id":1}\n')
     for mode, override, reason in (
+        ("sft", "++env.nemo_gym.uv_venv_dir=/other-gym", "uv_venv_dir"),
+        ("checkpoint", "++env.nemo_gym.uv_venv_dir=null", "uv_venv_dir"),
+        ("sft", "++env.nemo_gym.uv_venv_dir=gym-venvs", "uv_venv_dir"),
+        ("sft", "++env.nemo_gym.uv_venv_dir=' '", "uv_venv_dir"),
         ("sft", "grpo.async_grpo.enabled=true", "async_grpo"),
         ("sft", "grpo.val_at_start=false", "val_at_start"),
         ("checkpoint", "grpo.val_at_resume=false", "val_at_resume"),
@@ -1146,16 +1214,18 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
 
 @pytest.mark.parametrize("restart", [None, "1", "2"])
 @pytest.mark.parametrize(
-    "eval_mode,discard,wandb,setup_exit,placement,expected_placement",
+    "eval_mode,discard,wandb,setup_exit,placement,expected_placement,max_steps",
     [
-        ("", "1", "", 42, "", ""),
-        ("", "1", "true", 0, "", ""),
-        ("", "0", "", 0, "", ""),
-        ("sft", "0", "false", 0, "", ""),
-        ("checkpoint", "0", "false", 0, "", ""),
-        ("", "0", "", 0, "all", "all"),
-        ("", "0", "", 0, "null", "null"),
-        ("", "0", "", 0, "train,inference", "[train,inference]"),
+        ("", "1", "", 42, "", "", None),
+        ("", "1", "true", 0, "", "", None),
+        ("", "0", "", 0, "", "", None),
+        ("", "0", "", 0, "", "", "1"),
+        ("sft", "0", "false", 42, "", "", None),
+        ("sft", "0", "false", 0, "", "", "1"),
+        ("checkpoint", "0", "false", 0, "", "", None),
+        ("", "0", "", 0, "all", "all", None),
+        ("", "0", "", 0, "null", "null", None),
+        ("", "0", "", 0, "train,inference", "[train,inference]", None),
     ],
 )
 def test_driver_preserves_checkpoint_and_applies_overrides(
@@ -1167,6 +1237,7 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
     setup_exit: int,
     placement: str,
     expected_placement: str,
+    max_steps: str | None,
     restart: str | None,
 ) -> None:
     driver = "eval_driver.sh" if eval_mode else "driver.sh"
@@ -1207,6 +1278,7 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
             "OSWORLD_WANDB_ENABLED": wandb,
             "OSWORLD_STORAGE_UNIT_PLACEMENT": placement,
             "OSWORLD_EVAL_MODE": eval_mode,
+            **({"OSWORLD_GRPO_MAX_STEPS": max_steps} if max_steps else {}),
             **(
                 {"OSWORLD_EVAL_CHECKPOINT_DIR": str(step.parent)}
                 if eval_mode == "checkpoint"
@@ -1230,6 +1302,9 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
         expected_dir /= f"attempt-{restart}"
     assert Path(results_dir) == expected_dir
     assert "logger.log_dir=${oc.env:OSWORLD_RESULTS_DIR}" in args
+    assert [arg for arg in args if arg.startswith("grpo.max_num_steps=")] == (
+        [f"grpo.max_num_steps={max_steps}"] if max_steps and not eval_mode else []
+    )
     if driver == "driver.sh":
         assert args[:3] == [
             "examples/run_single_controller.py",
@@ -1239,7 +1314,6 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
         assert not any(
             arg.startswith(
                 (
-                    "grpo.max_num_steps=",
                     "grpo.seed=",
                     "checkpointing.checkpoint_must_save_by=",
                 )
@@ -1252,10 +1326,10 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
             "--config",
             f"examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_{eval_mode}.yaml",
         ]
-        assert (
-            "policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/"
-            "nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
-        ) in args
+    assert (
+        "policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/"
+        "nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
+    ) in args
     assert ("++checkpointing.load_replay_buffer=false" in args) == (discard == "1")
     assert [arg for arg in args if arg.startswith("logger.wandb_enabled=")] == (
         [f"logger.wandb_enabled={wandb}"] if wandb else []

@@ -120,13 +120,14 @@ case "${OSWORLD_EVAL_MODE:-}" in
       : "${OSWORLD_EVAL_CHECKPOINT_DIR:?}"
     fi
     CONFIG="${OSWORLD_EVAL_CONFIG:-examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_${OSWORLD_EVAL_MODE}.yaml}"
-    OVERRIDES+=('policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py')
     ;;
   *)
     echo "OSWORLD_EVAL_MODE must be sft or checkpoint" >&2
     exit 2
     ;;
 esac
+# Ray workers can start outside the checkout even when the driver runs there.
+OVERRIDES+=('policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py')
 
 export SWANLAB_MODE="${SWANLAB_MODE:-disabled}"
 export PYTHONDONTWRITEBYTECODE=1

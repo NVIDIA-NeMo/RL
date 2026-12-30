@@ -25,6 +25,7 @@ Usage: $0 [ENV_FILE]
 
 ENV_FILE defaults to $SCRIPT_DIR/.env. Start from env.example and keep the
 result outside git because it contains the OpenSandbox API key.
+Relative paths, including bare names, refer to the current directory.
 EOF
 }
 
@@ -38,6 +39,10 @@ if (( $# > 1 )); then
 fi
 
 ENV_FILE="${1:-$SCRIPT_DIR/.env}"
+# Source the file we check below. Bash otherwise searches PATH for bare names.
+if [[ "$ENV_FILE" != /* ]]; then
+  ENV_FILE="./$ENV_FILE"
+fi
 if [[ ! -r "$ENV_FILE" ]]; then
   echo "Environment file is not readable: $ENV_FILE" >&2
   usage >&2
@@ -75,6 +80,11 @@ OSWORLD_DRIVER_SCRIPT="$requested_driver"
 OSWORLD_JOB_NAME="${OSWORLD_JOB_NAME:-osw-v1-b8k8}"
 case "$OSWORLD_DRIVER_SCRIPT" in
   driver.sh)
+    # Writer records contain local job IDs. A different controller can reuse them.
+    if [[ -n "${SBATCH_CLUSTERS:-}" || -n "${SLURM_CLUSTERS:-}" ]]; then
+      echo "Submit training on the checkpoint writer's cluster with SBATCH_CLUSTERS and SLURM_CLUSTERS unset" >&2
+      exit 2
+    fi
     # The fixed training recipe reserves one policy and three generation nodes.
     required_gpu_nodes=4
     unset OSWORLD_EVAL_MODE
@@ -230,6 +240,12 @@ fi
 
 if [[ -n "${SBATCH_ARRAY_INX:-}" ]]; then
   echo "Unset SBATCH_ARRAY_INX: each segment must have exactly one Slurm job" >&2
+  exit 2
+fi
+# sbatch --export=ALL does not override srun's separate step filter.
+step_export="${SRUN_EXPORT_ENV-${SLURM_EXPORT_ENV-ALL}}"
+if [[ "${step_export^^}" != ALL ]]; then
+  echo "Ray steps require the OSWorld environment. Check SRUN_EXPORT_ENV and SLURM_EXPORT_ENV: only ALL or unset is supported." >&2
   exit 2
 fi
 # Record the job ID while holding the writer lock, not after the job finishes.
@@ -444,6 +460,8 @@ if [[ -n "${OSWORLD_EXCLUDE_NODES:-}" ]]; then
   exclude_args+=(--exclude="$OSWORLD_EXCLUDE_NODES")
 fi
 gres_args=()
+# An empty OSWORLD_SBATCH_GRES must also suppress sbatch's environment default.
+unset SBATCH_GRES
 if [[ -n "${OSWORLD_SBATCH_GRES-gpu:8}" ]]; then
   gres_args+=(--gres="${OSWORLD_SBATCH_GRES-gpu:8}")
 fi

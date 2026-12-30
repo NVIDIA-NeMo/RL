@@ -168,6 +168,19 @@ if threshold is None or not math.isfinite(threshold) or threshold > 0:
 gym = config.env["nemo_gym"]
 if gym.get("is_trajectory_collection"):
     raise ValueError("Evaluation requires env.nemo_gym.is_trajectory_collection=false")
+# An explicit recipe root wins over the prepared OSWorld component environments.
+if "uv_venv_dir" in gym:
+    configured = gym["uv_venv_dir"]
+    prepared = os.environ["NEMO_GYM_VENV_DIR"]
+    if (
+        not isinstance(configured, str)
+        or not Path(configured).is_absolute()
+        or Path(configured).resolve() != Path(prepared).resolve()
+    ):
+        raise ValueError(
+            f"env.nemo_gym.uv_venv_dir={configured!r} must be an absolute path matching "
+            f"NEMO_GYM_VENV_DIR={prepared!r}. Omit the key and use OSWORLD_GYM_VENV_DIR."
+        )
 # An omitted mode inherits Gym's OSWORLD_REWARD_MODE. Either signed rewards
 # or effort shaping can put accuracy below the initial stop threshold.
 agent = gym["osworld_nano_omni_agent"]["responses_api_agents"]["osworld_agent"]

@@ -49,11 +49,12 @@ if [[ $ROLE == head && ${POLL:-0} == 1 ]]; then
   attempt+=$'\n'$(grep -E '^ *(units|worker_units)=' <<< "$head_cmd")
   attempt+=$'\n[[ $units == 16 && $worker_units == 16 ]]'
 fi
-bash -o pipefail -c "$attempt"
+# Match srun: even a variable assignment can write a trace to stderr.
+bash -x -o pipefail -c "$attempt"
 """
 MOCKS = """
 srun() { :; }
-sinfo() { :; }
+sinfo() { echo "${SINFO_GRES:-}"; }
 host() { echo "$1 has address 127.0.0.1"; }
 scontrol() {
   case "$*" in
@@ -163,15 +164,32 @@ def test_strict_setup_on_retry(tmp_path: Path, role: str) -> None:
     # The first start fails. Setup on the retry must run after cleanup and stop the launch.
     result = _run(
         tmp_path,
-        RUN_ATTEMPT.replace("sleep() { exit 0; }", "sleep() { :; }"),
+        r"""
+        # Observe what the host can read if the worker stalls logging the error.
+        echo() {
+          if [[ $1 == "[ERROR] Setup command failed"* ]]; then
+            cp "$LOG_DIR/SETUP_FAILED" failure-at-log
+          fi
+          builtin echo "$@"
+        }
+        export -f echo
+        """
+        + RUN_ATTEMPT.replace("sleep() { exit 0; }", "sleep() { :; }"),
         CC_RAY_BIN=str(ray),
         ROLE=role,
-        SETUP_COMMAND="echo setup >> calls; if [[ -f once ]]; then exit 17; fi; touch once",
+        SLURMD_NODENAME=role,
+        SETUP_COMMAND=(
+            "echo setup >> calls; "
+            "if [[ -f once ]]; then echo hook-failed >&2; exit 17; fi; touch once"
+        ),
         RAY_STRICT_SETUP="1",
         BASE_LOG_DIR="runs $trial",
     )
     assert result.returncode == 1, result.stderr
-    assert "(exit 17)" in result.stderr
+    error = f"[ERROR] Setup command failed on {role} (exit 17); RAY_STRICT_SETUP=1."
+    # The hook may leave stderr full. No trace can precede the recorded error.
+    assert f"hook-failed\n{error}\n" in result.stderr
+    assert (tmp_path / "failure-at-log").read_text().strip() == error
     assert (tmp_path / "runs $trial/42-logs/ENDED").exists()
     assert (tmp_path / "calls").read_text().splitlines() == [
         "stop",
@@ -448,7 +466,10 @@ def test_reject_slurm_patterns_in_resolved_log_dir(
     batch_dir.mkdir()
     result = _run(batch_dir, "exit 0", BASE_LOG_DIR="logs")
     assert result.returncode != 0
-    assert "BASE_LOG_DIR" in result.stderr
+    assert any(
+        line.startswith("[ERROR] Use an absolute BASE_LOG_DIR")
+        for line in result.stderr.splitlines()
+    )
     assert not (batch_dir / "logs").exists()
 
 
@@ -505,6 +526,31 @@ def test_sandbox_waits_for_each_marker_in_multiline_path(tmp_path: Path) -> None
         assert f"Sandbox ready on {count}/2 nodes" in result.stdout
 
 
+@pytest.mark.parametrize("gres", ["", "gpu:4"])
+def test_launch_gpu_request(tmp_path: Path, gres: str) -> None:
+    script = r"""
+    srun() {
+      for arg in "$@"; do
+        if [[ $arg == --container-name=* ]]; then
+          printf '%s\0' "$@" > "${arg#*=}"
+        fi
+      done
+    }
+    """
+    result = _run(
+        tmp_path,
+        script + LAUNCH + "\nwait",
+        SINFO_GRES=f"{gres}\n{gres}",
+        GPUS_PER_NODE="4",
+    )
+    assert result.returncode == 0, result.stderr
+    expected = ["--gres=gpu:4"] if gres else []
+    for role in ("ray-head", "ray-worker"):
+        args = (tmp_path / role).read_text().split("\0")[:-1]
+        assert "" not in args
+        assert [arg for arg in args if arg.startswith("--gres")] == expected
+
+
 @pytest.mark.parametrize("override", [None, "/mounted/repo", "/mounted/$my repo"])
 def test_launch_and_attach_directories(tmp_path: Path, override: str | None) -> None:
     tmp_path = tmp_path / "submit $trial"
@@ -538,10 +584,12 @@ def test_launch_and_attach_directories(tmp_path: Path, override: str | None) -> 
     assert all(mount in value.split(",") for value in mounts)
     assert (tmp_path / "queried_job").exists() == (override is None)
     commands = [s for s in result.stdout.splitlines() if "42-attach.sh" in s]
-    assert len(commands) == 4
-    for command in commands:
-        words = shlex.split(command, comments=True)
-        assert words[words.index("bash") + 1] == str(tmp_path / "42-attach.sh")
+    attach = str(tmp_path / "42-attach.sh")
+    assert [shlex.split(command, comments=True) for command in commands] == [
+        ["COMMAND=echo hello", "bash", attach],
+        ["bash", attach],
+        ["bash", attach, "1"],
+    ]
     assert (tmp_path / "dirs").read_text().splitlines() == [
         f"--container-workdir={override or tmp_path}"
     ] * 2 + [f"--container-workdir={override or '/shared/run with spaces'}"] * 4

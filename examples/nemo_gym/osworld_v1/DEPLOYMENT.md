@@ -115,6 +115,12 @@ fails, check the source and stage a fresh snapshot at a new path.
 
 Training requires four 8-GPU nodes. If you reserve a dedicated Ray head (`DEDICATED_RAY_HEAD=1`), set `OSWORLD_NUM_NODES` to at least `5`.
 
+Both launchers resolve relative env files from your current directory. Set `OSWORLD_SBATCH_GRES` to an empty string if your partition does not use GRES. The default is `gpu:8`. The launchers ignore inherited `SBATCH_GRES`.
+
+Ray steps need the OSWorld environment. Use a clean submission shell with only variables intended for the job. The launcher rejects restricted step exports: `SRUN_EXPORT_ENV` takes precedence over `SLURM_EXPORT_ENV`, and the effective setting must be unset or `ALL`.
+
+For a one-step smoke test, start with a fresh series and an empty checkpoint directory. In the env file, set `OSWORLD_GRPO_MAX_STEPS=1` and `OSWORLD_CHAIN_LENGTH=1`. The file overrides inherited step settings. `OSWORLD_GRPO_MAX_STEPS` is the total optimizer step limit, not the number of extra steps after a resume. `OSWORLD_MAX_STEPS` limits agent actions per task.
+
 ```bash
 OSWORLD_SUBMIT_DRY_RUN=1 \
   bash examples/nemo_gym/osworld_v1/submit.sh /shared/private/osworld-v1.env
@@ -128,6 +134,7 @@ cross-node `flock` support for the run directories and Gym venv cache.
 
 To continue an existing series, set `OSWORLD_SERIES_ROOT` and resubmit.
 `submit.sh` reserves a new segment and records the Slurm job in `submissions.tsv`.
+Submit all training jobs for a checkpoint directory on the same Slurm cluster, with `SBATCH_CLUSTERS` and `SLURM_CLUSTERS` unset. The writer file records job IDs, which can overlap across clusters.
 Leave `SBATCH_ARRAY_INX` unset: each segment is for one job, not a job array. The wrapper clears `SBATCH_WAIT` so it can record the job ID immediately.
 The launcher checks `squeue` for outstanding writers to the checkpoint directory without inheriting your job filters.
 If a writer is still active, wait or set `OSWORLD_CHAIN_AFTER_JOB` to the indicated job ID. Set `OSWORLD_CHAIN_LENGTH` to queue chained segments (`afterok` by default). Keep the `.osworld-writers` file with the checkpoint directory.
@@ -147,6 +154,8 @@ Evaluation needs one 8-GPU node. Leave `OSWORLD_NUM_NODES` unset in a shared env
 Leave training-only agent overrides such as `OSWORLD_LEGACY_RESPONSE_PARSER`, `OSWORLD_PARSE_RETRIES` and `OSWORLD_ROLLOUT_TIMEOUT_S` out of a shared env file so evaluation uses its own settings.
 
 The mode selects the evaluation recipe. If you override `OSWORLD_EVAL_CONFIG`, use a path relative to the checkout or an absolute path readable inside the container. The wrapper does not mount a custom recipe automatically. Use `grpo.resume_mode=never` for `sft` and `grpo.resume_mode=required` for `checkpoint`.
+
+Omit `env.nemo_gym.uv_venv_dir` so Gym uses the environments prepared with the OSWorld desktop dependencies. To change the root, set `OSWORLD_GYM_VENV_DIR` in the env file. An explicit recipe path must be absolute and resolve to the same directory.
 
 The evaluator uses the GRPO training entrypoint. To stop before any training update, keep synchronous GRPO, `grpo.val_at_start=true` and, for checkpoint evaluation, `grpo.val_at_resume=true`. Use `grpo.stop_at_validation_metric=accuracy` (or `pass_k` with more than one generation per prompt) and a finite `grpo.stop_at_validation_threshold` at or below zero. Leave trajectory collection disabled.
 
