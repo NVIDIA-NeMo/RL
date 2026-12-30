@@ -524,6 +524,9 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
         should_expose_http_server = generation_config.get(
             "mcore_generation_config", {}
         ).get("expose_http_server")
+    elif generation_config["backend"] == "sglang":
+        # SGLang always serves HTTP through its router.
+        should_expose_http_server = True
     elif generation_config["backend"] == "trtllm":
         should_expose_http_server = generation_config.get("trtllm_cfg", {}).get(
             "expose_http_server"
@@ -1472,12 +1475,20 @@ Depending on your data shape, you may want to change these values."""
             **sampling_block,
             "required_model_servers": required,
         }
-        policy_model_server = (
-            (initial_global_config_dict.get(_POLICY_SERVER_NAME) or {})
-            .get("responses_api_models", {})
-            .get("vllm_model", {})
+        policy_models = (initial_global_config_dict.get(_POLICY_SERVER_NAME) or {}).get(
+            "responses_api_models", {}
         )
-        if policy_model_server.get("sampling_overrides"):
+        # Gym does not send top_k, so the model's extra_body would silently set it.
+        sglang_extra = (policy_models.get("sglang_model") or {}).get("extra_body") or {}
+        if sglang_extra.get("top_k") not in (None, -1):
+            raise ValueError(
+                "Remove sglang_model.extra_body.top_k from policy_model. "
+                "NeMo Gym with SGLang does not support top-k filtering."
+            )
+        if any(
+            (policy_models.get(name) or {}).get("sampling_overrides")
+            for name in ("vllm_model", "sglang_model")
+        ):
             raise ValueError(
                 f"env.nemo_gym.{_POLICY_SERVER_NAME} sets sampling_overrides, but the "
                 "agent NeMo-RL trains samples with policy.generation: temperature and "
@@ -3228,6 +3239,7 @@ def validate_reward_components_match_scalar(nemo_gym_results: List[dict]) -> Non
 
 
 def setup_nemo_gym_config(config, tokenizer) -> None:
+    """Configure the generation backend and Gym environment in place before worker startup."""
     # Validate before starting any workers. Capture preserves the generated
     # media tensors but does not make the dynamic tiler honor this option.
     for section in ("default", "train", "validation"):
@@ -3256,6 +3268,8 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
         # Megatron inference is always async. At startup, outdated_checks.py
         # rejects an explicit mcore_generation_config.async_engine setting.
         generation_config["mcore_generation_config"]["expose_http_server"] = True
+    elif generation_config["backend"] == "sglang":
+        generation_config["use_async_rollouts"] = True
     elif generation_config["backend"] == "trtllm":
         # Must stay in sync with should_use_nemo_gym, which reads
         # trtllm_cfg.expose_http_server to decide Gym owns the rollouts. Under
@@ -3265,7 +3279,7 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
         generation_config["trtllm_cfg"]["expose_http_server"] = True
     else:
         raise ValueError(
-            "NeMo-Gym setup supports vllm, megatron, or trtllm "
+            "NeMo-Gym setup supports vllm, megatron, sglang, or trtllm "
             f"generation; got {generation_config['backend']!r}"
         )
 

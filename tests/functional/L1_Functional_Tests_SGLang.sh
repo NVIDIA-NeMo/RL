@@ -39,6 +39,12 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_async.sh
 run_test env EXPECT=survival uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test env EXPECT=bounded_failure uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_sglang.sh
+# The current Gym pin predates its native SGLang training adapter.
+if [[ -f 3rdparty/Gym-workspace/Gym/responses_api_models/sglang_model/app.py ]]; then
+    run_test uv run --no-sync bash ./tests/functional/grpo_sglang_gym_single_controller.sh
+else
+    echo "Skipping the SGLang Gym smoke test until the Gym pin includes sglang_model."
+fi
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_sglang_smoke.sh
 
 cd ${PROJECT_ROOT}/tests

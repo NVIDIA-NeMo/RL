@@ -275,7 +275,7 @@ def uses_async_rollouts(config: BaseModel, generation: GenerationConfig) -> bool
     if (
         env
         and env.get("should_use_nemo_gym")
-        and generation["backend"] in ("vllm", "trtllm")
+        and generation["backend"] in ("vllm", "sglang", "trtllm")
     ):
         return True
     backend = generation["backend"]

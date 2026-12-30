@@ -1,0 +1,66 @@
+# MCQA with one Megatron training GPU and one SGLang generation GPU.
+# Requires the NeMo Gym sglang_model training adapter and its native HTTP client.
+defaults: "../configs/grpo_math_1B_sglang_single_controller.yaml"
+
+grpo:
+  num_prompts_per_step: 2
+  num_generations_per_prompt: 4
+  max_num_steps: 10
+
+policy:
+  model_name: Qwen/Qwen3-0.6B
+  train_global_batch_size: 8
+  train_micro_batch_size: 1
+  max_total_sequence_length: 1536
+  generation:
+    max_new_tokens: 128
+    sglang_cfg:
+      context_length: ${policy.max_total_sequence_length}
+
+data_plane:
+  enabled: true
+
+async_rl:
+  sampler:
+    max_lookahead_versions: 0
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+
+data:
+  _override_: true
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: 3rdparty/Gym-workspace/Gym/data/mcqa/train.jsonl
+  validation:
+    data_path: 3rdparty/Gym-workspace/Gym/data/mcqa/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  should_mask_flagged_samples: true
+  nemo_gym:
+    config_paths:
+      - responses_api_models/sglang_model/configs/sglang_model_for_training.yaml
+      - resources_servers/mcqa/configs/mcqa.yaml
+    policy_model:
+      responses_api_models:
+        sglang_model:
+          context_length: ${policy.generation.sglang_cfg.context_length}
+          uses_reasoning_parser: false
+          chat_template_kwargs:
+            enable_thinking: false
+
+checkpointing:
+  enabled: false
+
+cluster:
+  gpus_per_node: 2

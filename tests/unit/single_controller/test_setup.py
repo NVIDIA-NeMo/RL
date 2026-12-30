@@ -104,7 +104,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.utils import (
+    skip_policy_logprob,
+    skip_reference_logprob,
+    uses_async_rollouts,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -3189,14 +3193,55 @@ class TestSetup:
         with pytest.raises(ValueError, match="defer_routed_experts_to_policy"):
             check_single_controller(mc)
 
-    def test_sglang_generation_requires_non_gym_rollouts(self):
-        mc = _make_master_config(backend="sglang")
+    @pytest.mark.parametrize("gym_enabled", [True, False])
+    def test_sglang_async_rollouts_before_setup(self, gym_enabled):
+        mc = _make_master_config(
+            backend="sglang", env={"should_use_nemo_gym": gym_enabled}
+        )
+        generation = mc.policy["generation"]
+        generation.pop("use_async_rollouts", None)
+        assert uses_async_rollouts(mc, generation) is gym_enabled
+
+    @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.PPO])
+    def test_sglang_gym_requires_single_controller(self, entrypoint):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        with pytest.raises(ValueError, match="SingleController"):
+            check_generation(mc, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("use_async_rollouts", False),
+            ("stop_strings", ["HALT"]),
+            ("stop_token_ids", [42]),
+        ],
+    )
+    def test_sglang_gym_rejects_ignored_options(self, key, value):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        mc.policy["generation"][key] = value
+        with pytest.raises(ValueError, match=key):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = False
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        mc.env["should_use_nemo_gym"] = True
-        with pytest.raises(
-            ValueError, match="sglang generation.*SingleController with NeMo Gym"
-        ):
+    def test_sglang_gym_rejects_token_capture(self):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        with pytest.raises(ValueError, match="token capture.*sglang generation"):
+            check_single_controller(mc)
+
+    def test_sglang_gym_rejects_multimodal_policy(self):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        mc.policy["is_vlm"] = True
+        with pytest.raises(ValueError, match="policy.is_vlm"):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_sglang_gym_rejects_second_router(self):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        mc.async_rl.generation_router.enabled = True
+        with pytest.raises(ValueError, match="generation_router"):
             check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
@@ -3208,9 +3253,10 @@ class TestSetup:
         mc.policy["generation"]["top_k"] = 20
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    @pytest.mark.parametrize("backend", ["megatron", "sglang"])
     @pytest.mark.parametrize("top_k", [20, -1])
-    def test_megatron_top_k_requires_native_rollouts(self, top_k):
-        mc = _make_master_config(backend="megatron", megatron_enabled=True)
+    def test_top_k_requires_native_rollouts(self, backend, top_k):
+        mc = _make_master_config(backend=backend, megatron_enabled=True)
         mc.policy["generation"]["top_k"] = top_k
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
@@ -7993,12 +8039,28 @@ def test_trtllm_inference_gpus_per_instance():
     assert sc_setup_mod._inference_gpus_per_instance(mc) == 4
 
 
-def test_trtllm_pd_gym_builds_generation_once_before_gym(patched_factories):
-    """Gym gets the PD frontend URLs the single TRT-LLM build reports."""
-    mc = _trtllm_sc_config()
+@pytest.mark.parametrize("backend", ["trtllm", "sglang"])
+def test_gym_uses_post_startup_urls_without_deferred_loading(
+    patched_factories, backend
+):
+    """Gym must use the stable SGLang router or the TRT-LLM PD frontends."""
+    if backend == "sglang":
+        mc = _make_master_config(backend=backend, env={"should_use_nemo_gym": True})
+        mc.policy["model_name"] = "test-model"
+        mc.policy["generation"].update(
+            model_name="test-model",
+            stop_strings=None,
+            stop_token_ids=None,
+            top_k=None,
+            use_async_rollouts=True,
+        )
+        urls = ["http://router:30000/v1"]
+    else:
+        mc = _trtllm_sc_config()
+        urls = ["http://pd1:8000/v1", "http://pd2:8000/v1"]
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
     fake_gen = patched_factories["fake_gen"]
-    fake_gen.dp_openai_server_base_urls = ["http://pd1:8000/v1", "http://pd2:8000/v1"]
+    fake_gen.dp_openai_server_base_urls = urls
     events = []
 
     def build(*args, **kwargs):
@@ -8022,7 +8084,7 @@ def test_trtllm_pd_gym_builds_generation_once_before_gym(patched_factories):
     assert args.gen_handle is fake_gen
     assert timing.generation_init_time_s == 3.0
     sync_kwargs = patched_factories["create_weight_synchronizer"].call_args.kwargs
-    assert sync_kwargs["generation_backend"] == "trtllm"
+    assert sync_kwargs["generation_backend"] == backend
     assert sync_kwargs["refit_timeout_s"] is None
 
 
