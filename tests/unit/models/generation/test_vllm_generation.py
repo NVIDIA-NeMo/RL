@@ -49,6 +49,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
+from nemo_rl.data_plane import tq_token_sink
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted
 from nemo_rl.distributed.virtual_cluster import (
@@ -56,6 +57,7 @@ from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_LOW,
     RayVirtualCluster,
 )
+from nemo_rl.experience.failures import SamplerStagingTimeout
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -68,6 +70,7 @@ from nemo_rl.models.generation.vllm import (
     VllmConfig,
     VllmGeneration,
     generation_cut_route,
+    vllm_generation,
 )
 from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
@@ -1213,31 +1216,53 @@ async def test_native_sampler_cancellation_drains_put_without_clearing() -> None
 
 
 @pytest.mark.asyncio
-async def test_cancelled_sampler_releases_shard_when_worker_never_finishes() -> None:
+@pytest.mark.parametrize("late_completion", [False, True], ids=["never", "late"])
+async def test_cancelled_sampler_releases_shard_on_staging_timeout(
+    late_completion: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     generation = VllmGeneration.__new__(VllmGeneration)
+    generation.weight_synchronizer = None
     generation.cfg = {"vllm_cfg": {"async_engine": True}}
     generation.worker_group = MagicMock()
+    generation.worker_group.get_dp_leader_worker_idx.return_value = 7
     generation.fleet_selector = MagicMock()
-    generation.fleet_selector.next_shard.return_value = 0
+    generation.fleet_selector.next_shard.return_value = 2
     stream = generation.worker_group.run_single_worker_single_data.return_value
     stream.__anext__.side_effect = asyncio.CancelledError
-    stream.completed.return_value = asyncio.get_running_loop().create_future()
+    cancel = MagicMock()
+    if late_completion:
+        # Only advance the staging clock. The outer wait_for uses the real loop.
+        clock = MagicMock()
+        clock.time.return_value = 0.0
+        local_asyncio = MagicMock(wraps=asyncio, CancelledError=asyncio.CancelledError)
+        local_asyncio.get_running_loop.return_value = clock
+        monkeypatch.setattr(vllm_generation, "asyncio", local_asyncio)
+        monkeypatch.setattr(tq_token_sink, "asyncio", local_asyncio)
+
+        def slow_cancel(_proxy: object) -> None:
+            clock.time.return_value = 29.0
+
+        async def finish_late() -> None:
+            clock.time.return_value = 31.0
+
+        cancel.side_effect = slow_cancel
+        stream.completed.side_effect = finish_late
+    else:
+        monkeypatch.setattr(tq_token_sink, "_STAGING_DRAIN_TIMEOUT_S", 0.01)
+        stream.completed.return_value = asyncio.get_running_loop().create_future()
+
     results = generation._async_generate_base(
         BatchedDataDict({"sampler_staging_key": ["turn"]}),
         method_name="generate_async",
         data_validation_fn=lambda _: True,
     )
     with (
-        patch.object(ray, "cancel") as cancel,
-        patch(
-            "nemo_rl.data_plane.tq_token_sink._STAGING_DRAIN_TIMEOUT_S",
-            0.01,
-        ),
-        pytest.raises(asyncio.CancelledError),
+        patch.object(ray, "cancel", cancel),
+        pytest.raises(SamplerStagingTimeout, match=r"generation shard 2 \(worker 7\)"),
     ):
         await asyncio.wait_for(asyncio.shield(anext(results)), timeout=1)
     cancel.assert_called_once_with(stream)
-    generation.fleet_selector.release.assert_called_once_with(0)
+    generation.fleet_selector.release.assert_called_once_with(2)
 
 
 @pytest.mark.vllm

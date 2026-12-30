@@ -22,10 +22,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 
+from nemo_rl.data_plane import tq_token_sink
 from nemo_rl.data_plane.schema import SAMPLER_TOPK_FIELDS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.experience.failures import SamplerStagingTimeout
 from nemo_rl.models.generation.sglang.score_centering import extract_sampler_topk
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.sglang.sglang_worker import _check_sampler_head_size
 
 
 @pytest.fixture
@@ -110,7 +113,9 @@ async def test_no_staging_key_skips_candidate_collection(
     generation: SGLangGeneration,
 ) -> None:
     del generation._http_client.post.return_value["meta_info"]["output_top_logprobs"]
+    generation._sampler_store = Mock()
     batch = await _generate(generation, capture=False)
+    generation._sampler_store.put.assert_not_called()
     assert "top_logprobs_num" not in generation._http_client.post.await_args.args[1]
     assert batch["generation_lengths"].item() == 2
 
@@ -184,3 +189,60 @@ async def test_sglang_score_centering_drains_put_on_repeated_cancel(
     with pytest.raises(asyncio.CancelledError):
         await turn
     assert finished.is_set()
+
+
+def test_sampler_head_uses_serving_vocabulary() -> None:
+    args = Mock()
+    args.get_model_config.return_value.vocab_size = 12
+    _check_sampler_head_size(args, 0)
+    args.get_model_config.assert_not_called()
+    _check_sampler_head_size(args, 12)
+    with pytest.raises(ValueError, match=r"top_logprobs=13.*vocabulary size .*12"):
+        _check_sampler_head_size(args, 13)
+
+
+@pytest.mark.asyncio
+async def test_stalled_sampler_put_exceeds_cancellation_deadline(
+    generation: SGLangGeneration, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def put(key, columns):
+        started.set()
+        assert release.wait(5)
+
+    monkeypatch.setattr(tq_token_sink, "_STAGING_DRAIN_TIMEOUT_S", 0.02)
+    generation._sampler_store = Mock()
+    generation._sampler_store.put.side_effect = put
+    turn = asyncio.create_task(_generate(generation))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        turn.cancel()
+        with pytest.raises(SamplerStagingTimeout, match="before TQ can reuse"):
+            await asyncio.wait_for(asyncio.shield(turn), timeout=1)
+    finally:
+        release.set()
+
+
+@pytest.mark.asyncio
+async def test_failed_put_does_not_mask_cancellation(
+    generation: SGLangGeneration,
+) -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def put(key, columns):
+        started.set()
+        assert release.wait(5)
+        raise RuntimeError("late write failure")
+
+    generation._sampler_store = Mock()
+    generation._sampler_store.put.side_effect = put
+    turn = asyncio.create_task(_generate(generation))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        turn.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn

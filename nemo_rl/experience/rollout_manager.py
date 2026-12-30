@@ -86,6 +86,7 @@ from nemo_rl.experience.failures import (
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    SamplerStagingTimeout,
     UnsupportedOutputCap,
     classify_rollout_failure,
     is_terminal_gym_episode_failure,
@@ -521,7 +522,15 @@ async def _gather_cancelling_siblings(coros: list[Any]) -> list[Any]:
     except BaseException:
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # An unsafe write on a cancelled sibling takes priority over a retryable error.
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            for task in tasks:
+                if not task.cancelled() and isinstance(
+                    error := task.exception(), SamplerStagingTimeout
+                ):
+                    raise error
         raise
 
 
@@ -839,7 +848,7 @@ class AsyncRolloutImpl:
                         else {}
                     ),
                 )
-            except UnsupportedOutputCap:
+            except (UnsupportedOutputCap, SamplerStagingTimeout):
                 raise
             except Exception as e:
                 raise _classify_generation_failure(
@@ -3207,6 +3216,9 @@ class RolloutManager:
                     zero_variance=is_zero_variance,
                 )
             except Exception as error:
+                if isinstance(error, SamplerStagingTimeout):
+                    # Remove the group, but keep staging indices reserved for late PUTs.
+                    sampler_keys = []
                 # A failed rollout must not leave an unready slot that can block an
                 # in-order sampler. commit() rolls back any DataPlane rows it wrote.
                 # Cleanup failure must not mask the error that caused it.
@@ -3234,7 +3246,7 @@ class RolloutManager:
                 # and would spend the rollout retry budget on the wrong subsystem.
                 if _contains_post_write_enrichment_error(error):
                     raise
-                if isinstance(error, UnsupportedOutputCap):
+                if isinstance(error, (UnsupportedOutputCap, SamplerStagingTimeout)):
                     raise
                 reason = type(error).__name__
 

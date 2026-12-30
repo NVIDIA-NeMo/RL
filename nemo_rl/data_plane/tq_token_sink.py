@@ -423,17 +423,25 @@ def _call_dp(dp_client: Any, method_name: str, **kwargs: Any) -> Any:
 _STAGING_DRAIN_TIMEOUT_S = 30.0
 
 
-async def drain_cancelled_staging(completion: Awaitable[Any]) -> None:
-    """Wait for a cancelled request's PUT before cleanup, without pinning a shard."""
+async def drain_cancelled_staging(
+    completion: Awaitable[Any], *, started_at: float | None = None
+) -> None:
+    """Wait for a cancelled sampler write before releasing its TQ index."""
     pending = asyncio.gather(completion, return_exceptions=True)
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _STAGING_DRAIN_TIMEOUT_S
-    while not pending.done():
+    deadline = (
+        loop.time() if started_at is None else started_at
+    ) + _STAGING_DRAIN_TIMEOUT_S
+    while True:
         remaining = deadline - loop.time()
         if remaining <= 0:
-            logging.getLogger(__name__).warning(
-                "Timed out draining sampler staging after cancellation. A late PUT may leave an orphan row."
+            from nemo_rl.experience.failures import SamplerStagingTimeout
+
+            raise SamplerStagingTimeout(
+                f"Sampler staging still unconfirmed {_STAGING_DRAIN_TIMEOUT_S}s after cancellation. "
+                "Stopping training before TQ can reuse the index."
             )
+        if pending.done():
             return
         # A second cancellation must neither cancel the PUT nor reset the deadline.
         with suppress(asyncio.CancelledError):
