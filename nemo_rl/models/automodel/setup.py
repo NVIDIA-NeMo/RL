@@ -944,8 +944,10 @@ def setup_model_and_optimizer(
             group=pipeline.pp_mesh.get_group(),
         )
         is_moe_model = bool(has_experts.item())
+    # force_hf loads the HF class even when ModelRegistry has a custom one.
     is_hf_model = (
-        model_config.architectures[0] not in ModelRegistry.model_arch_name_to_cls
+        automodel_kwargs.get("force_hf")
+        or model_config.architectures[0] not in ModelRegistry.model_arch_name_to_cls
     )
     # Autocast is disabled for custom MoE models (non-HF) to avoid numerical issues
     autocast_enabled = not (is_moe_model and not is_hf_model)

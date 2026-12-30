@@ -18,6 +18,9 @@ import uuid
 
 import multistorageclient as msc
 import pytest
+import torch
+import torch.distributed.checkpoint as dcp
+from multistorageclient.contrib.torch.filesystem import MultiStorageFileSystemWriter
 
 from nemo_rl.utils.checkpoint import (
     CheckpointingConfig,
@@ -39,8 +42,7 @@ from nemo_rl.utils.path_utils import (
 
 
 @pytest.fixture
-def manager(tmp_path, monkeypatch):
-    pytest.importorskip("megatron.core")
+def msc_root(tmp_path, monkeypatch):
     profile = "test-" + uuid.uuid4().hex
     config = tmp_path / "msc.json"
     config.write_text(
@@ -59,10 +61,16 @@ def manager(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("MSC_CONFIG", str(config))
     (tmp_path / "objects").mkdir()
+    return f"msc://{profile}"
+
+
+@pytest.fixture
+def manager(msc_root):
+    pytest.importorskip("megatron.core")
     with CheckpointManager(
         CheckpointingConfig(
             enabled=True,
-            checkpoint_dir=f"msc://{profile}/run",
+            checkpoint_dir=f"{msc_root}/run",
             metric_name=None,
             higher_is_better=True,
             keep_top_k=None,
@@ -236,3 +244,14 @@ def test_get_resume_paths_enables_msc_before_megatron_load(manager, monkeypatch)
     )
     CheckpointManager.get_resume_paths(checkpoint, model_component="value")
     assert enabled_at_load == [True]
+
+
+def test_get_resume_paths_detects_megatron_fsdp_optimizer_through_msc(msc_root):
+    checkpoint = f"{msc_root}/run/step_1"
+    writer = MultiStorageFileSystemWriter(f"{checkpoint}/policy/weights/iter_0000000")
+    state = {"optimizer": {"state": {"decoder.weight": {"exp_avg": torch.zeros(2)}}}}
+    dcp.save(state, storage_writer=writer, no_dist=True)
+
+    _, optimizer_path = CheckpointManager.get_resume_paths(checkpoint)
+
+    assert str(optimizer_path) == f"{checkpoint}/policy/optimizer"
