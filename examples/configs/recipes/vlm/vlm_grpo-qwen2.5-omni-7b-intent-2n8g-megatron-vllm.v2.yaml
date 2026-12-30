@@ -1,13 +1,15 @@
 defaults: ../../grpo_math_1B_megatron.yaml
 grpo:
+  num_prompts_per_step: 4
   num_generations_per_prompt: 8
-  max_num_steps: 1000
+  max_num_steps: 8000
+  val_period: 80
   val_batch_size: 32
 checkpointing:
   enabled: true
-  checkpoint_dir: results/vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+  checkpoint_dir: results/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
   keep_top_k: 10
-  save_period: 20
+  save_period: 160
   checkpoint_must_save_by: 00:03:45:00
 policy:
   model_name: Qwen/Qwen2.5-Omni-7B
@@ -40,7 +42,7 @@ policy:
       lr: 1.0e-06
       min_lr: 1.0e-07
     scheduler:
-      lr_warmup_iters: 10
+      lr_warmup_iters: 80
       lr_warmup_init: 1.0e-07
     distributed_data_parallel_config:
       overlap_grad_reduce: false
@@ -72,8 +74,9 @@ logger:
   wandb_enabled: true
   tensorboard_enabled: true
   wandb:
-    name: vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+    name: vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
   swanlab:
-    name: vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+    name: vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
 cluster:
   gpus_per_node: 8
+  num_nodes: 2

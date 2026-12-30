@@ -10,6 +10,10 @@ checkpointing:
   checkpoint_must_save_by: 00:03:45:00
 policy:
   quant_cfg: examples/modelopt/quant_configs/nvfp4_experts.yaml
+  megatron_cfg:
+    expert_model_parallel_size: 8
+    env_vars:
+      NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN: "8"
   generation:
     quant_cfg: null
     real_quant: true
@@ -22,3 +26,5 @@ logger:
     name: grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real
   tensorboard:
     log_dir: tb_logs-grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real
+cluster:
+  segment_size: 2

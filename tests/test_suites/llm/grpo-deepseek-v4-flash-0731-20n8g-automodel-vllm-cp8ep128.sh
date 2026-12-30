@@ -3,12 +3,12 @@ SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source $SCRIPT_DIR/common.env
 
 # ===== BEGIN CONFIG =====
-NUM_NODES=16
+NUM_NODES=20
 GPUS_PER_NODE=8
 STEPS_PER_RUN=5
 MAX_STEPS=5
 NUM_RUNS=1
-NUM_MINUTES=120
+NUM_MINUTES=105
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached

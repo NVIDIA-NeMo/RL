@@ -11,7 +11,7 @@ policy:
   max_total_sequence_length: 262144
   make_sequence_length_divisible_by: 64
   megatron_cfg:
-    context_parallel_size: 32
+    context_parallel_size: 16
   hf_config_overrides:
     # With YaRN, max_position_embeddings is the scaled length (the Transformers
     # convention). vLLM derives its max_model_len limit from it.

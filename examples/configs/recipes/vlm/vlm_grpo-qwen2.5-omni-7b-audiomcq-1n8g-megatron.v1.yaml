@@ -1,13 +1,15 @@
 defaults: ../../grpo_math_1B_megatron.yaml
 grpo:
+  num_prompts_per_step: 4
   num_generations_per_prompt: 8
-  max_num_steps: 1000
+  max_num_steps: 8000
+  val_period: 80
   val_at_start: true
 checkpointing:
   enabled: true
   checkpoint_dir: results/audio_grpo_7B_megatron
   keep_top_k: 10
-  save_period: 50
+  save_period: 400
 policy:
   model_name: Qwen/Qwen2.5-Omni-7B
   train_global_batch_size: 32
@@ -35,7 +37,7 @@ policy:
       lr: 1.0e-06
       min_lr: 1.0e-07
     scheduler:
-      lr_warmup_iters: 10
+      lr_warmup_iters: 80
       lr_warmup_init: 1.0e-07
     distributed_data_parallel_config:
       overlap_grad_reduce: false
