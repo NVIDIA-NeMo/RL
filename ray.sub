@@ -282,9 +282,9 @@ fi
 BASE_LOG_DIR=${BASE_LOG_DIR:-$SLURM_SUBMIT_DIR}
 # The containers may start in a different working directory from this batch script.
 [[ "$BASE_LOG_DIR" == /* ]] || BASE_LOG_DIR="$PWD/$BASE_LOG_DIR"
-# Slurm interprets percent escapes in srun output paths, unlike the containers.
-if [[ "$BASE_LOG_DIR" == *%* ]]; then
-  echo "[ERROR] Use an absolute BASE_LOG_DIR without '%' to avoid Slurm output substitutions." >&2
+# Slurm expands percent escapes and strips backslashes from srun output paths.
+if [[ "$BASE_LOG_DIR" == *%* || "$BASE_LOG_DIR" == *\\* ]]; then
+  echo "[ERROR] Use an absolute BASE_LOG_DIR without '%' or backslashes to avoid Slurm output substitutions." >&2
   exit 1
 fi
 # On a Slurm requeue/restart, suffix the restart count so we don't clobber the
@@ -868,8 +868,10 @@ from importlib.util import find_spec
 from pathlib import Path
 spec = find_spec("ray")
 if spec and spec.origin:
-    print(Path(spec.origin).parent / "_private/runtime_env/nsight.py")
-')
+    # Send only the path to Bash. Startup hooks can print to stdout.
+    with open(3, "w") as output:
+        print(Path(spec.origin).parent / "_private/runtime_env/nsight.py", file=output)
+' 3>&1 >&2)
   fi
 
   # Profiling may first be requested by a driver or attach shell after Ray starts.
@@ -980,6 +982,7 @@ ray-status-sidecar() {
   set +x
   while true; do
     sleep 10
+    hash -r  # This shell forked before setup and cannot see the head's cache reset.
     units=\$("\$CC_RAY_BIN" status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
     # Write to a temp file, then rename. A plain '>' truncates before writing, so the
     # submit host (reading this over the shared FS from another node) could catch it
@@ -1410,7 +1413,8 @@ else
 
   log_phase "generating attach helper"
   # With sbatch --chdir the job's WorkDir can differ from SLURM_SUBMIT_DIR.
-  CONTAINER_CWD=${CONTAINER_WORKDIR:-$(scontrol show job "$SLURM_JOB_ID" | grep -oP '^\s*WorkDir=\K.+')}
+  # A shared array ID can list more tasks after the requested job.
+  CONTAINER_CWD=${CONTAINER_WORKDIR:-$(scontrol show job "$SLURM_JOB_ID" | grep -oP '^\s*WorkDir=\K.+' | sed -n '1p')}
   printf -v CONTAINER_CWD '%q' "$CONTAINER_CWD"
   echo "[INFO]: Ray Cluster is idled, run this on the slurm head node to get a shell to the head node:"
   cat <<EOF >"$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh"

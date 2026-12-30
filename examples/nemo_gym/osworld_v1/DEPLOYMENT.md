@@ -87,7 +87,10 @@ Required values: `CONTAINER`, `OSWORLD_CONTAINER_SHA256`, `NANO_OMNI_MODEL_NAME`
 (and `OPENSANDBOX_API_KEY` when enabled), `SLURM_ACCOUNT`, `SLURM_PARTITION`,
 and `OSWORLD_RESULTS_ROOT`.
 
+For optional Gym server tracing, set `NEMO_GYM_OTEL_ENABLED=1` in the environment file before submitting. Enabling telemetry only in the recipe is too late for the launcher to install tracing dependencies in the cached Gym environments.
+
 Keep commas, colons and whitespace out of Pyxis paths, including the saved image path.
+Use literal training and validation paths without `*`, `?` or `[`, including in symlink targets. The dataset loader treats those characters as patterns.
 Avoid `%` and backslashes in the series directory, including the results root and
 run name. Slurm interprets them in log paths. For training, leave
 `OSWORLD_STORAGE_UNIT_PLACEMENT` unset or use `all`, `null` or a comma-separated
@@ -125,10 +128,11 @@ cross-node `flock` support for the run directories and Gym venv cache.
 
 To continue an existing series, set `OSWORLD_SERIES_ROOT` and resubmit.
 `submit.sh` reserves a new segment and records the Slurm job in `submissions.tsv`.
-It checks `squeue` for outstanding writers to the checkpoint directory. If a
-writer is still active, wait or set `OSWORLD_CHAIN_AFTER_JOB` to the indicated
-job ID. Set `OSWORLD_CHAIN_LENGTH` to queue chained segments (`afterok` by
-default). Keep the `.osworld-writers` file with the checkpoint directory.
+Leave `SBATCH_ARRAY_INX` unset: each segment is for one job, not a job array. The wrapper clears `SBATCH_WAIT` so it can record the job ID immediately.
+The launcher checks `squeue` for outstanding writers to the checkpoint directory without inheriting your job filters.
+If a writer is still active, wait or set `OSWORLD_CHAIN_AFTER_JOB` to the indicated job ID. Set `OSWORLD_CHAIN_LENGTH` to queue chained segments (`afterok` by default). Keep the `.osworld-writers` file with the checkpoint directory.
+
+If a training submission is interrupted before the launcher records the job ID, `.osworld-submitting` blocks another writer to the same checkpoint directory. After the submitter exits, use the segment path and job name in that file to check `squeue` and `sacct`. Remove only `.osworld-submitting` after confirming that Slurm rejected the job or that the job has finished. If the job's status is uncertain, do not retry against that directory.
 
 To regenerate buffered prompts on resume, set `OSWORLD_DISCARD_REPLAY_ON_RESUME=1`.
 This passes `checkpointing.load_replay_buffer=false` to SingleController and
@@ -144,9 +148,13 @@ Leave training-only agent overrides such as `OSWORLD_LEGACY_RESPONSE_PARSER`, `O
 
 The mode selects the evaluation recipe. If you override `OSWORLD_EVAL_CONFIG`, use a path relative to the checkout or an absolute path readable inside the container. The wrapper does not mount a custom recipe automatically. Use `grpo.resume_mode=never` for `sft` and `grpo.resume_mode=required` for `checkpoint`.
 
-The evaluator uses the GRPO training entrypoint. To stop before any training update, keep synchronous GRPO, `grpo.val_at_start=true` and, for checkpoint evaluation, `grpo.val_at_resume=true`. Use binary rewards, `grpo.stop_at_validation_metric=accuracy` (or `pass_k` with more than one generation per prompt) and a finite `grpo.stop_at_validation_threshold` at or below zero. Leave trajectory collection disabled.
+The evaluator uses the GRPO training entrypoint. To stop before any training update, keep synchronous GRPO, `grpo.val_at_start=true` and, for checkpoint evaluation, `grpo.val_at_resume=true`. Use `grpo.stop_at_validation_metric=accuracy` (or `pass_k` with more than one generation per prompt) and a finite `grpo.stop_at_validation_threshold` at or below zero. Leave trajectory collection disabled.
+
+Explicitly set `reward_mode: binary` on the OSWorld agent in the evaluation recipe, as the supplied recipes do. Otherwise Gym can inherit signed rewards from `OSWORLD_REWARD_MODE`. Disable `env.nemo_gym.effort_levels` by omitting it or setting `low_weight: 0`. Negative rewards can prevent the initial validation from stopping training.
 
 Node setup checks these settings and requires a single validation dataset. Its `data_path`, inherited from `data.default` if omitted, must point to the requested `OSWORLD_GRPO_VAL_DATA` shard. The agent's `asset_input_jsonl` may cover a larger set of tasks.
+
+Keep `grpo.max_val_samples: null` in custom evaluation recipes. The Gym runner rejects a sample cap. To evaluate fewer tasks, prepare a smaller JSONL shard.
 
 For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the same parent directory as `checkpointing.checkpoint_dir`, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step for `training_info.json`, nonempty `policy/weights` and a nonempty `train_dataloader.pt` before starting Ray.
 

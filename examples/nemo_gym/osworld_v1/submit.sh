@@ -155,6 +155,21 @@ canonical_file() {
   canonical_path "$path"
 }
 
+canonical_dataset() {
+  local path
+  path="$(canonical_file "$1")" || return 2
+  # Datasets expands patterns even when the literal file also exists.
+  if [[ "$path" == *'*'* || "$path" == *'?'* || "$path" == *'['* ]]; then
+    echo "Dataset paths cannot contain '*', '?' or '[': $path" >&2
+    return 2
+  fi
+  if [[ ! -s "$path" ]]; then
+    echo "Dataset is empty: $path" >&2
+    return 2
+  fi
+  printf '%s\n' "$path"
+}
+
 canonical_dir() {
   local path="$1"
   if [[ ! -d "$path" ]]; then
@@ -187,18 +202,10 @@ export NANO_OMNI_CHAT_TEMPLATE
 NANO_OMNI_CHAT_TEMPLATE="$(canonical_file "$NANO_OMNI_CHAT_TEMPLATE")"
 if [[ "$OSWORLD_DRIVER_SCRIPT" != "eval_driver.sh" ]]; then
   export OSWORLD_GRPO_TRAIN_DATA
-  OSWORLD_GRPO_TRAIN_DATA="$(canonical_file "$OSWORLD_GRPO_TRAIN_DATA")"
-  if [[ ! -s "$OSWORLD_GRPO_TRAIN_DATA" ]]; then
-    echo "Training data is empty: $OSWORLD_GRPO_TRAIN_DATA" >&2
-    exit 2
-  fi
+  OSWORLD_GRPO_TRAIN_DATA="$(canonical_dataset "$OSWORLD_GRPO_TRAIN_DATA")"
 else
   export OSWORLD_GRPO_VAL_DATA
-  OSWORLD_GRPO_VAL_DATA="$(canonical_file "$OSWORLD_GRPO_VAL_DATA")"
-  if [[ ! -s "$OSWORLD_GRPO_VAL_DATA" ]]; then
-    echo "Evaluation data is empty: $OSWORLD_GRPO_VAL_DATA" >&2
-    exit 2
-  fi
+  OSWORLD_GRPO_VAL_DATA="$(canonical_dataset "$OSWORLD_GRPO_VAL_DATA")"
 fi
 if [[ "$OSWORLD_DRIVER_SCRIPT" == "eval_driver.sh" && "${OSWORLD_EVAL_MODE:-}" == "checkpoint" ]]; then
   export OSWORLD_EVAL_CHECKPOINT_DIR
@@ -221,6 +228,12 @@ if [[ ! -f "$MEGATRON_BRIDGE_ROOT/src/megatron/bridge/__init__.py" ]] \
   exit 2
 fi
 
+if [[ -n "${SBATCH_ARRAY_INX:-}" ]]; then
+  echo "Unset SBATCH_ARRAY_INX: each segment must have exactly one Slurm job" >&2
+  exit 2
+fi
+# Record the job ID while holding the writer lock, not after the job finishes.
+unset SBATCH_WAIT
 OSWORLD_CHAIN_LENGTH="${OSWORLD_CHAIN_LENGTH:-1}"
 if ! [[ "$OSWORLD_CHAIN_LENGTH" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_CHAIN_LENGTH must be a positive integer" >&2
@@ -445,6 +458,10 @@ if [[ "$OSWORLD_SUBMIT_DRY_RUN" == "1" ]]; then
     "$series_root" "$OSWORLD_CHECKPOINT_DIR" "$MOUNTS"
   exit 0
 fi
+if ! command -v sbatch >/dev/null; then
+  echo "sbatch is required for submission" >&2
+  exit 2
+fi
 
 # Keep the locks through sbatch and recording its job ID. Two different series
 # can also point at the same checkpoint directory; eval jobs are read-only.
@@ -461,6 +478,11 @@ if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
   writers="$writer_dir/.osworld-writers"
   exec {writer_fd}>>"$writers"
   flock "$writer_fd"
+  pending_writer="$writer_dir/.osworld-submitting"
+  if [[ -e "$pending_writer" || -L "$pending_writer" ]]; then
+    echo "Unconfirmed checkpoint writer: $pending_writer. Check Slurm before retrying (see DEPLOYMENT.md)." >&2
+    exit 2
+  fi
   if [[ ! -s "$writers" ]]; then
     # Untyped legacy rows could be writers. New rows identify the directory or '-' for eval.
     awk -F '\t' 'NR > 1 && (NF < 5 || $5 == ENVIRON["OSWORLD_CHECKPOINT_DIR"]) {print $2}' \
@@ -476,7 +498,11 @@ if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
     # A successful queue query can still emit warnings on stderr.
     queue_stderr="$(mktemp -- "$series_root/.squeue.XXXXXXXX")"
     trap 'rm -f -- "$queue_stderr"' EXIT
-    if ! states="$(squeue -h -j "$job_ids" -t all -o '%i %T' 2>"$queue_stderr")"; then
+    # Filters inherited from an interactive shell can hide an active writer even with -j.
+    if ! states="$(
+      unset SQUEUE_ACCOUNT SQUEUE_NAMES SQUEUE_LICENSES SQUEUE_PARTITION SQUEUE_QOS SQUEUE_STATES SQUEUE_USERS &&
+        squeue -a -h -j "$job_ids" -t all -o '%i %T' 2>"$queue_stderr"
+    )"; then
       # Slurm reports a purged single job as invalid rather than an empty list.
       diagnostic="$(<"$queue_stderr")"
       if [[ "$job_ids" != *,* && "$diagnostic" == *"Invalid job id specified"* ]]; then
@@ -532,7 +558,6 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
     fi
   done
   export OSWORLD_RUN_ROOT="$segment_root"
-  export OSWORLD_RESULTS_DIR="$segment_root/exp_001"
   export BASE_LOG_DIR="$segment_root"
 
   dependency_args=()
@@ -542,6 +567,10 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
     dependency_args+=(--dependency="$dependency_label")
   fi
 
+  if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
+    # Slurm can accept the job even if the client never receives its ID.
+    printf '%s\t%s\n' "$segment_root" "$OSWORLD_JOB_NAME" >"$pending_writer"
+  fi
   submission="$(
     sbatch --parsable \
       --export=ALL \
@@ -558,7 +587,11 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
       "${comment_args[@]}" \
       "${dependency_args[@]}" \
       "$RAY_SUB"
-  )"
+  )" || {
+    status=$?
+    echo "Cannot confirm submission of $segment_root. Check Slurm before retrying." >&2
+    exit "$status"
+  }
   job_id="${submission%%;*}"
   if ! [[ "$job_id" =~ ^[1-9][0-9]*$ ]]; then
     echo "Unexpected sbatch --parsable output: $submission" >&2
@@ -566,6 +599,7 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
   fi
   if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
     printf '%s\n' "$job_id" >&"$writer_fd"
+    rm -- "$pending_writer"
   fi
   printf '%s\t%s\t%s\t%s\t%s\n' \
     "$segment_name" "$job_id" "$dependency_label" "$segment_root" "$writer_dir" \

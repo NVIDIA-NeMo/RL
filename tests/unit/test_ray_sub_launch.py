@@ -58,7 +58,10 @@ host() { echo "$1 has address 127.0.0.1"; }
 scontrol() {
   case "$*" in
     "show hostnames nodes") echo "head worker" ;;
-    "show job 42") touch queried_job; printf 'JobId=42\\n   WorkDir=/shared/run with spaces\\n' ;;
+    "show job 42")
+      touch queried_job
+      # A task can share its job ID with the array and return multiple records.
+      printf 'JobId=42\\n   WorkDir=/shared/run with spaces\\nJobId=43\\n   WorkDir=/shared/other\\n' ;;
     *) return 1 ;;
   esac
 }
@@ -123,8 +126,13 @@ def test_ray_commands(
         r"""
         # Slurm may drop the variable or the container image may replace it.
         if [[ $CC_RAY_BIN == ray ]]; then unset CC_RAY_BIN; else export CC_RAY_BIN=ray; fi
-        # The startup file is also read by the nested shell that starts Ray.
-        echo 'export CC_RAY_BIN=ray' > "$PWD/container-env"
+        # Only the nested startup should replace the wrapper's command and PATH.
+        mkdir shadow
+        ln -s /bin/false shadow/ray
+        echo 'if [[ -n ${IN_WRAPPER:-} ]]; then
+          export PATH="$PWD/shadow:$PATH" CC_RAY_BIN=/bin/false
+        fi
+        export IN_WRAPPER=1' > "$PWD/container-env"
         export BASH_ENV="$PWD/container-env"
         """
         + RUN_ATTEMPT,
@@ -265,14 +273,27 @@ def test_setup_installs_ray_earlier_on_path(tmp_path: Path) -> None:
         cli.chmod(0o755)
     result = _run(
         tmp_path,
-        RUN_ATTEMPT,
-        ROLE="head",
-        POLL="1",
+        r"""
+        # The sidecar forks before setup. Release its first poll only after startup.
+        mkfifo ready
+        exec 9<>ready
+        sleep() { read -r -t 4 <&9 || exit 1; }
+        export -f sleep
+        attempt=$'hash my-ray\n'
+        attempt+=$(sed -n '
+          1,/^export CC_RAY_BIN=/p
+          /^ray-status-sidecar()/,/^ray-status-sidecar &$/p
+          /^count=0$/,/^done$/p
+          /^ *worker_units=/p' <<< "$head_cmd")
+        attempt+=$'\ntouch "$LOG_DIR/ENDED"\necho ready >&9\nwait\n[[ $worker_units == 16 ]]'
+        bash -o pipefail -c "$attempt"
+        """,
         CC_RAY_BIN="my-ray",
         PATH=f"{tmp_path}/bin:{tmp_path}/old:/usr/bin:/bin",
         SETUP_COMMAND="mv new bin",
     )
     assert result.returncode == 0, result.stderr
+    assert (tmp_path / "42-logs/ray_worker_units").read_text() == "16\n"
     assert (tmp_path / "calls").read_text().splitlines() == [
         "old:stop",
         "new:start",
@@ -369,6 +390,10 @@ def test_nsight_patch_uses_ray_installed_by_setup(
     else:
         custom = _ray_venv(env)
         if installation == "custom":
+            # Python processes venv .pth files even in isolated mode.
+            (custom.parents[3] / "startup.pth").write_text(
+                'import sys; print("ready")\n'
+            )
             selected = custom
             setup = 'cp original "$PLUGIN"'
     ray = env / "bin/ray"
@@ -415,8 +440,11 @@ def test_relative_log_dir_survives_workdir_change(tmp_path: Path, role: str) -> 
     assert (tmp_path / logs / "42-logs/.shared_fs_canary").read_text() == "42\n"
 
 
-def test_reject_slurm_patterns_in_resolved_log_dir(tmp_path: Path) -> None:
-    batch_dir = tmp_path / "run-%j"
+@pytest.mark.parametrize("directory", ["run-%j", r"run\A"])
+def test_reject_slurm_patterns_in_resolved_log_dir(
+    tmp_path: Path, directory: str
+) -> None:
+    batch_dir = tmp_path / directory
     batch_dir.mkdir()
     result = _run(batch_dir, "exit 0", BASE_LOG_DIR="logs")
     assert result.returncode != 0

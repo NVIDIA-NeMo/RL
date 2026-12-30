@@ -25,6 +25,12 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = Path("examples/nemo_gym/osworld_v1")
+RUNTIME_LIBS = (
+    "libopenblas.so.0",
+    "libgfortran.so.5",
+    "libquadmath.so.0",
+    "libgcc_s.so.1",
+)
 
 
 def _executable(path: Path, script: str) -> None:
@@ -63,12 +69,7 @@ def checkout(tmp_path: Path) -> Path:
     results_root = tmp_path / "results"
     runtime_libs = results_root / ".cache" / "runtime-libs"
     runtime_libs.mkdir(parents=True)
-    for lib in (
-        "libopenblas.so.0",
-        "libgfortran.so.5",
-        "libquadmath.so.0",
-        "libgcc_s.so.1",
-    ):
+    for lib in RUNTIME_LIBS:
         (runtime_libs / lib).touch()
 
     values = {
@@ -101,16 +102,18 @@ if [[ -n "$TEST_EVAL_MODE" ]]; then
   echo "$OSWORLD_GRPO_VAL_DATA" >> shards
 fi
 test "$COMMAND" = "bash '$root/$driver'"
-test "$OSWORLD_RESULTS_DIR" = "$OSWORLD_RUN_ROOT/exp_001"
+test -z "${SBATCH_WAIT:-}"
+test "$BASE_LOG_DIR" = "$OSWORLD_RUN_ROOT"
 test -d "$OSWORLD_RUN_ROOT"
 echo "$OSWORLD_DRIVER_VENV" > driver_venv
-echo "$OSWORLD_RESULTS_DIR $*" >> submissions
+echo "$OSWORLD_RUN_ROOT $*" >> submissions
 echo "${JOB_ID:-$((40 + $(wc -l < submissions)))};test"
 """,
     )
     _executable(
         tmp_path / "squeue",
         """\
+if [[ -n "${SQUEUE_NAMES:-}${SQUEUE_PARTITION:-}" ]]; then exit 0; fi
 while [[ "$1" != -j ]]; do shift; done
 while read -r job state; do
   if [[ ",$2," == *",$job,"* ]]; then echo "$job $state"; fi
@@ -292,6 +295,29 @@ def test_submission_rejects_newlines_before_path_substitution(
 
 
 @pytest.mark.parametrize(
+    "mode,pattern", [(None, "part*"), ("sft", "part?"), ("checkpoint", "part[1]")]
+)
+def test_dataset_must_not_expand_to_another_shard(
+    tmp_path: Path, checkout: Path, mode: str | None, pattern: str
+) -> None:
+    target = tmp_path / f"{pattern}.jsonl"
+    target.write_text('{"id":0}\n')
+    (tmp_path / "part1.jsonl").write_text('{"id":1}\n')
+    alias = tmp_path / "shard.jsonl"
+    alias.symlink_to(target)
+    with (tmp_path / "osworld.env").open("a") as env:
+        env.write(f"OSWORLD_GRPO_TRAIN_DATA={alias}\n")
+    result = _submit(
+        checkout,
+        alias.name if mode else None,
+        eval_mode=mode,
+        OSWORLD_EVAL_CHECKPOINT_DIR=str(tmp_path / "results"),
+    )
+    assert result.returncode == 2 and str(target) in result.stderr, result.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize(
     "relative",
     ["inputs/model/config.json", "inputs/train.jsonl", "ray.sub", "empty.jsonl"],
 )
@@ -337,10 +363,11 @@ def test_invalid_image_pin_prevents_submission(
     assert not (checkout / "submissions").exists()
 
 
+@pytest.mark.parametrize("library", RUNTIME_LIBS)
 def test_failed_runtime_library_copy_is_not_cached(
-    tmp_path: Path, checkout: Path
+    tmp_path: Path, checkout: Path, library: str
 ) -> None:
-    cached = tmp_path / "results/.cache/runtime-libs/libopenblas.so.0"
+    cached = tmp_path / "results/.cache/runtime-libs" / library
     cached.unlink()
     source = tmp_path / "inputs" / cached.name
     source.write_bytes(b"complete library")
@@ -370,6 +397,7 @@ def test_dry_run_rejects_unmountable_checkout(checkout: Path) -> None:
     [
         ({"OSWORLD_RUN_NAME": "trial-%j"}, "Slurm log directories"),
         ({"OSWORLD_RUN_NAME": r"trial\x"}, "Slurm log directories"),
+        ({"SBATCH_ARRAY_INX": "0-1"}, "SBATCH_ARRAY_INX"),
         ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "  "}, "empty cluster name"),
         ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "train, ,inference"}, "empty cluster name"),
     ],
@@ -380,6 +408,30 @@ def test_rejects_ambiguous_launch_settings_before_submission(
     result = _submit(checkout, **overrides)
     assert result.returncode == 2 and reason in result.stderr, result.stderr
     assert not (checkout / "submissions").exists()
+
+
+def test_default_driver_uses_a_prebuilt_vllm_and_gym_environment(
+    checkout: Path,
+) -> None:
+    result = _submit(checkout)
+    assert result.returncode == 0, result.stderr
+    driver = Path((checkout / "driver_venv").read_text().strip())
+    dockerfile = (REPO_ROOT / "docker/Dockerfile").read_text().splitlines()
+    assert f"ENV NEMO_RL_VENV_DIR={driver.parent}" in dockerfile
+    # Use the same build input as the image, without importing the worker.
+    rows = subprocess.check_output(
+        [
+            sys.executable,
+            str(REPO_ROOT / "nemo_rl/distributed/actor_environments.py"),
+            "all",
+        ],
+        text=True,
+    )
+    environments = {
+        name: flags.split()
+        for name, _, flags in (line.split("\t") for line in rows.splitlines())
+    }
+    assert {"vllm", "nemo_gym"} <= set(environments[driver.name])
 
 
 @pytest.mark.parametrize("value", ["", "1"])
@@ -455,7 +507,8 @@ def test_eval_preflight_requires_published_checkpoint_after_dependency(
     (scripts / "runtime_env.sh").write_text(
         """\
 CONFIG="$OSWORLD_EVAL_CONFIG"
-OVERRIDES=("grpo.resume_mode=$RESUME_MODE")
+OVERRIDES=("grpo.resume_mode=$RESUME_MODE" 'logger.log_dir=${oc.env:RECIPE_ROOT}'
+  'policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/parser.py')
 if [[ -n "$EXTRA_OVERRIDE" ]]; then OVERRIDES+=("$EXTRA_OVERRIDE"); fi
 python_version="$(<"$OSWORLD_RL_ROOT/.python-version")"
 OSWORLD_COMPONENT_PYTHON=/opt/python
@@ -469,8 +522,24 @@ driver() {
     )
     package = checkout / "nemo_rl"
     (package / "algorithms").mkdir(parents=True)
+    (package / "algorithms/metric_utils.py").symlink_to(
+        REPO_ROOT / "nemo_rl/algorithms/metric_utils.py"
+    )
+    (package / "telemetry").mkdir()
+    (package / "telemetry/vocabulary.py").symlink_to(
+        REPO_ROOT / "nemo_rl/telemetry/vocabulary.py"
+    )
     (package / "__init__.py").touch()
     (package / "utils").symlink_to(REPO_ROOT / "nemo_rl/utils")
+    (package / "environments").symlink_to(REPO_ROOT / "nemo_rl/environments")
+    experience = package / "experience"
+    experience.mkdir()
+    for module in ("reward_penalties.py", "metric_utils.py"):
+        (experience / module).symlink_to(REPO_ROOT / "nemo_rl/experience" / module)
+    # Keep the real shaping predicate without importing the rollout workers.
+    (experience / "rollouts.py").write_text(
+        "def get_effort_config(env): return env['nemo_gym'].get('effort_levels')\n"
+    )
     (package / "algorithms/grpo.py").write_text(
         "from omegaconf import DictConfig as MasterConfig\n"
         "class GRPOConfig: model_fields = {'resume_mode': None}\n"
@@ -504,8 +573,14 @@ env:
         osworld_agent:
           reward_mode: binary
           asset_input_jsonl: ${oc.env:OSWORLD_GRPO_VAL_DATA}
+logger:
+  log_dir: /wrong-root
+policy:
+  generation:
+    vllm_cfg:
+      reasoning_parser_plugin: ${oc.env:MISSING_PLUGIN}
 checkpointing:
-  checkpoint_dir: ${oc.env:RECIPE_ROOT}
+  checkpoint_dir: ${logger.log_dir}
 """
     )
 
@@ -530,6 +605,7 @@ checkpointing:
                 "OSWORLD_EVAL_CONFIG": str(config),
                 "OSWORLD_EVAL_CHECKPOINT_DIR": str(requested or path),
                 "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
+                "OSWORLD_REWARD_MODE": "signed_v1",
                 "RESUME_MODE": resume or ("never" if mode == "sft" else "required"),
                 "RECIPE_ROOT": str(path),
                 "EXTRA_OVERRIDE": override,
@@ -558,6 +634,15 @@ checkpointing:
         override="env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.asset_input_jsonl=/all.jsonl",
     )
     assert assets.returncode == 0, assets.stderr
+    disabled = preflight(
+        root,
+        "sft",
+        override="++env.nemo_gym.effort_levels={low_string:Open,low_weight:0}",
+    )
+    assert disabled.returncode == 0, disabled.stderr
+    alias = tmp_path / "part[1].jsonl"
+    alias.symlink_to(tmp_path / "inputs/train.jsonl")
+    (tmp_path / "part1.jsonl").write_text('{"id":1}\n')
     for mode, override, reason in (
         ("sft", "grpo.async_grpo.enabled=true", "async_grpo"),
         ("sft", "grpo.val_at_start=false", "val_at_start"),
@@ -578,7 +663,11 @@ checkpointing:
             "env.nemo_gym.is_trajectory_collection=true",
             "is_trajectory_collection",
         ),
-        ("sft", "data.use_multiple_dataloader=true", "data.validation.data_path"),
+        (
+            "sft",
+            "data.use_multiple_dataloader=true",
+            "data.use_multiple_dataloader=false",
+        ),
         (
             "sft",
             "++data.validation.data_path=/other.jsonl",
@@ -586,6 +675,17 @@ checkpointing:
         ),
         ("sft", "++data.validation.data_path=", "data.validation.data_path"),
         ("sft", "data.default.data_path=/other.jsonl", "data.validation.data_path"),
+        ("sft", f"data.default.data_path='{alias}'", "data.validation.data_path"),
+        (
+            "sft",
+            "~env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.reward_mode",
+            "reward_mode",
+        ),
+        (
+            "checkpoint",
+            "++env.nemo_gym.effort_levels={low_string:Open,low_weight:1,low_ub:1}",
+            "effort_levels",
+        ),
         (
             "sft",
             "env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.reward_mode=signed_v1",
@@ -610,11 +710,22 @@ checkpointing:
     ready = preflight(root)
     assert ready.returncode == 0, ready.stderr
     assert "No published step_N" in preflight(published).stderr
+    (published / "training_info.json").write_text("{")
+    corrupt = preflight(root)
+    assert corrupt.returncode != 0 and "Invalid " in corrupt.stderr
+    assert str(published / "training_info.json") in corrupt.stderr
+    (published / "training_info.json").write_text('{"current_step":7}')
     (root / "step_10/policy/weights").mkdir(parents=True)
     (root / "step_10/training_info.json").write_text('{"current_step":10}')
     incomplete = preflight(root)
     assert incomplete.returncode != 0
     assert "Incomplete checkpoint" in incomplete.stderr
+    (package / "algorithms/grpo.py").write_text(
+        "from omegaconf import DictConfig as MasterConfig\n"
+        "class GRPOConfig: model_fields = {}\n"
+    )
+    unsupported = preflight(root, "sft")
+    assert unsupported.returncode != 0 and "resume_mode support" in unsupported.stderr
 
 
 @pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
@@ -711,14 +822,14 @@ def test_parallel_eval_shards_have_distinct_jobs_and_outputs(
         str(tmp_path / shard) for shard in shards
     ]
     assert all("--nodes=1" in line.split() for line in submissions)
-    logs = [Path(line.split()[0]) for line in submissions]
-    assert len(set(logs)) == 2
+    segments = [Path(line.split()[0]) for line in submissions]
+    assert len(set(segments)) == 2
     if shared_series:
-        assert {log.parent.name for log in logs} == {"segment-001", "segment-002"}
+        assert {segment.name for segment in segments} == {"segment-001", "segment-002"}
         manifest = tmp_path / "results/shared/submissions.tsv"
         assert len(manifest.read_text().splitlines()) == 3
     else:
-        assert len({log.parents[2] for log in logs}) == 2
+        assert len({segment.parents[1] for segment in segments}) == 2
 
 
 def test_shared_series_only_tracks_writers_to_the_same_checkpoint_dir(
@@ -741,6 +852,24 @@ def test_shared_series_only_tracks_writers_to_the_same_checkpoint_dir(
     assert retry.returncode == 2
     assert "Checkpoint writer 42" in retry.stderr
     assert writers.read_text() == "42\n"
+
+
+@pytest.mark.parametrize("response", ["exit 1", "echo invalid"])
+def test_unknown_submission_blocks_a_second_writer_across_series(
+    checkout: Path, tmp_path: Path, response: str
+) -> None:
+    # Slurm can accept a job even if its client loses the reply.
+    _executable(
+        tmp_path / "sbatch", f'echo "$OSWORLD_RUN_ROOT" >> accepted\n{response}\n'
+    )
+    env = {"OSWORLD_CHECKPOINT_DIR": str(tmp_path / "shared")}
+    first = _submit(checkout, OSWORLD_RUN_NAME="first", **env)
+    assert first.returncode != 0
+    retry = _submit(checkout, OSWORLD_RUN_NAME="second", **env)
+    assert retry.returncode == 2 and "Unconfirmed checkpoint writer" in retry.stderr
+    assert (checkout / "accepted").read_text().splitlines() == [
+        str(tmp_path / "results/first/segments/segment-001")
+    ]
 
 
 def test_legacy_series_is_treated_as_potential_writers(
@@ -776,7 +905,11 @@ def test_training_allocation_excludes_dedicated_head(
 def test_chain_retains_all_active_checkpoint_writers(checkout: Path) -> None:
     env = {"OSWORLD_SERIES_ROOT": str(checkout.parent / "series")}
     chain = _submit(
-        checkout, OSWORLD_CHAIN_LENGTH="3", OSWORLD_CHAIN_DEPENDENCY="afterany", **env
+        checkout,
+        SBATCH_WAIT="1",
+        OSWORLD_CHAIN_LENGTH="3",
+        OSWORLD_CHAIN_DEPENDENCY="afterany",
+        **env,
     )
     assert chain.returncode == 0, chain.stderr
     assert "last_job=43" in chain.stdout.splitlines()
@@ -800,6 +933,14 @@ def test_training_requires_dependency_on_active_checkpoint_writer(
         runs = list(pool.map(lambda _: _submit(checkout, **env), range(2)))
     assert sorted(run.returncode for run in runs) == [0, 2]
     assert "Checkpoint writer 41 is RUNNING" in "".join(r.stderr for r in runs)
+    filtered = _submit(
+        checkout,
+        OSWORLD_JOB_NAME="second",
+        SQUEUE_NAMES="second",
+        SQUEUE_PARTITION="other",
+        **env,
+    )
+    assert filtered.returncode == 2 and "Checkpoint writer 41" in filtered.stderr
     wrong = _submit(
         checkout,
         OSWORLD_CHECKPOINT_DIR=str(tmp_path / "series/checkpoints"),
@@ -1005,21 +1146,22 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
 
 @pytest.mark.parametrize("restart", [None, "1", "2"])
 @pytest.mark.parametrize(
-    "driver,discard,wandb,setup_exit,placement,expected_placement",
+    "eval_mode,discard,wandb,setup_exit,placement,expected_placement",
     [
-        ("driver.sh", "1", "", 42, "", ""),
-        ("driver.sh", "1", "true", 0, "", ""),
-        ("driver.sh", "0", "", 0, "", ""),
-        ("eval_driver.sh", "0", "false", 0, "", ""),
-        ("driver.sh", "0", "", 0, "all", "all"),
-        ("driver.sh", "0", "", 0, "null", "null"),
-        ("driver.sh", "0", "", 0, "train,inference", "[train,inference]"),
+        ("", "1", "", 42, "", ""),
+        ("", "1", "true", 0, "", ""),
+        ("", "0", "", 0, "", ""),
+        ("sft", "0", "false", 0, "", ""),
+        ("checkpoint", "0", "false", 0, "", ""),
+        ("", "0", "", 0, "all", "all"),
+        ("", "0", "", 0, "null", "null"),
+        ("", "0", "", 0, "train,inference", "[train,inference]"),
     ],
 )
 def test_driver_preserves_checkpoint_and_applies_overrides(
     checkout: Path,
     tmp_path: Path,
-    driver: str,
+    eval_mode: str,
     discard: str,
     wandb: str,
     setup_exit: int,
@@ -1027,9 +1169,8 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
     expected_placement: str,
     restart: str | None,
 ) -> None:
+    driver = "eval_driver.sh" if eval_mode else "driver.sh"
     scripts = checkout / SCRIPTS
-    runtime = scripts / "runtime_env.sh"
-    runtime.write_text(runtime.read_text().replace("/opt/nemo-rl", str(checkout)))
     _executable(scripts / "prepare_gym_agent.sh", f"exit {setup_exit}\n")
     (tmp_path / "bin").mkdir()
     _executable(tmp_path / "bin/python", 'printf "%s\\n" "$OSWORLD_RESULTS_DIR" "$@"\n')
@@ -1065,7 +1206,12 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
             "OSWORLD_DISCARD_REPLAY_ON_RESUME": discard,
             "OSWORLD_WANDB_ENABLED": wandb,
             "OSWORLD_STORAGE_UNIT_PLACEMENT": placement,
-            "OSWORLD_EVAL_MODE": "sft" if driver == "eval_driver.sh" else "",
+            "OSWORLD_EVAL_MODE": eval_mode,
+            **(
+                {"OSWORLD_EVAL_CHECKPOINT_DIR": str(step.parent)}
+                if eval_mode == "checkpoint"
+                else {}
+            ),
             "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
             **({"SLURM_RESTART_COUNT": restart} if restart else {}),
         },
@@ -1104,8 +1250,12 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
         assert args[:3] == [
             "examples/nemo_gym/run_grpo_nemo_gym.py",
             "--config",
-            "examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml",
+            f"examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_eval_{eval_mode}.yaml",
         ]
+        assert (
+            "policy.generation.vllm_cfg.reasoning_parser_plugin=${oc.env:OSWORLD_RL_ROOT}/"
+            "nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"
+        ) in args
     assert ("++checkpointing.load_replay_buffer=false" in args) == (discard == "1")
     assert [arg for arg in args if arg.startswith("logger.wandb_enabled=")] == (
         [f"logger.wandb_enabled={wandb}"] if wandb else []
