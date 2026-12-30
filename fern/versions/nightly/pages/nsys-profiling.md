@@ -15,6 +15,8 @@ NeMo RL supports Nsight profiling for Ray workers through environment variable p
 
 ## Configure the Environment Variables
 
+On Slurm with a custom Ray installation, use a writable, job-local copy and set `RAY_PATCH_CUSTOM_NSIGHT=1` when you [submit the job](/environment-start/cluster#advanced-environment-configuration). The [startup patch](#where-we-applied-the-patch) must run before Ray starts, even if you enable profiling later.
+
 Set the `NRL_NSYS_WORKER_PATTERNS` environment variable with a comma-separated list of patterns to match worker names:
 
 ```bash
@@ -185,19 +187,8 @@ context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"
 
 ### Where We Applied the Patch
 
-We applied this patch in two locations to cover different deployment scenarios:
+**Slurm (`ray.sub`).** After setup and before Ray starts, the head and each worker look for `ray/_private/runtime_env/nsight.py` using the Python interpreter next to the command selected by `CC_RAY_BIN`. If the interpreter is missing or the lookup finds no plugin, the launcher falls back to the image copy. The lookup uses `python -I`, which ignores `PYTHONPATH`. Keep competing Ray installations off `PYTHONPATH` so Ray runs with the same plugin.
 
-1. **In `ray.sub` (SLURM clusters)**: The patch is applied before Ray's control plane starts up on both head and worker nodes:
-   ```bash
-   sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
-   ```
+The launcher patches a matching image plugin by default, so do not mount a shared Ray installation over `/opt/nemo_rl_venv`. If it finds a custom plugin, it leaves both copies alone unless you set `RAY_PATCH_CUSTOM_NSIGHT=1` at submission. This allows the launcher to edit the custom plugin in place even if you never enable profiling. Do not grant permission for an installation shared with other jobs.
 
-2. **In `nemo_rl/__init__.py` (Local clusters)**: The patch is applied automatically when NeMo RL is imported, making it work seamlessly for local development and testing environments.
-
-### Why We Needed Both Locations
-
-- **`ray.sub`**: Required for SLURM-managed clusters where Ray processes start in containers before Python imports happen. The patch must be applied at the filesystem level before Ray's control plane initializes.
-
-- **`__init__.py`**: Required for local clusters and development environments where users start Ray clusters directly. The patch is applied when `nemo_rl` is imported, ensuring the fix is in place before any Ray processes are spawned.
-
-This dual approach ensures that Nsight profiling works correctly regardless of how the Ray cluster is deployed.
+**Python (`nemo_rl/__init__.py`).** When `NRL_NSYS_WORKER_PATTERNS` is set, importing `nemo_rl` can independently patch the Ray package that Python imports. Use a job-local environment here too. This works for local clusters started after the import, but cannot update a Slurm cluster’s already running Ray agents.

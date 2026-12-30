@@ -149,11 +149,15 @@ sbatch ray.sub \
   <tbody>
     <tr>
       <td><code>RAY_STRICT_SETUP</code> (0)</td>
-      <td>By default, each node attempts <code>SETUP_COMMAND</code> before starting Ray and continues on failure. Set this to <code>1</code> to stop the job before Ray starts on a node where the setup script is missing or exits nonzero.</td>
+      <td>By default, each node attempts <code>SETUP_COMMAND</code> before starting Ray and continues on failure. Set this to <code>1</code> to log the host and setup exit status and stop the job before Ray starts on a node where the setup script is missing or exits nonzero.</td>
     </tr>
     <tr>
       <td><code>CC_RAY_BIN</code> (ray)</td>
-      <td>Ray executable inside the container, used for startup, retry cleanup and readiness checks. Use one path or command name, without arguments. For a separate virtual environment, point to its <code>bin/ray</code> so the launcher can find the adjacent Python interpreter for Nsight profiling.</td>
+      <td>Ray executable inside the container, used for startup, retry cleanup and readiness checks. Use one path or command name, without arguments. For Nsight profiling with a separate virtual environment, point to its <code>bin/ray</code> and see <code>RAY_PATCH_CUSTOM_NSIGHT</code> below.</td>
+    </tr>
+    <tr>
+      <td><code>RAY_PATCH_CUSTOM_NSIGHT</code> (0)</td>
+      <td>By default, <code>ray.sub</code> only patches the image’s Nsight plugin. To profile with a custom Ray installation, use a writable, job-local copy and set <code>RAY_PATCH_CUSTOM_NSIGHT=1</code> at submission, even if you plan to enable profiling later in an attached shell. This permits an in-place edit before Ray starts, even if profiling stays off. Changes to a shared installation persist for other jobs.</td>
     </tr>
     <tr>
       <td><code>CONTAINER_WORKDIR</code> (unset)</td>
@@ -189,7 +193,7 @@ sbatch ray.sub \
     </tr>
     <tr>
       <td><code>BASE_LOG_DIR=$SLURM_SUBMIT_DIR</code></td>
-      <td>Base directory for storing Ray logs. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)).</td>
+      <td>Base directory for Ray logs and startup markers. Defaults to the Slurm submission directory ([SLURM_SUBMIT_DIR](https://slurm.schedmd.com/sbatch.html#OPT_SLURM_SUBMIT_DIR)). Relative paths resolve from the batch script’s working directory, not <code>CONTAINER_WORKDIR</code>.</td>
     </tr>
     <tr>
       <td><code>LOKI_PUSH_URL</code></td>

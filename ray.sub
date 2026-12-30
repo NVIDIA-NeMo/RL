@@ -122,6 +122,14 @@ esac
 # Use one in-container executable for cleanup, startup and readiness. The nested
 # start heredocs defer expansion through both shells so the path stays one argument.
 export CC_RAY_BIN="${CC_RAY_BIN:-ray}"
+RAY_PATCH_CUSTOM_NSIGHT=${RAY_PATCH_CUSTOM_NSIGHT:-0}  # Only opt in for a job-private Ray installation.
+case "$RAY_PATCH_CUSTOM_NSIGHT" in
+  0|1) ;;
+  *)
+    echo "Error: RAY_PATCH_CUSTOM_NSIGHT must be 0 or 1, got '$RAY_PATCH_CUSTOM_NSIGHT'." >&2
+    exit 1
+    ;;
+esac
 CONTAINER_WORKDIR=${CONTAINER_WORKDIR:-}  # Override the working directory for both launch and attach.
 NRL_MOUNT_HOST_ENROOT=${NRL_MOUNT_HOST_ENROOT:-}  # Set to 1 to bind-mount the compute node's enroot into the training container (see the block after GRES detection).
 case "$NRL_MOUNT_HOST_ENROOT" in
@@ -272,6 +280,8 @@ fi
 # all compute nodes. File-based signaling between the submit host and the containers
 # (STARTED_RAY_HEAD, ray_worker_units, ENDED, sandbox readiness) relies on this.
 BASE_LOG_DIR=${BASE_LOG_DIR:-$SLURM_SUBMIT_DIR}
+# The containers may start in a different working directory from this batch script.
+[[ "$BASE_LOG_DIR" == /* ]] || BASE_LOG_DIR="$PWD/$BASE_LOG_DIR"
 # On a Slurm requeue/restart, suffix the restart count so we don't clobber the
 # previous attempt's logs (and signal files) under the same job ID.
 if [[ -n "${SLURM_RESTART_COUNT:-}" ]]; then
@@ -279,7 +289,7 @@ if [[ -n "${SLURM_RESTART_COUNT:-}" ]]; then
 else
   LOG_DIR="$BASE_LOG_DIR/$SLURM_JOB_ID-logs"
 fi
-mkdir -p $LOG_DIR
+mkdir -p "$LOG_DIR"
 
 # LOG_DIR must be shared across all nodes. Write a canary the head and worker
 # containers check at startup: a node that can't see it isn't on the shared FS, so
@@ -823,26 +833,41 @@ prepare_ray_cmd=$(cat <<EOF
 
   if [[ -n "$SETUP_COMMAND_FILE" ]]; then
     echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
-    if ! bash "$SETUP_COMMAND_FILE" && [[ "$RAY_STRICT_SETUP" == "1" ]]; then
-      echo "[ERROR] Setup command failed on \$(hostname); RAY_STRICT_SETUP=1." >&2
-      touch "$LOG_DIR/ENDED"
-      exit 1
-    fi
+    bash "$SETUP_COMMAND_FILE" || {
+      setup_rc=\$?
+      if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
+        echo "[ERROR] Setup command failed on \$(hostname) (exit \$setup_rc); RAY_STRICT_SETUP=1." >&2
+        touch "$LOG_DIR/ENDED"
+        exit 1
+      fi
+    }
   fi
 
-  # Setup may install Ray. Patch its Nsight plugin before Ray imports it so
-  # profiling preserves the worker's interpreter. Wrappers without a sibling
-  # Python use the image installation, as before.
+  hash -r  # Setup may have installed the same command earlier on PATH.
   ray_cli=\$(command -v -- "\$CC_RAY_BIN")
   ray_python="\${ray_cli%/*}/python"
-  nsight_files=(/opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py)
+  selected_plugin=
   if [[ -n "\$ray_cli" && -x "\$ray_python" ]]; then
-    plugin=\$("\$ray_python" -I -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("ray").origin).parent / "_private/runtime_env/nsight.py")')
-    if [[ -f "\$plugin" ]]; then
-      nsight_files=("\$plugin")
-    fi
+    selected_plugin=\$("\$ray_python" -I -B -c '
+from importlib.util import find_spec
+from pathlib import Path
+spec = find_spec("ray")
+if spec and spec.origin:
+    print(Path(spec.origin).parent / "_private/runtime_env/nsight.py")
+')
+  fi
+
+  # Profiling may first be requested by a driver or attach shell after Ray starts.
+  # Preserve the worker interpreter in the image, but only edit other installs with permission.
+  nsight_files=(/opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py)
+  if [[ "$RAY_PATCH_CUSTOM_NSIGHT" == "1" && -f "\$selected_plugin" ]]; then
+    nsight_files=("\$selected_plugin")
   fi
   for plugin in "\${nsight_files[@]}"; do
+    # Only fall back to the image if discovery failed. lib64 may alias lib.
+    if [[ -f "\$selected_plugin" && ! "\$plugin" -ef "\$selected_plugin" ]]; then
+      continue
+    fi
     if [[ -f "\$plugin" ]] && grep -qF 'context.py_executable = " ".join(self.nsight_cmd) + " python"' "\$plugin"; then
       sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' "\$plugin"
     fi
@@ -910,7 +935,7 @@ log-sync-sidecar() {
     echo "RAY_LOG_SYNC_FREQUENCY is not set, skipping log sync sidecar"
     return
   fi
-  mkdir -p $LOG_DIR/ray
+  mkdir -p "$LOG_DIR/ray"
   while true; do
     sleep $RAY_LOG_SYNC_FREQUENCY
     if ls /tmp/ray/session_[0-9]* > /dev/null 2>&1; then
@@ -957,7 +982,7 @@ ray-status-sidecar &
 # single construction site.
 export NRL_DEDICATED_RAY_HEAD=$DEDICATED_RAY_HEAD
 
-source $LOG_DIR/topology_probe.sh
+source "$LOG_DIR/topology_probe.sh"
 
 HEAD_RAY_RESOURCE_ARGS=""
 if [[ "$DEDICATED_RAY_HEAD" == "1" ]]; then
@@ -1008,7 +1033,7 @@ if [[ \$count -ge $num_retries ]]; then
 fi
 
 # Signal workers and the submit host that the Ray head GCS is now listening.
-touch $LOG_DIR/STARTED_RAY_HEAD
+touch "$LOG_DIR/STARTED_RAY_HEAD"
 log_phase "head: Ray GCS listening (STARTED_RAY_HEAD written)"
 
 if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
@@ -1149,7 +1174,7 @@ log-sync-sidecar() {
 }
 log-sync-sidecar &
 
-source $LOG_DIR/topology_probe.sh
+source "$LOG_DIR/topology_probe.sh"
 
 # Wait for the head to signal that its GCS is listening before connecting.
 echo "[INFO] Worker \$SLURM_PROCID: waiting for Ray head GCS to be ready..."
@@ -1194,7 +1219,7 @@ EOFINNER
   echo "[WARN] Worker \$SLURM_PROCID failed \$count/$WORKER_NUM_RETRIES times, restarting in 10 seconds..."
   sleep 10
 done
-touch $LOG_DIR/ENDED
+touch "$LOG_DIR/ENDED"
 exit 1
 EOF
 )
@@ -1271,7 +1296,7 @@ fi
 
 # Start the Ray head.
 log_phase "launching Ray head + worker sruns"
-srun $COMMON_SRUN_ARGS --container-workdir="$LAUNCH_CWD" --container-name=ray-head --nodes=1 --ntasks=1 --cpus-per-task=$CPUS_PER_WORKER -w "$head_node" -o $LOG_DIR/ray-head.log bash -x -c "$head_cmd" &
+srun $COMMON_SRUN_ARGS --container-workdir="$LAUNCH_CWD" --container-name=ray-head --nodes=1 --ntasks=1 --cpus-per-task=$CPUS_PER_WORKER -w "$head_node" -o "$LOG_DIR/ray-head.log" bash -x -c "$head_cmd" &
 SRUN_PIDS["ray-head"]=$!
 
 # Start the Ray workers (all nodes except the head) with a single batched srun, so

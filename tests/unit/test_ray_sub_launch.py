@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Exercise ray.sub's generated Bash commands without Slurm, containers or Ray."""
+"""Exercise ray.sub's generated Bash commands without starting Slurm, containers or Ray."""
 
 import subprocess
+import venv
+from importlib.metadata import distribution
 from pathlib import Path
 
 import pytest
@@ -38,7 +40,12 @@ sleep() { exit 0; }
 export -f sleep
 wrapper=${ROLE}_cmd
 attempt=$(sed -n '/^export CC_RAY_BIN=/p; /^count=0$/,/^done$/p' <<< "${!wrapper}")
-bash -c "$attempt"
+# A fresh shell for readiness would lose the command cache populated by stop.
+if [[ $ROLE == head && ${POLL:-0} == 1 ]]; then
+  attempt+=$'\n'$(grep -E '^ *(units|worker_units)=' <<< "$head_cmd")
+  attempt+=$'\n[[ $units == 16 && $worker_units == 16 ]]'
+fi
+bash -o pipefail -c "$attempt"
 """
 MOCKS = """
 srun() { :; }
@@ -60,6 +67,7 @@ def _run(tmp_path: Path, script: str, **env: str) -> subprocess.CompletedProcess
         cwd=tmp_path,
         env={
             "PATH": f"{tmp_path}/bin:/usr/bin:/bin",
+            "TMPDIR": str(tmp_path),
             "SLURM_SUBMIT_DIR": str(tmp_path),
             "SLURM_JOB_ID": "42",
             "SLURM_JOB_NUM_NODES": "2",
@@ -112,20 +120,16 @@ def test_ray_commands(
         # Slurm may drop the variable or the container image may replace it.
         if [[ $CC_RAY_BIN == ray ]]; then unset CC_RAY_BIN; else export CC_RAY_BIN=ray; fi
         """
-        + RUN_ATTEMPT
-        + r"""
-        if [[ $ROLE == head ]]; then
-          polls=$(grep -E '^(export CC_RAY_BIN=| *(units|worker_units)=)' <<< "$head_cmd")
-          bash -o pipefail -c "$polls"$'\n[[ $units == 16 && $worker_units == 16 ]]'
-        fi
-        """,
+        + RUN_ATTEMPT,
         ROLE=role,
+        POLL="1",
         SETUP_COMMAND=f"echo setup >> calls; {hook}",
         **options,
         **({"CC_RAY_BIN": str(custom)} if override else {}),
     )
     assert result.returncode == int(fatal), result.stderr
     assert (tmp_path / "42-logs/ENDED").exists() == fatal
+    assert ("(exit 17); RAY_STRICT_SETUP=1." in result.stderr) == fatal
     exe = custom.name if override else "ray"
     expected = [f"{exe}:stop", "setup"]
     if not fatal:
@@ -136,10 +140,43 @@ def test_ray_commands(
     assert (tmp_path / "calls").read_text().splitlines() == expected
 
 
+def test_setup_installs_ray_earlier_on_path(tmp_path: Path) -> None:
+    for version, units in (("old", 0), ("new", 16)):
+        cli = tmp_path / version / "my-ray"
+        cli.parent.mkdir()
+        cli.write_text(
+            f'#!/bin/bash\necho "{version}:$1" >> calls\n'
+            f'if [[ $1 == status ]]; then echo " 0.0/{units}.0 worker_units"; fi\n'
+        )
+        cli.chmod(0o755)
+    result = _run(
+        tmp_path,
+        RUN_ATTEMPT,
+        ROLE="head",
+        POLL="1",
+        CC_RAY_BIN="my-ray",
+        PATH=f"{tmp_path}/bin:{tmp_path}/old:/usr/bin:/bin",
+        SETUP_COMMAND="mv new bin",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "old:stop",
+        "new:start",
+        "new:status",
+        "new:status",
+    ]
+
+
 def test_invalid_strict_setup(tmp_path: Path) -> None:
     result = _run(tmp_path, ":", RAY_STRICT_SETUP="yes")
     assert result.returncode == 1
     assert "RAY_STRICT_SETUP must be 0 or 1" in result.stderr
+
+
+def test_invalid_patch_permission(tmp_path: Path) -> None:
+    result = _run(tmp_path, ":", RAY_PATCH_CUSTOM_NSIGHT="yes")
+    assert result.returncode == 1
+    assert "RAY_PATCH_CUSTOM_NSIGHT must be 0 or 1" in result.stderr
 
 
 @pytest.mark.parametrize("role", ["head", "worker"])
@@ -160,31 +197,107 @@ def test_missing_strict_setup_stops_before_ray(tmp_path: Path, role: str) -> Non
     assert (tmp_path / "calls").read_text().splitlines() == ["stop"]
 
 
+def _ray_venv(root: Path) -> Path:
+    """Provide a discoverable Ray package without installing or importing Ray."""
+    venv.EnvBuilder(symlinks=True, with_pip=False).create(root)
+    purelib = subprocess.check_output(
+        [
+            root / "bin/python",
+            "-I",
+            "-B",
+            "-c",
+            "import sysconfig; print(sysconfig.get_path('purelib'))",
+        ],
+        text=True,
+    ).strip()
+    package = Path(purelib) / "ray"
+    assert package.resolve().is_relative_to(root.resolve())
+    plugin = package / "_private/runtime_env/nsight.py"
+    plugin.parent.mkdir(parents=True)
+    (package / "__init__.py").touch()
+    return plugin
+
+
 @pytest.mark.parametrize("role", ["head", "worker"])
-def test_nsight_patch_uses_ray_installed_by_setup(tmp_path: Path, role: str) -> None:
+@pytest.mark.parametrize(
+    "installation, opt_in",
+    [
+        ("custom", False),
+        ("custom", True),
+        ("image", False),
+        ("wrapper", False),
+        ("missing-plugin", True),
+    ],
+)
+def test_nsight_patch_uses_ray_installed_by_setup(
+    tmp_path: Path, role: str, installation: str, opt_in: bool
+) -> None:
+    # Test collection may already have patched Ray. Only undo that in scratch.
+    source = distribution("ray").locate_file("ray/_private/runtime_env/nsight.py")
+    old = 'context.py_executable = " ".join(self.nsight_cmd) + " python"'
+    new = 'context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"'
+    text = source.read_text()
+    assert text.count(old) + text.count(new) == 1
+    original = text.replace(new, old)
+    patched = original.replace(old, new)
+    (tmp_path / "original").write_text(original)
+
+    image_env = tmp_path / "image-venv"
+    image = _ray_venv(image_env)
+    image.write_text(original)
     env = tmp_path / "selected env"
-    env.mkdir()
-    ray = env / "ray"
-    ray.write_text(
-        '#!/bin/bash\nif [[ $1 == start ]]; then cp "selected env/nsight.py" seen; fi\n'
-    )
+    selected = image
+    setup = ""
+    if installation == "image":
+        env = image_env
+    elif installation == "wrapper":
+        (env / "bin").mkdir(parents=True)
+    else:
+        custom = _ray_venv(env)
+        if installation == "custom":
+            selected = custom
+            setup = 'cp original "$PLUGIN"'
+    ray = env / "bin/ray"
+    ray.write_text('#!/bin/bash\nif [[ $1 == start ]]; then cp "$PLUGIN" seen; fi\n')
     ray.chmod(0o755)
-    # The selected interpreter reports a plugin that setup installs at launch.
-    python = env / "python"
-    python.write_text('#!/bin/bash\necho "$PWD/selected env/nsight.py"\n')
-    python.chmod(0o755)
-    (tmp_path / "original").write_text(
-        'context.py_executable = " ".join(self.nsight_cmd) + " python"\n'
-    )
     result = _run(
         tmp_path,
-        RUN_ATTEMPT,
+        # The container's environment must not grant or revoke permission.
+        "export RAY_PATCH_CUSTOM_NSIGHT=$((1 - RAY_PATCH_CUSTOM_NSIGHT))\n"
+        + RUN_ATTEMPT,
         ROLE=role,
-        SETUP_COMMAND='cp original "selected env/nsight.py"',
+        SETUP_COMMAND=setup,
+        PLUGIN=str(selected),
+        # An unisolated lookup would pick the image package over a custom one.
+        PYTHONPATH=str(image.parents[3]),
         CC_RAY_BIN=str(ray),
+        **({"RAY_PATCH_CUSTOM_NSIGHT": "1"} if opt_in else {}),
     )
     assert result.returncode == 0, result.stderr
-    assert 'f" {context.py_executable}"' in (tmp_path / "seen").read_text()
+    expected = patched if opt_in or selected == image else original
+    assert (tmp_path / "seen").read_text() == expected
+    assert image.read_text() == (patched if selected == image else original)
+
+
+def test_relative_log_dir_survives_workdir_change(tmp_path: Path) -> None:
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    result = _run(
+        tmp_path,
+        r"""
+        cd "$LAUNCH_CWD"
+        for cmd in "$head_cmd" "$worker_cmd"; do
+          canary=$(sed -n '/^if .*\.shared_fs_canary/,/^fi$/p' <<< "$cmd")
+          [[ -n $canary ]]
+          bash -c "$canary"
+        done
+        """,
+        SLURM_SUBMIT_DIR=str(tmp_path / "submit"),
+        CONTAINER_WORKDIR=str(workdir),
+        BASE_LOG_DIR="relative logs",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "relative logs/42-logs/.shared_fs_canary").read_text() == "42\n"
 
 
 @pytest.mark.parametrize("override", [None, "/mounted/repo", "/mounted/$my repo"])
