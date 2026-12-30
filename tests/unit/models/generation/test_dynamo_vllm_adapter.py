@@ -541,6 +541,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
         "prepared_prompt": plan,
         "request": _chat(),
         "multimodal": None,
+        "resumed_template_token_ids": None,
         "reasoning_ended": None,
         "reasoning_parser_kwargs": None,
     }
