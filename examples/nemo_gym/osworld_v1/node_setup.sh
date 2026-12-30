@@ -109,8 +109,10 @@ PY
 if [[ -n "${OSWORLD_EVAL_MODE:-}" ]]; then
   "$OSWORLD_DRIVER_PYTHON" - "$CONFIG" "${OVERRIDES[@]}" <<'PY'
 import json
+import math
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from omegaconf import OmegaConf
@@ -135,6 +137,39 @@ if config.grpo.resume_mode != expected:
         f"{mode} evaluation requires grpo.resume_mode={expected}, "
         f"got {config.grpo.resume_mode} in {config_path}"
     )
+
+# The evaluator uses a training entrypoint. It must validate before the first
+# update and stop even if every task scores zero. Async GRPO can continue
+# training after a validation error.
+if config.grpo.async_grpo.enabled:
+    raise ValueError("Evaluation requires grpo.async_grpo.enabled=false")
+if not config.grpo.val_at_start:
+    raise ValueError("Evaluation requires grpo.val_at_start=true")
+if mode == "checkpoint" and not config.grpo.val_at_resume:
+    raise ValueError("Checkpoint evaluation requires grpo.val_at_resume=true")
+# The GRPO validator already requires grouped validation for pass_k.
+if config.grpo.stop_at_validation_metric not in ("accuracy", "pass_k"):
+    raise ValueError("Evaluation requires grpo.stop_at_validation_metric=accuracy or pass_k")
+threshold = config.grpo.stop_at_validation_threshold
+if threshold is None or not math.isfinite(threshold) or threshold > 0:
+    raise ValueError("Evaluation requires a finite grpo.stop_at_validation_threshold <= 0")
+gym = config.env["nemo_gym"]
+if gym.get("is_trajectory_collection"):
+    raise ValueError("Evaluation requires env.nemo_gym.is_trajectory_collection=false")
+
+shard = Path(os.environ["OSWORLD_GRPO_VAL_DATA"]).resolve()
+validation = config.data.get("validation")
+if isinstance(validation, list) and len(validation) == 1:
+    validation = validation[0]
+# As in the dataset loader, only missing keys inherit from data.default.
+defaults = config.data.get("default") or {}
+path = validation.get("data_path", defaults.get("data_path")) if isinstance(validation, Mapping) else None
+if not path or Path(path).resolve() != shard or config.data.get("use_multiple_dataloader"):
+    raise ValueError("Evaluation requires one data.validation.data_path matching OSWORLD_GRPO_VAL_DATA")
+agent = gym["osworld_nano_omni_agent"]["responses_api_agents"]["osworld_agent"]
+if agent.get("reward_mode", "binary") != "binary":
+    raise ValueError("OSWorld evaluation requires reward_mode=binary")
+
 if mode == "checkpoint":
     root = config.checkpointing.checkpoint_dir
     requested = os.environ["OSWORLD_EVAL_CHECKPOINT_DIR"]
@@ -165,10 +200,9 @@ if mode == "checkpoint":
         raise ValueError(f"Invalid {metadata}: {error}") from error
     if not isinstance(training_info, dict):
         raise ValueError(f"Expected a JSON object in {metadata}")
-    if not config.data["use_multiple_dataloader"]:
-        cursor = latest / "train_dataloader.pt"
-        if not cursor.is_file() or not cursor.stat().st_size:
-            raise ValueError(f"Incomplete checkpoint: expected nonempty {cursor}")
+    cursor = latest / "train_dataloader.pt"
+    if not cursor.is_file() or not cursor.stat().st_size:
+        raise ValueError(f"Incomplete checkpoint: expected nonempty {cursor}")
 print("osworld-v1-eval-config-ok", config_path)
 PY
 fi

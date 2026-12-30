@@ -29,8 +29,8 @@ fi
 mkdir -p -- "$output_dir"
 IFS= read -r -d '' parent < <(readlink -ez -- "$output_dir") || exit 2
 destination="$parent/${2##*/}"
-if [[ "$destination" == *[[:space:]]* ]]; then
-  echo "Pyxis container paths cannot contain whitespace: $destination" >&2
+if [[ "$destination" == *[,:[:space:]]* ]]; then
+  echo "Pyxis container paths cannot contain commas, colons, or whitespace: $destination" >&2
   exit 2
 fi
 if [[ -e "$destination" || -L "$destination" ]]; then

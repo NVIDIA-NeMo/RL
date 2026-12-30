@@ -216,11 +216,12 @@ def test_incomplete_import_is_not_published(
 
 
 @pytest.mark.parametrize("via_symlink", [False, True])
-def test_image_parent_newline_never_redirects_import(
-    tmp_path: Path, checkout: Path, via_symlink: bool
+@pytest.mark.parametrize("suffix", ["\n", ":7", ",7"])
+def test_invalid_image_parent_stops_before_import(
+    tmp_path: Path, checkout: Path, via_symlink: bool, suffix: str
 ) -> None:
     _executable(tmp_path / "enroot", "touch attempted-import\n")
-    parent = tmp_path / "out\n"
+    parent = tmp_path / f"out{suffix}"
     parent.mkdir()
     if via_symlink:
         (tmp_path / "alias").symlink_to(parent)
@@ -364,6 +365,46 @@ def test_dry_run_rejects_unmountable_checkout(checkout: Path) -> None:
     assert str(checkout) in result.stderr
 
 
+@pytest.mark.parametrize(
+    "overrides,reason",
+    [
+        ({"OSWORLD_RUN_NAME": "trial-%j"}, "Slurm log directories"),
+        ({"OSWORLD_RUN_NAME": r"trial\x"}, "Slurm log directories"),
+        ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "  "}, "empty cluster name"),
+        ({"OSWORLD_STORAGE_UNIT_PLACEMENT": "train, ,inference"}, "empty cluster name"),
+    ],
+)
+def test_rejects_ambiguous_launch_settings_before_submission(
+    checkout: Path, overrides: dict[str, str], reason: str
+) -> None:
+    result = _submit(checkout, **overrides)
+    assert result.returncode == 2 and reason in result.stderr, result.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize("value", ["", "1"])
+def test_optional_recipe_overrides_reach_sbatch_only_when_set(
+    tmp_path: Path, checkout: Path, value: str
+) -> None:
+    _executable(
+        tmp_path / "sbatch",
+        """\
+for name in OSWORLD_TEMPERATURE OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH; do
+  test "${!name-unset}" = "$EXPECTED"
+done
+echo 41
+""",
+    )
+    result = _submit(
+        checkout,
+        OSWORLD_TEMPERATURE=value,
+        OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH=value,
+        OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH=value,
+        EXPECTED=value or "unset",
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("external_series", [False, True], ids=["default", "external"])
 def test_osworld_submit_mount_covers_segment_logs(
     tmp_path: Path, checkout: Path, external_series: bool
@@ -415,6 +456,7 @@ def test_eval_preflight_requires_published_checkpoint_after_dependency(
         """\
 CONFIG="$OSWORLD_EVAL_CONFIG"
 OVERRIDES=("grpo.resume_mode=$RESUME_MODE")
+if [[ -n "$EXTRA_OVERRIDE" ]]; then OVERRIDES+=("$EXTRA_OVERRIDE"); fi
 python_version="$(<"$OSWORLD_RL_ROOT/.python-version")"
 OSWORLD_COMPONENT_PYTHON=/opt/python
 function /opt/python() { :; }
@@ -439,9 +481,32 @@ driver() {
     )
     config = tmp_path / "eval.yaml"
     config.write_text(
-        "grpo:\n  resume_mode: auto\n"
-        "data:\n  use_multiple_dataloader: false\n"
-        "checkpointing:\n  checkpoint_dir: ${oc.env:RECIPE_ROOT}\n"
+        """\
+grpo:
+  resume_mode: auto
+  async_grpo:
+    enabled: false
+  val_at_start: true
+  val_at_resume: true
+  val_num_generations_per_prompt: 4
+  stop_at_validation_metric: accuracy
+  stop_at_validation_threshold: -1.0
+data:
+  use_multiple_dataloader: false
+  default:
+    data_path: ${oc.env:OSWORLD_GRPO_VAL_DATA}
+  validation: {}
+env:
+  nemo_gym:
+    is_trajectory_collection: false
+    osworld_nano_omni_agent:
+      responses_api_agents:
+        osworld_agent:
+          reward_mode: binary
+          asset_input_jsonl: ${oc.env:OSWORLD_GRPO_VAL_DATA}
+checkpointing:
+  checkpoint_dir: ${oc.env:RECIPE_ROOT}
+"""
     )
 
     def preflight(
@@ -450,6 +515,7 @@ driver() {
         *,
         resume: str | None = None,
         requested: Path | None = None,
+        override: str = "",
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             ["bash", str(scripts / "node_setup.sh")],
@@ -463,8 +529,10 @@ driver() {
                 "OSWORLD_EVAL_MODE": mode,
                 "OSWORLD_EVAL_CONFIG": str(config),
                 "OSWORLD_EVAL_CHECKPOINT_DIR": str(requested or path),
+                "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
                 "RESUME_MODE": resume or ("never" if mode == "sft" else "required"),
                 "RECIPE_ROOT": str(path),
+                "EXTRA_OVERRIDE": override,
             },
             text=True,
             capture_output=True,
@@ -480,6 +548,52 @@ driver() {
     )
     assert "requires grpo.resume_mode=required" in preflight(root, resume="auto").stderr
     assert "does not match" in preflight(root, requested=tmp_path / "other").stderr
+    zero = preflight(root, "sft", override="grpo.stop_at_validation_threshold=0.0")
+    assert zero.returncode == 0, zero.stderr
+    grouped = preflight(root, "sft", override="grpo.stop_at_validation_metric=pass_k")
+    assert grouped.returncode == 0, grouped.stderr
+    assets = preflight(
+        root,
+        "sft",
+        override="env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.asset_input_jsonl=/all.jsonl",
+    )
+    assert assets.returncode == 0, assets.stderr
+    for mode, override, reason in (
+        ("sft", "grpo.async_grpo.enabled=true", "async_grpo"),
+        ("sft", "grpo.val_at_start=false", "val_at_start"),
+        ("checkpoint", "grpo.val_at_resume=false", "val_at_resume"),
+        (
+            "sft",
+            "grpo.stop_at_validation_threshold=0.5",
+            "stop_at_validation_threshold",
+        ),
+        (
+            "sft",
+            "grpo.stop_at_validation_threshold=nan",
+            "stop_at_validation_threshold",
+        ),
+        ("sft", "grpo.stop_at_validation_metric=null", "stop_at_validation_metric"),
+        (
+            "sft",
+            "env.nemo_gym.is_trajectory_collection=true",
+            "is_trajectory_collection",
+        ),
+        ("sft", "data.use_multiple_dataloader=true", "data.validation.data_path"),
+        (
+            "sft",
+            "++data.validation.data_path=/other.jsonl",
+            "data.validation.data_path",
+        ),
+        ("sft", "++data.validation.data_path=", "data.validation.data_path"),
+        ("sft", "data.default.data_path=/other.jsonl", "data.validation.data_path"),
+        (
+            "sft",
+            "env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.reward_mode=signed_v1",
+            "reward_mode",
+        ),
+    ):
+        rejected = preflight(root, mode, override=override)
+        assert rejected.returncode != 0 and reason in rejected.stderr, rejected.stderr
     for path in (root / "missing", root):
         rejected = preflight(path)
         assert rejected.returncode != 0
@@ -545,6 +659,21 @@ def test_eval_allocation_reserves_a_worker_beside_the_head(checkout: Path) -> No
     assert "--nodes=2" in (checkout / "submissions").read_text().split()
 
 
+def test_explicit_empty_shard_does_not_fall_back_to_site_file(
+    tmp_path: Path, checkout: Path
+) -> None:
+    with (tmp_path / "osworld.env").open("a") as site:
+        site.write(f"OSWORLD_GRPO_VAL_DATA={tmp_path}/inputs/train.jsonl\n")
+    omitted = _submit(checkout, eval_mode="sft")
+    assert omitted.returncode == 0, omitted.stderr
+    empty = _submit(checkout, "", eval_mode="sft")
+    assert empty.returncode == 2 and "VAL_DATA must not be empty" in empty.stderr
+    assert (checkout / "shards").read_text().splitlines() == [
+        str(tmp_path / "inputs/train.jsonl")
+    ]
+    assert len((checkout / "submissions").read_text().splitlines()) == 1
+
+
 @pytest.mark.parametrize("shared_series", [False, True])
 @pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
 def test_parallel_eval_shards_have_distinct_jobs_and_outputs(
@@ -553,6 +682,12 @@ def test_parallel_eval_shards_have_distinct_jobs_and_outputs(
     shards = ["a.jsonl", "b.jsonl"]
     for shard in shards:
         (tmp_path / shard).write_text("{}\n")
+    with (tmp_path / "osworld.env").open("a") as site:
+        site.write(
+            "OSWORLD_EVAL_MODE="
+            + ("sft" if eval_mode == "checkpoint" else "checkpoint")
+            + "\n"
+        )
     env = {"OSWORLD_RUN_NAME": "shared"} if shared_series else {}
     if eval_mode == "checkpoint":
         env["OSWORLD_EVAL_CHECKPOINT_DIR"] = str(tmp_path / "results")
@@ -572,6 +707,9 @@ def test_parallel_eval_shards_have_distinct_jobs_and_outputs(
         if arg.startswith("--job-name=")
     }
     assert len(names) == 2  # ray.sub requests singleton per job name.
+    assert sorted((checkout / "shards").read_text().splitlines()) == [
+        str(tmp_path / shard) for shard in shards
+    ]
     assert all("--nodes=1" in line.split() for line in submissions)
     logs = [Path(line.split()[0]) for line in submissions]
     assert len(set(logs)) == 2
@@ -635,6 +773,25 @@ def test_training_allocation_excludes_dedicated_head(
         assert not (checkout / "submissions").exists()
 
 
+def test_chain_retains_all_active_checkpoint_writers(checkout: Path) -> None:
+    env = {"OSWORLD_SERIES_ROOT": str(checkout.parent / "series")}
+    chain = _submit(
+        checkout, OSWORLD_CHAIN_LENGTH="3", OSWORLD_CHAIN_DEPENDENCY="afterany", **env
+    )
+    assert chain.returncode == 0, chain.stderr
+    assert "last_job=43" in chain.stdout.splitlines()
+    log = checkout / "submissions"
+    assert "--dependency=afterany:42:41" in log.read_text().splitlines()[2].split()
+    resumed = _submit(
+        checkout,
+        OSWORLD_CHAIN_AFTER_JOB="42",
+        JOB_STATES="41 RUNNING\n42 PENDING\n43 CANCELLED",
+        **env,
+    )
+    assert resumed.returncode == 0, resumed.stderr
+    assert "--dependency=afterok:42:41" in log.read_text().splitlines()[3].split()
+
+
 def test_training_requires_dependency_on_active_checkpoint_writer(
     checkout: Path, tmp_path: Path
 ) -> None:
@@ -659,7 +816,14 @@ def test_training_requires_dependency_on_active_checkpoint_writer(
     cancelled = _submit(checkout, JOB_STATES="42 CANCELLED\n41 RUNNING", **env)
     assert cancelled.returncode == 2
     assert "Checkpoint writer 41" in cancelled.stderr
-    resumed = _submit(checkout, JOB_ID="43", JOB_STATES="41 COMPLETED", **env)
+    resumed = _submit(
+        checkout,
+        JOB_ID="43",
+        JOB_STATES="41 COMPLETED",
+        QUEUE_DIAGNOSTIC="site warning",
+        **env,
+    )
+    assert "site warning" in resumed.stderr
     assert resumed.returncode == 0, resumed.stderr
     submissions = (checkout / "submissions").read_text().splitlines()
     assert len(submissions) == 3
@@ -839,6 +1003,7 @@ if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
     assert all(marker.is_file() for marker in markers.values())
 
 
+@pytest.mark.parametrize("restart", [None, "1", "2"])
 @pytest.mark.parametrize(
     "driver,discard,wandb,setup_exit,placement,expected_placement",
     [
@@ -860,13 +1025,14 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
     setup_exit: int,
     placement: str,
     expected_placement: str,
+    restart: str | None,
 ) -> None:
     scripts = checkout / SCRIPTS
     runtime = scripts / "runtime_env.sh"
     runtime.write_text(runtime.read_text().replace("/opt/nemo-rl", str(checkout)))
     _executable(scripts / "prepare_gym_agent.sh", f"exit {setup_exit}\n")
     (tmp_path / "bin").mkdir()
-    _executable(tmp_path / "bin/python", 'printf "%s\\n" "$@"\n')
+    _executable(tmp_path / "bin/python", 'printf "%s\\n" "$OSWORLD_RESULTS_DIR" "$@"\n')
     step = tmp_path / "checkpoints/step_7"
     step.mkdir(parents=True)
     (step.parent / "latest_checkpoint_status.json").write_text(
@@ -901,6 +1067,7 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
             "OSWORLD_STORAGE_UNIT_PLACEMENT": placement,
             "OSWORLD_EVAL_MODE": "sft" if driver == "eval_driver.sh" else "",
             "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
+            **({"SLURM_RESTART_COUNT": restart} if restart else {}),
         },
         capture_output=True,
         text=True,
@@ -911,7 +1078,12 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
     if setup_exit:
         assert not result.stdout
         return
-    args = result.stdout.splitlines()
+    results_dir, *args = result.stdout.splitlines()
+    expected_dir = tmp_path / "run/exp_001"
+    if restart:
+        expected_dir /= f"attempt-{restart}"
+    assert Path(results_dir) == expected_dir
+    assert "logger.log_dir=${oc.env:OSWORLD_RESULTS_DIR}" in args
     if driver == "driver.sh":
         assert args[:3] == [
             "examples/run_single_controller.py",

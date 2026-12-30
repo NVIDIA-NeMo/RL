@@ -15,7 +15,7 @@ See `examples/nemo_gym/osworld_v1/README.md` for agent settings and dataset prep
 
 ## 1. Stage a standard NeMo RL image
 
-Use the standard [NeMo RL release image](../../../docs/docker.md) with the
+Use the standard [NeMo RL release image](../../../fern/versions/nightly/pages/docker.md) with the
 vLLM worker environments. No OSWorld-specific image or GitHub release access
 is needed. Match the image's Python, Ray and vLLM versions to the checkout
 mounted at `/opt/nemo-rl`.
@@ -87,6 +87,12 @@ Required values: `CONTAINER`, `OSWORLD_CONTAINER_SHA256`, `NANO_OMNI_MODEL_NAME`
 (and `OPENSANDBOX_API_KEY` when enabled), `SLURM_ACCOUNT`, `SLURM_PARTITION`,
 and `OSWORLD_RESULTS_ROOT`.
 
+Keep commas, colons and whitespace out of Pyxis paths, including the saved image path.
+Avoid `%` and backslashes in the series directory, including the results root and
+run name. Slurm interprets them in log paths. For training, leave
+`OSWORLD_STORAGE_UNIT_PLACEMENT` unset or use `all`, `null` or a comma-separated
+list of nonempty cluster names such as `train,inference`.
+
 To verify access as a non-owner, stage the image from that account into a
 fresh directory, or use a site-managed snapshot readable by that account.
 Check the file against the saved pin using your own environment file. Do not
@@ -136,9 +142,13 @@ Evaluation needs one 8-GPU node. Leave `OSWORLD_NUM_NODES` unset in a shared env
 
 Leave training-only agent overrides such as `OSWORLD_LEGACY_RESPONSE_PARSER`, `OSWORLD_PARSE_RETRIES` and `OSWORLD_ROLLOUT_TIMEOUT_S` out of a shared env file so evaluation uses its own settings.
 
-The mode selects the evaluation recipe. If you override `OSWORLD_EVAL_CONFIG`, use `grpo.resume_mode=never` for `sft` and `grpo.resume_mode=required` for `checkpoint`.
+The mode selects the evaluation recipe. If you override `OSWORLD_EVAL_CONFIG`, use a path relative to the checkout or an absolute path readable inside the container. The wrapper does not mount a custom recipe automatically. Use `grpo.resume_mode=never` for `sft` and `grpo.resume_mode=required` for `checkpoint`.
 
-For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the same parent directory as `checkpointing.checkpoint_dir`, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step for `training_info.json`, nonempty `policy/weights` and, for the single dataloader, a nonempty `train_dataloader.pt` before starting Ray.
+The evaluator uses the GRPO training entrypoint. To stop before any training update, keep synchronous GRPO, `grpo.val_at_start=true` and, for checkpoint evaluation, `grpo.val_at_resume=true`. Use binary rewards, `grpo.stop_at_validation_metric=accuracy` (or `pass_k` with more than one generation per prompt) and a finite `grpo.stop_at_validation_threshold` at or below zero. Leave trajectory collection disabled.
+
+Node setup checks these settings and requires a single validation dataset. Its `data_path`, inherited from `data.default` if omitted, must point to the requested `OSWORLD_GRPO_VAL_DATA` shard. The agent's `asset_input_jsonl` may cover a larger set of tasks.
+
+For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the same parent directory as `checkpointing.checkpoint_dir`, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step for `training_info.json`, nonempty `policy/weights` and a nonempty `train_dataloader.pt` before starting Ray.
 
 Set `OSWORLD_GRPO_VAL_DATA` (and `OSWORLD_EVAL_CHECKPOINT_DIR` for checkpoint
 evaluation) in the env file:

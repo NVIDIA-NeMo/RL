@@ -230,6 +230,11 @@ if [[ -n "${OSWORLD_GRPO_MAX_STEPS:-}" && ! "$OSWORLD_GRPO_MAX_STEPS" =~ ^[1-9][
   echo "OSWORLD_GRPO_MAX_STEPS must be a positive integer" >&2
   exit 2
 fi
+if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh && -n "${OSWORLD_STORAGE_UNIT_PLACEMENT:-}" &&
+      "$OSWORLD_STORAGE_UNIT_PLACEMENT" =~ (^|,)[[:space:]]*(,|$) ]]; then
+  echo "OSWORLD_STORAGE_UNIT_PLACEMENT cannot contain an empty cluster name" >&2
+  exit 2
+fi
 if ! [[ "$OSWORLD_NUM_NODES" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_NUM_NODES must be a positive integer" >&2
   exit 2
@@ -284,6 +289,11 @@ if [[ "$OSWORLD_DRIVER_SCRIPT" == eval_driver.sh && -z "${OSWORLD_SERIES_ROOT:-}
   series_root="$(mktemp -d "$series_root.XXXXXXXX")"
 fi
 series_root="$(create_dir "$series_root")"
+# Slurm expands percent tokens and removes backslashes from output paths.
+if [[ "$series_root" == *%* || "$series_root" == *'\'* ]]; then
+  echo "Slurm log directories cannot contain '%' or backslashes: $series_root" >&2
+  exit 2
+fi
 mkdir -p -- "$series_root/segments"
 export OSWORLD_SERIES_ROOT="$series_root"
 
@@ -408,7 +418,9 @@ export CONTAINER_WORKDIR="${OSWORLD_CONTAINER_WORKDIR:-/opt/nemo-rl}"
 export SETUP_COMMAND="bash '$OSWORLD_EXECUTION_ROOT/node_setup.sh'"
 export COMMAND="bash '$OSWORLD_EXECUTION_ROOT/$OSWORLD_DRIVER_SCRIPT'"
 # OmegaConf's oc.env defaults only apply when the variable is absent.
-for name in OSWORLD_POOL_REF OSWORLD_MAX_STEPS OSWORLD_MAX_PARALLEL_ROLLOUTS OSWORLD_CHECKPOINT_MUST_SAVE_BY; do
+for name in OSWORLD_POOL_REF OSWORLD_MAX_STEPS OSWORLD_MAX_PARALLEL_ROLLOUTS \
+            OSWORLD_CHECKPOINT_MUST_SAVE_BY OSWORLD_TEMPERATURE \
+            OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH; do
   if [[ -z "${!name:-}" ]]; then
     unset "$name"
   fi
