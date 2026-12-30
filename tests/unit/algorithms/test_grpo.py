@@ -8342,7 +8342,10 @@ class TestValidateFunction:
             repeated_batch["total_reward"] = torch.tensor([1.0, 0.0, 0.0, 0.0])
             return MagicMock(
                 final_batch=repeated_batch,
-                rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+                rollout_metrics={
+                    "mean_gen_tokens_per_sample": 1.0,
+                    "gen_tokens_per_sample/mean": 1.0,
+                },
             )
 
         with (
@@ -8370,6 +8373,54 @@ class TestValidateFunction:
         assert mock_rollout.call_args.kwargs["skip_token_capture"] is True
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
+        assert val_metrics["avg_length"] == 1.0
+        assert val_metrics["mean_gen_tokens_per_sample"] == 1.0
+        assert val_metrics["gen_tokens_per_sample/mean"] == 1.0
+
+    @pytest.mark.parametrize("lengths", [(None, 2.0), (2.0, None)])
+    def test_gym_validation_omits_partial_lengths(
+        self,
+        mock_grpo_components: dict[str, Any],
+        lengths: tuple[float | None, ...],
+    ) -> None:
+        config = mock_grpo_components["master_config"]
+        config.grpo.max_val_samples = len(lengths)
+        config.grpo.val_batch_size = 1
+        config.logger.wandb_enabled = False
+        config.logger.wandb = WandbConfig.model_construct()
+        batches = [
+            SimpleNamespace(
+                final_batch=BatchedDataDict(
+                    {
+                        "message_log": [[]],
+                        "total_reward": torch.tensor([float(length is None)]),
+                    }
+                ),
+                rollout_metrics={}
+                if length is None
+                else {
+                    "mean_gen_tokens_per_sample": length,
+                    "gen_tokens_per_sample/mean": length,
+                },
+            )
+            for length in lengths
+        ]
+        with (
+            patch.object(grpo_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(grpo_mod, "run_nemo_gym_rollout_sync", side_effect=batches),
+        ):
+            metrics, _ = validate(
+                MagicMock(),
+                [batch.final_batch for batch in batches],
+                mock_grpo_components["tokenizer"],
+                {},
+                step=0,
+                master_config=config,
+            )
+        assert metrics["accuracy"] == 0.5
+        assert "avg_length" not in metrics
+        assert "mean_gen_tokens_per_sample" not in metrics
+        assert "gen_tokens_per_sample/mean" not in metrics
 
     @pytest.mark.nemo_gym
     @pytest.mark.parametrize("log_tables", [True, False])

@@ -41,6 +41,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
     VALIDATION_ACCURACY_KEY,
     VALIDATION_AVG_LENGTH_KEY,
+    VALIDATION_LENGTH_KEYS,
 )
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.config.utils import get_inference_resources
@@ -1365,8 +1366,8 @@ def validate(
         val_metrics = aggregate_rollout_metrics(validation_rollout_metrics)
         val_metrics[VALIDATION_ACCURACY_KEY] = accuracy
         if total_lengths is None:
-            val_metrics.pop(MEAN_GEN_TOKENS_PER_SAMPLE_KEY, None)
-            val_metrics.pop(VALIDATION_AVG_LENGTH_KEY, None)
+            for key in VALIDATION_LENGTH_KEYS:
+                val_metrics.pop(key, None)
         else:
             val_metrics[VALIDATION_AVG_LENGTH_KEY] = (
                 sum(total_lengths) / len(total_lengths) if total_lengths else 0

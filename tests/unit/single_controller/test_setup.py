@@ -640,19 +640,28 @@ def test_legacy_weights_only_option_is_not_ignored(entrypoint: EntryPoint) -> No
         check_other(config, entrypoint=entrypoint)
 
 
-def test_grpo_weights_only_resume_is_rejected_before_setup(
+@pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
+def test_weights_only_resume_is_rejected_before_setup(
+    algorithm: Literal["grpo", "ppo"],
     patched_factories: dict[str, Any],
 ) -> None:
     config = _make_forest_master_config()
+    if algorithm == "ppo":
+        config = _forest_ppo_config(config)
     config.checkpointing.enabled = True
     config.checkpointing.save_data_plane = True
     config.checkpointing.load_optimizer = False
 
     with pytest.raises(
-        ValueError, match=r"SingleController GRPO.*checkpointing\.load_optimizer=false"
-    ):
+        ValueError, match=r"checkpointing\.load_optimizer=false"
+    ) as central:
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(
+        ValueError, match=r"checkpointing\.load_optimizer=false"
+    ) as direct:
         setup_single_controller(config, MagicMock(pad_token_id=0))
 
+    assert str(direct.value) == str(central.value)
     patched_factories["_build_clusters"].assert_not_called()
     patched_factories["_build_trainer"].assert_not_called()
 

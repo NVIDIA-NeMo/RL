@@ -36,7 +36,8 @@ if TYPE_CHECKING:
     )
 
 
-def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Check checkpoint support for both CLI validation and direct controller setup."""
     checkpointing = getattr(config, "checkpointing", None)
     sft = getattr(config, "sft", None)
     if checkpointing is None and sft is None:
@@ -293,7 +294,7 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     If the checks for a section grow too large, move them into a separate module.
     """
     # dispatch checks
-    _check_checkpointing(config, entrypoint=entrypoint)
+    check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
     _check_nemogym(config, entrypoint=entrypoint)

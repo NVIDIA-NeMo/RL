@@ -72,8 +72,11 @@ def _check_agent_overrides(**kwargs):
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
         env={"should_use_nemo_gym": True},
-        checkpointing=CheckpointingConfig.model_construct(
-            enabled=False, metric_name=None
+        checkpointing=CheckpointingConfig(
+            enabled=False,
+            checkpoint_dir="results/checkpoints",
+            metric_name=None,
+            higher_is_better=False,
         ),
         data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
         grpo=grpo,

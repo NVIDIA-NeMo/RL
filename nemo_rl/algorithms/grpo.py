@@ -53,6 +53,7 @@ from nemo_rl.algorithms.metric_utils import (
     SETUP_TIMING_PREFIX,
     VALIDATION_ACCURACY_KEY,
     VALIDATION_AVG_LENGTH_KEY,
+    VALIDATION_LENGTH_KEYS,
     VALIDATION_PASS_K_KEY,
     SetupTimingMetrics,
     print_setup_timing_summary,
@@ -4754,7 +4755,8 @@ def validate(
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
         if avg_length is None:
-            val_metrics.pop(MEAN_GEN_TOKENS_PER_SAMPLE_KEY, None)
+            for key in VALIDATION_LENGTH_KEYS:
+                val_metrics.pop(key, None)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 

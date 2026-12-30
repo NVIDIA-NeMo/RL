@@ -55,6 +55,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
     is_ppo_run,
@@ -67,6 +68,7 @@ from nemo_rl.config.validation.incompatible_checks.other import (
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_single_controller_resume,
 )
+from nemo_rl.config.validation.unsupported_checks.other import check_checkpointing
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -1370,15 +1372,8 @@ def validate_automodel_grpo_chunk_alignment(
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Check resolved SingleController components and warn about ineffective settings."""
     check_single_controller_checkpoint_dir(master_config)
+    check_checkpointing(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_single_controller_resume(master_config)
-    if (
-        master_config.grpo is not None
-        and not master_config.checkpointing.load_optimizer
-    ):
-        raise ValueError(
-            "SingleController GRPO does not support checkpointing.load_optimizer=false. "
-            "Use the legacy GRPO runner for weights-only evaluation."
-        )
     async_config = master_config.async_rl
     algo_cfg = get_algo_config(master_config)
 

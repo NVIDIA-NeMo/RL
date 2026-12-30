@@ -731,6 +731,7 @@ def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
         final_batch=final_batch,
         rollout_metrics={
             "mean_gen_tokens_per_sample": 2.0,
+            "gen_tokens_per_sample/mean": 2.0,
             "score": 0.5,
         },
     )
@@ -769,6 +770,7 @@ def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
     assert val_metrics["accuracy"] == 1.0
     assert val_metrics["avg_length"] == 2.0
     assert val_metrics["mean_gen_tokens_per_sample"] == 2.0
+    assert val_metrics["gen_tokens_per_sample/mean"] == 2.0
     assert val_metrics["score"] == 0.5
     assert isinstance(validation_timings, dict)
 
@@ -791,7 +793,10 @@ def test_gym_validation_omits_partial_lengths(
             ),
             rollout_metrics={}
             if length is None
-            else {"mean_gen_tokens_per_sample": length},
+            else {
+                "mean_gen_tokens_per_sample": length,
+                "gen_tokens_per_sample/mean": length,
+            },
         )
         for length in lengths
     ]
@@ -807,6 +812,7 @@ def test_gym_validation_omits_partial_lengths(
     assert metrics["accuracy"] == 1 / len(lengths)
     assert "avg_length" not in metrics
     assert "mean_gen_tokens_per_sample" not in metrics
+    assert "gen_tokens_per_sample/mean" not in metrics
     assert "Average response length" not in capsys.readouterr().out
 
 

@@ -77,6 +77,14 @@ VALIDATION_AVG_LENGTH_KEY = "avg_length"
 VALIDATION_NUM_SAMPLES_KEY = "num_samples"
 VALIDATION_PASS_K_KEY = "pass_k"
 
+# Gym reports the same response length under two names. Omit both alongside
+# avg_length when a scored batch has no token counts.
+VALIDATION_LENGTH_KEYS = (
+    VALIDATION_AVG_LENGTH_KEY,
+    MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
+    "gen_tokens_per_sample/mean",
+)
+
 
 #: Teed rows for the keys above, which GRPO, PPO, SFT, OPD and the single
 #: controller all build from the same producers.

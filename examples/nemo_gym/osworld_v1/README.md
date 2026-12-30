@@ -51,9 +51,13 @@ environment variable.
 | `reward_mode` | `raw` | `OSWORLD_REWARD_MODE` |
 | `rollout_timeout_s` | `1200` | `OSWORLD_ROLLOUT_TIMEOUT_S` |
 
-The Gym profile supplies the rest: up to 150 agent steps, temperature 1.0,
-top_p 1.0, and 8 concurrent rollouts (`OSWORLD_MAX_PARALLEL_ROLLOUTS`; the
-validated run used 128 sandboxes with 16 prompt groups in flight).
+The Gym profile defaults to 150 agent steps and 8 concurrent rollouts
+(`OSWORLD_MAX_PARALLEL_ROLLOUTS`). The validated run used 128 sandboxes with
+16 prompt groups in flight.
+
+For training, `policy.generation.temperature` and `policy.generation.top_p`
+override the Gym agent's sampling settings. Both default to 1.0. Set
+`OSWORLD_TEMPERATURE` and `OSWORLD_TOP_P` to change them.
 
 For training with `returned_history` and the `fail` policy, keep
 `OSWORLD_TRAIN_INVALID_TERMINAL_CALL=true`. If parsing exhausts all attempts,
