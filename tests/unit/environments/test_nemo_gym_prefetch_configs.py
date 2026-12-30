@@ -248,13 +248,82 @@ def _check_environment_server_sandbox_provider(server_type, server_config, merge
         and value.__module__ == module.__name__
     )
     config_class = server_class.model_fields["config"].annotation
-    server_class(
+    server = server_class(
         config=config_class.model_validate(server_config),
         server_client=ServerClient(
             head_server_config={"host": "127.0.0.1", "port": 8000},
             global_config_dict=merged,
         ),
-    ).check_sandbox_provider()
+    )
+    server.check_sandbox_provider()
+    return server
+
+
+@pytest.mark.asyncio
+async def test_openmathreasoning_typed_server_plans_separate_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the training recipe's seed-time isolation requirements without starting a guest."""
+    pytest.importorskip("nemo_gym")
+    # The parser and resource server are only available with the Gym extra.
+    from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+    from nemo_gym.core import EpisodeId, TaskId
+    from nemo_gym.server_runtime import ResourcesSeedSessionRequest
+    from resources_servers.math_with_judge.app import (
+        LibraryJudgeMathResourcesServer,
+        LibraryJudgeMathResourcesServerConfig,
+    )
+
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "offline-test")
+    monkeypatch.delenv("OPENSANDBOX_DOMAIN", raising=False)
+    recipe = load_config(
+        os.path.join(
+            REPO_ROOT,
+            "examples/nemo_gym/grpo_openmathreasoning_nemotron_nano_v2_9b_single_agent_turn.yaml",
+        )
+    )
+    gym = OmegaConf.to_container(recipe.env.nemo_gym, resolve=True)
+    gym.update(
+        policy_model_name="test",
+        policy_base_url="http://127.0.0.1:8000/v1",
+        policy_api_key="test",
+    )
+    merged = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(gym),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    name = merged.environment_server_routes.openmathreasoning
+    block = merged[name].environment_servers.single_agent_turn
+    server = _check_environment_server_sandbox_provider(
+        "single_agent_turn",
+        OmegaConf.to_container(block, resolve=True) | {"name": name},
+        merged,
+    )
+    resource_name = server.config.resources_server.name
+    resource_block = merged[resource_name].resources_servers.math_with_judge
+    resources = LibraryJudgeMathResourcesServer(
+        config=LibraryJudgeMathResourcesServerConfig.model_validate(
+            OmegaConf.to_container(resource_block, resolve=True)
+            | {"name": resource_name}
+        ),
+        server_client=server.server_client,
+    )
+    seed = await resources.seed_session(
+        ResourcesSeedSessionRequest(
+            resources_session_id="test",
+            episode_id=EpisodeId(rollout_id="0-0"),
+            task_id=TaskId(taskset="openmathreasoning", task_id="0"),
+            task_data={"question": "What is 2 + 2?", "expected_answer": "4"},
+        )
+    )
+    plan = server.plan_attempt_sandbox(
+        key="test", verifier_mode=seed.verifier_mode, verifier_group=seed.verifier_group
+    )
+    assert plan is not None and plan.verifier_mode == "separate"
 
 
 @pytest.mark.parametrize(

@@ -76,7 +76,7 @@ env:
     config_paths:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
-    # Math-Verify needs OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    # Math-Verify needs OPENSANDBOX_API_KEY. Set OPENSANDBOX_DOMAIN if the in-cluster endpoint is unavailable.
     - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     # Judge off: math-verify alone scores the rows, keeping the reward binary.
     math_with_judge:

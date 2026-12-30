@@ -331,6 +331,7 @@ env:
     # Unless your site supplies one, uncomment the OpenSandbox config below and set
     # OPENSANDBOX_API_KEY and, outside the cluster, OPENSANDBOX_DOMAIN.
     # For code, also set CODE_GEN_SANDBOX_IMAGE (see docs/guides/environments.md).
+    # The code_gen Environment Server limits concurrent episodes before allocating verifiers.
     # - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     # - resources_servers/mcqa/configs/mcqa.yaml
     # - resources_servers/instruction_following/configs/instruction_following.yaml
@@ -353,10 +354,6 @@ env:
           extra_body:
             chat_template_kwargs:
               enable_thinking: false
-    code_gen:
-      resources_servers:
-        code_gen:
-          num_processes: ${mul:64, ${cluster.num_nodes}}
 
 logger:
   log_dir: "logs/grpo-workplace-assistant-nemotron-nano-v2-9b"  # Base directory for all logs

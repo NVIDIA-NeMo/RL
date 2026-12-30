@@ -1178,10 +1178,19 @@ def validate_forest_objective(
             bad_gate_bounds = (
                 ratio_min is None or ratio_max is None or not 0 < ratio_min <= ratio_max
             )
+        bounds_rule = (
+            "expected a null or finite nonpositive minimum and a finite positive cutoff"
+            if divergence_gate
+            else "expected 0 < minimum <= cutoff"
+        )
+        bounds_setting = (
+            "loss_fn.truncated_importance_sampling_ratio_min/ratio "
+            f"({loss.is_correction_gating}: {ratio_min}/{ratio_max}; {bounds_rule})"
+        )
         unsupported |= {
             "grpo.masked_reward_policy": algo_cfg.masked_reward_policy != "include",
             "loss_fn.use_importance_sampling_correction": not loss.use_importance_sampling_correction,
-            "loss_fn.truncated_importance_sampling_ratio_min/ratio": bad_gate_bounds,
+            bounds_setting: bad_gate_bounds,
             "loss_fn.force_on_policy_ratio": not loss.force_on_policy_ratio,
             "loss_fn.disable_ppo_ratio": loss.disable_ppo_ratio,
             "loss_fn.use_cispo": loss.use_cispo,

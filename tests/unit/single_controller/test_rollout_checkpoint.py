@@ -18,11 +18,12 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import Mock, call
 
 import pytest
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.rollout_checkpointing import manifest as snapshot_manifest
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
@@ -204,6 +205,75 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     validate_bootstrap_anchor(
         anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
     )
+
+
+@pytest.mark.parametrize("policy", ["include", "exclude"])
+@pytest.mark.parametrize(
+    "legacy,exclusions",
+    [(False, []), (True, []), (True, ["grpo.policy_failure_kinds.1"])],
+)
+def test_bootstrap_preserves_inactive_failure_kinds_lineage(
+    tmp_path: Path,
+    policy: Literal["include", "exclude"],
+    legacy: bool,
+    exclusions: list[str],
+) -> None:
+    grpo = GRPOConfig(masked_reward_policy=policy)
+    config = MasterConfig.model_construct(
+        grpo=grpo,
+        rollout_checkpointing=RolloutCheckpointConfig(
+            extra_fingerprint_excluded_paths=exclusions
+        ),
+    )
+    current = bootstrap_compatibility_identity(config)
+    if legacy:
+        grpo.policy_failure_kinds.remove("model_output_limit")
+    saved = bootstrap_compatibility_identity(config)
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=saved)
+    snapshot = _commit_snapshot(
+        anchor, mutation_version=1, fingerprint=saved.fingerprint()
+    )
+    manifest = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    before = manifest.read_bytes()
+
+    matched = validate_bootstrap_anchor(anchor, identity=current)
+    resolved = resolve_latest_snapshot(
+        anchor,
+        expected_train_step=0,
+        expected_trainer_version=0,
+        expected_bootstrap_fingerprint=matched.fingerprint(),
+    )
+    assert resolved is not None and resolved.path == snapshot
+    assert ensure_bootstrap_anchor(tmp_path, identity=matched) == anchor
+    assert manifest.read_bytes() == before
+    if legacy:
+        with pytest.raises(ValueError, match="policy_failure_kinds"):
+            ensure_bootstrap_anchor(tmp_path, identity=current)
+
+
+@pytest.mark.parametrize(
+    "policy,changes",
+    [
+        ("exclude_infra", {}),
+        ("include", {"max_num_steps": 42}),
+        ("exclude", {"policy_failure_kinds": ["agent_timeout"]}),
+    ],
+)
+def test_legacy_failure_kinds_do_not_relax_other_bootstrap_checks(
+    tmp_path: Path,
+    policy: Literal["include", "exclude", "exclude_infra"],
+    changes: dict[str, Any],
+) -> None:
+    grpo = GRPOConfig(masked_reward_policy=policy)
+    config = MasterConfig.model_construct(grpo=grpo.model_copy(update=changes))
+    current = bootstrap_compatibility_identity(config)
+    grpo.policy_failure_kinds.remove("model_output_limit")
+    config.grpo = grpo
+    anchor = ensure_bootstrap_anchor(
+        tmp_path, identity=bootstrap_compatibility_identity(config)
+    )
+    with pytest.raises(ValueError, match="policy_failure_kinds"):
+        validate_bootstrap_anchor(anchor, identity=current)
 
 
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:

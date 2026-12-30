@@ -27,6 +27,7 @@ import aiohttp
 import pytest
 import ray.exceptions
 from multidict import CIMultiDict, CIMultiDictProxy
+from omegaconf import OmegaConf
 from ray import cloudpickle as ray_cloudpickle
 from yarl import URL
 
@@ -477,14 +478,59 @@ class TestGymFailureRowsKeepTheirRow:
         self, terminal: bool, expected: type[Exception]
     ) -> None:
         """A partial generation is diagnostic evidence, not a graded rollout."""
-        reply = {
-            "_ng_failure_class": "provider_setup_failed",
-            "_ng_failure_kind": "provider_setup_failed",
-            "_ng_failure_terminal": terminal,
-            "_ng_failure_stage": "verification",
-            "_ng_failure_message": "Verifier sandbox could not start",
-            "_ng_failure_partial_response": {"id": "partial"},
-        }
+        # Only the Gym extra provides the flat-row adapter and its protocol models.
+        from environment_servers.single_agent_turn_legacy.app import (
+            SingleAgentTurnLegacyEnvironmentServer,
+            SingleAgentTurnLegacyEnvironmentServerConfig,
+        )
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import AgentServerRef, BaseServerConfig, ResourcesServerRef
+        from nemo_gym.core import EpisodeId, NeMoGymResponse, TaskId
+        from nemo_gym.server_runtime import (
+            SingleAgentTurnFailure,
+            SingleAgentTurnResponse,
+        )
+
+        adapter = SingleAgentTurnLegacyEnvironmentServer(
+            config=SingleAgentTurnLegacyEnvironmentServerConfig(
+                name="code_gen_environment_server",
+                host="127.0.0.1",
+                port=8001,
+                entrypoint="app.py",
+                resources_server=ResourcesServerRef(
+                    type="resources_servers", name="code_gen"
+                ),
+                agent_server=AgentServerRef(
+                    type="responses_api_agents", name="code_gen_simple_agent"
+                ),
+                tool_servers=[],
+            ),
+            server_client=ServerClient(
+                head_server_config=BaseServerConfig(host="127.0.0.1", port=8000),
+                global_config_dict=OmegaConf.create({}),
+            ),
+        )
+        response = SingleAgentTurnResponse(
+            episode_id=EpisodeId(rollout_id="0-0"),
+            task_id=TaskId(taskset="code", task_id="0"),
+            failure=SingleAgentTurnFailure(
+                failure_reason="Verifier sandbox could not start",
+                failure_kind="provider_setup_failed",
+                stage="verification",
+                terminal=terminal,
+                partial_response=NeMoGymResponse(
+                    id="partial",
+                    created_at=0,
+                    model="model",
+                    object="response",
+                    output=[],
+                    tool_choice="auto",
+                    parallel_tool_calls=True,
+                    tools=[],
+                ),
+            ),
+        )
+        reply = adapter._legacy_result(response)
         failure = _gym_failure_row_error({"_rowidx": 0}, reply)
         assert type(failure) is expected
         assert "Verifier sandbox could not start" in str(failure)

@@ -1933,9 +1933,6 @@ def setup_single_controller(
         if needs_bootstrap_identity
         else None
     )
-    bootstrap_digest = (
-        bootstrap_identity.fingerprint() if bootstrap_identity is not None else None
-    )
     resolved_snapshot = None
     restored_trainer_version = (
         save_state.trainer_version
@@ -1954,30 +1951,24 @@ def setup_single_controller(
             expected_trainer_version=restored_trainer_version,
             expected_bootstrap_fingerprint=None,
         )
-    elif trainer_checkpoint_path is None:
-        if snapshots_enabled:
-            assert bootstrap_digest is not None
-            assert bootstrap_identity is not None
-            if bootstrap_anchor.is_dir():
-                validate_bootstrap_anchor(
-                    bootstrap_anchor,
-                    identity=bootstrap_identity,
-                )
-                if restore_mode == "trainer_checkpoint":
-                    raise ValueError(
-                        "rollout_checkpointing.restore_mode='trainer_checkpoint' "
-                        "cannot start a fresh bootstrap lineage because checkpoint "
-                        f"state already exists at {bootstrap_anchor}. Use "
-                        "restore_mode='latest' to recover it or choose a new "
-                        "checkpoint_dir. Existing checkpoint state was not modified."
-                    )
-        if snapshots_enabled and restore_mode == "latest" and bootstrap_anchor.is_dir():
-            resolved_snapshot = resolve_latest_snapshot(
-                bootstrap_anchor,
-                expected_train_step=0,
-                expected_trainer_version=0,
-                expected_bootstrap_fingerprint=bootstrap_digest,
+    elif bootstrap_identity is not None and bootstrap_anchor.is_dir():
+        bootstrap_identity = validate_bootstrap_anchor(
+            bootstrap_anchor, identity=bootstrap_identity
+        )
+        if restore_mode == "trainer_checkpoint":
+            raise ValueError(
+                "rollout_checkpointing.restore_mode='trainer_checkpoint' "
+                "cannot start a fresh bootstrap lineage because checkpoint "
+                f"state already exists at {bootstrap_anchor}. Use "
+                "restore_mode='latest' to recover it or choose a new "
+                "checkpoint_dir. Existing checkpoint state was not modified."
             )
+        resolved_snapshot = resolve_latest_snapshot(
+            bootstrap_anchor,
+            expected_train_step=0,
+            expected_trainer_version=0,
+            expected_bootstrap_fingerprint=bootstrap_identity.fingerprint(),
+        )
     snapshot_resolution_seconds = time.monotonic() - snapshot_resolution_started
     if resolved_snapshot is not None:
         recovery_checkpoint_path = str(resolved_snapshot.path)

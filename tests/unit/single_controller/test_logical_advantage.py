@@ -1586,13 +1586,16 @@ def test_divergence_gated_objective_is_a_supported_forest_objective(
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
 def test_divergence_gated_forest_rejects_nonfinite_bounds(gating, bound, invalid):
     grpo, loss = _divergence_gate_settings()
+    loss = loss.model_copy(update={"is_correction_gating": gating, bound: invalid})
     with pytest.raises(
         ValueError, match="truncated_importance_sampling_ratio_min/ratio"
-    ):
-        validate_forest_objective(
-            grpo,
-            loss.model_copy(update={"is_correction_gating": gating, bound: invalid}),
-        )
+    ) as exc:
+        validate_forest_objective(grpo, loss)
+    assert (
+        f"{gating}: {loss.truncated_importance_sampling_ratio_min}/"
+        f"{loss.truncated_importance_sampling_ratio}" in str(exc.value)
+    )
+    assert "finite positive cutoff" in str(exc.value)
 
 
 @pytest.mark.parametrize(

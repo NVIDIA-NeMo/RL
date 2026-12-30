@@ -101,6 +101,12 @@ See [Data Format Translation](#data-format-translation) for the field layout of 
 `examples/nemo_gym/grpo_openmathreasoning_nemotron_nano_v2_9b_single_agent_turn.yaml` trains on OpenMathReasoning and validates on AIME24. It routes the `openmathreasoning` taskset to a `single_agent_turn` Environment Server that runs Simple Agent with the `math_with_judge` resources server.
 Math-Verify runs in a network-disabled OpenSandbox verifier without a judge model. Set `OPENSANDBOX_API_KEY` before launch. Set `OPENSANDBOX_DOMAIN` if the in-cluster default `opensandbox-server.opensandbox-system.svc.cluster.local` is not reachable.
 
+Prefetching Gym environments does not install the verifier's Python runtime. Before the first check on an offline Resources Server host, choose one of these options:
+
+- Copy `cache_dir/sandbox_python/` from a connected host that ran a check with the same Gym version and verifier image.
+- Set `UV_PYTHON_INSTALL_MIRROR` and `UV_DEFAULT_INDEX` to reachable mirrors. The package mirror must also serve `setuptools`.
+- Use a verifier image with the runtime installed at `LIBRARY_CHECK_RUNTIME.directory` as defined in Gym's `resources_servers/math_with_judge/app.py`.
+
 The recipe uses Nemotron Nano 9B v2's default thinking mode and a 16K sequence limit. Its header shows how to prepare the train and validation splits as taskset rows, which have this shape:
 
 ```json

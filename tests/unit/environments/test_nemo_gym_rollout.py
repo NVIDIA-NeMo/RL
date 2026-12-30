@@ -604,6 +604,9 @@ def test_l0_gym_environments_roll_out_through_nemo_rl(l0_nemo_gym, case, accepte
     reward = final_batch["total_reward"].item()
     assert math.isfinite(reward)
     assert reward == pytest.approx(expected_reward)
+    if case["name"] in ("math_with_judge", "code_gen"):
+        # A masked verifier failure also scores zero, just like a wrong answer.
+        assert not final_batch["mask_sample"].item()
     assert final_batch["length"].item() > 0
 
     assistant_messages = [

@@ -8,7 +8,6 @@ set -euo pipefail
 : "${CONFIG_PATH:?CONFIG_PATH is required}"
 : "${MODEL_PATH:?MODEL_PATH is required}"
 : "${CONTAINER:?CONTAINER is required}"
-: "${SANDBOX_CONTAINER:?SANDBOX_CONTAINER is required}"
 : "${PERSISTENT_CACHE:?PERSISTENT_CACHE is required}"
 : "${SLURM_PARTITION:?SLURM_PARTITION is required}"
 : "${SLURM_ACCOUNT:?SLURM_ACCOUNT is required}"
@@ -91,7 +90,7 @@ echo " Ckpt dir   : ${CHECKPOINT_DIR}"
 echo " Log dir    : ${LOG_DIR}"
 echo " Wandb      : ${WANDB_PROJ} / ${WANDB_NAME}"
 echo " Container  : ${CONTAINER}"
-echo " Sandbox    : ${SANDBOX_CONTAINER}"
+echo " NeMo-Skills sandbox: ${SANDBOX_CONTAINER:-disabled}"
 echo " Cache root : ${PERSISTENT_CACHE}"
 echo " HF locks   : ${MEGATRON_CONFIG_LOCK_DIR}"
 echo " HF modules : ${HF_MODULES_CACHE_DIR}"
@@ -129,13 +128,15 @@ cd "${SNAPSHOT_DIR}"
 
 export RAY_DEDUP_LOGS=1
 
-# ---- Sandbox configuration ----
-export LISTEN_PORT=6000
-export NGINX_PORT=6000
-export NEMO_SKILLS_SANDBOX_PORT=6000
-export SANDBOX_CONTAINER
-export SANDBOX_COMMAND="/start-with-nginx.sh"
-export SANDBOX_ENV_VARS="NEMO_SKILLS_SANDBOX_PORT=${NEMO_SKILLS_SANDBOX_PORT}"
+# Optional NeMo-Skills sidecar for custom recipes. Gym's verifiers use their own provider.
+if [[ -n "${SANDBOX_CONTAINER:-}" ]]; then
+    export LISTEN_PORT=6000
+    export NGINX_PORT=6000
+    export NEMO_SKILLS_SANDBOX_PORT=6000
+    export SANDBOX_CONTAINER
+    export SANDBOX_COMMAND="${SANDBOX_COMMAND:-/start-with-nginx.sh}"
+    export SANDBOX_ENV_VARS="NEMO_SKILLS_SANDBOX_PORT=${NEMO_SKILLS_SANDBOX_PORT}"
+fi
 
 # ---- Build the run command ----
 export COMMAND="export HF_MODULES_CACHE=${HF_MODULES_CACHE_DIR} ; \

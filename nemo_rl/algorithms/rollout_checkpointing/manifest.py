@@ -21,12 +21,13 @@ import json
 import os
 import re
 import shutil
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping, Optional
 
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.experience.reward_penalties import CaptureRewardSettings
 from nemo_rl.experience.rollouts import get_effort_config, get_nemo_gym_thinking_tags
 
@@ -514,7 +515,8 @@ def ensure_bootstrap_anchor(
     manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
     expected = _bootstrap_anchor_manifest(identity)
     if manifest_path.is_file():
-        validate_bootstrap_anchor(anchor, identity=identity)
+        # Writers must publish snapshots with the exact digest of their anchor.
+        validate_bootstrap_anchor(anchor, identity=identity, allow_legacy=False)
         return anchor
 
     tmp_path = manifest_path.with_suffix(".json.tmp")
@@ -526,12 +528,37 @@ def ensure_bootstrap_anchor(
     return anchor
 
 
+def _legacy_failure_kinds_identity(
+    identity: BootstrapCompatibilityIdentity,
+) -> BootstrapCompatibilityIdentity | None:
+    """Reconstruct the pre-model_output_limit default only for policies that ignore it."""
+    grpo = identity.config.get("grpo")
+    if grpo is None or grpo.get("masked_reward_policy") not in ("include", "exclude"):
+        return None
+    # Extra exclusions can remove individual list indices from the fingerprint.
+    kinds = _drop_excluded_paths(
+        list(DEFAULT_POLICY_FAILURE_KINDS),
+        excluded_paths=tuple(
+            tuple(path.split(".")) for path in identity.excluded_paths
+        ),
+        path=("grpo", "policy_failure_kinds"),
+    )
+    if grpo.get("policy_failure_kinds") != kinds or "model_output_limit" not in kinds:
+        return None
+    kinds.remove("model_output_limit")
+    return replace(
+        identity,
+        config={**identity.config, "grpo": {**grpo, "policy_failure_kinds": kinds}},
+    )
+
+
 def validate_bootstrap_anchor(
     anchor: Path,
     *,
     identity: BootstrapCompatibilityIdentity,
-) -> None:
-    """Validate a bootstrap anchor without modifying checkpoint state."""
+    allow_legacy: bool = True,
+) -> BootstrapCompatibilityIdentity:
+    """Return the matching identity without modifying the anchor or its snapshots."""
     manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
     if not manifest_path.is_file():
         raise FileNotFoundError(
@@ -544,6 +571,10 @@ def validate_bootstrap_anchor(
         )
     expected = _bootstrap_anchor_manifest(identity)
     if raw != expected:
+        if allow_legacy:
+            legacy = _legacy_failure_kinds_identity(identity)
+            if legacy is not None and raw == _bootstrap_anchor_manifest(legacy):
+                return legacy
         differences = _compatibility_differences(raw, expected)
         if not differences:
             differences = [
@@ -564,6 +595,7 @@ def validate_bootstrap_anchor(
             "original configuration or choose a new checkpoint_dir. Existing "
             "checkpoint state was not modified."
         )
+    return identity
 
 
 def prepare_snapshot_paths(anchor: Path) -> tuple[Path, Path, int]:

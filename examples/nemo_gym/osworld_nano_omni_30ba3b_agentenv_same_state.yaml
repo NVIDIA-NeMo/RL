@@ -132,8 +132,8 @@ async_rl:
     replacement_reserve_prompts: 1
 
 rollout_recovery:
-  # A failed snapshot claim invalidates even siblings that already finished.
-  # Retry all four under a new group attempt with one new shared snapshot.
+  # Retry all four together: a sibling-only retry after a failed snapshot
+  # claim can mix earlier successes with a new desktop from the next attempt.
   target_level: prompt_group
 
 checkpointing:
