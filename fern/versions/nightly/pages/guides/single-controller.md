@@ -163,6 +163,8 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
     For text-only NeMo Gym rollouts with SGLang, use the [two-GPU MCQA recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/nemo_gym/grpo_qwen3_0_6b_sglang_single_controller.yaml) with one Megatron trainer GPU and one generation GPU.
     The Gym checkout needs the `sglang_model` training adapter and its `create_generate` HTTP client.
+    Use an adapter that rejects top-k filtering on training calls after merging server defaults and request metadata. Leave `policy.generation.top_k` unset and omit `top_k` from both `extra_body` and `metadata.extra_body`.
+    Gym uses asynchronous rollouts. Omit `use_async_rollouts` or set it to `true`, and leave `stop_strings` and `stop_token_ids` empty.
     The recipe expects prepared MCQA data under `3rdparty/Gym-workspace/Gym/data/mcqa/`.
     For a two-step smoke test from the NeMo RL root, route the bundled examples to the MCQA agent and skip validation.
 

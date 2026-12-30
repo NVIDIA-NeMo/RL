@@ -462,15 +462,30 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
-    if enable_nemo_gym and entrypoint == EntryPoint.GRPO:
+    if enable_nemo_gym and entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         raise_unsupported_feature(
             feature="NeMo-Gym with SGLang generation",
-            condition="using legacy GRPO",
+            condition=f"using legacy {entrypoint.name}",
             suggestion="use SingleController with examples/run_single_controller.py.",
         )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         policy = get_policy_config(config)
+        if enable_nemo_gym:
+            if generation.get("use_async_rollouts") is False:
+                raise_unsupported_feature(
+                    feature="policy.generation.use_async_rollouts=false",
+                    condition="using NeMo-Gym with SGLang generation",
+                    suggestion="omit use_async_rollouts or set it to true.",
+                )
+            # Check explicit stops before tokenizer setup adds its own EOS ID.
+            if generation.get("stop_strings") or generation.get("stop_token_ids"):
+                raise_unsupported_feature(
+                    feature="policy.generation.stop_strings or stop_token_ids",
+                    condition="using NeMo-Gym with SGLang generation",
+                    suggestion="remove the stop conditions from policy.generation.",
+                )
+
         if enable_nemo_gym and policy and policy.get("is_vlm"):
             raise_unsupported_feature(
                 feature="policy.is_vlm",

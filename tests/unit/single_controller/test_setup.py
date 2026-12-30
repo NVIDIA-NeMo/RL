@@ -104,7 +104,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
+from nemo_rl.config.utils import (
+    skip_policy_logprob,
+    skip_reference_logprob,
+    uses_async_rollouts,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
@@ -3189,11 +3193,38 @@ class TestSetup:
         with pytest.raises(ValueError, match="defer_routed_experts_to_policy"):
             check_single_controller(mc)
 
-    def test_sglang_gym_requires_single_controller(self):
+    @pytest.mark.parametrize("gym_enabled", [True, False])
+    def test_sglang_async_rollouts_before_setup(self, gym_enabled):
+        mc = _make_master_config(
+            backend="sglang", env={"should_use_nemo_gym": gym_enabled}
+        )
+        generation = mc.policy["generation"]
+        generation.pop("use_async_rollouts", None)
+        assert uses_async_rollouts(mc, generation) is gym_enabled
+
+    @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.PPO])
+    def test_sglang_gym_requires_single_controller(self, entrypoint):
         mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         with pytest.raises(ValueError, match="SingleController"):
-            check_generation(mc, entrypoint=EntryPoint.GRPO)
+            check_generation(mc, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize(
+        ("key", "value"),
+        [
+            ("use_async_rollouts", False),
+            ("stop_strings", ["HALT"]),
+            ("stop_token_ids", [42]),
+        ],
+    )
+    def test_sglang_gym_rejects_ignored_options(self, key, value):
+        mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})
+        mc.policy["generation"][key] = value
+        with pytest.raises(ValueError, match=key):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = False
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_sglang_gym_rejects_token_capture(self):
         mc = _make_master_config(backend="sglang", env={"should_use_nemo_gym": True})

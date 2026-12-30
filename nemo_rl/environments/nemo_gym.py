@@ -1478,6 +1478,13 @@ Depending on your data shape, you may want to change these values."""
         policy_models = (initial_global_config_dict.get(_POLICY_SERVER_NAME) or {}).get(
             "responses_api_models", {}
         )
+        # Gym does not send top_k, so the model's extra_body would silently set it.
+        sglang_extra = (policy_models.get("sglang_model") or {}).get("extra_body") or {}
+        if sglang_extra.get("top_k") not in (None, -1):
+            raise ValueError(
+                "Remove sglang_model.extra_body.top_k from policy_model. "
+                "NeMo Gym with SGLang does not support top-k filtering."
+            )
         if any(
             (policy_models.get(name) or {}).get("sampling_overrides")
             for name in ("vllm_model", "sglang_model")
@@ -3232,6 +3239,7 @@ def validate_reward_components_match_scalar(nemo_gym_results: List[dict]) -> Non
 
 
 def setup_nemo_gym_config(config, tokenizer) -> None:
+    """Configure the generation backend and Gym environment in place before worker startup."""
     # Validate before starting any workers. Capture preserves the generated
     # media tensors but does not make the dynamic tiler honor this option.
     for section in ("default", "train", "validation"):

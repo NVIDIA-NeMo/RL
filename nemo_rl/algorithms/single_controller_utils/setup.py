@@ -2241,8 +2241,8 @@ def setup_single_controller(
     generation = None
     defer_generation_model_load = False
     gen_reserve_time = 0.0
-    # True when the Gym spinup needs URLs only a finished generation build reports
-    # (TRT-LLM); the Gym task then waits on that build instead of reserving ahead.
+    # SGLang and TRT-LLM publish URLs only after generation starts, so Gym
+    # must wait for the build before it can connect.
     gym_waits_for_generation = False
     # Started inside the use_nemo_gym branch below, not here: main's parallel-build
     # restructure leaves `generation` as None at this point, and the router needs a

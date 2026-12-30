@@ -3022,6 +3022,17 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
                 }
             }
         )
+    if model_server == "sglang_model":
+        with pytest.raises(ValueError, match=r"sglang_model\.extra_body\.top_k"):
+            spin_up(
+                {
+                    "policy_model": {
+                        "responses_api_models": {
+                            model_server: {"extra_body": {"top_k": 17}}
+                        }
+                    }
+                }
+            )
     # Servers that _copy policy_model serve the same trained policy, and the
     # recipe's own list is kept, so Gym refuses a lost-value call on each one.
     assert spin_up(
