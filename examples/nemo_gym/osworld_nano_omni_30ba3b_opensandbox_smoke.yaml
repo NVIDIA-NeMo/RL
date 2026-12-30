@@ -52,7 +52,7 @@ loss_fn:
 
 checkpointing:
   enabled: false
-  checkpoint_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}/checkpoints
+  checkpoint_dir: ${nonempty_path:${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}}/checkpoints
   # Only the resumable training profile should stop for a save deadline.
   checkpoint_must_save_by: null
   metric_name: null
@@ -220,7 +220,7 @@ async_rl:
       max_row_attempts: 1
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}
+  log_dir: ${nonempty_path:${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}}
   wandb_enabled: false
   tensorboard_enabled: true
   monitor_gpus: true

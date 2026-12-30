@@ -2419,6 +2419,10 @@ def setup_model_and_optimizer(
     *,
     require_resume: bool = False,
 ):
+    """Build Megatron state, loading the exact policy checkpoint when required.
+
+    Optimizer restore is independent of the required policy weight load.
+    """
     if require_resume and not load_weights:
         raise ValueError("Required policy resume cannot skip weight loading.")
     state = GlobalState()
@@ -2755,21 +2759,9 @@ def setup_model_and_optimizer(
             )
         print("Checkpoint loaded")
 
-        # See _force_sync_optimizer_fp32_from_model: required when
-        # optimizer_cpu_offload=True so the first optimizer step does Adam on the
-        # loaded HF weights instead of stale random init in the FP32 master copies.
-        #
-        # Gate on finetune: this is only safe (and only needed) when the
-        # optimizer state was NOT loaded from the checkpoint, i.e. the FP32
-        # master copies are freshly-built random init. megatron-bridge loads
-        # optimizer state iff `not finetune` (checkpointing.py: "not finetune
-        # and load_optim"), and auto-sets finetune=True on an HF-import /
-        # pretrained load. On a genuine resume (finetune=False) the masters are
-        # restored from the checkpoint at full FP32 precision -- force-copying
-        # the BF16 model params over them would silently round-trip the masters
-        # through BF16 and lose precision, so we must skip the sync there.
-        # state.cfg is megatron_cfg (set above), so this reads the value the
-        # bridge may have just mutated during load_checkpoint.
+        # Bridge sets finetune on pretrained loads. Initialize stale offloaded FP32
+        # masters only then: copying BF16 over restored masters would lose precision.
+        # Native weights-only evaluation skips optimizer restore and both copies.
         if optimizer is not None:
             if megatron_cfg.checkpoint.finetune:
                 _force_sync_optimizer_fp32_from_model(optimizer, model)

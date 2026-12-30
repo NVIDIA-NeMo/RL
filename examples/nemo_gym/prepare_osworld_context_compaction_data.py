@@ -23,15 +23,17 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-# SingleController supplies dispatch coordinates and Gym adds the retry index.
-# Dataset copies could alias independent attempts onto the same ledger.
+# Replaying an export must not reuse another attempt's routing or capture settings.
 _FRAMEWORK_OWNED_FIELDS = frozenset(
     {
         "_ng_attempt_index",
+        "_ng_environment_server",
         "_ng_group_attempt",
         "_ng_group_id",
+        "_ng_model_sampling",
         "_ng_rollout_id",
         "_ng_rollout_index",
+        "_ng_skip_token_capture",
         "_ng_task_index",
         "trajectory_identity",
     }
@@ -77,8 +79,20 @@ def osworld_task(row: dict[str, Any]) -> Mapping[str, Any]:
 def task_id(row: dict[str, Any]) -> str:
     """Return the stable verifier task ID from an OSWorld row."""
     value = osworld_task(row).get("id")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ValueError("OSWorld row has no non-empty OSWorld task id")
+    # Gym prefers any truthy task_id, including whitespace, over the nested ID.
+    metadata = row["verifier_metadata"]
+    if "osworld_task" in metadata:
+        for key in ("task_id", "id"):
+            other = metadata.get(key)
+            if key == "id" and (not isinstance(other, str) or not other.strip()):
+                continue
+            if other and other != value:
+                raise ValueError(
+                    f"Conflicting OSWorld task ids: verifier_metadata.{key}={other!r} "
+                    f"and osworld_task.id={value!r}"
+                )
     return value
 
 

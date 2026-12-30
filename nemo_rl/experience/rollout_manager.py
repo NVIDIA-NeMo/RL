@@ -1749,10 +1749,11 @@ class AsyncNemoGymRolloutImpl:
                             _nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
                             result["full_result"],
                         ),
+                        # An empty object still gets the finalized reward and IDs.
                         full_result_json=json.dumps(
                             logged_result, separators=(",", ":")
                         )
-                        if logged_result
+                        if self._log_full_result_tables or logged_result
                         else None,
                     )
                 else:

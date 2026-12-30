@@ -716,6 +716,8 @@ class MegatronPolicyWorkerImpl(
     ColocatablePolicyInterface,
     RefitBuilderInterface,
 ):
+    """Run one Megatron policy rank and pass required restores to model setup."""
+
     # Tests and extension classes that bypass __init__ retain the historical
     # training/source behavior unless they explicitly select destination.
     is_refit_destination: bool = False

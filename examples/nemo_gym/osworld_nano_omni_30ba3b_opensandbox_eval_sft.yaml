@@ -148,7 +148,7 @@ data_plane:
   enabled: false
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-opensandbox-eval}
+  log_dir: ${nonempty_path:${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-opensandbox-eval}}
   wandb_enabled: false
   tensorboard_enabled: true
   monitor_gpus: true

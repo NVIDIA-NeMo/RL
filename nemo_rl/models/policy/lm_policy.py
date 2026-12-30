@@ -99,6 +99,8 @@ def _aggregate_megatron_flops_metrics(
 
 
 class Policy(ColocatablePolicyInterface, GenerationInterface):
+    """Coordinate distributed policy workers for training and generation."""
+
     def __init__(
         self,
         cluster: RayVirtualCluster,
@@ -118,6 +120,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         *,
         require_resume: bool = False,
     ):
+        """Start workers with an explicit weights path and loading enabled for required restores."""
         if require_resume and (not weights_path or skip_weight_load):
             raise ValueError(
                 "Required policy resume needs a weights_path and skip_weight_load=False."

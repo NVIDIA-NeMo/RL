@@ -36,8 +36,8 @@ logging.basicConfig(
 # INFO by default. That is a change -- it surfaces the package's existing info
 # records, which are ~50 call sites concentrated in venv, cluster and vLLM-patch
 # setup, so they land at startup rather than per step. DEBUG additionally
-# enables the per-chunk and CUDA-allocator records on the training path, which
-# are per chunk per rank and are not meant for a normal run.
+# enables Megatron's chunk and allocator records per worker dispatch and rank.
+# A sampler batch can span several dispatches, too verbose for a normal run.
 logging.getLogger("nemo_rl").setLevel(os.environ.get("NRL_LOG_LEVEL", "INFO").upper())
 
 """

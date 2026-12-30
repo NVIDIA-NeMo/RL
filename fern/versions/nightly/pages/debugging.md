@@ -11,7 +11,7 @@ NeMo RL sets the level of the `nemo_rl` logger from `NRL_LOG_LEVEL`, which defau
 NRL_LOG_LEVEL=DEBUG uv run examples/run_grpo.py --config examples/configs/grpo_math_1B.yaml
 ```
 
-`DEBUG` additionally enables the per-chunk training records and the CUDA allocator samples on the Megatron training path. Those are emitted once per chunk per rank, which is what you want when investigating gradient accumulation or memory growth across a streaming step, and too verbose for a normal run.
+`DEBUG` additionally enables Megatron training diagnostics. Each successful worker dispatch logs one `[chunk]` record per rank and samples the CUDA allocator at entry and exit. A single sampler batch can span multiple dispatches when `policy.train_max_physical_rows_per_dispatch` limits the rows sent at once. Use `train/policy_train_dispatches` to count dispatches per step.
 
 The level applies to the `nemo_rl` logger rather than the root logger, so raising it does not also turn on debug output for `torch`, `ray`, and other third-party libraries. Setting it in the driver environment is enough to cover workers: `nemo_rl/__init__.py` runs in Ray workers too, and their records reach the driver log with a `(pid=..., ip=...)` prefix.
 

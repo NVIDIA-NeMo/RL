@@ -148,13 +148,14 @@ async_rl:
 
 checkpointing:
   enabled: false
+  checkpoint_dir: ${nonempty_path:${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc-b8k8}}/checkpoints
   metric_name: null
 
 rollout_checkpointing:
   snapshot_attempt_interval_s: null
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc-b8k8}
+  log_dir: ${nonempty_path:${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc-b8k8}}
   wandb:
     name: osworld-v1-cc-b8k8
 

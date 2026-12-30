@@ -65,7 +65,7 @@ The evaluation recipes do not train on these calls.
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
 - Four homogeneous 8-GPU nodes for full OpenSandbox training, two 8-GPU nodes for the smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
-- An OpenSandbox deployment with a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`) and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
+- An OpenSandbox deployment with a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`) and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API and the VM service endpoints through the sandbox network or gateway. In addition to the OSWorld control API (port 5000), Chrome tasks need the DevTools endpoint (port 9222), including WebSocket forwarding through the gateway.
 - The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles. Gym constrains Ray to its parent's version during setup. These recipes reuse complete prebuilt environments (`skip_venv_if_present: true`), so build those with the **same Ray version as the driver**.
 
 Gym's base environment omits some desktop runtime dependencies. After `gym env prefetch` for the selected profile, point `NEMO_GYM_VENV_DIR` at the same server environment root on each node. Install the separately locked runtime in the **agent** environment before starting the job (once per environment):
@@ -140,7 +140,7 @@ Set these variables before launching a recipe:
 - `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
 - `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`: Gym resolves both variables during startup. On a pool with authentication disabled, export an empty `OPENSANDBOX_API_KEY` instead of leaving it unset. `OSWORLD_POOL_REF` defaults to `osworld-kvm`.
-- `OSWORLD_RESULTS_DIR`: log directory (optional; defaults to recipe `logs/...`). Smoke and non-saving training also look for existing steps under `<results>/checkpoints`. Disabling saves does not disable automatic resume. For a fresh run, point `checkpointing.checkpoint_dir` at an empty directory.
+- `OSWORLD_RESULTS_DIR`: set a nonblank results directory or leave it unset. Smoke defaults to `logs/osworld-v1-cc` and full training to `logs/osworld-v1-cc-b8k8`. Both search `<results>/checkpoints` even with saving disabled. A `logger.log_dir` override changes only the logs. For a fresh run, point `checkpointing.checkpoint_dir` at an empty directory.
 
 ## 4. Launch training
 

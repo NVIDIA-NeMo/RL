@@ -151,6 +151,9 @@ def test_preparation_strips_runtime_coordinates_from_both_owners():
         gym.ROLLOUT_INDEX_KEY_NAME,
         gym.ATTEMPT_INDEX_KEY_NAME,
         gym.ROLLOUT_ID_KEY_NAME,
+        gym.ENVIRONMENT_SERVER_STAMP_KEY_NAME,
+        gym.MODEL_SAMPLING_KEY_NAME,
+        gym.SKIP_TOKEN_CAPTURE_KEY_NAME,
     }
     rows = prepare.prepare_osworld_rows(
         [_row() | dict.fromkeys(keys, 7)],
@@ -208,6 +211,32 @@ def test_prepare_rows_preserves_canonical_gym_metadata():
 
     assert prepare.task_id(prepared) == "task-8"
     assert prepared["verifier_metadata"] == source["verifier_metadata"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("task_id", "different"), ("task_id", "   "), ("task_id", 7), ("id", "different")],
+)
+def test_read_jsonl_rejects_conflicting_task_ids(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    row = _row("task-8", osworld_task={"id": "task-8"})
+    row["verifier_metadata"][field] = value
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(json.dumps(row) + "\n")
+    with pytest.raises(
+        ValueError, match=rf"tasks\.jsonl:1: .*verifier_metadata\.{field}="
+    ):
+        prepare.read_jsonl(path)
+
+
+def test_read_jsonl_rejects_blank_task_id(tmp_path: Path) -> None:
+    path = tmp_path / "tasks.jsonl"
+    path.write_text(json.dumps(_row("  ")) + "\n")
+    with pytest.raises(
+        ValueError, match=r"tasks\.jsonl:1: .*non-empty OSWorld task id"
+    ):
+        prepare.read_jsonl(path)
 
 
 @pytest.mark.parametrize("invalid_task", [None, "task-8", []])

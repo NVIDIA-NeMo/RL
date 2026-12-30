@@ -28,7 +28,6 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_megatron_enabled,
     is_validation_enabled,
-    uses_legacy_grpo_resume,
     windowed_can_close_short,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -451,6 +450,17 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
         )
 
 
+def check_single_controller_resume(config: SingleControllerMasterConfig) -> None:
+    """Reject legacy GRPO evaluator options in both YAML and direct setup."""
+    grpo = config.grpo
+    if grpo is not None and (grpo.val_at_resume or grpo.resume_mode != "auto"):
+        raise_unsupported_feature(
+            feature="grpo.val_at_resume=true or a non-default grpo.resume_mode",
+            condition="using SingleController",
+            suggestion="use the legacy GRPO evaluator or leave both options at their defaults.",
+        )
+
+
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Reject unsupported configurations for SingleController.
 
@@ -719,12 +729,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # checkpoint source and validation
-    if uses_legacy_grpo_resume(grpo):
-        raise_unsupported_feature(
-            feature="grpo.val_at_resume=true or a non-default grpo.resume_mode",
-            condition="using SingleController",
-            suggestion="use the legacy GRPO evaluator or leave both options at their defaults.",
-        )
+    check_single_controller_resume(config)
+
     if validation_enabled and (
         grpo is None
         or backend not in ("vllm", "sglang")

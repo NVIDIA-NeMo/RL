@@ -44,6 +44,17 @@ if TYPE_CHECKING:
     )
 
 
+def check_single_controller_checkpoint_dir(
+    config: SingleControllerMasterConfig,
+) -> None:
+    """Guard automatic checkpoint discovery even when the trainer does not save."""
+    if not str(config.checkpointing.checkpoint_dir).strip():
+        raise ValueError(
+            "SingleController requires a nonempty checkpointing.checkpoint_dir "
+            "even when saving is disabled. Use an empty directory for a fresh run."
+        )
+
+
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # deferred checkpoint finalization
     if entrypoint == EntryPoint.SFT_V2 and config.sft.defer_async_checkpoint_finalize:
@@ -67,6 +78,8 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         config = cast("SingleControllerMasterConfig", config)
         rollout = config.rollout_checkpointing
         recovery = config.rollout_recovery
+
+        check_single_controller_checkpoint_dir(config)
 
         # checkpoint fingerprint exclusions
         invalid = [

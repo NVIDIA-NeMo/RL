@@ -4459,6 +4459,15 @@ def test_skip_resume_requires_read_only_fresh_run(
         check_grpo_config(config)
 
 
+@pytest.mark.parametrize("root", ["", "   "])
+def test_required_resume_rejects_blank_checkpoint_root(mock_grpo_components, root):
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "required"
+    config.checkpointing.checkpoint_dir = root
+    with pytest.raises(ValueError, match="resume_mode='required'.*checkpoint_dir"):
+        check_grpo_config(config)
+
+
 def test_resume_validation_requires_initial_validation(mock_grpo_components):
     config = mock_grpo_components["master_config"]
     config.grpo.val_at_resume = True

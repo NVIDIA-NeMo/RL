@@ -596,6 +596,20 @@ def test_forest_restores_discovered_checkpoint(
         resolve.assert_not_called()
 
 
+@pytest.mark.parametrize("saving", [False, True])
+@pytest.mark.parametrize("root", ["", "   "])
+def test_single_controller_rejects_blank_checkpoint_directory(
+    saving: bool, root: str
+) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.enabled = saving
+    config.checkpointing.checkpoint_dir = root
+    with pytest.raises(ValueError, match=r"nonempty checkpointing\.checkpoint_dir"):
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match=r"nonempty checkpointing\.checkpoint_dir"):
+        validate_single_controller_config(config)
+
+
 @pytest.mark.parametrize("option", ["required", "never", "val_at_resume"])
 def test_single_controller_rejects_legacy_resume_options(
     option: Literal["required", "never", "val_at_resume"],
@@ -607,10 +621,13 @@ def test_single_controller_rejects_legacy_resume_options(
         config.grpo.val_at_start = config.grpo.val_at_resume = True
     else:
         config.grpo.resume_mode = option
-    with pytest.raises(ValueError, match="grpo.resume_mode.*SingleController"):
+    with pytest.raises(
+        ValueError, match="grpo.resume_mode.*SingleController"
+    ) as central:
         check_single_controller(config)
-    with pytest.raises(ValueError, match="grpo.resume_mode.*SingleController"):
+    with pytest.raises(ValueError) as direct:
         setup_single_controller(config, MagicMock(pad_token_id=0))
+    assert str(direct.value) == str(central.value)
     patched_factories["_build_clusters"].assert_not_called()
     patched_factories["_build_trainer"].assert_not_called()
 

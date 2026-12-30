@@ -60,7 +60,12 @@ from nemo_rl.config.utils import (
     is_ppo_run,
     skip_policy_logprob,
     skip_reference_logprob,
-    uses_legacy_grpo_resume,
+)
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_single_controller_checkpoint_dir,
+)
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_single_controller_resume,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
@@ -1364,11 +1369,8 @@ def validate_automodel_grpo_chunk_alignment(
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Check resolved SingleController components and warn about ineffective settings."""
-    if uses_legacy_grpo_resume(master_config.grpo):
-        raise ValueError(
-            "grpo.val_at_resume=true or a non-default grpo.resume_mode requires "
-            "the legacy GRPO runner. For SingleController leave both at their defaults."
-        )
+    check_single_controller_checkpoint_dir(master_config)
+    check_single_controller_resume(master_config)
     if (
         master_config.grpo is not None
         and not master_config.checkpointing.load_optimizer

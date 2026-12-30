@@ -38,7 +38,13 @@ bash "$SCRIPT_DIR/grpo_dp_single_controller.sh" \
     "$@"
 
 if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
+    # Extrema alone also pass if a step never reports its dispatch count.
+    step_check='set(data["train/policy_train_dispatches"]) == {"1", "2"}'
+    if [[ "$*" == *grpo.max_num_steps=* ]]; then
+        step_check='set(data["train/policy_train_dispatches"]) == set(data["train/loss"])'
+    fi
     uv run "$SCRIPT_DIR/../check_metrics.py" "$SCRIPT_DIR/$EXP_NAME/metrics.json" \
+        "$step_check" \
         'min(data["train/policy_train_dispatches"]) == 2' \
         'max(data["train/policy_train_dispatches"]) == 2'
 fi

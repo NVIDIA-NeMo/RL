@@ -694,6 +694,14 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     grpo = config.grpo
 
     # checkpoint source
+    if (
+        grpo.resume_mode == "required"
+        and not str(config.checkpointing.checkpoint_dir).strip()
+    ):
+        raise ValueError(
+            "grpo.resume_mode='required' needs a nonempty checkpointing.checkpoint_dir "
+            "pointing to the parent of the published step_N directories."
+        )
     if grpo.resume_mode == "never" and config.checkpointing.enabled:
         raise ValueError(
             "grpo.resume_mode='never' requires checkpointing.enabled=false to avoid "

@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
+from omegaconf.errors import InterpolationResolutionError
 
 from nemo_rl.algorithms.grpo import MasterConfig as LegacyGRPOConfig
 from nemo_rl.algorithms.grpo import (
@@ -34,6 +35,7 @@ from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.environments.nemo_gym import build_nemo_gym_config
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.utils.checkpoint import CheckpointManager
+from nemo_rl.utils.checkpoint_storage import make_storage
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 pytestmark = pytest.mark.nemo_gym
@@ -405,6 +407,34 @@ def test_osworld_v1_recipe_resolves_paired_gym_configs(monkeypatch):
             "truncate_history_thinking"
         ]
     )
+
+
+def test_full_training_does_not_resume_a_smoke_run(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OSWORLD_RESULTS_DIR", raising=False)
+    register_omegaconf_resolvers()
+    smoke_root = Path(load_config(SMOKE_CONFIG).checkpointing.checkpoint_dir)
+    (smoke_root / "step_7").mkdir(parents=True)
+    train = load_config(TRAIN_CONFIG)
+    train.logger.log_dir = str(smoke_root.parent)
+
+    assert make_storage(smoke_root).published_steps()
+    assert not make_storage(train.checkpointing.checkpoint_dir).published_steps()
+
+
+@pytest.mark.parametrize("recipe", [SMOKE_CONFIG, TRAIN_CONFIG])
+def test_blank_results_dir_cannot_redirect_resume_to_root(
+    monkeypatch: pytest.MonkeyPatch, recipe: Path
+) -> None:
+    monkeypatch.setenv("OSWORLD_RESULTS_DIR", "")
+    register_omegaconf_resolvers()
+    config = load_config(recipe)
+    with pytest.raises(InterpolationResolutionError, match="nonempty path"):
+        _ = config.checkpointing.checkpoint_dir
+    with pytest.raises(InterpolationResolutionError, match="nonempty path"):
+        _ = config.logger.log_dir
 
 
 def test_opensandbox_training_recipe_composes_and_validates(monkeypatch):

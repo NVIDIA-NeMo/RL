@@ -74,6 +74,7 @@ from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
     RewardLogContext,
     aggregate_capture_reward_metrics,
+    capture_reward_result_tables,
 )
 from nemo_rl.experience.rollout_manager import (
     AsyncNemoGymRolloutImpl,
@@ -1516,18 +1517,20 @@ def test_result_to_completion_truncated_on_length_incomplete_response(
     assert completion.truncated is expected_truncated
 
 
-@pytest.mark.parametrize("with_episode_end", [False, True])
+@pytest.mark.parametrize("result_kind", ["ordinary", "episode_end", "reward_only"])
 @pytest.mark.parametrize("log_full_result_tables", [False, True])
 @pytest.mark.parametrize("materialized", [False, True])
 def test_streamed_receipt_callback_uses_current_completion_conversion(
     log_full_result_tables,
     materialized,
-    with_episode_end,
+    result_kind,
 ):
     attribution_key = "usersim:train" if materialized else "resolved-agent"
     agent_ref = None if materialized else {"name": "resolved-agent"}
     gym_result = {**_mask_gate_receipt_result(), "attribution_key": attribution_key}
-    if with_episode_end:
+    if result_kind == "reward_only":
+        gym_result["full_result"] = {"reward": 1.0}
+    elif result_kind == "episode_end":
         gym_result["full_result"]["episode_end_forced_fail"] = 1.0
 
     class _RunRolloutsRemote:
@@ -1586,14 +1589,25 @@ def test_streamed_receipt_callback_uses_current_completion_conversion(
         assert "agent_ref" not in pending_row
     else:
         assert completion.env_extras["agent_ref"] == agent_ref
-    assert "mask_sample" not in completion.env_extras["instance_config"]
+    if result_kind != "reward_only":
+        assert "mask_sample" not in completion.env_extras["instance_config"]
     context = completion.env_extras["ng_reward_log_context"]
     assert context.agent_name == attribution_key
     if log_full_result_tables:
         logged = json.loads(context.full_result_json)
         assert "reward" not in logged
-        assert ("episode_end_forced_fail" in logged) is with_episode_end
-    elif with_episode_end:
+        assert ("episode_end_forced_fail" in logged) is (result_kind == "episode_end")
+        if result_kind == "reward_only":
+            tables = capture_reward_result_tables(
+                [FinalizedReward("sample", "r0", 0.5, context)]
+            )
+            [[entry]] = tables[f"{attribution_key}/full_result"]
+            assert json.loads(entry) == {
+                "reward": 0.5,
+                "ng_rollout_id": "r0",
+                "sample_id": "sample",
+            }
+    elif result_kind == "episode_end":
         assert json.loads(context.full_result_json) == {"episode_end_forced_fail": 1.0}
     else:
         assert context.full_result_json is None

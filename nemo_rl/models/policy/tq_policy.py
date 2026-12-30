@@ -66,6 +66,7 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_opd_full,
     fields_with_optional_routed_experts,
 )
+from nemo_rl.distributed.named_sharding import REPLICATED_AXES
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.policy import DispatchLimit, PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -172,6 +173,8 @@ class TQPolicy(TQDriverMixin, Policy):
     rollout actor at first put + driver-/worker-written deltas).
     """
 
+    _open_train_mbs: int | None = None
+
     def __init__(
         self,
         cluster: RayVirtualCluster,
@@ -182,7 +185,7 @@ class TQPolicy(TQDriverMixin, Policy):
         storage_unit_node_ids: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
-        # Validate supplied caps before startup without adding defaults.
+        """Validate supplied row limits before starting workers or the data plane."""
         _DISPATCH_LIMITS_ADAPTER.validate_python(
             {
                 key: config[key]
@@ -495,16 +498,8 @@ class TQPolicy(TQDriverMixin, Policy):
                 worker_method,
                 meta=metas,
                 in_sharded_axes=["data_parallel"],
-                replicate_on_axes=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                output_is_replicated=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
+                replicate_on_axes=list(REPLICATED_AXES),
+                output_is_replicated=list(REPLICATED_AXES),
                 common_kwargs={**common_kwargs, **trace_context_kwargs()},
             )
             # Finish each partition before materializing the next; per-rank
@@ -518,6 +513,7 @@ class TQPolicy(TQDriverMixin, Policy):
         *,
         stop_event: threading.Event | None = None,
     ) -> None:
+        """Write ``prev_logprobs`` to TQ. A stop event cancels only unsent partitions."""
         generation_cfg = self.cfg.get("generation")
         replay = generation_cfg is not None and sampler_replay_enabled(generation_cfg)
         self._logprob_dispatch(
@@ -538,6 +534,7 @@ class TQPolicy(TQDriverMixin, Policy):
         *,
         stop_event: threading.Event | None = None,
     ) -> None:
+        """Write ``reference_policy_logprobs`` to TQ, skipping unsent partitions on stop."""
         self._logprob_dispatch(
             meta,
             task_name="ref_lp",
@@ -623,7 +620,7 @@ class TQPolicy(TQDriverMixin, Policy):
             stop_event: Stop submitting partitions when the controller cancels the call.
         """
         dp_world, spa, dba, row_limit = self._dispatch_args(
-            logprob=False, micro_batch_size=getattr(self, "_open_train_mbs", None)
+            logprob=False, micro_batch_size=self._open_train_mbs
         )
         for partition in _bounded_meta_partitions(meta, row_limit):
             if stop_event is not None and stop_event.is_set():

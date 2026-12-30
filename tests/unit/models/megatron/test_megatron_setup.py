@@ -4790,6 +4790,7 @@ class TestSetupModelAndOptimizer:
             (weights / "latest_checkpointed_iteration.txt").write_text("3\n")
         cfg = MagicMock()
         cfg.ft = None
+        cfg.dist.use_torch_fsdp2 = False
         cfg.model.make_vocab_size_divisible_by = 128
         cfg.model.tensor_model_parallel_size = 1
         cfg.ddp.overlap_param_gather = False
@@ -4831,6 +4832,7 @@ class TestSetupModelAndOptimizer:
             automatic.assert_not_called()
             exact.assert_called_once()
             assert exact.call_args.args[0] == str(weights)
+            assert exact.call_args.kwargs["skip_load_to_model_and_opt"] is False
             assert cfg.checkpoint.exit_on_missing_checkpoint
         else:
             automatic.assert_called_once()
