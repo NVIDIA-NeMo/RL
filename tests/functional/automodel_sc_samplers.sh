@@ -16,6 +16,20 @@
 # One training GPU and one async vLLM GPU. Leave room for a second prompt batch
 # so the trainer can consume rollouts started before the previous refit.
 set -euo pipefail
+case "${1:-}" in
+    ready_first|weight_fifo|windowed)
+        samplers=("$1")
+        shift
+        ;;
+    ""|*=*|-*)
+        samplers=(ready_first weight_fifo windowed)
+        ;;
+    *)
+        echo "Usage: $0 [ready_first|weight_fifo|windowed] [overrides...]" >&2
+        exit 2
+        ;;
+esac
+
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
 EXP_DIR=${EXP_DIR:-"$SCRIPT_DIR/automodel_sc_samplers"}
@@ -24,7 +38,7 @@ EXP_DIR=$(realpath "$EXP_DIR")
 export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 cd "$PROJECT_ROOT"
 
-for sampler in ready_first weight_fifo windowed; do
+for sampler in "${samplers[@]}"; do
     run_dir=$(mktemp -d "$EXP_DIR/$sampler.XXXXXX")
     uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" \
         --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py \

@@ -85,6 +85,7 @@ Setting `max_inflight_prompts` to the same value lets all admitted prompts run c
 Evictions can leave the last batch incomplete when the dataset runs out. With finite `grpo.max_num_epochs`, `windowed` therefore requires `PP=1` and zero MoE auxiliary loss.
 To use `windowed` with `PP>1`, set `grpo.max_num_epochs=null` to cycle the data until `grpo.max_num_steps` is reached.
 Run `bash tests/functional/automodel_sc_samplers.sh` to check all three samplers on two GPUs.
+To run one sampler, pass its name before any config overrides, for example `bash tests/functional/automodel_sc_samplers.sh weight_fifo`.
 
 Run the checkpoint/resume integration smoke on two GPUs:
 
