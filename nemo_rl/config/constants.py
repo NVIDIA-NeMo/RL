@@ -15,11 +15,34 @@
 # Automodel block drafters
 BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
+# vLLM draft speculators
+SPECULATOR_TYPES = ("eagle3", "dflash", "dspark")
+
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
 
 # vLLM KV caches with separately refittable scales
 REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 
+# Native MXFP8 linear kernels
+NATIVE_MXFP8_LINEAR_KERNELS = {
+    "flashinfer_cutedsl": "FlashInferCutedslMxfp8LinearKernel",
+    "flashinfer_trtllm": "FlashInferTrtllmMxfp8LinearKernel",
+}
+
+# Native vLLM LoRA refit
+NATIVE_LORA_DTYPE_BY_PRECISION = {
+    "bfloat16": "bfloat16",
+    "bf16": "bfloat16",
+    "float16": "float16",
+    "fp16": "float16",
+}
+
+# Removed vLLM fp32 LM head override
+LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR = "NRL_VLLM_FP32_LM_HEAD"
+
 # SFT v2 policy worker
 SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
+
+# HTTP statuses retried internally by NeMo-Gym
+GYM_RETRY_STATUSES = (429, 500, 502, 503, 504, 520)

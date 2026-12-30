@@ -54,6 +54,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
+from itertools import islice
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
@@ -83,6 +84,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
@@ -136,12 +138,7 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     MasterConfig,
-    algo_config,
     dedicated_value_enabled,
-    is_ppo_run,
-    rollout_snapshots_enabled,
-    validate_forest_objective,
-    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
@@ -177,7 +174,8 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
-from nemo_rl.data.interfaces import DatumSpec
+from nemo_rl.config.utils import get_algo_config, is_ppo_run, rollout_snapshots_enabled
+from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
 from nemo_rl.data_plane import (
@@ -213,7 +211,6 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
-from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
@@ -231,6 +228,7 @@ from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.trtllm import TrtllmGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
@@ -277,7 +275,9 @@ if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
-Generation = Union[VllmGeneration, SGLangGeneration, MegatronGeneration]
+Generation = Union[
+    VllmGeneration, SGLangGeneration, MegatronGeneration, TrtllmGeneration
+]
 
 # Named `log` rather than `logger` to keep it distinct from the experiment
 # Logger this module also uses as `self._logger`.
@@ -464,7 +464,7 @@ class SingleControllerActor:
                 wandb_config=master_config.logger.wandb,
             )
         )
-        self._algo_cfg = algo_config(master_config)
+        self._algo_cfg = get_algo_config(master_config)
         self._async_cfg = master_config.async_rl
         self._is_ppo: bool = is_ppo_run(master_config)
         self._streaming_ppo: bool = (
@@ -523,12 +523,6 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
-                    generation_workers = actor_args.gen_handle.worker_group
-                    checkpoint_workers.extend(
-                        generation_workers.workers[index]
-                        for index in generation_workers.dp_leader_worker_indices
-                    )
                 checkpoint_workers.extend(actor_args.finalizer_actors)
                 checkpoint_workers.extend(actor_args.storage_units)
                 # Advantage actors write the advantages column through their own
@@ -1220,7 +1214,8 @@ class SingleControllerActor:
 
     async def _run_validation(self) -> dict[str, Any]:
         """Evaluate the current generator without admitting training samples."""
-        if self._val_dataloader is None or self._val_env_handles is None:
+        val_dataloader = self._val_dataloader
+        if val_dataloader is None or self._val_env_handles is None:
             raise RuntimeError(
                 "SingleController validation data and environments are required"
             )
@@ -1238,55 +1233,59 @@ class SingleControllerActor:
         rewards: list[float] = []
         message_logs = []
         total_length: float | None = 0.0
-        prompts_seen = 0
-        max_inflight = self._async_cfg.max_inflight_prompts
+        max_inflight = (
+            self._async_cfg.max_inflight_val_prompts
+            or self._async_cfg.max_inflight_prompts
+        )
         started_at = time.monotonic()
+        # Keep only the logged fields while slower prompts finish.
+        by_row: dict[
+            int, list[tuple[float, LLMMessageLogType | VLMMessageLogType]]
+        ] = {}
 
-        async def run_validation_prompt(sample: DatumSpec) -> PromptGroupRecord:
-            record = await self._rollout_manager.run_rollout(
-                sample, validation=validation
-            )
-            self._validation_completed_prompts += 1
-            return record
+        def iter_samples() -> Iterator[DatumSpec]:
+            for batch in val_dataloader:
+                for row in range(batch.size):
+                    yield cast(
+                        DatumSpec, {key: value[row] for key, value in batch.items()}
+                    )
 
-        for batch in self._val_dataloader:
-            count = batch.size
-            if cfg.max_val_samples is not None:
-                count = min(count, cfg.max_val_samples - prompts_seen)
-            for start in range(0, count, max_inflight):
-                async with asyncio.TaskGroup() as tasks:
-                    rollouts = [
-                        tasks.create_task(
-                            run_validation_prompt(
-                                cast(
-                                    DatumSpec,
-                                    {key: value[row] for key, value in batch.items()},
-                                )
-                            )
-                        )
-                        for row in range(start, min(count, start + max_inflight))
-                    ]
-                for rollout in rollouts:
-                    record = rollout.result()
-                    rewards.extend(
-                        float(completion.reward) for completion in record.completions
-                    )
-                    mean_length = record.rollout_metrics.get(
-                        "mean_gen_tokens_per_sample"
-                    )
-                    if mean_length is None:
-                        total_length = None
-                    elif total_length is not None:
-                        total_length += mean_length * len(record.completions)
-                    message_logs.extend(
+        # Share one iterator so a free slot can take a prompt from the next batch.
+        samples = enumerate(islice(iter_samples(), cfg.max_val_samples))
+
+        async def worker() -> None:
+            nonlocal total_length
+            for idx, sample in samples:
+                record = await self._rollout_manager.run_rollout(
+                    sample, validation=validation
+                )
+                self._validation_completed_prompts += 1
+                mean_length = record.rollout_metrics.get("mean_gen_tokens_per_sample")
+                if mean_length is None:
+                    total_length = None
+                elif total_length is not None:
+                    total_length += mean_length * len(record.completions)
+                by_row[idx] = [
+                    (
+                        float(completion.reward),
                         get_keys_from_message_log(
                             completion.message_log, ["role", "content"]
-                        )
-                        for completion in record.completions
+                        ),
                     )
-            prompts_seen += count
-            if prompts_seen == cfg.max_val_samples:
-                break
+                    for completion in record.completions
+                ]
+                # Release token tensors before awaiting the next rollout.
+                del record
+
+        async with asyncio.TaskGroup() as tasks:
+            workers = [tasks.create_task(worker()) for _ in range(max_inflight)]
+        # TaskGroup permits a child to cancel itself. Propagate that before logging.
+        for task in workers:
+            task.result()
+        for idx in range(len(by_row)):
+            for reward, message_log in by_row.pop(idx):
+                rewards.append(reward)
+                message_logs.append(message_log)
 
         metrics = {
             **aggregate_validation_metrics(
@@ -2338,7 +2337,7 @@ class SingleControllerActor:
                                 sem.release()
                                 generation_permit_released = True
                             if captured is None:
-                                # Dropped within the infra budget: nothing was
+                                # Given up on within a budget: nothing was
                                 # committed, so the train pump will never release
                                 # this permit, and the step it was stamped for
                                 # must be allowed to close short.
@@ -3304,7 +3303,7 @@ class SingleControllerActor:
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
-                self._gen, (VllmGeneration, MegatronGeneration)
+                self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
             ):
                 maybe_gpu_profile_step(self._gen, self._train_steps + 1)
             version_during_step = self._trainer_version
@@ -6163,7 +6162,6 @@ class SingleControllerActor:
         logical = has_logical_owners(meta)
         if logical:
             validate_forest_estimator(self._advantage_estimator, is_ppo=self._is_ppo)
-            validate_forest_objective(self._algo_cfg, self._master_config.loss_fn)
         if self._advantage_estimator is None:
             return meta, True
 

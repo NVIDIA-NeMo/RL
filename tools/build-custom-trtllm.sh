@@ -176,11 +176,11 @@ sed -i 's|COMMAND \${Python3_EXECUTABLE} setup_library.py develop --user|COMMAND
 # _backend.py, which folds the same value into the wheel cache key (a change to
 # the arch list must invalidate the cached wheel). The default below MUST match
 # _backend.py's _DEFAULT_ARCH.
-#   90-real;100-real: Hopper (H100 sm_90) and Blackwell (GB200/B200 sm_100).
-#             Other SKUs (Blackwell-Ultra GB300/B300 sm_103, A100 sm_80,
-#             L40 sm_89, RTX 50-series sm_120, Rubin sm_107) need this list
-#             set via BUILD_CUSTOM_TRTLLM_ARCH (e.g. 103-real for GB300).
-ARCH="${BUILD_CUSTOM_TRTLLM_ARCH:-90-real;100-real}"
+#   90-real;100-real;103-real: Hopper (H100 sm_90), Blackwell (GB200/B200
+#             sm_100), and Blackwell-Ultra (GB300/B300 sm_103). Other SKUs
+#             (A100 sm_80, L40 sm_89, RTX 50-series sm_120, Rubin sm_107) need
+#             this list set via BUILD_CUSTOM_TRTLLM_ARCH.
+ARCH="${BUILD_CUSTOM_TRTLLM_ARCH:-90-real;100-real;103-real}"
 
 # nvshmem doesn't accept the 'f' suffix CMake >= 3.31 generates for Blackwell
 # ('100f-real'). Substitute bare archs, derived from ARCH, for the nvshmem cmake

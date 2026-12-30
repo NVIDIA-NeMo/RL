@@ -242,32 +242,9 @@ def configure_fp8_llm_kwargs(
     *,
     is_mx: bool = False,
 ) -> None:
-    """Apply the block-FP8 / MXFP8 contract to TRT-LLM args.
-
-    Conflicting quantization or load-format overrides raise at setup.
-    """
-    base_kwargs = build_quant_config(is_mx)
-    label = "MXFP8" if is_mx else "block-FP8"
-
+    """Apply the validated block-FP8 or MXFP8 settings to TRT-LLM arguments."""
     model_kwargs = dict(llm_kwargs.get("model_kwargs") or {})
-    existing_quant_config = model_kwargs.get("quantization_config")
-    if existing_quant_config is not None and dict(existing_quant_config) != base_kwargs:
-        raise ValueError(
-            f"precision='fp8' requires NeMo-RL's {label} quantization_config; "
-            "do not override it"
-        )
-
-    load_format = llm_kwargs.get("load_format")
-    if load_format is not None and load_format != "dummy":
-        raise ValueError(
-            "precision='fp8' requires load_format='dummy'; the initial BF16 "
-            "trainer refit populates the FP8 weights and scales"
-        )
-
-    quantization_config = dict(base_kwargs)
-    quantization_config["modules_to_not_convert"] = list(
-        base_kwargs["modules_to_not_convert"]
-    )
+    quantization_config = build_quant_config(is_mx)
     model_kwargs["quantization_config"] = quantization_config
     llm_kwargs["model_kwargs"] = model_kwargs
     llm_kwargs["load_format"] = "dummy"
@@ -276,25 +253,16 @@ def configure_fp8_llm_kwargs(
     llm_kwargs["use_cute_dsl_blockscaling_mm"] = True
 
 
+def supported_fp8_moe_backends(is_mx: bool) -> tuple[str, ...]:
+    """Return supported FP8 MoE backends with the default first."""
+    return ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
+
+
 def configure_fp8_moe_backend(
     llm_kwargs: dict[str, Any], moe_config_type: type[Any], *, is_mx: bool = False
 ) -> None:
-    """Force (or check) the MoE backend for the requested scale format.
-
-    Block-FP8 needs TRTLLM (keeps FP32 scales). MXFP8 uses CUTLASS (default) or
-    CUTEDSL (Rubin).
-    """
-    allowed = ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
-    default = allowed[0]
-    reason = (
-        "precision='fp8' with is_mx=true (MXFP8 routed-expert scales) requires "
-        if is_mx
-        else "precision='fp8' with FP32 routed-expert scales requires "
-    )
-    expected = " or ".join(
-        f"trtllm_kwargs.moe_config.backend={backend!r}" for backend in allowed
-    )
-
+    """Build the TRT-LLM MoE config with the default backend for the scale format."""
+    default = supported_fp8_moe_backends(is_mx)[0]
     moe_config = llm_kwargs.get("moe_config")
     if moe_config is None:
         llm_kwargs["moe_config"] = moe_config_type(backend=default)
@@ -302,17 +270,13 @@ def configure_fp8_moe_backend(
 
     if isinstance(moe_config, dict):
         moe_config_kwargs = dict(moe_config)
-        configured_backend = str(moe_config_kwargs.get("backend", default)).upper()
-        if configured_backend not in allowed:
-            raise ValueError(f"{reason}{expected}, got {configured_backend!r}")
-        moe_config_kwargs["backend"] = configured_backend
+        moe_config_kwargs["backend"] = str(
+            moe_config_kwargs.get("backend", default)
+        ).upper()
         llm_kwargs["moe_config"] = moe_config_type(**moe_config_kwargs)
         return
 
     if isinstance(moe_config, moe_config_type):
-        configured_backend = str(moe_config.backend).upper()
-        if configured_backend not in allowed:
-            raise ValueError(f"{reason}{expected}, got {moe_config.backend!r}")
         return
 
     raise TypeError(

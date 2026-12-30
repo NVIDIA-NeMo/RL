@@ -66,10 +66,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     make_objective_reduction,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
-from nemo_rl.algorithms.single_controller_utils.config import (
-    AdvantageConfig,
-    logprob_passes_required,
-)
+from nemo_rl.algorithms.single_controller_utils.config import AdvantageConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     DebugWriterConfig,
@@ -94,6 +91,12 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     tensor_field,
 )
 from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
+from nemo_rl.config.utils import (
+    get_algo_config,
+    is_ppo_run,
+    skip_policy_logprob,
+    skip_reference_logprob,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
@@ -231,17 +234,10 @@ class AdvantageStageConfig:
         # Deferred: this module is imported from the controller, and opd pulls
         # ray in transitively.
         from nemo_rl.algorithms import opd as opd_module
-        from nemo_rl.algorithms.single_controller_utils.config import (
-            algo_config,
-            is_ppo_run,
-        )
 
         is_ppo = is_ppo_run(master_config)
-        algo_cfg = algo_config(master_config)
+        algo_cfg = get_algo_config(master_config)
         loss_cfg = master_config.loss_fn
-        policy_logprobs, reference_logprobs = logprob_passes_required(
-            master_config, algo_cfg
-        )
         forest = master_config.token_capture.forest
         owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
         return cls(
@@ -254,8 +250,8 @@ class AdvantageStageConfig:
             advantage=AdvantageConfig(),
             algo=algo_cfg,
             is_ppo=is_ppo,
-            policy_logprobs_required=policy_logprobs,
-            reference_logprobs_required=reference_logprobs,
+            policy_logprobs_required=not skip_policy_logprob(loss_cfg, algo_cfg),
+            reference_logprobs_required=not skip_reference_logprob(loss_cfg, algo_cfg),
             teacher_logprobs_required=opd_module.is_opd_enabled(master_config),
             opd_full_enabled=opd_module.get_opd_full_config(master_config) is not None,
             message_level_advantage_penalties_enabled=(

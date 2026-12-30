@@ -200,8 +200,8 @@ def test_trtllm_rl_workarounds_are_still_needed() -> None:
     )
     assert ref == expected_ref, (
         "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
-        "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
-        "(nemo_rl/models/generation/trtllm/config.py): drop once "
+        "1. requires_kv_cache_manager_v1 and the in-flight update checks in "
+        "nemo_rl/config/validation/incompatible_checks/generation.py: drop once "
         "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
         "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
     )

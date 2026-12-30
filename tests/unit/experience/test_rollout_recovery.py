@@ -1073,16 +1073,6 @@ def test_recovery_config_resolves_agent_then_task_source_then_default() -> None:
     assert legacy_policy.restore_level is RecoveryTargetLevel.PROMPT_GROUP
 
 
-def test_recovery_overrides_may_only_make_the_target_coarser() -> None:
-    with pytest.raises(ValueError, match="may only force a coarser recovery level"):
-        RolloutRecoveryConfig(
-            target_level=RecoveryTargetLevel.SIBLING,
-            agent_target_level_overrides={
-                "too-fine": RecoveryTargetLevel.TURN,
-            },
-        )
-
-
 @pytest.mark.parametrize(
     ("taskset", "expected"),
     [
@@ -1181,54 +1171,6 @@ def test_recovery_config_rejects_malformed_prompt_identity(
 ) -> None:
     with pytest.raises(TypeError, match=error_fragment):
         RolloutRecoveryConfig().resolve_for_prompt(prompt)
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
-)
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"task_source_target_level_overrides": {"genrm_compare": "prompt_group"}},
-        {"agent_target_level_overrides": {"genrm_agent": "prompt_group"}},
-        {"task_source_target_level_overrides": {"restart-call": "turn"}},
-    ],
-)
-def test_gym_state_recovery_rejects_target_overrides(
-    target_level: RecoveryTargetLevel, overrides: dict[str, Any]
-) -> None:
-    """A coarser route on a checkpointing Gym would fall outside the commit scope."""
-    with pytest.raises(
-        ValueError, match=f"not supported with target_level='{target_level.value}'"
-    ):
-        RolloutRecoveryConfig(target_level=target_level, **overrides)
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.SIBLING, RecoveryTargetLevel.PROMPT_GROUP]
-)
-def test_restart_only_gym_servers_opt_in_requires_gym_checkpoints(
-    target_level: RecoveryTargetLevel,
-) -> None:
-    """Below turn level every unfinished rollout starts over anyway."""
-    with pytest.raises(ValueError, match="applies only to target_level='turn'"):
-        RolloutRecoveryConfig(
-            target_level=target_level, allow_restart_only_gym_servers=True
-        )
-
-
-@pytest.mark.parametrize(
-    "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
-)
-def test_restart_only_gym_servers_opt_in_accepts_gym_checkpoint_levels(
-    target_level: RecoveryTargetLevel,
-) -> None:
-    """Prefix checks Gym servers at startup too, so it must accept the opt-in."""
-    config = RolloutRecoveryConfig(
-        target_level=target_level, allow_restart_only_gym_servers=True
-    )
-
-    assert config.allow_restart_only_gym_servers
 
 
 @pytest.mark.parametrize("timeout_s", [0.0, -1.0])

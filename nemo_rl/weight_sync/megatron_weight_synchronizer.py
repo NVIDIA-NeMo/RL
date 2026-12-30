@@ -71,18 +71,6 @@ class MegatronWeightSynchronizer(WeightSynchronizer):
         self._offload_policy_before_refit = offload_policy_before_refit
         self._refit_backend: Optional[str] = None
         self._transport: Optional[WeightSynchronizer] = None
-        if colocated:
-            # Colocated refit always uses the in-place wake-reshard, so
-            # any other transport is inert. Reject rather than silently ignoring it:
-            # a user asking for packed collective refit would otherwise get the
-            # native one with no indication their setting did nothing.
-            if not generation.uses_native_refit:
-                raise ValueError(
-                    "policy.generation.refit_transport must be 'mcore' with "
-                    "colocated Megatron generation, which always uses the in-place "
-                    "wake-reshard. Set colocated.enabled=false to use the packed "
-                    "collective or nccl_reshard transport."
-                )
         if not colocated and not generation.uses_native_refit:
             if generation.cfg.get("refit_transport") == "nccl_reshard":
                 self._transport = NcclReshardWeightSynchronizer(

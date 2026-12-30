@@ -50,24 +50,24 @@ def sample_vision_tensors(data, index: int):
             "per-sample PackedTensor value."
         )
 
-    # `.tensors` is the physical segment list and only matches logical row
-    # indices while media are not deduplicated.
     for name, packed in (
         ("pixel_values", pixel_values),
         ("imgs_sizes", imgs_sizes),
         ("num_frames", packed_num_frames),
     ):
-        if packed is not None and packed._row_offsets is not None:
+        if packed is not None and packed.deduplication_enabled:
             raise ValueError(
                 f"Megatron generation cannot index deduplicated {name}; "
                 "set deduplicate_multimodal_data=false (it is only supported "
                 "for the vLLM backend)."
             )
 
-    imgs = pixel_values.tensors[index]
-    sizes = imgs_sizes.tensors[index]
+    imgs = pixel_values.slice([index]).as_tensor()
+    sizes = imgs_sizes.slice([index]).as_tensor()
     num_frames = (
-        packed_num_frames.tensors[index] if packed_num_frames is not None else None
+        packed_num_frames.slice([index]).as_tensor()
+        if packed_num_frames is not None
+        else None
     )
     if imgs is None and sizes is None:
         return None, None, None

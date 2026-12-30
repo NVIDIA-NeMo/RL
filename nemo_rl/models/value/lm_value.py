@@ -90,12 +90,6 @@ class Value(ValueInterface):
 
             env_vars = config["megatron_cfg"].get("env_vars", {})
         else:
-            if config["automodel_cfg"].get("deterministic"):
-                raise ValueError(
-                    "value.automodel_cfg.deterministic is not supported; "
-                    "it applies to policy workers only."
-                )
-
             worker_builder_cls = "nemo_rl.models.value.workers.automodel_value_worker.AutomodelValueWorker"
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
@@ -185,9 +179,6 @@ class Value(ValueInterface):
 
         # Configure dynamic batching
         if config["dynamic_batching"]["enabled"]:
-            assert pp_size == 1, (
-                "Dynamic batching is only supported for single pipeline parallel stage"
-            )
             self.use_dynamic_batches = True
             self.dynamic_batching_args: DynamicBatchingArgs = {
                 "input_key": "input_ids",
@@ -197,9 +188,6 @@ class Value(ValueInterface):
                 ],
                 "max_tokens_per_microbatch": 0,  # Override in each call
             }
-            assert not config["sequence_packing"]["enabled"], (
-                "Dynamic Batching is exclusive of Sequence Packing. Please disable Sequence Packing to use Dynamic Batching"
-            )
         else:
             self.use_dynamic_batches = False
 
@@ -218,9 +206,6 @@ class Value(ValueInterface):
             microbatch_order = config["sequence_packing"].get("microbatch_order")
             if microbatch_order is not None:
                 self.sequence_packing_args["microbatch_order"] = microbatch_order
-            assert not config["dynamic_batching"]["enabled"], (
-                "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
-            )
         else:
             self.use_sequence_packing = False
 

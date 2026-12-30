@@ -16,7 +16,7 @@
 import os
 from typing import Any, Optional
 
-from nemo_rl.models.generation.vllm.speculator_runtime import SPECULATOR_TYPES
+from nemo_rl.config.constants import SPECULATOR_TYPES
 
 # Speculative methods whose drafter is co-trained by the trainer and refit
 # through the ``draft.*`` weight stream (dspark/dflash block drafters and the

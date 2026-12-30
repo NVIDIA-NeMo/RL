@@ -32,8 +32,9 @@ from nemo_automodel.components.distributed.tp_replicas import (
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.tied_weights import is_tied_word_embeddings
 from torch import nn
-from torch.distributed.tensor import DTensor
+from torch.distributed.tensor import DTensor, Shard
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -215,7 +216,7 @@ def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
     for gate in gates:
         if gate.aux_loss_coeff != 0:
             raise ValueError(
-                "AutoModel streaming or dynamic batching requires MoE auxiliary loss "
+                "AutoModel streaming, DAPO or dynamic batching requires MoE auxiliary loss "
                 f"coefficient=0, got gate.aux_loss_coeff={gate.aux_loss_coeff}. "
                 "For Qwen3.5, set "
                 "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
@@ -437,9 +438,7 @@ def _module_params_generator(
             del local_by_name
             continue
 
-        full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
-        merged_tensor = _maybe_merge_lora_weight(module_map, name, full_tensor)
-
+        merged_tensor = _maybe_merge_lora_weight(module_map, name, tensor)
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
             refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
@@ -450,7 +449,6 @@ def _module_params_generator(
             del adapted_tensor
         del adapted_fqn_tensors
         del merged_tensor
-        del full_tensor
 
 
 def automodel_params_generator(
@@ -538,22 +536,38 @@ def _grouped_expert_lora_adapters(
     return module, (module.lora_down_A, module.lora_down_B)
 
 
+def _full_tensor_if_dtensor(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
+
+
 @torch.no_grad()
 def _maybe_merge_lora_weight(
     module_map: dict[str, nn.Module],
     fqn: str,
     tensor: torch.Tensor,
 ) -> torch.Tensor:
+    """Return the full refit weight with any LoRA update merged in FP32."""
     expert_module, expert_adapters = _grouped_expert_lora_adapters(module_map, fqn)
     if expert_module is not None and expert_adapters is not None:
-        # GroupedExperts(DeepEP)LoRA computes `x @ W + (x @ A @ B) * scale` per expert, so
-        # the merge is a per-expert batched matmul in the same orientation as W -- no
-        # transpose. A/B are sharded over the expert dimension exactly as W is under expert
-        # parallelism, so full_tensor() gathers them in the same expert order.
-        lora_a, lora_b = (
-            adapter.full_tensor() if isinstance(adapter, DTensor) else adapter
-            for adapter in expert_adapters
+        # DTensor bmm preserves the expert batch shard. An additional FSDP
+        # shard can split the contraction dimension, so gather those inputs first.
+        can_merge_locally = (
+            isinstance(tensor, DTensor)
+            and tensor.placements == (Shard(0),)
+            and all(
+                isinstance(adapter, DTensor)
+                and adapter.device_mesh == tensor.device_mesh
+                and adapter.placements == tensor.placements
+                for adapter in expert_adapters
+            )
         )
+        if can_merge_locally:
+            lora_a, lora_b = expert_adapters
+        else:
+            tensor = _full_tensor_if_dtensor(tensor)
+            lora_a, lora_b = map(_full_tensor_if_dtensor, expert_adapters)
+
+        # Grouped experts use x @ W + (x @ A @ B) * scale, without a transpose.
         delta = torch.bmm(
             lora_a.to(device=tensor.device, dtype=torch.float32),
             lora_b.to(device=tensor.device, dtype=torch.float32),
@@ -561,8 +575,10 @@ def _maybe_merge_lora_weight(
         # Match dense LoRA's single-rounded fp32 merge without mutating the base.
         merged = tensor.to(torch.float32) + delta * expert_module.scale
         del delta
-        return merged.to(tensor.dtype)
+        merged = merged.to(tensor.dtype)
+        return _full_tensor_if_dtensor(merged)
 
+    tensor = _full_tensor_if_dtensor(tensor)
     if not fqn.endswith(".weight"):
         return tensor
     module_name = fqn[: -len(".weight")]
@@ -861,11 +877,32 @@ class AutomodelPolicyWorkerImpl(
         ) = runtime_config
 
     def validate_sc_moe_gates(self) -> None:
-        """Check loaded MoE gates for streaming and dynamic batching."""
+        """Check loaded MoE gates for streaming, DAPO and dynamic batching."""
         _validate_sc_moe_gates(
             (module for module in self.model.modules() if isinstance(module, Gate)),
             dynamic=self.cfg["dynamic_batching"]["enabled"],
         )
+
+    def validate_sc_lora(self) -> None:
+        """Check the loaded modules after AutoModel has applied the LoRA targets."""
+        tied_lm_head = is_tied_word_embeddings(self.model)
+        for name, module in self.model.named_modules():
+            # PEFT checkpoints save adapters only, not mutable router buffers.
+            if isinstance(module, Gate) and module.bias_update_factor > 0:
+                raise ValueError(
+                    f"AutoModel SC LoRA requires gate_bias_update_factor=0 at {name}: "
+                    "PEFT checkpoints cannot restore dynamic router bias."
+                )
+            if (
+                tied_lm_head
+                and isinstance(module, LinearLoRA)
+                and canonical_parameter_fqn(name).rsplit(".", 1)[-1] == "lm_head"
+            ):
+                raise ValueError(
+                    "AutoModel SC merged LoRA cannot refit a tied lm_head separately "
+                    "from the input embeddings. Set match_all_linear=false and "
+                    "exclude lm_head from the LoRA targets."
+                )
 
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
