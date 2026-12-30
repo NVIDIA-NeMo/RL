@@ -65,20 +65,15 @@ uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 # The capture gates: a nonzero finalize/invalid_row_rate or capture_poisoned_rollouts
 # means capture or recovery lost a rollout's tokens.
 #
-# Thresholds are calibrated on job 21912385 (Lightning-30B, Gym OpenMathReasoning,
-# vLLM generation, 4n8g), reading its six completed steps: unfiltered_reward 0.21-0.29,
-# per-step zero-variance groups 10-27 (>=20 cumulative over five steps with margin),
-# token_mult_prob_error median 1.018 / max 1.029 (looser than #4588's built-in-math
-# bounds -- Gym rollouts through the OpenAI server drift slightly more), total_step_time
-# ~1040s. No max(total_step_time) gate because save_period=3 bundles a checkpoint write
-# into one step; median excludes it.
+# Calibrated on DAPO-Math-17k (unfiltered_reward median 0.60, token_mult_prob_error ~1.017,
+# step time ~495s); no max(total_step_time) gate because save_period=3 adds a checkpoint write.
 uv run tests/check_metrics.py $JSON_METRICS \
     "len(data[\"train/loss\"]) == $MAX_STEPS" \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/token_mult_prob_error"])' \
     'median(data["train/token_mult_prob_error"]) < 1.03' \
     'max(data["train/token_mult_prob_error"]) < 1.05' \
-    'median(data["train/unfiltered_reward"]) > 0.1' \
+    'median(data["train/unfiltered_reward"]) > 0.48' \
     'max(data["train/finalize/invalid_row_rate"]) == 0' \
     'max(data["train/finalize/capture_poisoned_rollouts"]) == 0' \
     'max(data["rollout/zero_variance_groups_total"]) >= 20' \
