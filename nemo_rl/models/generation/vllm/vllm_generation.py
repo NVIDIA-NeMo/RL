@@ -25,7 +25,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     AsyncGenerator,
-    Callable,
     Optional,
     Union,
     cast,
@@ -222,6 +221,8 @@ class VllmGeneration(GenerationInterface):
     # defaults, so shutdown() also works when __init__ failed before starting them.
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
     dynamo_frontend_urls: tuple[str, ...] = ()
+    fleet_monitor: Optional[GenerationFleetHealth] = None
+    _paused_refit_leaders: Optional[list[tuple[int, int, Any]]] = None
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
@@ -933,22 +934,18 @@ class VllmGeneration(GenerationInterface):
 
     def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
         """Capture-client counters from every frontend on each DP-leader worker."""
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is None:
+        if getattr(self, "fleet_monitor", None) is None:
             futures = self.worker_group.run_all_workers_single_data(
                 "get_data_plane_snapshots",
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
             )
-            return [
-                snapshot for snapshots in ray.get(futures) for snapshot in snapshots
-            ]
-
-        results, _ = self._call_dp_leaders(
-            self._active_dp_leaders_by_shard(),
-            "get_data_plane_snapshots",
-            wait=False,
-        )
-        return [snapshot for _, snapshots in results for snapshot in snapshots]
+            responses = ray.get(futures)
+        else:
+            responses, _ = self._call_dp_leaders(
+                self._dp_leaders_by_shard(exclude_absent=True),
+                "get_data_plane_snapshots",
+            )
+        return [snapshot for snapshots in responses for snapshot in snapshots]
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version refit members stamp on captured model calls.
@@ -960,20 +957,13 @@ class VllmGeneration(GenerationInterface):
         here, once it rejoins the refit.
         """
         self._rollout_weight_version = version
-        leaders = self._refit_leaders_by_shard()
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is not None:
-            # The membership is the last reconcile's, but the handles are live: a shard
-            # condemned since then may already hold a replacement that is still loading.
-            # A shard is absent before its handle is swapped and until restart_shard
-            # returns, and restart_shard stamps the replacement itself, so reading the
-            # absent set after the snapshot never addresses a replacement mid-build.
-            absent = set(fleet_monitor.absent_shards())
-            leaders = [leader for leader in leaders if leader[0] not in absent]
+        leaders = self._dp_leaders_by_shard(
+            use_refit_membership=True,
+            exclude_absent=True,
+        )
         self._call_dp_leaders(
             leaders,
             "set_rollout_weight_version",
-            wait=False,
             version=version,
         )
 
@@ -1230,22 +1220,25 @@ class VllmGeneration(GenerationInterface):
         """
         self._refit_membership = membership
 
-    def _refit_leaders_by_shard(self) -> list[tuple[int, int, Any]]:
-        """Snapshot (shard index, leader index, worker) in refit rank order.
-
-        Falls back to every leader when no membership has been recorded, which is the
-        state for the entire life of a run that never loses a shard.
-        """
+    def _dp_leaders_by_shard(
+        self,
+        *,
+        use_refit_membership: bool = False,
+        exclude_absent: bool = False,
+    ) -> list[tuple[int, int, Any]]:
+        """Snapshot (shard index, leader index, worker) for DP leaders."""
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
         workers = self.worker_group.workers
-        membership = self._refit_membership
+        membership = self._refit_membership if use_refit_membership else None
         if membership is None:
             per_shard = len(workers) // self.dp_size
             shard_indices = range(self.dp_size)
         else:
             per_shard = membership.workers_per_shard
             shard_indices = membership.shard_prefixes
+        # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
+        # mid-restart is never addressed before restart_shard finishes initializing it.
         leaders = []
         for shard_idx in shard_indices:
             leader_idx = shard_idx * per_shard
@@ -1255,64 +1248,40 @@ class VllmGeneration(GenerationInterface):
                     f"{len(workers)} workers"
                 )
             leaders.append((shard_idx, leader_idx, workers[leader_idx]))
+        if exclude_absent and self.fleet_monitor is not None:
+            absent = set(self.fleet_monitor.absent_shards())
+            leaders = [leader for leader in leaders if leader[0] not in absent]
         return leaders
+
+    def _refit_leaders_by_shard(self) -> list[tuple[int, int, Any]]:
+        """Snapshot (shard index, leader index, worker) in refit rank order.
+
+        Falls back to every leader when no membership has been recorded, which is the
+        state for the entire life of a run that never loses a shard.
+        """
+        return self._dp_leaders_by_shard(use_refit_membership=True)
 
     def _refit_leader_workers(self) -> list[Any]:
         """DP leaders that should receive refit calls, in rank order."""
         return [worker for _, _, worker in self._refit_leaders_by_shard()]
 
-    def _record_shard_unavailable(
-        self, shard_idx: int, leader_idx: int, worker: Any, exc: BaseException
-    ) -> None:
-        """Record shard death when the error came from the current leader handle."""
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if (
-            fleet_monitor is not None
-            and self.worker_group.workers[leader_idx] is worker
-        ):
-            fleet_monitor.record_actor_death(shard_idx, error=str(exc))
-
-    def _active_dp_leaders_by_shard(self) -> list[tuple[int, int, Any]]:
-        """Snapshot (shard index, leader index, worker) for all non-absent DP leaders."""
-        if not self.worker_group or not self.worker_group.workers:
-            raise RuntimeError("Worker group is not initialized")
-        workers = self.worker_group.workers
-        per_shard = len(workers) // self.dp_size
-        # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
-        # mid-restart is never addressed before restart_shard finishes initializing it.
-        leaders = []
-        for shard_idx in range(self.dp_size):
-            leader_idx = shard_idx * per_shard
-            if leader_idx >= len(workers):
-                raise RuntimeError(
-                    f"shard {shard_idx} maps to worker {leader_idx}, but the group has "
-                    f"{len(workers)} workers"
-                )
-            leaders.append((shard_idx, leader_idx, workers[leader_idx]))
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is not None:
-            absent = set(fleet_monitor.absent_shards())
-            leaders = [leader for leader in leaders if leader[0] not in absent]
-        return leaders
-
     def _call_dp_leaders(
         self,
         leaders: list[tuple[int, int, Any]],
         method_name: str,
-        *args: Any,
+        *,
         wait: bool = False,
         timeout_s: Optional[float] = None,
         timeout_exc_cls: type[Exception] = ray.exceptions.GetTimeoutError,
         timeout_msg: Optional[str] = None,
-        check_result: Optional[Callable[[Any], None]] = None,
+        failure_message: Optional[str] = None,
         **kwargs: Any,
-    ) -> tuple[list[tuple[int, Any]], list[int]]:
+    ) -> tuple[list[Any], list[int]]:
         """Invoke ``method_name`` on ``leaders`` in order, recording unavailable shards."""
         if not leaders:
             return [], []
         futures = [
-            getattr(worker, method_name).remote(*args, **kwargs)
-            for _, _, worker in leaders
+            getattr(worker, method_name).remote(**kwargs) for _, _, worker in leaders
         ]
         if wait or timeout_s is not None:
             _, pending = ray.wait(futures, num_returns=len(futures), timeout=timeout_s)
@@ -1320,21 +1289,22 @@ class VllmGeneration(GenerationInterface):
                 raise timeout_exc_cls(
                     timeout_msg or f"{method_name} did not return within {timeout_s}s"
                 )
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        results: list[tuple[int, Any]] = []
+        results: list[Any] = []
         unavailable_shards: list[int] = []
         for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
             try:
                 value = ray.get(future)
             except Exception as exc:
-                if fleet_monitor is not None and _is_shard_unavailable_error(exc):
-                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                if self.fleet_monitor is not None and _is_shard_unavailable_error(exc):
+                    # Only record death if the handle has not already been replaced.
+                    if self.worker_group.workers[leader_idx] is worker:
+                        self.fleet_monitor.record_actor_death(shard_idx, error=str(exc))
                     unavailable_shards.append(shard_idx)
                     continue
                 raise
-            if check_result is not None:
-                check_result(value)
-            results.append((shard_idx, value))
+            if failure_message is not None and not value:
+                raise RuntimeError(failure_message)
+            results.append(value)
         return results, unavailable_shards
 
     def rebuild_collective(
@@ -2290,8 +2260,7 @@ class VllmGeneration(GenerationInterface):
         # refit communicator after losing a shard; walking the whole worker group here
         # would call the dead Ray actor and undo that recovery before the refit starts.
         leaders = self._refit_leaders_by_shard()
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is None:
+        if self.fleet_monitor is None:
             self._paused_refit_leaders = list(leaders)
             futures = [
                 worker.pause_generation_async.remote(clear_cache=clear_cache)
@@ -2307,7 +2276,7 @@ class VllmGeneration(GenerationInterface):
                 raise RuntimeError("Failed to pause every async vLLM engine")
             return True
 
-        absent = set(fleet_monitor.absent_shards())
+        absent = set(self.fleet_monitor.absent_shards())
         absent_committed = [
             shard_idx for shard_idx, _, _ in leaders if shard_idx in absent
         ]
@@ -2315,10 +2284,6 @@ class VllmGeneration(GenerationInterface):
             raise RefitAborted(
                 f"vLLM generation pause aborted: committed shard(s) {absent_committed} are absent"
             )
-
-        def _check_paused(paused: Any) -> None:
-            if not paused:
-                raise RuntimeError("Failed to pause every async vLLM engine")
 
         self._paused_refit_leaders = list(leaders)
         _, unavailable_shards = self._call_dp_leaders(
@@ -2329,7 +2294,7 @@ class VllmGeneration(GenerationInterface):
             timeout_s=timeout_s,
             timeout_exc_cls=RefitAborted,
             timeout_msg=f"vLLM generation pause did not return within {timeout_s}s",
-            check_result=_check_paused,
+            failure_message="Failed to pause every async vLLM engine",
         )
         if unavailable_shards:
             raise RefitAborted(
@@ -2343,31 +2308,24 @@ class VllmGeneration(GenerationInterface):
         """Collect each paused engine's running captured calls and their lengths."""
         if not self.cfg["vllm_cfg"]["async_engine"]:
             return []
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is None:
+        if self.fleet_monitor is None:
             futures = [
                 worker.captured_call_progress.remote()
                 for worker in self._refit_leader_workers()
             ]
-            return [
-                progress
-                for progress in ray.get(futures, timeout=timeout_s)
-                if progress is not None
-            ]
-
-        # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
-        # mid-restart is never addressed before restart_shard finishes initializing it.
-        leaders = self._refit_leaders_by_shard()
-        absent = set(fleet_monitor.absent_shards())
-        leaders = [leader for leader in leaders if leader[0] not in absent]
-        results, _ = self._call_dp_leaders(
-            leaders,
-            "captured_call_progress",
-            wait=True,
-            timeout_s=timeout_s,
-            timeout_msg=f"captured_call_progress did not return within {timeout_s}s",
-        )
-        return [progress for _, progress in results if progress is not None]
+            results = ray.get(futures, timeout=timeout_s)
+        else:
+            leaders = self._dp_leaders_by_shard(
+                use_refit_membership=True,
+                exclude_absent=True,
+            )
+            results, _ = self._call_dp_leaders(
+                leaders,
+                "captured_call_progress",
+                wait=True,
+                timeout_s=timeout_s,
+            )
+        return [progress for progress in results if progress is not None]
 
     def resume_generation_after_refit(
         self, *, timeout_s: Optional[float] = None
@@ -2378,17 +2336,13 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
-        paused_leaders = getattr(self, "_paused_refit_leaders", None)
+        paused_leaders = self._paused_refit_leaders
         self._paused_refit_leaders = None
         leaders = (
             paused_leaders
             if paused_leaders is not None
             else self._refit_leaders_by_shard()
         )
-
-        def _check_resumed(resumed: Any) -> None:
-            if not resumed:
-                raise RuntimeError("Failed to resume every async vLLM engine")
 
         # Settle all calls within one budget before inspecting failures. A dead leader
         # must not prevent us from waiting for the surviving engines to resume.
@@ -2399,11 +2353,10 @@ class VllmGeneration(GenerationInterface):
             timeout_s=timeout_s,
             timeout_exc_cls=RefitAborted,
             timeout_msg=f"vLLM generation resume did not return within {timeout_s}s",
-            check_result=_check_resumed,
+            failure_message="Failed to resume every async vLLM engine",
         )
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is not None:
-            fleet_monitor.raise_if_exhausted()
+        if self.fleet_monitor is not None:
+            self.fleet_monitor.raise_if_exhausted()
         return True
 
     def flush_obsolete_generation_cut_rows(
@@ -2416,8 +2369,7 @@ class VllmGeneration(GenerationInterface):
             )
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is None:
+        if self.fleet_monitor is None:
             futures = self.worker_group.run_all_workers_single_data(
                 "flush_obsolete_generation_cut_rows_async",
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
@@ -2429,20 +2381,14 @@ class VllmGeneration(GenerationInterface):
                 )
             return True
 
-        def _check_flushed(flushed: Any) -> None:
-            if not flushed:
-                raise RuntimeError(
-                    "flush_obsolete_generation_cut_rows failed on an async vLLM engine"
-                )
-
         self._call_dp_leaders(
-            self._active_dp_leaders_by_shard(),
+            self._dp_leaders_by_shard(exclude_absent=True),
             "flush_obsolete_generation_cut_rows_async",
             epoch=epoch,
             wait=True,
             timeout_s=timeout_s,
             timeout_msg=f"flush_obsolete_generation_cut_rows did not return within {timeout_s}s",
-            check_result=_check_flushed,
+            failure_message="flush_obsolete_generation_cut_rows failed on an async vLLM engine",
         )
         return True
 
@@ -2450,27 +2396,19 @@ class VllmGeneration(GenerationInterface):
         """Sum over workers and their HTTP frontends of generation-prefix counts."""
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
-        fleet_monitor = getattr(self, "fleet_monitor", None)
-        if fleet_monitor is None:
+        if self.fleet_monitor is None:
             futures = self.worker_group.run_all_workers_single_data(
                 "get_generation_prefix_counts_per_frontend",
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
             )
-            totals: dict[str, int] = {}
-            for counts in (
-                frontend for frontends in ray.get(futures) for frontend in frontends
-            ):
-                for name, value in counts.items():
-                    totals[name] = totals.get(name, 0) + value
-            return totals
-
-        results, _ = self._call_dp_leaders(
-            self._active_dp_leaders_by_shard(),
-            "get_generation_prefix_counts_per_frontend",
-            wait=False,
-        )
-        totals = {}
-        for _, frontends in results:
+            responses = ray.get(futures)
+        else:
+            responses, _ = self._call_dp_leaders(
+                self._dp_leaders_by_shard(exclude_absent=True),
+                "get_generation_prefix_counts_per_frontend",
+            )
+        totals: dict[str, int] = {}
+        for frontends in responses:
             for counts in frontends:
                 for name, value in counts.items():
                     totals[name] = totals.get(name, 0) + value

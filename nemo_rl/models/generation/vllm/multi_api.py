@@ -259,19 +259,16 @@ class MultiAPIServerPool:
                 if self._failure is None:
                     self._failure = error
                 raise
+            except HTTPAPIPoolUnavailableError as error:
+                if self._failure is None:
+                    self._failure = error
+                raise
             except Exception as error:
-                if isinstance(error, HTTPAPIPoolUnavailableError):
-                    unavailable = error
-                elif dead_msg := self._dead_child_message():
-                    unavailable = HTTPAPIPoolUnavailableError(dead_msg)
-                else:
-                    unavailable = HTTPAPIPoolUnavailableError(
-                        f"HTTP API pool failed: {error}"
-                    )
+                unavailable = HTTPAPIPoolUnavailableError(
+                    self._dead_child_message() or f"HTTP API pool failed: {error}"
+                )
                 if self._failure is None:
                     self._failure = unavailable
-                if unavailable is error:
-                    raise
                 raise unavailable from error
 
     async def stop(self, timeout_s: float = 15.0) -> bool:
@@ -321,42 +318,30 @@ class MultiAPIServerPool:
     def stop_children(self) -> None:
         """Terminate and join child frontends, then close their control pipes."""
         try:
-            for process in self.children:
-                try:
-                    if process.is_alive():
-                        process.terminate()
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to terminate HTTP API process %s: %s", process, exc
-                    )
-            terminate_deadline = time.monotonic() + 5.0
-            for process in self.children:
-                try:
-                    remaining = max(0.0, terminate_deadline - time.monotonic())
-                    process.join(timeout=remaining)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to join HTTP API process %s: %s", process, exc
-                    )
-            killed: list[Any] = []
-            for process in self.children:
-                try:
-                    if process.is_alive():
-                        process.kill()
-                        killed.append(process)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to kill HTTP API process %s: %s", process, exc
-                    )
-            kill_deadline = time.monotonic() + 5.0
-            for process in killed:
-                try:
-                    remaining = max(0.0, kill_deadline - time.monotonic())
-                    process.join(timeout=remaining)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to join killed HTTP API process %s: %s", process, exc
-                    )
+            for action in ("terminate", "kill"):
+                signaled: list[Any] = []
+                for process in self.children:
+                    try:
+                        if process.is_alive():
+                            getattr(process, action)()
+                            signaled.append(process)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to %s HTTP API process %s: %s",
+                            action,
+                            process,
+                            exc,
+                        )
+                to_join = self.children if action == "terminate" else signaled
+                deadline = time.monotonic() + 5.0
+                for process in to_join:
+                    try:
+                        remaining = max(0.0, deadline - time.monotonic())
+                        process.join(timeout=remaining)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to join HTTP API process %s: %s", process, exc
+                        )
         finally:
             for connection in self.connections:
                 try:
@@ -370,29 +355,18 @@ class MultiAPIServerPool:
 
     def close_engines(self) -> None:
         """Shut down the shared engines and clean up frontend IPC listeners."""
-        engine_manager = self.engine_manager
-        self.engine_manager = None
-        if engine_manager is not None:
-            try:
-                engine_manager.shutdown()
-            except Exception as exc:
-                logger.warning("Failed to shut down vLLM engine manager: %s", exc)
-
-        coordinator = self.coordinator
-        self.coordinator = None
-        if coordinator is not None:
-            try:
-                coordinator.shutdown()
-            except Exception as exc:
-                logger.warning("Failed to shut down vLLM coordinator: %s", exc)
-
-        zmq_listeners = self._zmq_listeners
-        self._zmq_listeners = None
-        if zmq_listeners is not None:
-            try:
-                zmq_listeners.cleanup()
-            except Exception as exc:
-                logger.warning("Failed to clean up vLLM ZMQ listeners: %s", exc)
+        for attr, method, description in (
+            ("engine_manager", "shutdown", "shut down vLLM engine manager"),
+            ("coordinator", "shutdown", "shut down vLLM coordinator"),
+            ("_zmq_listeners", "cleanup", "clean up vLLM ZMQ listeners"),
+        ):
+            resource = getattr(self, attr)
+            setattr(self, attr, None)
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception as exc:
+                    logger.warning("Failed to %s: %s", description, exc)
 
     @staticmethod
     def receive_reply(connection: Connection, timeout: float = 600) -> Any:

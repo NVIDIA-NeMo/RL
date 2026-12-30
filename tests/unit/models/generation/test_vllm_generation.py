@@ -1520,7 +1520,8 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
     engine = worker.llm
     pool = MultiAPIServerPool(worker, 2)
     pool.children = [MagicMock(is_alive=MagicMock(return_value=False))]
-    pool.connections = [MagicMock()]
+    connection = MagicMock()
+    pool.connections = [connection]
     manager, coordinator = MagicMock(), MagicMock()
     pool.engine_manager = manager
     pool.coordinator = coordinator
@@ -1540,6 +1541,8 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
     assert worker.server_thread is None
     engine.collective_rpc.assert_not_awaited()
     engine.shutdown.assert_called_once_with()
+    connection.send.assert_not_called()
+    connection.close.assert_called_once_with()
     manager.shutdown.assert_called_once_with()
     coordinator.shutdown.assert_called_once_with()
     assert worker._api_server_pool is None
@@ -1754,17 +1757,28 @@ def test_vllm_generation_rejects_partial_refit_pause_and_resume(
 
 def _make_fleet_vllm_generation(
     *,
-    dp_size: int = 2,
-    fleet_monitor: GenerationFleetHealth | None = None,
-) -> tuple[VllmGeneration, list[MagicMock]]:
+    num_shards: int = 2,
+    min_healthy: int = 1,
+    monitored: bool = True,
+) -> tuple[VllmGeneration, list[MagicMock], GenerationFleetHealth | None]:
+    fleet_monitor = (
+        GenerationFleetHealth(
+            shard_count=num_shards,
+            policy=FleetHealthPolicy(
+                unhealthy_threshold=3, min_healthy_shards=min_healthy
+            ),
+        )
+        if monitored
+        else None
+    )
     generation = VllmGeneration.__new__(VllmGeneration)
     generation.cfg = {"vllm_cfg": {"async_engine": True}}
-    leaders = [MagicMock() for _ in range(dp_size)]
+    leaders = [MagicMock() for _ in range(num_shards)]
     generation.worker_group = MagicMock(workers=leaders)
     generation._refit_membership = None
-    generation.dp_size = dp_size
+    generation.dp_size = num_shards
     generation.fleet_monitor = fleet_monitor
-    return generation, leaders
+    return generation, leaders, fleet_monitor
 
 
 def _pool_unavailable_task_error(
@@ -1776,6 +1790,20 @@ def _pool_unavailable_task_error(
         traceback_str="traceback",
         cause=HTTPAPIPoolUnavailableError(message),
     )
+
+
+def _stub_rpc_outcomes(
+    leaders: list[MagicMock],
+    rpc_name: str,
+    shard_outcomes: dict[int, Any],
+    outcomes: dict[Any, Any] | None = None,
+) -> dict[Any, Any]:
+    outcomes = {} if outcomes is None else outcomes
+    for shard_idx, outcome in shard_outcomes.items():
+        future = object()
+        getattr(leaders[shard_idx], rpc_name).remote.return_value = future
+        outcomes[future] = outcome
+    return outcomes
 
 
 def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
@@ -1794,7 +1822,7 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
         "invoke",
         "rpc_name",
         "rpc_kwargs",
-        "shard1_result",
+        "shard2_result",
         "expected_result",
         "uses_wait",
     ),
@@ -1851,25 +1879,29 @@ def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
     invoke: Callable[[VllmGeneration], Any],
     rpc_name: str,
     rpc_kwargs: dict[str, Any],
-    shard1_result: Any,
+    shard2_result: Any,
     expected_result: Any,
     uses_wait: bool,
 ) -> None:
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=3,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(num_shards=3)
+    assert fleet_monitor is not None
     fleet_monitor.record_actor_death(0, error="already dead")
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=3, fleet_monitor=fleet_monitor
-    )
     f1, f2 = object(), object()
     getattr(leaders[1], rpc_name).remote.return_value = f1
     getattr(leaders[2], rpc_name).remote.return_value = f2
     err = _pool_unavailable_task_error(rpc_name)
+
+    def _ordered_get(future: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        if future is f1:
+            raise err
+        assert future is f2
+        assert fleet_monitor.state_of(1) is ShardState.DEAD
+        return shard2_result
+
     ray_wait = MagicMock(side_effect=lambda futures, **kwargs: (list(futures), []))
     monkeypatch.setattr(ray, "wait", ray_wait)
-    monkeypatch.setattr(ray, "get", _fake_ray_get({f1: shard1_result, f2: err}))
+    monkeypatch.setattr(ray, "get", _ordered_get)
 
     assert invoke(generation) == expected_result
 
@@ -1882,244 +1914,166 @@ def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
         ray_wait.assert_called_once()
     else:
         ray_wait.assert_not_called()
-    assert fleet_monitor.state_of(1) is ShardState.HEALTHY
-    assert fleet_monitor.state_of(2) is ShardState.DEAD
+    assert fleet_monitor.state_of(1) is ShardState.DEAD
+    assert fleet_monitor.state_of(2) is ShardState.HEALTHY
 
 
 def test_set_rollout_weight_version_without_monitor_raises_on_pool_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    unmonitored, leaders = _make_fleet_vllm_generation(dp_size=2, fleet_monitor=None)
-    u0, u1 = object(), object()
-    leaders[0].set_rollout_weight_version.remote.return_value = u0
-    leaders[1].set_rollout_weight_version.remote.return_value = u1
-    err = _pool_unavailable_task_error("set_rollout_weight_version")
-    monkeypatch.setattr(ray, "get", _fake_ray_get({u0: None, u1: err}))
+    unmonitored, leaders, _ = _make_fleet_vllm_generation(monitored=False)
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "set_rollout_weight_version",
+        {0: None, 1: _pool_unavailable_task_error("set_rollout_weight_version")},
+    )
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
 
     with pytest.raises(ray.exceptions.RayTaskError):
         unmonitored.set_rollout_weight_version(6)
 
 
+def test_pause_generation_for_refit_aborts_when_committed_shard_is_absent() -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
+    fleet_monitor.record_actor_death(1, error="already dead")
+
+    with pytest.raises(RefitAborted, match="absent"):
+        generation.pause_generation_for_refit(clear_cache=True)
+
+    for worker in leaders:
+        worker.pause_generation_async.remote.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    ("invoke", "rpc_name", "shard1_result", "expected_result"),
+    ("first_result", "expected_exc", "match", "shard1_state"),
     [
         pytest.param(
-            lambda gen: gen.get_data_plane_snapshots(),
-            "get_data_plane_snapshots",
-            [{"ok": 1}],
-            [{"ok": 1}],
-            id="get_data_plane_snapshots",
+            True,
+            RefitAborted,
+            "unavailable",
+            ShardState.DEAD,
+            id="unavailable_condemns_and_aborts",
         ),
         pytest.param(
-            lambda gen: gen.get_generation_prefix_counts(),
-            "get_generation_prefix_counts_per_frontend",
-            [{"restored": 4}],
-            {"restored": 4},
-            id="get_generation_prefix_counts",
-        ),
-        pytest.param(
-            lambda gen: gen.set_rollout_weight_version(7),
-            "set_rollout_weight_version",
-            None,
-            None,
-            id="set_rollout_weight_version",
+            False,
+            RuntimeError,
+            "pause every async vLLM engine",
+            ShardState.HEALTHY,
+            id="false_ack_precedence",
         ),
     ],
 )
-def test_non_barrier_dp_leader_rpcs_record_death_in_order_without_ray_wait(
+def test_pause_generation_for_refit_handles_unavailable_and_false_ack(
     monkeypatch: pytest.MonkeyPatch,
-    invoke: Callable[[VllmGeneration], Any],
-    rpc_name: str,
-    shard1_result: Any,
-    expected_result: Any,
+    first_result: bool,
+    expected_exc: type[Exception],
+    match: str,
+    shard1_state: ShardState,
 ) -> None:
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "pause_generation_async",
+        {
+            0: first_result,
+            1: _pool_unavailable_task_error("pause_generation_async"),
+        },
     )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
-    f0, f1 = object(), object()
-    getattr(leaders[0], rpc_name).remote.return_value = f0
-    getattr(leaders[1], rpc_name).remote.return_value = f1
-    err = _pool_unavailable_task_error(rpc_name)
-
-    events: list[tuple[str, int]] = []
-    real_record_death = fleet_monitor.record_actor_death
-
-    def _recording_death(shard_idx: int, *args: Any, **kwargs: Any) -> Any:
-        events.append(("death", shard_idx))
-        return real_record_death(shard_idx, *args, **kwargs)
-
-    def _ordered_get(future: Any, *args: Any, **kwargs: Any) -> Any:
-        del args, kwargs
-        if future is f0:
-            events.append(("get", 0))
-            raise err
-        assert future is f1
-        events.append(("get", 1))
-        return shard1_result
-
-    ray_wait = MagicMock(side_effect=AssertionError("ray.wait should not be called"))
-    monkeypatch.setattr(fleet_monitor, "record_actor_death", _recording_death)
-    monkeypatch.setattr(ray, "wait", ray_wait)
-    monkeypatch.setattr(ray, "get", _ordered_get)
-
-    assert invoke(generation) == expected_result
-
-    ray_wait.assert_not_called()
-    assert events == [("get", 0), ("death", 0), ("get", 1)]
-    assert fleet_monitor.state_of(0) is ShardState.DEAD
-    assert fleet_monitor.state_of(1) is ShardState.HEALTHY
-
-
-def test_pause_generation_for_refit_aborts_on_absent_unavailable_or_false_ack(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # (a) Shard condemned between reconcile and pause -> aborts without calling pause.
-    absent_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    absent_monitor.record_actor_death(1, error="already dead")
-    generation_absent, leaders_absent = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=absent_monitor
-    )
-
-    with pytest.raises(RefitAborted, match="absent"):
-        generation_absent.pause_generation_for_refit(clear_cache=True)
-
-    for worker in leaders_absent:
-        worker.pause_generation_async.remote.assert_not_called()
-
-    # (b) Pause RPC raises RayTaskError(HTTPAPIPoolUnavailableError) -> condemns & aborts.
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
-    f0, f1 = object(), object()
-    leaders[0].pause_generation_async.remote.return_value = f0
-    leaders[1].pause_generation_async.remote.return_value = f1
-    err = _pool_unavailable_task_error("pause_generation_async")
     monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(ray, "get", _fake_ray_get({f0: True, f1: err}))
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
 
-    with pytest.raises(RefitAborted, match="unavailable"):
+    with pytest.raises(expected_exc, match=match):
         generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
 
     assert fleet_monitor.state_of(0) is ShardState.HEALTHY
-    assert fleet_monitor.state_of(1) is ShardState.DEAD
-
-    # (c) False acknowledgement takes precedence over a later unavailable shard.
-    false_ack_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation_false, leaders_false = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=false_ack_monitor
-    )
-    p0, p1 = object(), object()
-    leaders_false[0].pause_generation_async.remote.return_value = p0
-    leaders_false[1].pause_generation_async.remote.return_value = p1
-    monkeypatch.setattr(ray, "get", _fake_ray_get({p0: False, p1: err}))
-
-    with pytest.raises(RuntimeError, match="pause every async vLLM engine"):
-        generation_false.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-
-    assert false_ack_monitor.state_of(0) is ShardState.HEALTHY
-    assert false_ack_monitor.state_of(1) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(1) is shard1_state
 
 
+@pytest.mark.parametrize("min_healthy_shards", [1, 2])
 def test_resume_generation_after_refit_condemns_unavailable_and_checks_exhaustion(
     monkeypatch: pytest.MonkeyPatch,
+    min_healthy_shards: int,
 ) -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(
+        min_healthy=min_healthy_shards
+    )
+    assert fleet_monitor is not None
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "resume_generation_async",
+        {0: True, 1: _pool_unavailable_task_error("resume_generation_async")},
+    )
     monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    err = _pool_unavailable_task_error("resume_generation_async")
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
 
-    # Survives when remaining healthy shards satisfy min_healthy_shards.
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
-    f0, f1 = object(), object()
-    leaders[0].resume_generation_async.remote.return_value = f0
-    leaders[1].resume_generation_async.remote.return_value = f1
-    monkeypatch.setattr(ray, "get", _fake_ray_get({f0: True, f1: err}))
-
-    assert generation.resume_generation_after_refit(timeout_s=1.0) is True
+    if min_healthy_shards == 1:
+        assert generation.resume_generation_after_refit(timeout_s=1.0) is True
+    else:
+        with pytest.raises(GenerationFleetExhausted):
+            generation.resume_generation_after_refit(timeout_s=1.0)
     assert fleet_monitor.state_of(0) is ShardState.HEALTHY
     assert fleet_monitor.state_of(1) is ShardState.DEAD
 
-    # Raises GenerationFleetExhausted when condemning drops below min_healthy_shards.
-    exhausted_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=2),
-    )
-    exhausted_gen, exhausted_leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=exhausted_monitor
-    )
-    e0, e1 = object(), object()
-    exhausted_leaders[0].resume_generation_async.remote.return_value = e0
-    exhausted_leaders[1].resume_generation_async.remote.return_value = e1
-    monkeypatch.setattr(ray, "get", _fake_ray_get({e0: True, e1: err}))
 
-    with pytest.raises(GenerationFleetExhausted):
-        exhausted_gen.resume_generation_after_refit(timeout_s=1.0)
-    assert exhausted_monitor.state_of(1) is ShardState.DEAD
-
-
+@pytest.mark.parametrize("partial_pause_failure", [False, True])
 def test_resume_generation_after_refit_uses_paused_incarnation_handles(
     monkeypatch: pytest.MonkeyPatch,
+    partial_pause_failure: bool,
 ) -> None:
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
+    old_leader0, old_leader1 = leaders
+    replaced_idx = 1 if partial_pause_failure else 0
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "pause_generation_async",
+        {
+            0: True,
+            1: (
+                _pool_unavailable_task_error("pause_generation_async")
+                if partial_pause_failure
+                else True
+            ),
+        },
     )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
+    _stub_rpc_outcomes(
+        leaders,
+        "resume_generation_async",
+        {
+            replaced_idx: _pool_unavailable_task_error("resume_generation_async"),
+            1 - replaced_idx: True,
+        },
+        outcomes,
     )
-    old_leader0, leader1 = leaders
-    p0, p1, r0, r1 = object(), object(), object(), object()
-    old_leader0.pause_generation_async.remote.return_value = p0
-    leader1.pause_generation_async.remote.return_value = p1
-    old_leader0.resume_generation_async.remote.return_value = r0
-    leader1.resume_generation_async.remote.return_value = r1
-    err = _pool_unavailable_task_error("resume_generation_async")
     monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(
-        ray, "get", _fake_ray_get({p0: True, p1: True, r0: err, r1: True})
-    )
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
 
-    assert generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-    replacement0 = MagicMock()
-    generation.worker_group.workers[0] = replacement0
+    if partial_pause_failure:
+        with pytest.raises(RefitAborted, match="unavailable"):
+            generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
+    else:
+        assert generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
+
+    replacement = MagicMock()
+    generation.worker_group.workers[replaced_idx] = replacement
 
     assert generation.resume_generation_after_refit(timeout_s=1.0) is True
     old_leader0.resume_generation_async.remote.assert_called_once_with()
-    replacement0.resume_generation_async.remote.assert_not_called()
-    leader1.resume_generation_async.remote.assert_called_once_with()
-    # Error came from the superseded handle, so the replacement shard stays healthy.
+    old_leader1.resume_generation_async.remote.assert_called_once_with()
+    replacement.resume_generation_async.remote.assert_not_called()
     assert fleet_monitor.state_of(0) is ShardState.HEALTHY
-    assert fleet_monitor.state_of(1) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(1) is (
+        ShardState.DEAD if partial_pause_failure else ShardState.HEALTHY
+    )
 
 
 def test_resume_generation_after_refit_targets_retry_paused_handles(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
     p0_first, p1_first, p0_retry, r0 = object(), object(), object(), object()
     leaders[0].pause_generation_async.remote.side_effect = [p0_first, p0_retry]
     leaders[1].pause_generation_async.remote.return_value = p1_first
@@ -2148,52 +2102,10 @@ def test_resume_generation_after_refit_targets_retry_paused_handles(
     leaders[1].resume_generation_async.remote.assert_not_called()
 
 
-def test_resume_generation_after_refit_targets_paused_snapshot_after_partial_pause_failure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
-    old_leader0, old_leader1 = leaders
-    p0, p1, r0, r1 = object(), object(), object(), object()
-    old_leader0.pause_generation_async.remote.return_value = p0
-    old_leader1.pause_generation_async.remote.return_value = p1
-    old_leader0.resume_generation_async.remote.return_value = r0
-    old_leader1.resume_generation_async.remote.return_value = r1
-    pause_err = _pool_unavailable_task_error("pause_generation_async")
-    resume_err = _pool_unavailable_task_error("resume_generation_async")
-    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(
-        ray, "get", _fake_ray_get({p0: True, p1: pause_err, r0: True, r1: resume_err})
-    )
-
-    with pytest.raises(RefitAborted, match="unavailable"):
-        generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-
-    replacement1 = MagicMock()
-    generation.worker_group.workers[1] = replacement1
-
-    assert generation.resume_generation_after_refit(timeout_s=1.0) is True
-    old_leader0.resume_generation_async.remote.assert_called_once_with()
-    old_leader1.resume_generation_async.remote.assert_called_once_with()
-    replacement1.resume_generation_async.remote.assert_not_called()
-    assert fleet_monitor.state_of(0) is ShardState.HEALTHY
-
-
 def test_resume_generation_after_refit_preserves_explicit_empty_paused_snapshot() -> (
     None
 ):
-    fleet_monitor = GenerationFleetHealth(
-        shard_count=2,
-        policy=FleetHealthPolicy(unhealthy_threshold=3, min_healthy_shards=1),
-    )
-    generation, leaders = _make_fleet_vllm_generation(
-        dp_size=2, fleet_monitor=fleet_monitor
-    )
+    generation, leaders, _ = _make_fleet_vllm_generation()
     generation.set_refit_membership(
         RefitMembership(
             world_size=1,

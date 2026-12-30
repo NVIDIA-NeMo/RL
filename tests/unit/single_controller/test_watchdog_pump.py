@@ -430,8 +430,6 @@ class TestGenerationFleetProbe:
             shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=3)
         )
         ctrl = self._with_fleet(monitor, worker_alive=[True, True])
-        stand_down_calls: list[int] = []
-        ctrl._stand_down_refit_deadline = stand_down_calls.append
         task_error = ray.exceptions.RayTaskError(
             function_name="shard_liveness",
             traceback_str="traceback",
@@ -446,7 +444,6 @@ class TestGenerationFleetProbe:
         assert monitor.state_of(0) is ShardState.HEALTHY
         assert monitor.state_of(1) is ShardState.DEAD
         assert monitor.absent_shards() == [1]
-        assert stand_down_calls == []
         assert ctrl._stood_down == []
 
     def test_a_simulator_run_has_no_trainer_deadline_to_stand_down(self, capsys):
