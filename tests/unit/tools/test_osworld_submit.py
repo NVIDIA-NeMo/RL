@@ -531,6 +531,20 @@ echo 41
     assert result.returncode == 0, result.stderr
 
 
+def test_eval_allocation_reserves_a_worker_beside_the_head(checkout: Path) -> None:
+    shard = "inputs/train.jsonl"
+    result = _submit(checkout, shard, eval_mode="sft", DEDICATED_RAY_HEAD="1")
+    assert result.returncode == 2
+    assert "DEDICATED_RAY_HEAD=1" in result.stderr
+    assert not (checkout / "submissions").exists()
+
+    result = _submit(
+        checkout, shard, eval_mode="sft", DEDICATED_RAY_HEAD="1", OSWORLD_NUM_NODES="2"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "--nodes=2" in (checkout / "submissions").read_text().split()
+
+
 @pytest.mark.parametrize("shared_series", [False, True])
 @pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
 def test_parallel_eval_shards_have_distinct_jobs_and_outputs(

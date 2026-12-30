@@ -1,9 +1,7 @@
 # Slurm deployment for OSWorld v1 on NeMo RL v2
 
-This guide covers the optional Slurm/Pyxis cluster deployment scripts for the
-OSWorld v1 training and evaluation recipes introduced in [#4581](https://github.com/NVIDIA-NeMo/RL/pull/4581) (see
-`examples/nemo_gym/osworld_v1/README.md` for recipe details, agent settings,
-and dataset preparation).
+Use a checkout that includes both the [OSWorld v1 recipes and evaluation support](https://github.com/NVIDIA-NeMo/RL/pull/4581) and the [shared Ray launcher](https://github.com/NVIDIA-NeMo/RL/pull/5837).
+See `examples/nemo_gym/osworld_v1/README.md` for agent settings and dataset preparation. A submission dry run checks the image and mounts, but it does not start the container or validate the runtime.
 
 ## Files in this directory
 
@@ -134,9 +132,13 @@ recipe's W&B setting. To log online, set both `OSWORLD_WANDB_ENABLED=true` and
 
 ## 4. Dry run and submit evaluation
 
+Evaluation needs one 8-GPU node. Leave `OSWORLD_NUM_NODES` unset in a shared env file so training requests four nodes and evaluation requests one. With `DEDICATED_RAY_HEAD=1`, set `OSWORLD_NUM_NODES=2` for evaluation and `OSWORLD_NUM_NODES=5` for training.
+
 Leave training-only agent overrides such as `OSWORLD_LEGACY_RESPONSE_PARSER`, `OSWORLD_PARSE_RETRIES` and `OSWORLD_ROLLOUT_TIMEOUT_S` out of a shared env file so evaluation uses its own settings.
 
-For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the existing parent directory, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step before starting Ray.
+The mode selects the evaluation recipe. If you override `OSWORLD_EVAL_CONFIG`, use `grpo.resume_mode=never` for `sft` and `grpo.resume_mode=required` for `checkpoint`.
+
+For checkpoint evaluation, point `OSWORLD_EVAL_CHECKPOINT_DIR` at the same parent directory as `checkpointing.checkpoint_dir`, not at `step_N` itself. A queued training dependency can still be writing when you submit. After dependencies finish, node setup checks the latest published step for `training_info.json`, nonempty `policy/weights` and, for the single dataloader, a nonempty `train_dataloader.pt` before starting Ray.
 
 Set `OSWORLD_GRPO_VAL_DATA` (and `OSWORLD_EVAL_CHECKPOINT_DIR` for checkpoint
 evaluation) in the env file:
