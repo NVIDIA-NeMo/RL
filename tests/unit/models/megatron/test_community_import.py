@@ -21,6 +21,7 @@ import pickle
 import shutil
 import sys
 import time
+from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -569,3 +570,30 @@ def test_import_model_verifies_publication_on_every_rank(tmp_path, overwrite):
     torch.multiprocessing.spawn(
         _import_across_ranks, args=(tmp_path, overwrite), nprocs=2, join=True
     )
+
+
+def test_export_saves_training_tokenizer(monkeypatch, tmp_path):
+    module = _load_community_import_module(monkeypatch)
+    _install_runtime_stubs_for_hf_import(monkeypatch)
+    model_load_save = ModuleType("megatron.bridge.training.model_load_save")
+    model_load_save.temporary_distributed_context = lambda backend: nullcontext()
+    _ensure_package(monkeypatch, "megatron.bridge.training")
+    monkeypatch.setitem(sys.modules, model_load_save.__name__, model_load_save)
+    transformers = ModuleType("transformers")
+    transformers.AutoTokenizer = SimpleNamespace(from_pretrained=lambda name, **_: name)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    saved = []
+    bridge = SimpleNamespace(
+        hf_pretrained=SimpleNamespace(tokenizer="base"),
+        load_megatron_model=lambda *args, **kwargs: object(),
+        # The real bridge saves the tokenizer held by hf_pretrained.
+        save_hf_pretrained=lambda *args, **kwargs: saved.append(
+            bridge.hf_pretrained.tokenizer
+        ),
+    )
+    module.AutoBridge.from_hf_pretrained = lambda *args, **kwargs: bridge
+
+    module.export_model_from_megatron("base", "ckpt", str(tmp_path / "hf"), "instruct")
+
+    assert saved == ["instruct"]
