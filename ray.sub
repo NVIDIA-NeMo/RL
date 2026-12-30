@@ -849,10 +849,11 @@ prepare_ray_cmd=$(cat <<EOF
     bash "\$SETUP_COMMAND_FILE" || {
       setup_rc=\$?
       if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
-        echo "[ERROR] Setup command failed on \$(hostname) (exit \$setup_rc); RAY_STRICT_SETUP=1." >&2
-        # ENDED also signals normal shutdown. Keep the failure visible to the
-        # batch host if the driver exits before it notices this worker died.
-        touch "\$LOG_DIR/SETUP_FAILED" "\$LOG_DIR/ENDED"
+        # The driver can exit while a worker is blocked writing to stderr.
+        setup_error="[ERROR] Setup command failed on \${SLURMD_NODENAME:-\$HOSTNAME} (exit \$setup_rc); RAY_STRICT_SETUP=1."
+        printf '%s\n' "\$setup_error" >> "\$LOG_DIR/SETUP_FAILED"
+        touch "\$LOG_DIR/ENDED"
+        echo "\$setup_error" >&2
         exit 1
       fi
     }
@@ -1419,7 +1420,7 @@ else
   echo "[INFO]: Ray Cluster is idled, run this on the slurm head node to get a shell to the head node:"
   cat <<EOF >"$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh"
 # No args launches on the head node (node 0)
-# Args 1-N launch on worker nodes (nodes 1 through N-1)
+# A worker index selects a node from 1 through N-1.
 # Optional: set COMMAND='...' to run non-interactively instead of opening an interactive shell
 WORKER_NUM=\${1:-}
 if [[ -z "\$WORKER_NUM" ]]; then
@@ -1453,6 +1454,8 @@ EOF
   echo "     bash $attach_path    # to attach to head node (i.e., 'worker 0')"
   if [[ $SLURM_JOB_NUM_NODES -gt 1 ]]; then
     echo "     bash $attach_path 1  # to attach to worker 1"
+  fi
+  if [[ $SLURM_JOB_NUM_NODES -gt 2 ]]; then
     echo "     bash $attach_path 2  # to attach to worker 2, etc."
   fi
   # Workers can retry setup even after the attach helper has been published.
