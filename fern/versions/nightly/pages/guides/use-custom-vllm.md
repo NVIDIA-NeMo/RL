@@ -17,7 +17,7 @@ bash tools/build-custom-vllm.sh https://github.com/terrykong/vllm.git terryk/dem
 # VLLM_PRECOMPILED_WHEEL_LOCATION=http://.....whl \
 #   uv run --extra vllm vllm serve Qwen/Qwen3-0.6B
 #
-# [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
+# [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/fern/versions/nightly/pages/guides/use-custom-vllm.md
 # [IMPORTANT] Remember to set the shell variable 'VLLM_PRECOMPILED_WHEEL_LOCATION' when running NeMo RL apps with this custom vLLM to avoid re-compiling.
 ```
 

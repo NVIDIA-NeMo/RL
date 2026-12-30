@@ -753,7 +753,7 @@ ALLOY_SIDECAR_FILE="$LOG_DIR/alloy_sidecar.sh"
 cat > "$ALLOY_SIDECAR_FILE" <<EOF
 [[ -n "\${LOKI_PUSH_URL:-}" ]] || return 0
 
-ALLOY_CONFIG="\${ALLOY_CONFIG:-$SLURM_SUBMIT_DIR/alloy/config.alloy}"
+ALLOY_CONFIG="\${ALLOY_CONFIG:-\$SLURM_SUBMIT_DIR/alloy/config.alloy}"
 # Alloy resolves the endpoint and certs itself and only reports failures to its
 # own log, so check them here instead: a missing export should say so in the
 # wrapper log rather than silently ship nothing.
@@ -763,7 +763,7 @@ _alloy_missing=()
 command -v setsid >/dev/null || _alloy_missing+=(setsid)
 # Only the shipped config authenticates with mTLS; a custom ALLOY_CONFIG brings
 # its own auth, which Alloy validates itself.
-if [[ "\$ALLOY_CONFIG" == "$SLURM_SUBMIT_DIR/alloy/config.alloy" ]]; then
+if [[ "\$ALLOY_CONFIG" == "\$SLURM_SUBMIT_DIR/alloy/config.alloy" ]]; then
   for _v in LOKI_CA_FILE LOKI_CERT_FILE LOKI_KEY_FILE; do
     [[ -r "\${!_v:-}" ]] || _alloy_missing+=("\$_v=\${!_v:-unset}")
   done
@@ -778,11 +778,11 @@ fi
 export CLUSTER_NAME="\${CLUSTER_NAME:-\${SLURM_CLUSTER_NAME:-}}"
 
 if [[ "\$RAY_NODE_ROLE" == head ]]; then
-  export RAY_WRAPPER_LOG_FILE="$LOG_DIR/ray-head.log"
-  export RAY_DRIVER_LOG_FILE="$LOG_DIR/ray-driver.log"
-  export RAY_SANDBOX_LOG_GLOB="$_sandbox_log_glob"
+  export RAY_WRAPPER_LOG_FILE="\$LOG_DIR/ray-head.log"
+  export RAY_DRIVER_LOG_FILE="\$LOG_DIR/ray-driver.log"
+  export RAY_SANDBOX_LOG_GLOB="\$_sandbox_log_glob"
 else
-  printf -v RAY_WRAPPER_LOG_FILE '%s/ray-worker-%0*d.log' "$LOG_DIR" $_task_digits "\$SLURM_PROCID"
+  printf -v RAY_WRAPPER_LOG_FILE '%s/ray-worker-%0*d.log' "\$LOG_DIR" $_task_digits "\$SLURM_PROCID"
   export RAY_WRAPPER_LOG_FILE
   # Workers have no driver log; point that source at a path that never exists.
   export RAY_DRIVER_LOG_FILE=/tmp/no-driver.log
@@ -809,13 +809,13 @@ alloy_stop() {
 # outlive that to ship the final lines.
 # --disable-reporting: Alloy otherwise posts a usage report to stats.grafana.org
 # every few hours, from every node.
-setsid /usr/local/bin/alloy run "\$ALLOY_CONFIG" --storage.path=/tmp/alloy-state --disable-reporting > "$LOG_DIR/alloy-\$(hostname).log" 2>&1 &
+setsid /usr/local/bin/alloy run "\$ALLOY_CONFIG" --storage.path=/tmp/alloy-state --disable-reporting > "\$LOG_DIR/alloy-\$(hostname).log" 2>&1 &
 ALLOY_PID=\$!
 # Alloy exits within a second if it cannot bind its HTTP port or load the
 # config. Without this the line below would claim success and ship nothing.
 sleep 2
 if ! kill -0 "\$ALLOY_PID" 2>/dev/null; then
-  echo "[WARNING] Alloy exited at startup; see $LOG_DIR/alloy-\$(hostname).log" >&2
+  echo "[WARNING] Alloy exited at startup; see \$LOG_DIR/alloy-\$(hostname).log" >&2
   return 0
 fi
 echo "[INFO] Alloy started (pid \$ALLOY_PID)"
@@ -831,13 +831,13 @@ prepare_ray_cmd=$(cat <<EOF
   "\$CC_RAY_BIN" stop || true
   rm -rf /tmp/ray/session_* || true
 
-  if [[ -n "$SETUP_COMMAND_FILE" ]]; then
-    echo "[INFO] Running setup command from $SETUP_COMMAND_FILE..."
-    bash "$SETUP_COMMAND_FILE" || {
+  if [[ -n "\$SETUP_COMMAND_FILE" ]]; then
+    echo "[INFO] Running setup command from \$SETUP_COMMAND_FILE..."
+    bash "\$SETUP_COMMAND_FILE" || {
       setup_rc=\$?
       if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
         echo "[ERROR] Setup command failed on \$(hostname) (exit \$setup_rc); RAY_STRICT_SETUP=1." >&2
-        touch "$LOG_DIR/ENDED"
+        touch "\$LOG_DIR/ENDED"
         exit 1
       fi
     }
@@ -892,9 +892,9 @@ set -o pipefail
 
 # If this node can't see the canary, LOG_DIR is not shared. Fail now instead of
 # waiting forever for signal files the submit host writes but this node can't read.
-if [[ ! -f "$LOG_DIR/.shared_fs_canary" ]]; then
-  echo "[ERROR] $LOG_DIR/.shared_fs_canary not visible on the head node; LOG_DIR must be on a shared filesystem." >&2
-  touch "$LOG_DIR/ENDED" 2>/dev/null || true
+if [[ ! -f "\$LOG_DIR/.shared_fs_canary" ]]; then
+  echo "[ERROR] \$LOG_DIR/.shared_fs_canary not visible on the head node; LOG_DIR must be on a shared filesystem." >&2
+  touch "\$LOG_DIR/ENDED" 2>/dev/null || true
   exit 1
 fi
 
@@ -904,7 +904,7 @@ log_phase() { local t0="\${NRL_JOB_START_EPOCH:-0}"; echo "[NRL_PHASE][\$(date '
 log_phase "head container started on \$(hostname)"
 
 export RAY_NODE_ROLE=head
-source "$ALLOY_SIDECAR_FILE"
+source "\$ALLOY_SIDECAR_FILE"
 
 exit-dramatically() {
     # Use SIGTERM to forcefully terminate the srun process
@@ -920,7 +920,7 @@ monitor-sidecar() {
   set +x
   while true; do
     sleep 60
-    if [[ -f "$LOG_DIR/ENDED" ]]; then
+    if [[ -f "\$LOG_DIR/ENDED" ]]; then
       echo "Detected ENDED file, terminating..."
       exit-dramatically
     fi
@@ -935,23 +935,23 @@ log-sync-sidecar() {
     echo "RAY_LOG_SYNC_FREQUENCY is not set, skipping log sync sidecar"
     return
   fi
-  mkdir -p "$LOG_DIR/ray"
+  mkdir -p "\$LOG_DIR/ray"
   while true; do
     sleep $RAY_LOG_SYNC_FREQUENCY
     if ls /tmp/ray/session_[0-9]* > /dev/null 2>&1; then
       for session_dir in /tmp/ray/session_[0-9]*/; do
         if [[ -d "\$session_dir/logs" ]]; then
           session_name=\$(basename "\$session_dir")
-          mkdir -p "$LOG_DIR/ray/\$session_name"
+          mkdir -p "\$LOG_DIR/ray/\$session_name"
           if command -v rsync > /dev/null 2>&1; then
-            rsync -ahP "\$session_dir/logs/" "$LOG_DIR/ray/\$session_name/logs/" 2>/dev/null || true
+            rsync -ahP "\$session_dir/logs/" "\$LOG_DIR/ray/\$session_name/logs/" 2>/dev/null || true
           else
-            cp -r "\$session_dir/logs" "$LOG_DIR/ray/\$session_name/"
+            cp -r "\$session_dir/logs" "\$LOG_DIR/ray/\$session_name/"
           fi
         fi
       done
     fi
-    if [[ -f "$LOG_DIR/ENDED" ]]; then
+    if [[ -f "\$LOG_DIR/ENDED" ]]; then
       echo "Log sync sidecar terminating..."
       break
     fi
@@ -970,9 +970,9 @@ ray-status-sidecar() {
     # submit host (reading this over the shared FS from another node) could catch it
     # empty or half-written. rename is atomic: the reader always gets either the old
     # value or the full new one.
-    echo "\$units" > "$LOG_DIR/.ray_worker_units.tmp"
-    mv "$LOG_DIR/.ray_worker_units.tmp" "$LOG_DIR/ray_worker_units"
-    if [[ -f "$LOG_DIR/ENDED" ]]; then break; fi
+    echo "\$units" > "\$LOG_DIR/.ray_worker_units.tmp"
+    mv "\$LOG_DIR/.ray_worker_units.tmp" "\$LOG_DIR/ray_worker_units"
+    if [[ -f "\$LOG_DIR/ENDED" ]]; then break; fi
   done
 }
 ray-status-sidecar &
@@ -982,7 +982,7 @@ ray-status-sidecar &
 # single construction site.
 export NRL_DEDICATED_RAY_HEAD=$DEDICATED_RAY_HEAD
 
-source "$LOG_DIR/topology_probe.sh"
+source "\$LOG_DIR/topology_probe.sh"
 
 HEAD_RAY_RESOURCE_ARGS=""
 if [[ "$DEDICATED_RAY_HEAD" == "1" ]]; then
@@ -1028,15 +1028,15 @@ EOFINNER
   sleep 5
 done
 if [[ \$count -ge $num_retries ]]; then
-  touch "$LOG_DIR/ENDED"
+  touch "\$LOG_DIR/ENDED"
   exit 1
 fi
 
 # Signal workers and the submit host that the Ray head GCS is now listening.
-touch "$LOG_DIR/STARTED_RAY_HEAD"
+touch "\$LOG_DIR/STARTED_RAY_HEAD"
 log_phase "head: Ray GCS listening (STARTED_RAY_HEAD written)"
 
-if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
+if [[ -n "\$DRIVER_COMMAND_FILE" ]]; then
   # Non-interactive: wait for all workers to connect and, if a sandbox is
   # configured, for every sandbox instance to be ready, then run the driver. Poll
   # both in one loop with separate deadlines, checking the shorter sandbox deadline
@@ -1047,7 +1047,7 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
   workers_ready=0
   # Each sandbox task touches SANDBOX_READY_<hostname> when its port comes up (see
   # the sandbox srun below). With no sandbox configured, count it ready up front.
-  if [[ -n "$SANDBOX_PORTS_DIR" ]]; then sandbox_ready=0; else sandbox_ready=1; fi
+  if [[ -n "\$SANDBOX_PORTS_DIR" ]]; then sandbox_ready=0; else sandbox_ready=1; fi
   while true; do
     if [[ "\$workers_ready" -eq 0 ]]; then
       worker_units=\$("\$CC_RAY_BIN" status 2>/dev/null | grep "worker_units" | awk -F'[/. ]' '{print \$4}' || echo 0)
@@ -1058,7 +1058,7 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
       fi
     fi
     if [[ "\$sandbox_ready" -eq 0 ]]; then
-      ready_count=\$(ls -1 "$SANDBOX_PORTS_DIR"/SANDBOX_READY_* 2>/dev/null | wc -l)
+      ready_count=\$(ls -1 "\$SANDBOX_PORTS_DIR"/SANDBOX_READY_* 2>/dev/null | wc -l)
       echo "[INFO][\$(date '+%Y-%m-%dT%H:%M:%S%z')] Sandbox ready on \$ready_count/$SLURM_JOB_NUM_NODES nodes..."
       if [[ "\$ready_count" -ge "$SLURM_JOB_NUM_NODES" ]]; then
         sandbox_ready=1
@@ -1070,12 +1070,12 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
     fi
     if [[ "\$sandbox_ready" -eq 0 ]] && (( SECONDS > SANDBOX_DEADLINE )); then
       echo "[ERROR] Timed out waiting for sandbox (\$ready_count/$SLURM_JOB_NUM_NODES after 10 min)"
-      touch "$LOG_DIR/ENDED"
+      touch "\$LOG_DIR/ENDED"
       exit 1
     fi
     if [[ "\$workers_ready" -eq 0 ]] && (( SECONDS > WORKER_DEADLINE )); then
       echo "[ERROR] Timed out waiting for all workers to connect (\$worker_units/$NUM_ACTORS after 30 min)"
-      touch "$LOG_DIR/ENDED"
+      touch "\$LOG_DIR/ENDED"
       exit 1
     fi
     sleep 5
@@ -1087,7 +1087,7 @@ if [[ -n "$DRIVER_COMMAND_FILE" ]]; then
 
   log_phase "head: cluster ready, launching driver"
   set +e
-  bash "$DRIVER_COMMAND_FILE" > "$LOG_DIR/ray-driver.log" 2>&1
+  bash "\$DRIVER_COMMAND_FILE" > "\$LOG_DIR/ray-driver.log" 2>&1
   exit_code=\$?
   set -e
   exit \$exit_code
@@ -1110,8 +1110,8 @@ echo "[INFO] Worker \$SLURM_PROCID on node \$SLURMD_NODENAME"
 
 # Fail fast if LOG_DIR is not actually shared with the submit host -- the worker
 # gates on STARTED_RAY_HEAD and other signal files that would otherwise never appear.
-if [[ ! -f "$LOG_DIR/.shared_fs_canary" ]]; then
-  echo "[ERROR] Worker \$SLURM_PROCID: $LOG_DIR/.shared_fs_canary not visible; LOG_DIR must be on a shared filesystem." >&2
+if [[ ! -f "\$LOG_DIR/.shared_fs_canary" ]]; then
+  echo "[ERROR] Worker \$SLURM_PROCID: \$LOG_DIR/.shared_fs_canary not visible; LOG_DIR must be on a shared filesystem." >&2
   exit 1
 fi
 
@@ -1120,7 +1120,7 @@ log_phase() { local t0="\${NRL_JOB_START_EPOCH:-0}"; echo "[NRL_PHASE][\$(date '
 log_phase "worker \$SLURM_PROCID container started on \$(hostname)"
 
 export RAY_NODE_ROLE=worker
-source "$ALLOY_SIDECAR_FILE"
+source "\$ALLOY_SIDECAR_FILE"
 
 exit-dramatically() {
     # Use SIGTERM to forcefully terminate the srun process
@@ -1135,7 +1135,7 @@ monitor-sidecar() {
   set +x
   while true; do
     sleep 60
-    if [[ -f "$LOG_DIR/ENDED" ]]; then
+    if [[ -f "\$LOG_DIR/ENDED" ]]; then
       echo "Detected ENDED file, terminating..."
       exit-dramatically
     fi
@@ -1150,23 +1150,23 @@ log-sync-sidecar() {
     echo "RAY_LOG_SYNC_FREQUENCY is not set, skipping log sync sidecar"
     return
   fi
-  mkdir -p "$LOG_DIR/ray/\$SLURMD_NODENAME"
+  mkdir -p "\$LOG_DIR/ray/\$SLURMD_NODENAME"
   while true; do
     sleep $RAY_LOG_SYNC_FREQUENCY
     if ls /tmp/ray/session_[0-9]* > /dev/null 2>&1; then
       for session_dir in /tmp/ray/session_[0-9]*/; do
         if [[ -d "\$session_dir/logs" ]]; then
           session_name=\$(basename "\$session_dir")
-          mkdir -p "$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name"
+          mkdir -p "\$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name"
           if command -v rsync > /dev/null 2>&1; then
-            rsync -ahP "\$session_dir/logs/" "$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name/logs/" 2>/dev/null || true
+            rsync -ahP "\$session_dir/logs/" "\$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name/logs/" 2>/dev/null || true
           else
-            cp -r "\$session_dir/logs" "$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name/"
+            cp -r "\$session_dir/logs" "\$LOG_DIR/ray/\$SLURMD_NODENAME/\$session_name/"
           fi
         fi
       done
     fi
-    if [[ -f "$LOG_DIR/ENDED" ]]; then
+    if [[ -f "\$LOG_DIR/ENDED" ]]; then
       echo "Log sync sidecar terminating..."
       break
     fi
@@ -1174,16 +1174,16 @@ log-sync-sidecar() {
 }
 log-sync-sidecar &
 
-source "$LOG_DIR/topology_probe.sh"
+source "\$LOG_DIR/topology_probe.sh"
 
 # Wait for the head to signal that its GCS is listening before connecting.
 echo "[INFO] Worker \$SLURM_PROCID: waiting for Ray head GCS to be ready..."
 while true; do
-  if [[ -f "$LOG_DIR/STARTED_RAY_HEAD" ]]; then
+  if [[ -f "\$LOG_DIR/STARTED_RAY_HEAD" ]]; then
     log_phase "worker \$SLURM_PROCID connecting to Ray head"
     break
   fi
-  if [[ -f "$LOG_DIR/ENDED" ]]; then
+  if [[ -f "\$LOG_DIR/ENDED" ]]; then
     echo "[ERROR] ENDED detected before head started, exiting."
     exit 1
   fi
@@ -1219,15 +1219,20 @@ EOFINNER
   echo "[WARN] Worker \$SLURM_PROCID failed \$count/$WORKER_NUM_RETRIES times, restarting in 10 seconds..."
   sleep 10
 done
-touch "$LOG_DIR/ENDED"
+touch "\$LOG_DIR/ENDED"
 exit 1
 EOF
 )
 
-# Slurm can filter the step environment, and Pyxis can prefer image values.
-# Pin the submitter's choice before the sidecar, retry loop and nested shells.
-printf -v head_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$head_cmd"
-printf -v worker_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$worker_cmd"
+# Slurm can filter step variables. Quote paths once so the container shell
+# treats characters like $ in the batch directory as part of the name.
+role_paths=
+for key in LOG_DIR SETUP_COMMAND_FILE DRIVER_COMMAND_FILE ALLOY_SIDECAR_FILE SANDBOX_PORTS_DIR _sandbox_log_glob SLURM_SUBMIT_DIR; do
+  printf -v role_paths '%s%s=%q\n' "$role_paths" "$key" "${!key}"
+done
+printf -v role_paths '%sexport CC_RAY_BIN=%q\n' "$role_paths" "$CC_RAY_BIN"
+head_cmd="$role_paths$head_cmd"
+worker_cmd="$role_paths$worker_cmd"
 
 # Validate the generated head/worker scripts before submitting them to the cluster.
 bash -n <(printf '%s' "$head_cmd") || { echo "[FATAL] Head script has syntax errors" >&2; exit 1; }
@@ -1284,7 +1289,7 @@ if [[ -n "${SANDBOX_CONTAINER:-}" ]] && [[ -n "${SANDBOX_COMMAND:-}" ]]; then
         fi
         sleep 2
       done
-      touch '"$SANDBOX_PORTS_DIR"'/SANDBOX_READY_$(hostname)
+      touch '"$(printf '%q' "$SANDBOX_PORTS_DIR")"'/SANDBOX_READY_$(hostname)
       echo "[INFO] Sandbox ready on $(hostname):'"$SANDBOX_PORT"'"
       wait $SANDBOX_PID
     ' &
@@ -1377,7 +1382,7 @@ else
   CONTAINER_CWD=${CONTAINER_WORKDIR:-$(scontrol show job "$SLURM_JOB_ID" | grep -oP 'WorkDir=\K[^ ]+' | head -1)}
   printf -v CONTAINER_CWD '%q' "$CONTAINER_CWD"
   echo "[INFO]: Ray Cluster is idled, run this on the slurm head node to get a shell to the head node:"
-  cat <<EOF >$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh
+  cat <<EOF >"$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh"
 # No args launches on the head node (node 0)
 # Args 1-N launch on worker nodes (nodes 1 through N-1)
 # Optional: set COMMAND='...' to run non-interactively instead of opening an interactive shell
@@ -1407,7 +1412,7 @@ else
   fi
 fi
 EOF
-  chmod +x $SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh
+  chmod +x "$SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh"
   echo "     COMMAND='echo hello' bash $SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh    # run a non-interactive command on head node"
   echo "     bash $SLURM_SUBMIT_DIR/${SLURM_JOB_ID}-attach.sh    # to attach to head node (i.e., 'worker 0')"
   if [[ $SLURM_JOB_NUM_NODES -gt 1 ]]; then

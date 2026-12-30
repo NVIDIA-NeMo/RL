@@ -28,6 +28,9 @@ RENDER = (
     .replace("/tmp/ray/", "./ray/")
     .replace("/opt/nemo_rl_venv/", "./image-venv/")
 )
+SANDBOX = RAY_SUB[
+    RAY_SUB.index("# Optional sandbox sidecar") : RAY_SUB.index("# Start the Ray head.")
+]
 LAUNCH = RAY_SUB[
     RAY_SUB.index("# Start the Ray head.") : RAY_SUB.index(
         "# Wait for the head container to report"
@@ -39,7 +42,7 @@ RUN_ATTEMPT = r"""
 sleep() { exit 0; }
 export -f sleep
 wrapper=${ROLE}_cmd
-attempt=$(sed -n '/^export CC_RAY_BIN=/p; /^count=0$/,/^done$/p' <<< "${!wrapper}")
+attempt=$(sed -n '1,/^export CC_RAY_BIN=/p; /^count=0$/,/^done$/p' <<< "${!wrapper}")
 # A fresh shell for readiness would lose the command cache populated by stop.
 if [[ $ROLE == head && ${POLL:-0} == 1 ]]; then
   attempt+=$'\n'$(grep -E '^ *(units|worker_units)=' <<< "$head_cmd")
@@ -138,6 +141,33 @@ def test_ray_commands(
         else:
             expected += [f"{exe}:start --address"]
     assert (tmp_path / "calls").read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+def test_strict_setup_on_retry(tmp_path: Path, role: str) -> None:
+    ray = tmp_path / "ray-cli"
+    ray.write_text('#!/bin/bash\necho "$1" >> calls\n[[ $1 == stop ]]\n')
+    ray.chmod(0o755)
+    # The first start fails. Setup on the retry must run after cleanup and stop the launch.
+    result = _run(
+        tmp_path,
+        RUN_ATTEMPT.replace("sleep() { exit 0; }", "sleep() { :; }"),
+        CC_RAY_BIN=str(ray),
+        ROLE=role,
+        SETUP_COMMAND="echo setup >> calls; if [[ -f once ]]; then exit 17; fi; touch once",
+        RAY_STRICT_SETUP="1",
+        BASE_LOG_DIR="runs $trial",
+    )
+    assert result.returncode == 1, result.stderr
+    assert "(exit 17)" in result.stderr
+    assert (tmp_path / "runs $trial/42-logs/ENDED").exists()
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "stop",
+        "setup",
+        "start",
+        "stop",
+        "setup",
+    ]
 
 
 def test_setup_installs_ray_earlier_on_path(tmp_path: Path) -> None:
@@ -279,25 +309,46 @@ def test_nsight_patch_uses_ray_installed_by_setup(
     assert image.read_text() == (patched if selected == image else original)
 
 
-def test_relative_log_dir_survives_workdir_change(tmp_path: Path) -> None:
+@pytest.mark.parametrize("role", ["head", "worker"])
+def test_relative_log_dir_survives_workdir_change(tmp_path: Path, role: str) -> None:
     workdir = tmp_path / "run"
     workdir.mkdir()
+    logs = 'relative logs/net$trial "one"'
     result = _run(
         tmp_path,
         r"""
         cd "$LAUNCH_CWD"
-        for cmd in "$head_cmd" "$worker_cmd"; do
-          canary=$(sed -n '/^if .*\.shared_fs_canary/,/^fi$/p' <<< "$cmd")
-          [[ -n $canary ]]
-          bash -c "$canary"
-        done
+        wrapper=${ROLE}_cmd
+        canary=$(sed -n '1,/^export CC_RAY_BIN=/p; /^if .*\.shared_fs_canary/,/^fi$/p' <<< "${!wrapper}")
+        [[ $canary == *".shared_fs_canary"* ]] && bash -c "$canary"
         """,
+        ROLE=role,
         SLURM_SUBMIT_DIR=str(tmp_path / "submit"),
         CONTAINER_WORKDIR=str(workdir),
-        BASE_LOG_DIR="relative logs",
+        BASE_LOG_DIR=logs,
     )
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "relative logs/42-logs/.shared_fs_canary").read_text() == "42\n"
+    assert (tmp_path / logs / "42-logs/.shared_fs_canary").read_text() == "42\n"
+
+
+def test_sandbox_marker_uses_literal_log_path(tmp_path: Path) -> None:
+    # Exercise the emitted marker command without opening the sandbox's TCP port.
+    result = _run(
+        tmp_path,
+        r"""
+        srun() {
+          marker=$(grep -E '^ *touch .*SANDBOX_READY_' <<< "${!#}")
+          [[ -n $marker ]] && bash -c "hostname() { echo node1; }; $marker"
+        }
+        """
+        + SANDBOX
+        + '\nwait "${SRUN_PIDS[sandbox]}"',
+        BASE_LOG_DIR="logs $trial",
+        SANDBOX_CONTAINER="sandbox",
+        SANDBOX_COMMAND=":",
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "logs $trial/42-logs/sandbox/SANDBOX_READY_node1").is_file()
 
 
 @pytest.mark.parametrize("override", [None, "/mounted/repo", "/mounted/$my repo"])
