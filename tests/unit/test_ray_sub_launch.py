@@ -49,7 +49,8 @@ if [[ $ROLE == head && ${POLL:-0} == 1 ]]; then
   attempt+=$'\n'$(grep -E '^ *(units|worker_units)=' <<< "$head_cmd")
   attempt+=$'\n[[ $units == 16 && $worker_units == 16 ]]'
 fi
-bash -o pipefail -c "$attempt"
+# Match srun: even a variable assignment can write a trace to stderr.
+bash -x -o pipefail -c "$attempt"
 """
 MOCKS = """
 srun() { :; }
@@ -177,13 +178,17 @@ def test_strict_setup_on_retry(tmp_path: Path, role: str) -> None:
         CC_RAY_BIN=str(ray),
         ROLE=role,
         SLURMD_NODENAME=role,
-        SETUP_COMMAND="echo setup >> calls; if [[ -f once ]]; then exit 17; fi; touch once",
+        SETUP_COMMAND=(
+            "echo setup >> calls; "
+            "if [[ -f once ]]; then echo hook-failed >&2; exit 17; fi; touch once"
+        ),
         RAY_STRICT_SETUP="1",
         BASE_LOG_DIR="runs $trial",
     )
     assert result.returncode == 1, result.stderr
     error = f"[ERROR] Setup command failed on {role} (exit 17); RAY_STRICT_SETUP=1."
-    assert error in result.stderr
+    # The hook may leave stderr full. No trace can precede the recorded error.
+    assert f"hook-failed\n{error}\n" in result.stderr
     assert (tmp_path / "failure-at-log").read_text().strip() == error
     assert (tmp_path / "runs $trial/42-logs/ENDED").exists()
     assert (tmp_path / "calls").read_text().splitlines() == [

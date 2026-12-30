@@ -846,10 +846,13 @@ prepare_ray_cmd=$(cat <<EOF
 
   if [[ -n "\$SETUP_COMMAND_FILE" ]]; then
     echo "[INFO] Running setup command from \$SETUP_COMMAND_FILE..."
+    # With bash -x, even recording the hook's exit status can block on stderr
+    # while the driver exits. Publish the failure before any such write.
+    setup_flags=\$-
+    set +x
     bash "\$SETUP_COMMAND_FILE" || {
       setup_rc=\$?
       if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
-        # The driver can exit while a worker is blocked writing to stderr.
         setup_error="[ERROR] Setup command failed on \${SLURMD_NODENAME:-\$HOSTNAME} (exit \$setup_rc); RAY_STRICT_SETUP=1."
         printf '%s\n' "\$setup_error" >> "\$LOG_DIR/SETUP_FAILED"
         touch "\$LOG_DIR/ENDED"
@@ -857,6 +860,7 @@ prepare_ray_cmd=$(cat <<EOF
         exit 1
       fi
     }
+    if [[ \$setup_flags == *x* ]]; then set -x; fi
   fi
 
   hash -r  # Setup may have installed the same command earlier on PATH.
