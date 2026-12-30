@@ -157,7 +157,10 @@ def test_ray_commands(
 
 
 @pytest.mark.parametrize("role", ["head", "worker"])
-def test_strict_setup_on_retry(tmp_path: Path, role: str) -> None:
+@pytest.mark.parametrize("failure,status", [("exit 17", 17), ('kill -KILL "$$"', 137)])
+def test_strict_setup_on_retry(
+    tmp_path: Path, role: str, failure: str, status: int
+) -> None:
     ray = tmp_path / "ray-cli"
     ray.write_text('#!/bin/bash\necho "$1" >> calls\n[[ $1 == stop ]]\n')
     ray.chmod(0o755)
@@ -180,14 +183,16 @@ def test_strict_setup_on_retry(tmp_path: Path, role: str) -> None:
         SLURMD_NODENAME=role,
         SETUP_COMMAND=(
             "echo setup >> calls; "
-            "if [[ -f once ]]; then echo hook-failed >&2; exit 17; fi; touch once"
+            f"if [[ -f once ]]; then echo hook-failed >&2; {failure}; fi; touch once"
         ),
         RAY_STRICT_SETUP="1",
         BASE_LOG_DIR="runs $trial",
     )
     assert result.returncode == 1, result.stderr
-    error = f"[ERROR] Setup command failed on {role} (exit 17); RAY_STRICT_SETUP=1."
-    # The hook may leave stderr full. No trace can precede the recorded error.
+    error = (
+        f"[ERROR] Setup command failed on {role} (exit {status}); RAY_STRICT_SETUP=1."
+    )
+    # A trace or Bash signal diagnostic could block on the hook's full stderr.
     assert f"hook-failed\n{error}\n" in result.stderr
     assert (tmp_path / "failure-at-log").read_text().strip() == error
     assert (tmp_path / "runs $trial/42-logs/ENDED").exists()
@@ -471,6 +476,25 @@ def test_reject_slurm_patterns_in_resolved_log_dir(
         for line in result.stderr.splitlines()
     )
     assert not (batch_dir / "logs").exists()
+
+
+@pytest.mark.parametrize("directory", ["batch,trial", "batch:trial"])
+def test_sandbox_rejects_mount_separators_in_resolved_log_dir(
+    tmp_path: Path, directory: str
+) -> None:
+    batch_dir = tmp_path / directory
+    batch_dir.mkdir()
+    result = _run(
+        batch_dir,
+        "exit 0",
+        BASE_LOG_DIR="logs",
+        SANDBOX_CONTAINER="sandbox",
+        SANDBOX_COMMAND=":",
+    )
+    assert result.returncode != 0
+    assert "sandbox mount" in result.stderr
+    assert not (batch_dir / "logs").exists()
+    assert _run(batch_dir, "exit 0", BASE_LOG_DIR="logs").returncode == 0
 
 
 def test_sandbox_marker_uses_literal_log_path(tmp_path: Path) -> None:

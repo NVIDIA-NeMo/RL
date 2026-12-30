@@ -287,6 +287,11 @@ if [[ "$BASE_LOG_DIR" == *%* || "$BASE_LOG_DIR" == *\\* ]]; then
   echo "[ERROR] Use an absolute BASE_LOG_DIR without '%' or backslashes to avoid Slurm output substitutions." >&2
   exit 1
 fi
+# Pyxis splits the sandbox bind on commas and colons after path expansion.
+if [[ -n "${SANDBOX_CONTAINER:-}" && -n "${SANDBOX_COMMAND:-}" && "$BASE_LOG_DIR" == *[,:]* ]]; then
+  echo "[ERROR] For the sandbox mount, set an absolute BASE_LOG_DIR without commas or colons." >&2
+  exit 1
+fi
 # On a Slurm requeue/restart, suffix the restart count so we don't clobber the
 # previous attempt's logs (and signal files) under the same job ID.
 if [[ -n "${SLURM_RESTART_COUNT:-}" ]]; then
@@ -850,16 +855,24 @@ prepare_ray_cmd=$(cat <<EOF
     # while the driver exits. Publish the failure before any such write.
     setup_flags=\$-
     set +x
-    bash "\$SETUP_COMMAND_FILE" || {
-      setup_rc=\$?
-      if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
+    if [[ "$RAY_STRICT_SETUP" == "1" ]]; then
+      # Preserve hook stderr, but keep Bash's signal diagnostic from blocking
+      # the failure markers if the hook fills the pipe and is then killed.
+      (
+        exec {hook_stderr}>&2 2>/dev/null
+        bash "\$SETUP_COMMAND_FILE" 2>&"\$hook_stderr" {hook_stderr}>&-
+        exit \$?
+      ) || {
+        setup_rc=\$?
         setup_error="[ERROR] Setup command failed on \${SLURMD_NODENAME:-\$HOSTNAME} (exit \$setup_rc); RAY_STRICT_SETUP=1."
         printf '%s\n' "\$setup_error" >> "\$LOG_DIR/SETUP_FAILED"
         touch "\$LOG_DIR/ENDED"
         echo "\$setup_error" >&2
         exit 1
-      fi
-    }
+      }
+    else
+      bash "\$SETUP_COMMAND_FILE" || true
+    fi
     if [[ \$setup_flags == *x* ]]; then set -x; fi
   fi
 
