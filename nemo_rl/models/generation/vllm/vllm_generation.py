@@ -38,6 +38,7 @@ from ray.util.queue import Queue as RayQueue
 
 from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
+from nemo_rl.data_plane.tq_token_sink import drain_cancelled_staging
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
@@ -67,10 +68,7 @@ from nemo_rl.models.generation.vllm.draft_utils import (
     draft_module_sharing_disable_required,
 )
 from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
-from nemo_rl.models.generation.vllm.request_pipeline import (
-    drain_cancelled_staging,
-    rollout_output,
-)
+from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
 from nemo_rl.models.generation.vllm.utils import (
     aggregate_spec_decode_counters,
     assert_reload_refit_config_supported,
@@ -98,7 +96,7 @@ from nemo_rl.weight_sync.membership import RefitMembership
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
-    from nemo_rl.data_plane.interfaces import DataPlaneConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneClient, DataPlaneConfig
     from nemo_rl.models.generation.dynamo.managed_runtime import ManagedDynamoRuntime
 
 logger = logging.getLogger(__name__)
@@ -853,7 +851,11 @@ class VllmGeneration(GenerationInterface):
         return results
 
     def setup_native_sampler_staging(
-        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+        self,
+        *,
+        dp_cfg: "DataPlaneConfig",
+        dp_client: "DataPlaneClient",
+        staging_partition: str,
     ) -> None:
         """Attach native sampler staging to each generation leader and its replacements."""
         ray.get(

@@ -49,6 +49,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
+from nemo_rl.data_plane import tq_token_sink
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted
 from nemo_rl.distributed.virtual_cluster import (
@@ -69,7 +70,6 @@ from nemo_rl.models.generation.vllm import (
     VllmConfig,
     VllmGeneration,
     generation_cut_route,
-    request_pipeline,
     vllm_generation,
 )
 from nemo_rl.models.generation.vllm.config import (
@@ -1237,7 +1237,7 @@ async def test_cancelled_sampler_releases_shard_on_staging_timeout(
         local_asyncio = MagicMock(wraps=asyncio, CancelledError=asyncio.CancelledError)
         local_asyncio.get_running_loop.return_value = clock
         monkeypatch.setattr(vllm_generation, "asyncio", local_asyncio)
-        monkeypatch.setattr(request_pipeline, "asyncio", local_asyncio)
+        monkeypatch.setattr(tq_token_sink, "asyncio", local_asyncio)
 
         def slow_cancel(_proxy: object) -> None:
             clock.time.return_value = 29.0
@@ -1248,7 +1248,7 @@ async def test_cancelled_sampler_releases_shard_on_staging_timeout(
         cancel.side_effect = slow_cancel
         stream.completed.side_effect = finish_late
     else:
-        monkeypatch.setattr(request_pipeline, "_STAGING_DRAIN_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(tq_token_sink, "_STAGING_DRAIN_TIMEOUT_S", 0.01)
         stream.completed.return_value = asyncio.get_running_loop().create_future()
 
     results = generation._async_generate_base(
@@ -3483,7 +3483,7 @@ def test_generation_requires_top_k_for_top_p_replay(
 def test_generation_sampler_replay_requires_vllm(
     backend: str,
 ) -> None:
-    """Only vLLM captures the sampler head; say so before asking for top_k/top_logprobs."""
+    """Replay requires vLLM even when another backend can collect candidates."""
     config = deepcopy(basic_vllm_test_config)
     config.update(
         backend=backend,

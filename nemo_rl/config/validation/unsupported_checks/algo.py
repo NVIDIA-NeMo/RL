@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -660,6 +661,36 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
             suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
         )
+
+    if backend == "sglang" and config.loss_fn.score_centering:
+        if not megatron_enabled:
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="training without Megatron",
+                suggestion="use a Megatron policy or async vLLM generation.",
+            )
+        # SGLang treats -1 as unfiltered sampling and cannot replay filters.
+        if generation["top_k"] not in (None, -1) or generation["top_p"] not in (
+            None,
+            1.0,
+        ):
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="using top-k/top-p sampling",
+                suggestion="set policy.generation.top_k=null and policy.generation.top_p=1.0 and disable sampler replay.",
+            )
+        # SGLang turns temperatures below 1e-6 into greedy decoding.
+        temperature = generation["temperature"]
+        if (
+            not math.isfinite(temperature)
+            or temperature < 1e-6
+            or generation.get("bad_words")
+        ):
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="using greedy sampling or bad_words",
+                suggestion="use a finite temperature >= 1e-6 and no bad_words.",
+            )
 
     if (
         generation.get("dynamo")

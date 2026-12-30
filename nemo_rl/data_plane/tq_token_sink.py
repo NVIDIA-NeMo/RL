@@ -37,12 +37,14 @@ digest-covered; the finalizer checks their shape against the generated length.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import math
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -416,6 +418,51 @@ def _call_dp(dp_client: Any, method_name: str, **kwargs: Any) -> Any:
     if remote is not None:
         return ray.get(remote(**kwargs))
     return method(**kwargs)
+
+
+_STAGING_DRAIN_TIMEOUT_S = 30.0
+
+
+async def drain_cancelled_staging(
+    completion: Awaitable[Any], *, started_at: float | None = None
+) -> None:
+    """Wait for a cancelled sampler write before releasing its TQ index."""
+    pending = asyncio.gather(completion, return_exceptions=True)
+    loop = asyncio.get_running_loop()
+    deadline = (
+        loop.time() if started_at is None else started_at
+    ) + _STAGING_DRAIN_TIMEOUT_S
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            from nemo_rl.experience.failures import SamplerStagingTimeout
+
+            raise SamplerStagingTimeout(
+                f"Sampler staging still unconfirmed {_STAGING_DRAIN_TIMEOUT_S}s after cancellation. "
+                "Stopping training before TQ can reuse the index."
+            )
+        if pending.done():
+            return
+        # A second cancellation must neither cancel the PUT nor reset the deadline.
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait((pending,), timeout=remaining)
+
+
+async def stage_sampler_topk(
+    store: TQStagingStore, key: str, sampler_topk: tuple[torch.Tensor, torch.Tensor]
+) -> None:
+    """Publish one native rollout turn before its staging key can be cleared."""
+    columns = {
+        field: tensor.unsqueeze(0)
+        for field, tensor in zip(SAMPLER_TOPK_FIELDS, sampler_topk, strict=True)
+    }
+    # Finish the PUT before the dispatcher lets the controller clear this key.
+    write = asyncio.create_task(asyncio.to_thread(store.put, key, columns))
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        await drain_cancelled_staging(write)
+        raise
 
 
 class TQStagingStore:

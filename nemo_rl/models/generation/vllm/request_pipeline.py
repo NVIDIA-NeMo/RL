@@ -18,10 +18,7 @@ The worker's ``_serve_rollout`` builds the result; ``rollout_output`` assembles
 its output tensors for ``generate_async``.
 """
 
-import asyncio
 import logging
-from collections.abc import Awaitable
-from contextlib import suppress
 from typing import Any, Optional, cast
 
 import torch
@@ -38,34 +35,6 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
-
-
-_STAGING_DRAIN_TIMEOUT_S = 30.0
-
-
-async def drain_cancelled_staging(
-    completion: Awaitable[Any], *, started_at: float | None = None
-) -> None:
-    """Wait for a cancelled sampler write before releasing its TQ index."""
-    pending = asyncio.gather(completion, return_exceptions=True)
-    loop = asyncio.get_running_loop()
-    deadline = (
-        loop.time() if started_at is None else started_at
-    ) + _STAGING_DRAIN_TIMEOUT_S
-    while True:
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            from nemo_rl.experience.failures import SamplerStagingTimeout
-
-            raise SamplerStagingTimeout(
-                f"Sampler staging still unconfirmed {_STAGING_DRAIN_TIMEOUT_S}s after cancellation. "
-                "Stopping training before TQ can reuse the index."
-            )
-        if pending.done():
-            return
-        # A second cancellation must neither cancel the PUT nor reset the deadline.
-        with suppress(asyncio.CancelledError):
-            await asyncio.wait((pending,), timeout=remaining)
 
 
 def _selected_logprobs(completion: Any) -> list[float]:

@@ -28,6 +28,8 @@ from typing import Any, TypedDict
 
 import torch
 
+# Allow tiny positive log probabilities from floating-point rounding.
+MAX_SAMPLER_LOGPROB = 1e-5
 VLLM_LOGPROB_FLOOR = -9999.0
 
 
@@ -116,7 +118,7 @@ def extract_score_centering_samples(
                 or not isinstance(lp, Real)
                 or math.isnan(lp)
                 or (float(lp) < min_logprob and lp != -math.inf)
-                or float(lp) > 1e-5
+                or float(lp) > MAX_SAMPLER_LOGPROB
             ):
                 raise ValueError("Invalid sampler top-k token id or log probability")
     ranked = [
@@ -230,7 +232,7 @@ def _sampler_head(
         (token_ids < 0).any()
         or (token_ids > torch.iinfo(torch.int32).max).any()
         or logprobs.isnan().any()
-        or (logprobs > 1e-5).any()
+        or (logprobs > MAX_SAMPLER_LOGPROB).any()
     ):
         raise ValueError("Invalid sampler top-k token id or log probability")
     if not torch.equal(
@@ -240,6 +242,13 @@ def _sampler_head(
         raise RuntimeError("vLLM logprob rows do not start with the sampled tokens")
     head_ids = token_ids[:, 1:]
     head_logprobs = logprobs[:, 1:]
+    return validate_sampler_head(head_ids, head_logprobs)
+
+
+def validate_sampler_head(
+    head_ids: torch.Tensor, head_logprobs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check unique candidate IDs and probability mass without renormalizing."""
     sorted_ids = head_ids.sort(dim=1).values
     if (sorted_ids[:, 1:] == sorted_ids[:, :-1]).any():
         raise ValueError("Sampler top-k token ids must be unique")

@@ -33,7 +33,7 @@ from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RAN
 
 if TYPE_CHECKING:
     from nemo_rl.data.captured_media import MediaColumnSpec
-    from nemo_rl.data_plane.interfaces import DataPlaneConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneClient, DataPlaneConfig
 
 # Routed-expert index tensors ([seq, layers, topk]) are carried in the narrowest
 # signed dtype that fits ids 0..num_experts-1 plus the -1 missing-route sentinel:
@@ -688,11 +688,19 @@ class GenerationInterface(ABC):
         )
 
     def setup_native_sampler_staging(
-        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+        self,
+        *,
+        dp_cfg: "DataPlaneConfig",
+        dp_client: "DataPlaneClient",
+        staging_partition: str,
     ) -> None:
-        """Stage native rollout sampler candidates in the data plane."""
+        """Set up native candidate writes where the generation result is received.
+
+        The controller can use its existing client. Remote generation workers
+        build their own clients from the config.
+        """
         raise NotImplementedError(
-            f"Native sampler staging is not supported by {type(self).__name__}"
+            f"{type(self).__name__} does not support native sampler staging"
         )
 
     def setup_token_capture(

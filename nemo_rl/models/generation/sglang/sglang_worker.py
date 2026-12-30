@@ -38,6 +38,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _check_sampler_head_size(server_args: "ServerArgs", top_logprobs: int) -> None:
+    """Check the serving model's output vocabulary before SGLang starts."""
+    if top_logprobs:
+        vocab_size = server_args.get_model_config().vocab_size
+        if top_logprobs > vocab_size:
+            raise ValueError(
+                f"policy.generation.top_logprobs={top_logprobs} exceeds the "
+                f"SGLang model vocabulary size ({vocab_size})."
+            )
+
+
 def _launch_server_with_parent_guard(
     server_args: "ServerArgs", parent_pid: int
 ) -> None:
@@ -111,6 +122,7 @@ class SGLangGenerationWorker:
         )
 
         server_args = ServerArgs(**server_args_dict)
+        _check_sampler_head_size(server_args, self.sglang_cfg.get("top_logprobs", 0))
         multiprocessing.set_start_method("spawn", force=True)
         server_args.host = server_args.host.strip("[]")
         p = multiprocessing.Process(

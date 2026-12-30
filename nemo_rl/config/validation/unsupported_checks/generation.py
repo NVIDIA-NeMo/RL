@@ -871,12 +871,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and top_logprobs > 0
-        and backend != "vllm"
+        and backend not in ("vllm", "sglang")
     ):
         raise_unsupported_feature(
             feature="policy.generation.top_logprobs > 0",
             condition=f"using {backend} generation in SingleController",
-            suggestion="set policy.generation.backend=vllm.",
+            suggestion="use vLLM or native SGLang score centering.",
         )
 
     # sampler replay backend
