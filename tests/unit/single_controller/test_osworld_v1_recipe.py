@@ -161,6 +161,32 @@ def test_osworld_v1_recipe_composes_to_initial_cc_envelope(monkeypatch):
     assert config.data["default"]["repeat"] == 1
 
 
+@pytest.mark.parametrize("recipe", [SMOKE_CONFIG, TRAIN_CONFIG])
+@pytest.mark.parametrize("layout", ["cc_chat", "osworld"])
+def test_vllm_accepts_the_resolved_gym_image_window(
+    monkeypatch: pytest.MonkeyPatch, recipe: Path, layout: str
+) -> None:
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/omni")
+    monkeypatch.setenv("NANO_OMNI_CHAT_TEMPLATE", "/models/omni/template")
+    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/train.jsonl")
+    monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", layout)
+    if layout == "cc_chat":
+        monkeypatch.setenv("OSWORLD_CC_MAX_ACTIVE_IMAGES", "24")
+    else:
+        monkeypatch.setenv("OSWORLD_HISTORY_HIGH_WATER", "25")
+
+    config = _load_training_recipe([], config_path=recipe)
+    gym = _resolve_gym_config(config)
+    agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
+    window = (
+        agent.agent_kwargs.cc_max_active_images
+        if agent.agent_kwargs.history_layout == "cc_chat"
+        else agent.history_policy.params.high_water
+    )
+    limit = config.policy["generation"]["vllm_kwargs"]["limit_mm_per_prompt"]["image"]
+    assert limit >= window > 20
+
+
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_osworld_eval_recipe_uses_current_grpo_config(
     monkeypatch, checkpoint, tmp_path

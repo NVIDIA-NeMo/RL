@@ -151,6 +151,15 @@ class MasterConfig(BaseModel, extra="allow"):
     checkpointing: CheckpointingConfig
 
     @model_validator(mode="after")
+    def _check_optimizer_resume(self) -> "MasterConfig":
+        if not self.checkpointing.load_optimizer:
+            raise ValueError(
+                "Flow GRPO restores optimizer state with the policy. "
+                "Leave checkpointing.load_optimizer=true."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _kl_requires_lora(self) -> "MasterConfig":
         if self.loss_fn.beta > 0 and not self.policy.lora_cfg.enabled:
             raise ValueError(

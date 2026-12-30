@@ -1264,6 +1264,7 @@ def setup(
             optimizer_path=optimizer_path,
             init_optimizer=True,
             init_reference_model=init_reference_model,
+            require_resume=grpo_config.resume_mode == "required",
             **extra_policy_kwargs,
         )
         p.debug_payload_metrics = grpo_config.debug_payload_metrics
@@ -4729,7 +4730,7 @@ def validate(
 
             batch_rewards = val_batch["total_reward"].tolist()
             total_rewards.extend(batch_rewards)
-            mean_length = gen_metrics.get("mean_gen_tokens_per_sample")
+            mean_length = gen_metrics.get(MEAN_GEN_TOKENS_PER_SAMPLE_KEY)
             if mean_length is None:
                 total_length_tokens = None
             elif total_length_tokens is not None:
@@ -4753,7 +4754,7 @@ def validate(
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
         if avg_length is None:
-            val_metrics.pop("mean_gen_tokens_per_sample", None)
+            val_metrics.pop(MEAN_GEN_TOKENS_PER_SAMPLE_KEY, None)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 

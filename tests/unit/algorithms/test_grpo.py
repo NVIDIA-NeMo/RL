@@ -121,7 +121,7 @@ from nemo_rl.environments.interfaces import (
     EnvironmentInterface,
     EnvironmentReturn,
 )
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import NemoGym, should_use_nemo_gym
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience import rollouts as rollouts_mod
 from nemo_rl.experience.interfaces import (
@@ -151,6 +151,7 @@ from nemo_rl.utils.timer import Timer
 from tests.unit.algorithms.utils import (
     create_mock_batch,
 )
+from tests.unit.osworld_gym_contract import scored_context_stop
 
 
 def _mock_policy_generation() -> MagicMock:
@@ -4467,13 +4468,16 @@ def test_resume_validation_requires_initial_validation(mock_grpo_components):
 
 
 @pytest.mark.parametrize("load_optimizer", [False, True, None])
+@pytest.mark.parametrize("require_resume", [False, True])
 def test_setup_restores_optimizer_by_default_and_supports_weights_only(
     mock_grpo_components: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     load_optimizer: bool | None,
+    require_resume: bool,
 ) -> None:
     config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "required" if require_resume else "auto"
     config.grpo.val_period = 0
     config.grpo.batch_multiplier = 1
     config.data.update(shuffle=False, num_workers=0)
@@ -4513,6 +4517,7 @@ def test_setup_restores_optimizer_by_default_and_supports_weights_only(
     checkpointer.get_resume_paths.assert_called_once_with(checkpoint)
     policy_init.assert_called_once()
     kwargs = policy_init.call_args.kwargs
+    assert kwargs["require_resume"] is require_resume
     assert kwargs["weights_path"] == weights
     assert kwargs["optimizer_path"] == (None if load_optimizer is False else optimizer)
 
@@ -8357,13 +8362,22 @@ class TestValidateFunction:
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
+    @pytest.mark.nemo_gym
     @pytest.mark.parametrize("log_tables", [True, False])
+    @pytest.mark.parametrize(
+        ("policy", "score", "accuracy", "pass_k"),
+        [("fail", 0.0, 0.25, 0.5), ("evaluate", 1.0, 0.375, 1.0)],
+    )
     def test_gym_validation_keeps_scored_context_stops_in_order(
-        self, mock_grpo_components, monkeypatch, log_tables
-    ):
-        from nemo_rl.environments.nemo_gym import NemoGym
-        from nemo_rl.experience import rollouts
-
+        self,
+        mock_grpo_components: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        log_tables: bool,
+        policy: str,
+        score: float,
+        accuracy: float,
+        pass_k: float,
+    ) -> None:
         config = mock_grpo_components["master_config"]
         config.grpo.val_batch_size = config.grpo.max_val_samples = 2
         config.grpo.val_num_generations_per_prompt = 4
@@ -8381,25 +8395,15 @@ class TestValidateFunction:
             }
         )
         env = object.__new__(NemoGym.__ray_metadata__.modified_class)
-        rewards = [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        rewards = [1.0, 1.0, 0.0, 0.0, score, 0.0, 0.0, 0.0]
+        stop = scored_context_stop(policy=policy, score=score)
 
         async def stream(buckets, *_args):
             [(label, _, rows)] = buckets
             for i in (0, 4, 5, 6, 1, 7, 2, 3):
                 if i == 4:
                     result = env._postprocess_nemo_gym_to_nemo_rl_result(
-                        rows[i],
-                        {
-                            "reward": rewards[i],
-                            "response": {"output": [{"type": "message"}]},
-                            "responses_create_params": {"input": []},
-                            "verifier_metadata": {
-                                "osworld_termination_reason": "context_limit_reached"
-                            },
-                            "evaluation_completed": True,
-                            "runtime_eligible": True,
-                        },
-                        None,
+                        rows[i], stop, None
                     )
                 else:
                     prompt = {"role": "user", "token_ids": [1]}
@@ -8416,7 +8420,7 @@ class TestValidateFunction:
                     }
                 yield i, agent, result, None, label
 
-        monkeypatch.setattr(rollouts, "_merge_nemo_gym_instance_streams", stream)
+        monkeypatch.setattr(rollouts_mod, "_merge_nemo_gym_instance_streams", stream)
         monkeypatch.setattr(grpo_mod, "should_use_nemo_gym", lambda _: True)
         monkeypatch.setattr(
             grpo_mod, "should_log_nemo_gym_full_result_tables", lambda **_: log_tables
@@ -8432,9 +8436,12 @@ class TestValidateFunction:
             logger=logger,
         )
         assert logger.log_batched_dict_as_jsonl.call_args.args[0]["rewards"] == rewards
-        assert metrics["accuracy"] == 0.25
-        assert metrics["pass_k"] == 0.5
+        assert metrics["accuracy"] == metrics["desktop/reward/mean"] == accuracy
+        assert metrics["pass_k"] == pass_k
+        assert metrics["desktop/num_groups"] == 2
         assert "avg_length" not in metrics
+        assert "mean_gen_tokens_per_sample" not in metrics
+        assert "desktop/truncation_rate" not in metrics
         assert ("desktop/full_result" in metrics) is log_tables
 
     @pytest.fixture

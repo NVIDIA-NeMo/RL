@@ -4763,6 +4763,80 @@ class TestHandleModelImport:
 class TestSetupModelAndOptimizer:
     """Tests for setup_model_and_optimizer function."""
 
+    @pytest.mark.parametrize(
+        ("required", "resume"),
+        [
+            (True, "missing"),
+            (True, "empty"),
+            (True, "native"),
+            (False, "empty"),
+            (False, "native"),
+        ],
+    )
+    def test_required_resume_never_falls_back_to_pretrained(
+        self, tmp_path: Path, required: bool, resume: str
+    ) -> None:
+        from nemo_rl.models.megatron import setup
+
+        # Exercise Bridge's real checkpoint discovery with a usable pretrained
+        # source present even when the published step contains no policy.
+        pretrained = tmp_path / "pretrained"
+        pretrained.mkdir()
+        (pretrained / "latest_checkpointed_iteration.txt").write_text("1\n")
+        weights = tmp_path / "step_3" / "policy" / "weights"
+        if resume != "missing":
+            weights.mkdir(parents=True)
+        if resume == "native":
+            (weights / "latest_checkpointed_iteration.txt").write_text("3\n")
+        cfg = MagicMock()
+        cfg.ft = None
+        cfg.model.make_vocab_size_divisible_by = 128
+        cfg.model.tensor_model_parallel_size = 1
+        cfg.ddp.overlap_param_gather = False
+        cfg.checkpoint = setup._create_checkpoint_config(
+            str(pretrained), str(weights), None
+        )
+        with (
+            patch.object(setup, "GlobalState"),
+            patch.object(setup, "_patch_bridge_signal_handler_for_worker_threads"),
+            patch.object(setup, "initialize_megatron"),
+            patch.object(setup, "set_jit_fusion_options"),
+            patch.object(setup, "init_checkpointing_context"),
+            patch.object(setup, "build_tokenizer"),
+            patch.object(setup, "ProcessGroupCollection"),
+            patch.object(setup, "get_model", return_value=[MagicMock()]) as build,
+            patch.object(setup, "get_attached_draft_model", return_value=None),
+            patch.object(setup, "load_checkpoint") as automatic,
+            patch.object(setup, "_load_checkpoint_from_path") as exact,
+            patch("torch.distributed.barrier"),
+            patch("torch.distributed.all_reduce"),
+            patch("torch.tensor", return_value=MagicMock(item=lambda: 0.0)),
+        ):
+            initialize = partial(
+                setup.setup_model_and_optimizer,
+                policy_cfg={"megatron_cfg": {"freeze_moe_router": False}},
+                megatron_cfg=cfg,
+                load_optimizer=False,
+                require_resume=required,
+            )
+            if required and resume != "native":
+                with pytest.raises(FileNotFoundError, match=str(weights)):
+                    initialize()
+                build.assert_not_called()
+                automatic.assert_not_called()
+                exact.assert_not_called()
+                return
+            initialize()
+        if required:
+            automatic.assert_not_called()
+            exact.assert_called_once()
+            assert exact.call_args.args[0] == str(weights)
+            assert cfg.checkpoint.exit_on_missing_checkpoint
+        else:
+            automatic.assert_called_once()
+            exact.assert_not_called()
+        assert cfg.checkpoint.pretrained_checkpoint == str(pretrained)
+
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup.GlobalState")
     @patch("nemo_rl.models.megatron.setup.initialize_megatron")

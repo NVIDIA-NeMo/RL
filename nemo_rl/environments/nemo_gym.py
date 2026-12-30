@@ -866,18 +866,34 @@ def refresh_osworld_trajectory_identity(row: dict[str, Any]) -> None:
 
 def _scored_context_stop(row: dict, result: dict) -> bool:
     """Gym can score a context-limit stop even if no model response was captured."""
-    metadata = result.get("verifier_metadata")
     reward = result.get("reward")
-    return (
+    if not (
         row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True
-        and isinstance(metadata, Mapping)
-        and metadata.get("osworld_termination_reason") == "context_limit_reached"
         and result.get("evaluation_completed") is True
         and result.get("runtime_eligible") is True
+        and result.get("mask_sample", False) is False
         and isinstance(reward, (float, int))
         and not isinstance(reward, bool)
         and math.isfinite(reward)
-    )
+    ):
+        return False
+
+    # The fail policy turns overflow into an injected FAIL. Only the last
+    # step distinguishes it from a parser failure or an ordinary agent FAIL.
+    match result.get("verifier_metadata"):
+        case {"osworld_termination_reason": "context_limit_reached"}:
+            return True
+        case {
+            "osworld_termination_reason": "agent_fail",
+            "osworld_episode_end": "forced_fail",
+            "osworld_steps": [
+                *_,
+                {"info": {"agent": {"forced_terminal": "context_limit"}}},
+            ],
+        }:
+            return True
+        case _:
+            return False
 
 
 def _mask_undrained_receipt(receipt: dict) -> dict:

@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 import torch
@@ -2735,7 +2735,11 @@ class _NoOpTrainer:
         del loss_fn
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta, train_fields
 
@@ -2771,12 +2775,18 @@ class _LpRecordingTrainer(_NoOpTrainer):
         self.calls.append("prepare_for_training")
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta, train_fields
         self.calls.append("train")
 
-    def get_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         del meta
 
 
@@ -2786,16 +2796,24 @@ class _LogprobRecordingTrainer(_NoOpTrainer):
         self.reference_logprob_calls = 0
         self.train_fields_calls: list[tuple[str, ...]] = []
 
-    def get_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         del meta
         self.policy_logprob_calls += 1
 
-    def get_reference_policy_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_reference_policy_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         del meta
         self.reference_logprob_calls += 1
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta
         self.train_fields_calls.append(train_fields)
@@ -2811,7 +2829,9 @@ class _OrderRecordingTrainer(_NoOpTrainer):
         del keep_train_buffers
         self.calls.append("policy.prepare_for_lp_inference")
 
-    def get_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         del meta
         self.calls.append("policy.get_logprobs_from_meta")
 
@@ -2836,7 +2856,11 @@ class _EpochRecordingTrainer(_OrderRecordingTrainer):
         self.calls.append("policy.begin_train_step")
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta, train_fields
         self.calls.append("policy.train_microbatches_from_meta")
@@ -2856,7 +2880,11 @@ class _StepMetricRecordingTrainer(_NoOpTrainer):
         self._events.append("begin_train_step")
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta, train_fields
         self._events.append("train_microbatches")
@@ -3416,7 +3444,11 @@ class _LosingTrainer(_NoOpTrainer):
         self.ctrl = None
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         del meta, train_fields
         self.ctrl._step_assembler.credit_shortfall(None)
@@ -3483,7 +3515,9 @@ def test_unstamped_losses_preserve_selected_groups(
             def __init__(self) -> None:
                 self.chunks = 0
 
-            def train_microbatches_from_meta(self, meta, *, train_fields) -> None:
+            def train_microbatches_from_meta(
+                self, meta, *, train_fields, stop_event: threading.Event
+            ) -> None:
                 self.chunks += 1
                 if self.chunks == 1 and when == "training":
                     credited = threading.Event()
@@ -3937,7 +3971,7 @@ def test_train_pump_skips_empty_chunk_and_trains_later_valid_chunk(
     assert trainer.prepare_for_training.call_count == 2
     trainer.begin_train_step.assert_called_once_with(None)
     trainer.train_microbatches_from_meta.assert_called_once_with(
-        valid_meta, train_fields=ctrl._train_fields
+        valid_meta, train_fields=ctrl._train_fields, stop_event=ANY
     )
     trainer.finish_train_step.assert_called_once_with()
     assert ctrl._train_steps == 1
@@ -4397,10 +4431,9 @@ def test_train_pump_collects_generation_metrics_at_step_boundaries(
         assert train_metrics["vllm/spec_acceptance_rate"] == pytest.approx(0.8)
 
 
-@pytest.mark.parametrize("row_cap,expected_rows", [(None, [12]), (4, [4, 4, 4])])
-def test_train_pump_logs_actual_policy_fanouts(
-    monkeypatch: pytest.MonkeyPatch, row_cap: int | None, expected_rows: list[int]
-) -> None:
+def _policy_fanout_controller(
+    monkeypatch: pytest.MonkeyPatch, row_cap: int | None
+) -> tuple[Any, TQPolicy]:
     meta = KVBatchMeta(
         partition_id="rollout_data",
         task_name="train",
@@ -4439,10 +4472,22 @@ def test_train_pump_logs_actual_policy_fanouts(
         ),
     )
     ctrl._trainer.begin_train_step = policy.begin_train_step
+    ctrl._trainer.get_logprobs_from_meta = policy.get_logprobs_from_meta
+    ctrl._trainer.get_reference_policy_logprobs_from_meta = (
+        policy.get_reference_policy_logprobs_from_meta
+    )
     ctrl._trainer.train_microbatches_from_meta = MagicMock(
         wraps=policy.train_microbatches_from_meta
     )
     ctrl._trainer.finish_train_step = policy.finish_train_step
+    return ctrl, policy
+
+
+@pytest.mark.parametrize("row_cap,expected_rows", [(None, [12]), (4, [4, 4, 4])])
+def test_train_pump_logs_actual_policy_fanouts(
+    monkeypatch: pytest.MonkeyPatch, row_cap: int | None, expected_rows: list[int]
+) -> None:
+    ctrl, policy = _policy_fanout_controller(monkeypatch, row_cap)
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
@@ -4454,6 +4499,50 @@ def test_train_pump_logs_actual_policy_fanouts(
     train_log = ctrl._logger.log_metrics.call_args_list[0]
     assert train_log.kwargs["prefix"] == "train"
     assert train_log.args[0]["policy_train_dispatches"] == len(fanouts)
+
+
+@pytest.mark.parametrize(
+    "worker_method",
+    [
+        "get_logprobs_presharded",
+        "get_reference_policy_logprobs_presharded",
+        "train_microbatch_presharded",
+    ],
+)
+def test_cancelled_train_pump_stops_policy_fanouts(
+    monkeypatch: pytest.MonkeyPatch, worker_method: str
+) -> None:
+    ctrl, policy = _policy_fanout_controller(monkeypatch, row_cap=4)
+    ctrl._policy_logprobs_required = worker_method == "get_logprobs_presharded"
+    ctrl._reference_logprobs_required = (
+        worker_method == "get_reference_policy_logprobs_presharded"
+    )
+
+    async def cancel_during_first_wait() -> None:
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.Event()
+        release = threading.Event()
+
+        def wait_for_workers(futures: Any) -> None:
+            loop.call_soon_threadsafe(waiting.set)
+            assert release.wait(timeout=5)
+
+        policy.worker_group.get_all_worker_results.side_effect = wait_for_workers
+        pump = asyncio.create_task(ctrl._train_pump())
+        try:
+            await asyncio.wait_for(waiting.wait(), timeout=3)
+            pump.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(pump, timeout=1)
+        finally:
+            release.set()
+
+    # asyncio.run joins the executor, so the count includes any late submissions.
+    asyncio.run(cancel_during_first_wait())
+    submit = policy.worker_group.run_all_workers_sharded_data
+    submit.assert_called_once()
+    assert submit.call_args.args == (worker_method,)
+    assert [m.size for m in submit.call_args.kwargs["meta"]] == [2, 2]
 
 
 def test_train_pump_logs_generation_prefix_restores_with_prefix_cuts(
@@ -5299,13 +5388,19 @@ class _StreamingPPOTrainer(_EpochRecordingTrainer):
         super().begin_train_step(loss_fn)
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         assert self.step_open
         assert not self.gradients_offloaded
         self.gradient_sum += sum(meta.sequence_lengths)
         self.trained_metas.append(meta)
-        super().train_microbatches_from_meta(meta, train_fields=train_fields)
+        super().train_microbatches_from_meta(
+            meta, train_fields=train_fields, stop_event=stop_event
+        )
 
     def finish_train_step(self) -> dict:
         assert self.step_open

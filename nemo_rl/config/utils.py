@@ -269,6 +269,11 @@ def is_validation_enabled(algo: GRPOConfig | PPOConfig) -> bool:
     return algo.val_period > 0 or algo.val_at_start or algo.val_at_end
 
 
+def uses_legacy_grpo_resume(grpo: GRPOConfig | None) -> bool:
+    """Return whether checkpoint discovery or validation needs the legacy GRPO runner."""
+    return grpo is not None and (grpo.val_at_resume or grpo.resume_mode != "auto")
+
+
 def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
     """Return whether validation uses different sampling parameters from training."""
     return any(

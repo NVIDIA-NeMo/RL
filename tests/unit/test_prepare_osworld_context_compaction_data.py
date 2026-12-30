@@ -210,6 +210,18 @@ def test_prepare_rows_preserves_canonical_gym_metadata():
     assert prepared["verifier_metadata"] == source["verifier_metadata"]
 
 
+@pytest.mark.parametrize("invalid_task", [None, "task-8", []])
+def test_explicit_invalid_task_does_not_fall_back_to_outer_id(
+    tmp_path: Path, invalid_task: object
+) -> None:
+    path = tmp_path / "invalid.jsonl"
+    path.write_text(json.dumps(_row("task-8", osworld_task=invalid_task)) + "\n")
+    with pytest.raises(
+        ValueError, match=r"invalid\.jsonl:1: .*osworld_task is not an object"
+    ):
+        prepare.read_jsonl(path)
+
+
 def test_read_jsonl_filters_in_source_order_and_rejects_missing_ids(tmp_path):
     input_path = tmp_path / "osworld.jsonl"
     input_path.write_text(

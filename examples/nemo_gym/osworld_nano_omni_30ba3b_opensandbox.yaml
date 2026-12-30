@@ -93,7 +93,8 @@ policy:
       max_model_len: 49152
       enable_prefix_caching: true
     vllm_kwargs:
-      limit_mm_per_prompt: {image: 20}
+      limit_mm_per_prompt:
+        image: ${max:20,${max:${oc.decode:${oc.env:OSWORLD_HISTORY_HIGH_WATER,10}},${env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.agent_kwargs.cc_max_active_images}}}
       max_num_batched_tokens: 4096
       enable_chunked_prefill: true
     colocated:
@@ -124,7 +125,6 @@ env:
           agent_kwargs:
             history_layout: ${oc.env:OSWORLD_HISTORY_LAYOUT,cc_chat}
             cc_keep_last_groups: ${oc.decode:${oc.env:OSWORLD_CC_KEEP_LAST_GROUPS,2}}
-            cc_max_active_images: ${oc.decode:${oc.env:OSWORLD_CC_MAX_ACTIVE_IMAGES,10}}
             cc_actions_per_chunk: ${oc.decode:${oc.env:OSWORLD_CC_ACTIONS_PER_CHUNK,100}}
             cc_chunk_turns_as_generated: ${oc.decode:${oc.env:OSWORLD_CC_CHUNK_TURNS_AS_GENERATED,true}}
             cc_prompt_token_guard: ${oc.decode:${oc.env:OSWORLD_CC_PROMPT_TOKEN_GUARD,38000}}

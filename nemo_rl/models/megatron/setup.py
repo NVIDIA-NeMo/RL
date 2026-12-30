@@ -24,6 +24,7 @@ import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import fields, is_dataclass, replace
+from functools import partial
 from typing import Any, Callable, Optional, TypeVar, cast
 
 import torch
@@ -2415,7 +2416,11 @@ def setup_model_and_optimizer(
     pre_load_checkpoint_hook: Optional[Callable] = None,
     additional_pre_wrap_hooks: Optional[list[Callable]] = None,
     load_weights: bool = True,
+    *,
+    require_resume: bool = False,
 ):
+    if require_resume and not load_weights:
+        raise ValueError("Required policy resume cannot skip weight loading.")
     state = GlobalState()
     _patch_bridge_signal_handler_for_worker_threads()
     state.cfg = megatron_cfg
@@ -2482,10 +2487,15 @@ def setup_model_and_optimizer(
 
     peft_cfg = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get("peft")
     draft_enabled = "draft" in policy_cfg and policy_cfg["draft"].enabled
-    resume_checkpoint_exists = (
-        megatron_cfg.checkpoint.load is not None
-        and checkpoint_exists(megatron_cfg.checkpoint.load)
+    resume_path = megatron_cfg.checkpoint.load
+    resume_checkpoint_exists = resume_path is not None and checkpoint_exists(
+        resume_path
     )
+    if require_resume and not resume_checkpoint_exists:
+        raise FileNotFoundError(
+            f"Required Megatron policy checkpoint not found at {resume_path!r}. "
+            "Refusing to fall back to pretrained weights."
+        )
     pretrained_checkpoint_exists = (
         megatron_cfg.checkpoint.pretrained_checkpoint is not None
         and checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
@@ -2725,8 +2735,16 @@ def setup_model_and_optimizer(
     if should_load_checkpoint:
         if pre_load_checkpoint_hook is not None:
             pre_load_checkpoint_hook(state, model)
+        # Bridge's automatic loader can switch to pretrained weights if the
+        # resume path disappears. Bind the exact path without changing the
+        # pretrained base used by PEFT and reference-model initialization.
+        if require_resume:
+            megatron_cfg.checkpoint.exit_on_missing_checkpoint = True
+            load_policy = partial(_load_checkpoint_from_path, resume_path)
+        else:
+            load_policy = load_checkpoint
         with _sync_consumed_samples_on_scheduler_load(state, scheduler):
-            load_checkpoint(
+            load_policy(
                 state,
                 model,
                 optimizer,

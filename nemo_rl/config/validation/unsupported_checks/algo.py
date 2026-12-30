@@ -28,6 +28,7 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_megatron_enabled,
     is_validation_enabled,
+    uses_legacy_grpo_resume,
     windowed_can_close_short,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -544,7 +545,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature="policy.is_vlm with streaming",
                 condition="using SingleController with Automodel",
-                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step.",
+                suggestion=(
+                    "set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step "
+                    "and leave policy.train_max_physical_rows_per_dispatch unset or at least "
+                    "policy.train_global_batch_size."
+                ),
             )
 
         if pp_enabled and grpo is not None and streaming:
@@ -714,7 +719,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # checkpoint source and validation
-    if grpo is not None and (grpo.val_at_resume or grpo.resume_mode != "auto"):
+    if uses_legacy_grpo_resume(grpo):
         raise_unsupported_feature(
             feature="grpo.val_at_resume=true or a non-default grpo.resume_mode",
             condition="using SingleController",

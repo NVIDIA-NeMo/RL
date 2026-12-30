@@ -865,6 +865,7 @@ class MegatronPolicyWorkerImpl(
         *,
         worker_sharding_annotations: NamedSharding,
         skip_weight_load: bool = False,
+        require_resume: bool = False,
         is_refit_destination: bool = False,
         reserved_http_server_ports: Optional[dict[int, int]] = None,
         **kwargs: Any,
@@ -1059,6 +1060,7 @@ class MegatronPolicyWorkerImpl(
             init_optimizer,
             pre_load_checkpoint_hook=getattr(self, "_pre_load_checkpoint_hook", None),
             load_weights=not skip_weight_load,
+            require_resume=require_resume,
         )
 
         self.mcore_state = model_and_optimizer_state.state

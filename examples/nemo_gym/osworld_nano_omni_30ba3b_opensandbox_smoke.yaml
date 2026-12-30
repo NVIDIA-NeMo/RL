@@ -109,7 +109,6 @@ policy:
     max_new_tokens: ${oc.decode:${oc.env:OSWORLD_MAX_NEW_TOKENS,4096}}
     temperature: ${oc.decode:${oc.env:OSWORLD_TEMPERATURE,1.0}}
     top_p: ${oc.decode:${oc.env:OSWORLD_TOP_P,1.0}}
-    bad_words: ["<image>", "<img>", "</img>"]
     vllm_cfg:
       tensor_parallel_size: 2
       pipeline_parallel_size: 1
@@ -133,9 +132,9 @@ policy:
       attention_backend: ${oc.env:OSWORLD_VLLM_ATTENTION_BACKEND,TRITON_ATTN}
       mm_encoder_attn_backend: ${oc.env:OSWORLD_VLLM_MM_ENCODER_ATTN_BACKEND,TORCH_SDPA}
       gdn_prefill_backend: ${oc.env:OSWORLD_VLLM_GDN_PREFILL_BACKEND,triton}
-      # Gym includes the current screenshot before compacting the next prompt.
+      # cc_chat has its own image window and ignores the hysteresis policy.
       limit_mm_per_prompt:
-        image: ${oc.decode:${oc.env:OSWORLD_HISTORY_HIGH_WATER,10}}
+        image: ${max:${oc.decode:${oc.env:OSWORLD_HISTORY_HIGH_WATER,10}},${env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent.agent_kwargs.cc_max_active_images}}
       mm_processor_cache_gb: 0
       max_num_batched_tokens: 4096
       mamba_ssm_cache_dtype: float32
@@ -173,6 +172,7 @@ env:
       responses_api_agents:
         osworld_agent:
           agent_kwargs:
+            cc_max_active_images: ${oc.decode:${oc.env:OSWORLD_CC_MAX_ACTIVE_IMAGES,10}}
             # The scored call must be in returned history even on parser exhaustion.
             train_invalid_terminal_call: ${oc.decode:${oc.env:OSWORLD_TRAIN_INVALID_TERMINAL_CALL,true}}
             unterminated_episode_policy: ${oc.env:OSWORLD_UNTERMINATED_EPISODE_POLICY,fail}
@@ -225,7 +225,7 @@ logger:
   tensorboard_enabled: true
   monitor_gpus: true
   wandb:
-    name: osworld-v1-cc-k2-smoke
+    name: osworld-v1-cc-k1-smoke
 
 cluster:
   gpus_per_node: 8

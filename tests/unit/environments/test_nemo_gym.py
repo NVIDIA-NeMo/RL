@@ -2462,12 +2462,28 @@ def test_nemo_gym_postprocess_no_generation_data_raises():
     [
         {"runtime_eligible": False},
         {"evaluation_completed": False},
+        {"mask_sample": True},
         {"verifier_metadata": {}},
         {"reward": float("nan")},
         {"reward": False},
     ],
 )
-def test_scored_context_limit_requires_valid_evidence_and_validation(change):
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"osworld_termination_reason": "context_limit_reached"},
+        {
+            "osworld_termination_reason": "agent_fail",
+            "osworld_episode_end": "forced_fail",
+            "osworld_steps": [
+                {"info": {"agent": {"forced_terminal": "context_limit"}}}
+            ],
+        },
+    ],
+)
+def test_scored_context_limit_requires_valid_evidence_and_validation(
+    change: dict, metadata: dict
+) -> None:
     from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
 
     actor = NemoGym.__ray_metadata__.modified_class
@@ -2478,12 +2494,53 @@ def test_scored_context_limit_requires_valid_evidence_and_validation(change):
         "runtime_eligible": True,
         "evaluation_completed": True,
         "reward": 0.0,
-        "verifier_metadata": {"osworld_termination_reason": "context_limit_reached"},
+        "verifier_metadata": metadata,
     }
     row = {NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True}
     for request, result in (({}, reply), (row, reply | change)):
         with pytest.raises(ValueError, match="no generation data"):
             env._postprocess_nemo_gym_to_nemo_rl_result(request, result, None)
+
+
+@pytest.mark.parametrize(
+    ("end", "steps"),
+    [
+        ("forced_fail", None),
+        ("forced_fail", []),
+        ("forced_fail", [{"info": None}]),
+        (
+            "forced_fail",
+            [{"info": {"agent": {"forced_terminal": "model_response_invalid"}}}],
+        ),
+        (
+            "forced_fail",
+            [{"info": {"agent": {"forced_terminal": "context_limit"}}}, {}],
+        ),
+        ("agent_fail", [{"info": {"agent": {"forced_terminal": "context_limit"}}}]),
+    ],
+)
+def test_scored_context_stop_rejects_other_agent_failures(
+    end: str, steps: list[dict] | None
+) -> None:
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
+    env = object.__new__(NemoGym.__ray_metadata__.modified_class)
+    reply = {
+        "response": {"output": []},
+        "responses_create_params": {"input": []},
+        "runtime_eligible": True,
+        "evaluation_completed": True,
+        "reward": 0.0,
+        "verifier_metadata": {
+            "osworld_termination_reason": "agent_fail",
+            "osworld_episode_end": end,
+            "osworld_steps": steps,
+        },
+    }
+    with pytest.raises(ValueError, match="no generation data"):
+        env._postprocess_nemo_gym_to_nemo_rl_result(
+            {NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True}, reply, None
+        )
 
 
 def test_nemo_gym_postprocess_no_generation_data_chat_template_failure():

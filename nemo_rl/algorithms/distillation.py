@@ -35,9 +35,12 @@ from nemo_rl.algorithms.loss import (
     DistillationLossFn,
 )
 from nemo_rl.algorithms.metric_utils import (
+    MEAN_GEN_TOKENS_PER_SAMPLE_KEY,
     TOTAL_FLOPS_KEY,
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
+    VALIDATION_ACCURACY_KEY,
+    VALIDATION_AVG_LENGTH_KEY,
 )
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.config.utils import get_inference_resources
@@ -1274,7 +1277,7 @@ def validate(
         print(f"▶ Starting validation at step {step}...", flush=True)
 
         total_rewards = []  # Can be any metric. Setted to 'accuracy' by default.
-        total_lengths = []
+        total_lengths: list[float] | None = []
         all_message_logs = []  # Collect all message logs
 
         max_batches = (
@@ -1337,7 +1340,13 @@ def validate(
             rewards = val_batch["total_reward"]
 
             total_rewards.extend(rewards.tolist())
-            total_lengths.append(gen_metrics["mean_gen_tokens_per_sample"])
+            mean_length = gen_metrics.get(MEAN_GEN_TOKENS_PER_SAMPLE_KEY)
+            if mean_length is None:
+                # A scored Gym stop may have no tokens. A partial mean would
+                # describe a different population from the reported accuracy.
+                total_lengths = None
+            elif total_lengths is not None:
+                total_lengths.append(mean_length)
 
             # Collect message logs for later display
             to_env = [
@@ -1353,15 +1362,15 @@ def validate(
         accuracy = (
             sum(total_rewards) / len(total_rewards) if len(total_rewards) > 0 else 0
         )
-        avg_length = (
-            sum(total_lengths) / len(total_lengths) if len(total_lengths) > 0 else 0
-        )
-
-        val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
-            **aggregate_rollout_metrics(validation_rollout_metrics),
-        }
+        val_metrics = aggregate_rollout_metrics(validation_rollout_metrics)
+        val_metrics[VALIDATION_ACCURACY_KEY] = accuracy
+        if total_lengths is None:
+            val_metrics.pop(MEAN_GEN_TOKENS_PER_SAMPLE_KEY, None)
+            val_metrics.pop(VALIDATION_AVG_LENGTH_KEY, None)
+        else:
+            val_metrics[VALIDATION_AVG_LENGTH_KEY] = (
+                sum(total_lengths) / len(total_lengths) if total_lengths else 0
+            )
 
         # Print sample conversations only once at the end of validation
         try:
@@ -1393,7 +1402,8 @@ def validate(
     # Print summary of validation results
     print("\n📊 Validation Results:")
     print(f"    • Accuracy: {accuracy:.4f}")
-    print(f"    • Average response length: {avg_length:.1f} tokens")
+    if (avg_length := val_metrics.get(VALIDATION_AVG_LENGTH_KEY)) is not None:
+        print(f"    • Average response length: {avg_length:.1f} tokens")
     print(f"    • Samples processed: {len(total_rewards)}", flush=True)
 
     # Print timing information

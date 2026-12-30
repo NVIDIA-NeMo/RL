@@ -152,7 +152,7 @@ In the SingleController the rollout pump advances the epoch on its own clock, so
 Most algorithms open their step inside `nemo_rl.telemetry.instrumentation.iteration_scope`, which stamps `rl.iteration` on every span started within it **in the driver process**. So the step umbrella, the leaves under it and the checkpoint span all carry the same value, and `rl.iteration = 412` selects the driver's whole step rather than the step span alone. `async_ppo_train`, `xtoken_off_policy_distillation_train` and `mpo_train` do not open the scope yet, so their spans carry no `rl.iteration`.
 
 A span that passes `rl.iteration` itself keeps its own value — lens sets the caller's attributes after the span starts, so they overwrite the scope's value.
-`rl.<algo>.evaluate` does exactly that, because validation also runs once before training starts, where it reports `rl.iteration = 0`: a sentinel for "no step has run yet".
+`rl.<algo>.evaluate` does exactly that. Initial validation on a fresh run reports `rl.iteration = 0` because no step has run yet. When `grpo.val_at_resume` is enabled, initial validation on a resumed GRPO run reports the restored training step.
 
 Two kinds of span are deliberately outside the scope. `rl.<algo>.job` wraps the whole run and belongs to no single step. `rl.sc.generate_and_push` runs on the rollout pump's own clock rather than the training loop's, so it carries `rl.target_step` — the step it is generating *for* — instead.
 

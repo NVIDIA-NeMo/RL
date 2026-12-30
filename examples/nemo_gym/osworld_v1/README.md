@@ -55,6 +55,11 @@ The Gym profile supplies the rest: up to 150 agent steps, temperature 1.0,
 top_p 1.0, and 8 concurrent rollouts (`OSWORLD_MAX_PARALLEL_ROLLOUTS`; the
 validated run used 128 sandboxes with 16 prompt groups in flight).
 
+For training with `returned_history` and the `fail` policy, keep
+`OSWORLD_TRAIN_INVALID_TERMINAL_CALL=true`. If parsing exhausts all attempts,
+the last call receives the score and must be present in the training history.
+The evaluation recipes do not train on these calls.
+
 ## 1. Prerequisites and dependencies
 
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
@@ -135,7 +140,7 @@ Set these variables before launching a recipe:
 - `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
 - `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`: Gym resolves both variables during startup. On a pool with authentication disabled, export an empty `OPENSANDBOX_API_KEY` instead of leaving it unset. `OSWORLD_POOL_REF` defaults to `osworld-kvm`.
-- `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
+- `OSWORLD_RESULTS_DIR`: log directory (optional; defaults to recipe `logs/...`). Smoke and non-saving training also look for existing steps under `<results>/checkpoints`. Disabling saves does not disable automatic resume. For a fresh run, point `checkpointing.checkpoint_dir` at an empty directory.
 
 ## 4. Launch training
 
@@ -153,7 +158,7 @@ uv run --no-sync examples/run_single_controller.py \
 Use these files in `examples/nemo_gym/`:
 
 - `osworld_nano_omni_30ba3b_opensandbox_smoke.yaml`: one prompt, two generations and one optimizer step. Gym can retry action parsing within each generation. If parsing fails on every attempt, the training profiles keep the final scored call; earlier rejected calls are not loss targets.
-- `osworld_nano_omni_30ba3b_opensandbox.yaml`: four-node B=8/N=8/K=8 training without checkpointing or a save deadline. Allocate enough time to finish all steps.
+- `osworld_nano_omni_30ba3b_opensandbox.yaml`: four-node B=8/N=8/K=8 training without checkpoint writes or a save deadline. Allocate enough time to finish all steps.
 - `osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`: the same training with checkpointing and resume. Set `OSWORLD_CHECKPOINT_MUST_SAVE_BY` (`DD:HH:MM:SS`, default `00:03:40:00`) below the job time limit, leaving time for the current step and checkpoint write. For a second job, reuse the checkpoint directory and set `grpo.max_num_steps` above the saved step.
 
 For multi-node runs, pass the command as `COMMAND` to `ray.sub` inside
@@ -186,7 +191,9 @@ The SFT evaluator uses `grpo.resume_mode: never` so a previous training run
 in the same results directory cannot change the evaluated model. The checkpoint
 evaluator uses `grpo.resume_mode: required`, `checkpointing.load_optimizer: false`
 and `grpo.val_at_resume: true`. It loads the most recent published step and
-fails if `OSWORLD_EVAL_CHECKPOINT_DIR` is empty or points to `step_N` itself.
+fails if `OSWORLD_EVAL_CHECKPOINT_DIR` is empty, points to `step_N` itself,
+or the selected step lacks a loadable Megatron policy under `policy/weights`.
+It never substitutes the pretrained model for missing policy weights.
 Legacy training retains automatic discovery by default.
 
 For a cross-runner smoke test, point

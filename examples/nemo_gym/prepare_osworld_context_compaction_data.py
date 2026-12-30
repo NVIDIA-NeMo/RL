@@ -59,8 +59,8 @@ def osworld_task(row: dict[str, Any]) -> Mapping[str, Any]:
     if not isinstance(verifier_metadata, Mapping):
         raise ValueError("OSWorld row has no verifier_metadata object")
 
-    nested_task = verifier_metadata.get("osworld_task")
-    if nested_task is not None:
+    if "osworld_task" in verifier_metadata:
+        nested_task = verifier_metadata["osworld_task"]
         if not isinstance(nested_task, Mapping):
             raise ValueError(
                 "OSWorld row verifier_metadata.osworld_task is not an object"

@@ -3258,7 +3258,10 @@ def _group_reward_diagnostics(
 
 
 def _nemo_gym_group_metrics(
-    results: list[dict], group_size: int | None = None
+    results: list[dict],
+    group_size: int | None = None,
+    *,
+    include_token_counts: bool = True,
 ) -> dict[str, Any]:
     """Compute metrics shared by both NeMo-Gym rollout implementations.
 
@@ -3271,6 +3274,17 @@ def _nemo_gym_group_metrics(
         return {}
 
     metrics: dict[str, Any] = _group_reward_diagnostics(results, group_size)
+    for key in _SHARED_GENRM_METRICS:
+        values = [
+            float(result["full_result"][key])
+            for result in results
+            if isinstance(result["full_result"].get(key), (bool, int, float))
+        ]
+        if values:
+            metrics.update(calculate_single_metric(values, len(values), key))
+    if not include_token_counts:
+        return metrics
+
     valid_token_counts = [
         result
         for result in results
@@ -3302,14 +3316,6 @@ def _nemo_gym_group_metrics(
             metrics[f"{key}/p05"] = pct(values, 5)
             metrics[f"{key}/p95"] = pct(values, 95)
 
-    for key in _SHARED_GENRM_METRICS:
-        values = [
-            float(result["full_result"][key])
-            for result in results
-            if isinstance(result["full_result"].get(key), (bool, int, float))
-        ]
-        if values:
-            metrics.update(calculate_single_metric(values, len(values), key))
     return metrics
 
 
@@ -3373,17 +3379,48 @@ def nemo_gym_rollout_hit_max_tokens(
     return incomplete_details.get("reason") in _LENGTH_LIMIT_INCOMPLETE_REASONS
 
 
-def _nemo_gym_result_tables(
+def _nemo_gym_result_metrics(
+    results: list[dict],
     agent_to_results: dict[str, list[dict]],
-) -> dict[str, Table]:
-    """Retain per-agent validation results even when token metrics are unavailable."""
-    return {
-        f"{agent}/full_result": Table(
-            data=[[json.dumps(r, separators=(",", ":"))] for r in agent_results],
-            columns=["Full result"],
-        )
-        for agent, agent_results in agent_to_results.items()
-    }
+    *,
+    group_size: int | None,
+    multi_harness: MultiHarnessRoutes | None,
+    log_full_result_tables: bool,
+) -> dict[str, Any]:
+    """Summarize final rewards and agent results independently of token capture."""
+    metrics = calculate_single_metric(
+        [r["full_result"]["reward"] for r in results], len(results), "total_reward"
+    )
+    for agent, agent_results in agent_to_results.items():
+        if group_size:
+            metrics[f"{agent}/num_groups"] = len(agent_results) // group_size
+        for key in set().union(*(result.keys() for result in agent_results)):
+            if key in _SHARED_GENRM_METRICS:
+                continue
+            values = [
+                float(r[key])
+                for r in agent_results
+                if isinstance(r.get(key), (bool, int, float))
+            ]
+            if values:
+                metrics.update(
+                    calculate_single_metric(
+                        values, len(agent_results), f"{agent}/{key}"
+                    )
+                )
+        if log_full_result_tables:
+            metrics[f"{agent}/full_result"] = Table(
+                data=[[json.dumps(r, separators=(",", ":"))] for r in agent_results],
+                columns=["Full result"],
+            )
+
+    if group_size and multi_harness is not None:
+        # A harness of a multi-harness taskset that ran no group counts 0.
+        for taskset in {result["attribution_key"] for result in results}:
+            if taskset is not None and multi_harness.covers(taskset):
+                for agent in multi_harness.agents_for(taskset):
+                    metrics.setdefault(f"{taskset}/{agent}/num_groups", 0)
+    return metrics
 
 
 def _postprocess_single_nemo_gym_group(
@@ -3433,9 +3470,18 @@ def _postprocess_single_nemo_gym_group(
     if all(
         row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True for row in nemo_gym_rows
     ) and any(not result["input_message_log"] for result in results):
-        metrics: dict[str, Any] = _group_reward_diagnostics(results, group_size)
-        if log_full_result_tables:
-            metrics.update(_nemo_gym_result_tables(agent_to_results))
+        metrics = _nemo_gym_group_metrics(
+            results, group_size, include_token_counts=False
+        )
+        metrics.update(
+            _nemo_gym_result_metrics(
+                results,
+                agent_to_results,
+                group_size=group_size,
+                multi_harness=multi_harness,
+                log_full_result_tables=log_full_result_tables,
+            )
+        )
         return NemoGymRolloutResult(
             input_ids=torch.empty((len(results), 0), dtype=torch.long),
             final_batch=BatchedDataDict(
@@ -3489,7 +3535,6 @@ def _postprocess_single_nemo_gym_group(
             ]
         all_sample_metrics: list[dict[str, Any]] = [
             {
-                "total_reward": r["full_result"]["reward"],
                 "assistant_tokens": sum(
                     len(m["token_ids"])
                     for m in r["message_log"]
@@ -3548,11 +3593,6 @@ def _postprocess_single_nemo_gym_group(
                 "max_gen_tokens_per_turn",
             ),
             "max_gen_tokens_per_turn/p95": pct(max_gen_tokens_per_turn_values, 95),
-            **calculate_single_metric(
-                [m["total_reward"] for m in all_sample_metrics],
-                batch_size,
-                "total_reward",
-            ),
             "natural_termination_rate": sum(
                 not m["hit_max_tokens"] for m in all_sample_metrics
             )
@@ -3576,34 +3616,18 @@ def _postprocess_single_nemo_gym_group(
             )
             agent_to_sample_metrics[agent_name].append(sample_metrics)
 
-        per_agent_metrics: dict[str, Any] = {}
-        for agent_name, agent_results in agent_to_results.items():
-            agent_sample_metrics = agent_to_sample_metrics[agent_name]
-            if group_size:
-                # Groups that ran on this harness, for one group or a whole batch.
-                per_agent_metrics[f"{agent_name}/num_groups"] = (
-                    len(agent_results) // group_size
-                )
+        per_agent_metrics = _nemo_gym_result_metrics(
+            results,
+            agent_to_results,
+            group_size=group_size,
+            multi_harness=multi_harness,
+            log_full_result_tables=log_full_result_tables,
+        )
+        for agent_name, agent_sample_metrics in agent_to_sample_metrics.items():
             agent_truncations = [m["hit_max_tokens"] for m in agent_sample_metrics]
             per_agent_metrics[f"{agent_name}/truncation_rate"] = sum(
                 agent_truncations
             ) / len(agent_truncations)
-
-            keys = set().union(*(result.keys() for result in agent_results))
-            for key in keys:
-                if key in _SHARED_GENRM_METRICS:
-                    continue
-                values = [
-                    float(r[key])
-                    for r in agent_results
-                    if isinstance(r.get(key), (bool, int, float))
-                ]
-                if values:
-                    per_agent_metrics.update(
-                        calculate_single_metric(
-                            values, len(agent_results), f"{agent_name}/{key}"
-                        )
-                    )
 
             # Emit authoritative live token metrics after full-result metrics so
             # similarly named environment metadata cannot overwrite them.
@@ -3622,15 +3646,6 @@ def _postprocess_single_nemo_gym_group(
                 )
             )
 
-        if log_full_result_tables:
-            per_agent_metrics.update(_nemo_gym_result_tables(agent_to_results))
-
-        if group_size and multi_harness is not None:
-            # A harness of a multi-harness taskset that ran no group counts 0.
-            for taskset in {result["attribution_key"] for result in results}:
-                if taskset is not None and multi_harness.covers(taskset):
-                    for agent in multi_harness.agents_for(taskset):
-                        per_agent_metrics.setdefault(f"{taskset}/{agent}/num_groups", 0)
         rollout_metrics.update(per_agent_metrics)
 
     # Necessary for downstream nemo rl logging/printing.

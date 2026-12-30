@@ -29,6 +29,7 @@ no key minting). Workers fetch their slice from TQ via
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import warnings
 from collections import Counter, defaultdict
@@ -125,13 +126,8 @@ def _dispatch_row_alignment(
     sequence_packing_args: Optional[dict[str, Any]],
     dynamic_batching_args: Optional[dict[str, Any]],
 ) -> int:
-    """Minimum row multiple required so every partition remains shard-aligned.
-
-    With sequence packing or dynamic batching, each partition only needs to be
-    divisible by ``dp_world``. Under static batching, each DP rank also needs a
-    whole number of microbatches, so the alignment is ``dp_world * mbs``.
-    """
-    if dp_world <= 0:
+    """Minimum row multiple required so every partition remains shard-aligned."""
+    if isinstance(dp_world, bool) or not isinstance(dp_world, int) or dp_world <= 0:
         raise ValueError(f"dp_world must be a positive integer, got {dp_world}")
     if sequence_packing_args is not None or dynamic_batching_args is not None:
         return dp_world
@@ -142,25 +138,9 @@ def _dispatch_row_alignment(
 
 
 def _bounded_meta_partitions(
-    meta: KVBatchMeta,
-    row_limit: int | None,
-    *,
-    config_name: str,
-    alignment: int = 1,
+    meta: KVBatchMeta, row_limit: int | None
 ) -> list[KVBatchMeta]:
-    """Split physical rows without changing their keys, order, or ownership.
-
-    When ``row_limit`` is set, it must be a positive multiple of ``alignment``
-    so that splitting an aligned ``meta`` keeps every partition — including a
-    smaller final partition — aligned for DP sharding and static microbatching.
-    """
-    if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment <= 0:
-        raise ValueError(f"alignment must be a positive integer, got {alignment!r}")
-    if row_limit is not None and row_limit % alignment != 0:
-        raise ValueError(
-            f"{config_name}={row_limit} must be divisible by the dispatch "
-            f"alignment {alignment}"
-        )
+    """Split physical rows without changing their keys, order, or ownership."""
     if row_limit is None or meta.size <= row_limit:
         return [meta]
     return [
@@ -202,9 +182,7 @@ class TQPolicy(TQDriverMixin, Policy):
         storage_unit_node_ids: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
-        # A direct Python caller can pass a raw dict instead of a validated
-        # YAML config. Check just these caps with the same schema before
-        # starting workers, without writing defaults back into the config.
+        # Validate supplied caps before startup without adding defaults.
         _DISPATCH_LIMITS_ADAPTER.validate_python(
             {
                 key: config[key]
@@ -390,6 +368,46 @@ class TQPolicy(TQDriverMixin, Policy):
 
     # ── 1-hop entrypoints (KVBatchMeta in, no re-fan-out) ──────────────────
 
+    def _dispatch_args(
+        self, *, logprob: bool, micro_batch_size: int | None = None
+    ) -> tuple[int, dict[str, Any] | None, dict[str, Any] | None, int | None]:
+        """Resolve the sharding inputs and check the cap against the effective batch size."""
+        dp_world = self.sharding_annotations.get_axis_size("data_parallel")
+        spa, dba = self._packing_args(
+            "logprob_mb_tokens" if logprob else "train_mb_tokens"
+        )
+        # An explicit null disables the logprob bound even with a training cap.
+        if logprob and "logprob_max_physical_rows_per_dispatch" in self.cfg:
+            row_limit = self.cfg["logprob_max_physical_rows_per_dispatch"]
+            config_name = "logprob_max_physical_rows_per_dispatch"
+        else:
+            row_limit = self.cfg.get("train_max_physical_rows_per_dispatch")
+            config_name = "train_max_physical_rows_per_dispatch"
+        if logprob and micro_batch_size is None:
+            micro_batch_size = self.cfg.get("logprob_batch_size")
+        if micro_batch_size is None and (not logprob or row_limit is not None):
+            # Match AutoModel's default when the logprob batch size is omitted.
+            micro_batch_size = self.cfg["train_micro_batch_size"]
+        alignment = _dispatch_row_alignment(
+            dp_world,
+            micro_batch_size=micro_batch_size,
+            sequence_packing_args=spa,
+            dynamic_batching_args=dba,
+        )
+        if row_limit is not None and row_limit % alignment:
+            raise ValueError(
+                f"{config_name}={row_limit} must be divisible by the dispatch "
+                f"alignment {alignment}"
+            )
+        return dp_world, spa, dba, row_limit
+
+    def validate_dispatch_limits(self, *, train: bool, logprobs: bool) -> None:
+        """Check automatic splits for the remaining SingleController stages."""
+        if train:
+            self._dispatch_args(logprob=False)
+        if logprobs:
+            self._dispatch_args(logprob=True)
+
     def _with_route_fields(
         self,
         meta: KVBatchMeta,
@@ -432,6 +450,7 @@ class TQPolicy(TQDriverMixin, Policy):
         task_name: str,
         worker_method: str,
         common_kwargs: dict[str, Any],
+        stop_event: threading.Event | None,
         include_router_replay: bool = False,
         extra_fields: tuple[str, ...] = (),
     ) -> None:
@@ -451,34 +470,12 @@ class TQPolicy(TQDriverMixin, Policy):
         return is always None, so this dispatcher just waits for
         completion.
         """
-        spa, dba = self._packing_args("logprob_mb_tokens")
-        dp_world = self.sharding_annotations.get_axis_size("data_parallel")
-        # An explicit null disables the logprob bound even with a training cap.
-        if "logprob_max_physical_rows_per_dispatch" in self.cfg:
-            row_limit = self.cfg["logprob_max_physical_rows_per_dispatch"]
-            config_name = "logprob_max_physical_rows_per_dispatch"
-        else:
-            row_limit = self.cfg.get("train_max_physical_rows_per_dispatch")
-            config_name = "train_max_physical_rows_per_dispatch"
-        logprob_mbs = common_kwargs.get("micro_batch_size")
-        if logprob_mbs is None:
-            logprob_mbs = self.cfg.get("logprob_batch_size")
-        if row_limit is not None and logprob_mbs is None:
-            # Match the static worker fallback before computing DP-aligned splits.
-            logprob_mbs = self.cfg["train_micro_batch_size"]
-        alignment = _dispatch_row_alignment(
-            dp_world,
-            micro_batch_size=logprob_mbs,
-            sequence_packing_args=spa,
-            dynamic_batching_args=dba,
+        dp_world, spa, dba, row_limit = self._dispatch_args(
+            logprob=True, micro_batch_size=common_kwargs.get("micro_batch_size")
         )
-        partitions = _bounded_meta_partitions(
-            meta,
-            row_limit,
-            config_name=config_name,
-            alignment=alignment,
-        )
-        for partition in partitions:
+        for partition in _bounded_meta_partitions(meta, row_limit):
+            if stop_event is not None and stop_event.is_set():
+                return
             lp_meta = self._with_route_fields(
                 partition,
                 LP_SEED_FIELDS + extra_fields,
@@ -492,6 +489,8 @@ class TQPolicy(TQDriverMixin, Policy):
                 sequence_packing_args=spa,
                 dynamic_batching_args=dba,
             )
+            if stop_event is not None and stop_event.is_set():
+                return
             futures = self.worker_group.run_all_workers_sharded_data(
                 worker_method,
                 meta=metas,
@@ -516,6 +515,8 @@ class TQPolicy(TQDriverMixin, Policy):
         self,
         meta: KVBatchMeta,
         micro_batch_size: Optional[int] = None,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         generation_cfg = self.cfg.get("generation")
         replay = generation_cfg is not None and sampler_replay_enabled(generation_cfg)
@@ -524,6 +525,7 @@ class TQPolicy(TQDriverMixin, Policy):
             task_name="prev_lp",
             worker_method="get_logprobs_presharded",
             common_kwargs={"micro_batch_size": micro_batch_size},
+            stop_event=stop_event,
             include_router_replay=True,
             # Replay renormalizes prev logprobs over the captured sampler support.
             extra_fields=SAMPLER_TOPK_FIELDS if replay else (),
@@ -533,12 +535,15 @@ class TQPolicy(TQDriverMixin, Policy):
         self,
         meta: KVBatchMeta,
         micro_batch_size: Optional[int] = None,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         self._logprob_dispatch(
             meta,
             task_name="ref_lp",
             worker_method="get_reference_policy_logprobs_presharded",
             common_kwargs={"micro_batch_size": micro_batch_size},
+            stop_event=stop_event,
         )
 
     # ── split-API fanout (SC async path) ───────────────────────────────────
@@ -596,6 +601,8 @@ class TQPolicy(TQDriverMixin, Policy):
         meta: KVBatchMeta,
         timer: Optional[Timer] = None,
         train_fields: tuple[str, ...] = DP_TRAIN_FIELDS,
+        *,
+        stop_event: threading.Event | None = None,
     ) -> None:
         """Dispatch one meta slice (DP-sharded) into an open train step.
 
@@ -613,25 +620,14 @@ class TQPolicy(TQDriverMixin, Policy):
             meta: Data-plane metadata for the samples in this chunk.
             timer: Optional timer for nested policy-training measurements.
             train_fields: Columns produced for this step and fetched by workers.
+            stop_event: Stop submitting partitions when the controller cancels the call.
         """
-        spa, dba = self._packing_args("train_mb_tokens")
-        dp_world = self.sharding_annotations.get_axis_size("data_parallel")
-        train_mbs = getattr(self, "_open_train_mbs", None) or self.cfg.get(
-            "train_micro_batch_size"
+        dp_world, spa, dba, row_limit = self._dispatch_args(
+            logprob=False, micro_batch_size=getattr(self, "_open_train_mbs", None)
         )
-        alignment = _dispatch_row_alignment(
-            dp_world,
-            micro_batch_size=train_mbs,
-            sequence_packing_args=spa,
-            dynamic_batching_args=dba,
-        )
-        partitions = _bounded_meta_partitions(
-            meta,
-            self.cfg.get("train_max_physical_rows_per_dispatch"),
-            config_name="train_max_physical_rows_per_dispatch",
-            alignment=alignment,
-        )
-        for partition in partitions:
+        for partition in _bounded_meta_partitions(meta, row_limit):
+            if stop_event is not None and stop_event.is_set():
+                return
             # Each partition is isolated on its own, so packing and the forward
             # padding target come only from the rows this dispatch materializes.
             train_meta = self._with_route_fields(
@@ -659,7 +655,9 @@ class TQPolicy(TQDriverMixin, Policy):
                     dynamic_batching_args=dba,
                 )
 
-            self._dispatch_train_microbatches(dp_metas, timer=timer)
+            self._dispatch_train_microbatches(
+                dp_metas, timer=timer, stop_event=stop_event
+            )
 
     def train_placed_microbatches(
         self,
@@ -746,6 +744,7 @@ class TQPolicy(TQDriverMixin, Policy):
         dp_metas: list[KVBatchMeta],
         *,
         timer: Optional[Timer],
+        stop_event: threading.Event | None = None,
     ) -> None:
         """Send prepared per-DP metadata into an open train step."""
         if self.flops_tracker is not None:
@@ -757,6 +756,8 @@ class TQPolicy(TQDriverMixin, Policy):
             if timer
             else nullcontext()
         ):
+            if stop_event is not None and stop_event.is_set():
+                return
             futures = self.worker_group.run_all_workers_sharded_data(
                 "train_microbatch_presharded",
                 meta=dp_metas,

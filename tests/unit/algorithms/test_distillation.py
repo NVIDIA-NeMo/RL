@@ -693,9 +693,8 @@ def test_validate_function(mock_components):
     # Note: validate() function itself doesn't call logger.log_metrics - that's done by the caller
 
 
-def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
-    master_config = mock_components["master_config"]
-    master_config.distillation.max_val_samples = 1
+def _use_gym_for_validation(master_config: MasterConfig, samples: int) -> None:
+    master_config.distillation.max_val_samples = samples
     master_config.distillation.val_batch_size = 1
     master_config.env["should_use_nemo_gym"] = True
     master_config.env["should_log_nemo_gym_responses"] = False
@@ -705,6 +704,10 @@ def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
         "expose_http_server": True,
     }
 
+
+def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
+    master_config = mock_components["master_config"]
+    _use_gym_for_validation(master_config, 1)
     final_batch = BatchedDataDict[DatumSpec](
         {
             "message_log": [
@@ -768,6 +771,43 @@ def test_validate_uses_nemo_gym_rollout_when_enabled(mock_components):
     assert val_metrics["mean_gen_tokens_per_sample"] == 2.0
     assert val_metrics["score"] == 0.5
     assert isinstance(validation_timings, dict)
+
+
+@pytest.mark.parametrize("lengths", [(None,), (2.0, None), (None, 2.0)])
+def test_gym_validation_omits_partial_lengths(
+    mock_components: dict,
+    capsys: pytest.CaptureFixture[str],
+    lengths: tuple[float | None, ...],
+) -> None:
+    config = mock_components["master_config"]
+    _use_gym_for_validation(config, len(lengths))
+    batches = [
+        SimpleNamespace(
+            final_batch=BatchedDataDict(
+                {
+                    "message_log": [[]],
+                    "total_reward": torch.tensor([float(length is None)]),
+                }
+            ),
+            rollout_metrics={}
+            if length is None
+            else {"mean_gen_tokens_per_sample": length},
+        )
+        for length in lengths
+    ]
+    with patch.object(distil_mod, "run_nemo_gym_rollout_sync", side_effect=batches):
+        metrics, _ = validate(
+            mock_components["student_generation"],
+            [batch.final_batch for batch in batches],
+            mock_components["tokenizer"],
+            mock_components["val_task_to_env"],
+            step=0,
+            master_config=config,
+        )
+    assert metrics["accuracy"] == 1 / len(lengths)
+    assert "avg_length" not in metrics
+    assert "mean_gen_tokens_per_sample" not in metrics
+    assert "Average response length" not in capsys.readouterr().out
 
 
 def test_validate_logs_data_when_logger_provided(mock_components):
