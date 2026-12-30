@@ -132,9 +132,8 @@ def has_malformed_think_tag(
 ) -> bool:
     """Check one captured turn using the tag rules from ``apply_reward_penalties``.
 
-    With tag IDs, balanced prompt tags allow no generated tags and one unmatched
-    open requires one close. Other imbalances fail. Decoding also catches tags
-    spelled with ordinary tokens.
+    Both tag IDs are needed to require a close for an unmatched prompt open.
+    Decoding alone catches generated opens and duplicate closes.
 
     Args:
         carry: New prompt tokens for this turn.
@@ -624,9 +623,9 @@ def capture_token_penalty_counts(
 ) -> dict[str, int]:
     """Count token-level penalties over the generated spans of one captured row.
 
-    Text penalties are rollout-scoped and read the final result instead.
-    A length-limited scored call can be a shared ancestor, not the last span
-    of every path. Only that call may lack a close without a verified continuation.
+    With both tag IDs, one unmatched prompt open requires a close or verified
+    continuation unless the scored Forest call hit its output limit, even as
+    a shared ancestor. Text penalties read the final rollout result instead.
     """
     counts: dict[str, int] = {}
     unwanted_ids: list[int] | None = None

@@ -844,7 +844,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using Forest training",
-                suggestion="use token-level GRPO, Reinforce++ with minus_baseline=true, token-level importance sampling and seq-mask-tis, or PPO with GAE.",
+                suggestion=(
+                    "use token-level GRPO, REINFORCE++ with minus_baseline=true, "
+                    "token-level importance sampling and seq-mask-tis, or PPO with GAE. "
+                    "For REINFORCE++ and PPO, set loss_fn.normalization=global_token_mean. "
+                    "Only Forest GRPO also accepts group_token_mean."
+                ),
             )
 
     # ppo length penalty

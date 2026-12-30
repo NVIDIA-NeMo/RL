@@ -78,8 +78,8 @@ configs_dir = Path(
 config_files = glob.glob(str(configs_dir / "**/*.yaml"), recursive=True)
 assert len(config_files) > 0, "No config files found"
 
-# Every shipped config tree. Training configs and MM-coding recipes get full
-# schema checks. Other manifests and templates get local-path and outdated checks.
+# Training configs and selected Gym recipes get full schema checks.
+# Other manifests and templates get local-path and outdated checks.
 repo_root = Path(os.path.join(os.path.dirname(absolute_path), "../..")).resolve()
 full_config_files = config_files + [
     path
@@ -361,26 +361,39 @@ def _check_policy_failure_kinds(config: DictConfig) -> None:
 
 
 @pytest.mark.parametrize("config_file", full_config_files)
-def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
+def test_shipped_config(
+    config_file: str, subtests: pytest.Subtests, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Load each shipped config once and report each applicable check separately."""
     # Check for local paths first, before loading the config.
     with subtests.test(check="local_paths"):
         _check_no_local_paths(config_file)
 
-    coding_recipe = Path(
-        config_file
-    ).parent == repo_root / "examples/nemo_gym/mm_coding" and Path(
-        config_file
-    ).name.startswith("mm_coding_")
-    # Load the config
+    path = Path(config_file)
+    gym_dir = repo_root / "examples/nemo_gym"
+    coding_recipe = path.parent == gym_dir / "mm_coding" and path.name.startswith(
+        "mm_coding_"
+    )
+    web_recipe = path == gym_dir / "grpo_cuagym_web_cc_sc.yaml"
+    if web_recipe:
+        monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/path/to/checkpoint")
+        monkeypatch.setenv("CUAGYM_CC_DATA_PATH", "/path/to/train.jsonl")
+        monkeypatch.setenv("CC_RUN_ROOT", "/path/to/run")
+        for key in (
+            "CUAGYM_CC_VAL_DATA_PATH",
+            "CC_AUTHORITY_YAML",
+            "CC_GYM_VENV_DIR",
+            "WANDB_PROJECT",
+            "CC_WANDB_NAME",
+        ):
+            monkeypatch.delenv(key, raising=False)
     config = load_config_with_inheritance(config_file)
 
     # Check each applicable check separately for all configs.
     with subtests.test(check="outdated_config"):
         _check_outdated_config(config_file, deepcopy(config))
 
-    # Training configs and MM-coding overlays share the full schema checks.
-    if config_file in config_files or coding_recipe:
+    if config_file in config_files or coding_recipe or web_recipe:
         entrypoint = None
         with subtests.test(check="required_keys"):
             master_config, entrypoint = _check_required_keys(

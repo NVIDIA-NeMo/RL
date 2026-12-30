@@ -682,9 +682,26 @@ def test_group_rewards_log_one_line_per_group(capsys, enabled):
     meta, data = _group_token_mean_batch()
     for tag in meta.tags:
         tag["prompt_idx"] = 7 if tag["dispatch_group_id"] == "a" else 9
-    ctrl = _controller(meta, data, log_group_rewards=enabled)
+    data["mask_sample"][3] = True  # Group a's only owner with reward 1.
+    ctrl = _controller(
+        meta,
+        data,
+        log_group_rewards=enabled,
+        grpo={
+            "reward_scaling": {
+                "enabled": True,
+                "source_min": 0.0,
+                "source_max": 1.0,
+                "target_min": -1.0,
+                "target_max": 1.0,
+            }
+        },
+    )
     ctrl._trainer_version = 3
     asyncio.run(ctrl._advantage_stage(meta))
+    assert data["sample_mask"][3].item() == 0
+    # Group b trains on scaled rewards [-1, 1] but logs the original [0, 1].
+    torch.testing.assert_close(data["advantages"][4], torch.ones(3))
     lines = [
         line
         for line in capsys.readouterr().out.splitlines()
@@ -1518,7 +1535,11 @@ def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
 @pytest.mark.parametrize(
     "grpo_override,loss_override,expected_error",
     [
-        ({}, {"normalization": "group_token_mean"}, "loss_fn.normalization"),
+        (
+            {},
+            {"normalization": "group_token_mean"},
+            "loss_fn.normalization=global_token_mean",
+        ),
         (
             {"adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": False}},
             {},

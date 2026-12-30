@@ -41,6 +41,7 @@ from nemo.lens.resources.attributes import (
     extend_otel_resource_attributes,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic_core import from_json
 from ray.exceptions import RayTaskError
 from ray.util.placement_group import (
     PlacementGroup,
@@ -575,11 +576,7 @@ def _has_nan_generation_logprobs(result: dict) -> bool:
 
 
 def _typed_gym_failure(error: Exception) -> Optional[Exception]:
-    """Return a typed failure, or None if the exception has no HTTP status.
-
-    Classify in the Gym actor so the driver can select the retry budget even
-    when Ray cannot pickle the original aiohttp headers.
-    """
+    """Classify HTTP errors before Ray transport, including outages hidden in a 422."""
     status = getattr(error, "status", None)
     if not isinstance(status, int):
         return None
@@ -594,14 +591,10 @@ def _gym_http_failure(
     if status == 422:
         # A nested exception or task output can include headers. Only expose
         # recognized reasons, including for failures returned in sidecar rows.
-        detail = _gym_validation_detail(body)
-        if isinstance(detail, Mapping):
-            code = detail.get("code")
-            if code == "webarena_initial_setup_failed":
-                return RolloutDataFailure(f"{prefix}: webarena_initial_setup_failed")
-            if code == "webarena_seed_unavailable":
-                return GymTransportError(f"{prefix}: WebArena seed failed")
-        elif isinstance(detail, str) and _is_legacy_webarena_seed_outage(detail):
+        code = _webarena_seed_failure(body)
+        if code == _WEBARENA_SETUP_FAILED:
+            return RolloutDataFailure(f"{prefix}: {code}")
+        if code == _WEBARENA_SEED_UNAVAILABLE:
             return GymTransportError(f"{prefix}: WebArena seed failed")
         return RolloutDataFailure(prefix)
     detail_message = f"{prefix}: {message}"
@@ -610,17 +603,38 @@ def _gym_http_failure(
     return RolloutDataFailure(detail_message)
 
 
-def _gym_validation_detail(body: object) -> object:
-    """Unwrap structured HTTP 422 details without flattening schema errors to text."""
+# Check these against WebArenaSeedFailure in Gym's resources_servers/cuagym/schemas.py
+# when upgrading the text-only Gym pin.
+_WEBARENA_SETUP_FAILED = "webarena_initial_setup_failed"
+_WEBARENA_SEED_UNAVAILABLE = "webarena_seed_unavailable"
+_GYM_VALIDATION_PREFIX_BYTES = 64 * 1024
+
+
+def _webarena_seed_failure(body: object) -> str | None:
+    """Return only recognized seed codes, never arbitrary task text or headers."""
     if not isinstance(body, (str, bytes)):
         return None
+    body = body[:_GYM_VALIDATION_PREFIX_BYTES]
     if isinstance(body, bytes):
         body = body.decode(errors="replace")
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError:
-        return body
-    return payload.get("detail") if isinstance(payload, Mapping) else payload
+    detail: object = body
+    if body.lstrip().startswith(("{", "[", '"')):
+        # Gym can truncate JSON inside a string. Never search a validation
+        # list, an unknown structured error or a sibling field for outage text.
+        try:
+            payload = from_json(
+                body, allow_partial="trailing-strings", cache_strings=False
+            )
+        except ValueError:
+            return None
+        detail = payload.get("detail") if isinstance(payload, Mapping) else payload
+    if isinstance(detail, Mapping):
+        code = detail.get("code")
+        if code in (_WEBARENA_SETUP_FAILED, _WEBARENA_SEED_UNAVAILABLE):
+            return code
+    elif isinstance(detail, str) and _is_legacy_webarena_seed_outage(detail):
+        return _WEBARENA_SEED_UNAVAILABLE
+    return None
 
 
 _WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
@@ -1399,7 +1413,13 @@ class NemoGym(EnvironmentInterface):
         _gym_port_high = self.cfg.get("port_range_high", DEFAULT_GYM_PORT_RANGE_HIGH)
         self.head_server_port = _get_free_port_local(_gym_port_low, _gym_port_high)
 
+        # Ray serializes _spinup by value and can omit annotation-only globals.
+        from typing import Any
+
+        # Keep the Gym HTTP stack optional outside this actor.
+        from aiohttp import ClientError, ClientResponse
         from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
+        from nemo_gym.client import raise_for_status
         from nemo_gym.config import MODEL_CALL_SAMPLING_BLOCK
         from nemo_gym.global_config import get_global_config_dict
         from nemo_gym.rollout_collection import RolloutCollectionHelper
@@ -1625,10 +1645,39 @@ Depending on your data shape, you may want to change these values."""
             host=self.node_ip,
             port=self.head_server_port,
         )
+
+        class RolloutServerClient(ServerClient):
+            async def post(
+                self, server_name: str, url_path: str, **kwargs: Any
+            ) -> ClientResponse:
+                response = await super().post(server_name, url_path, **kwargs)
+                if url_path != "/run" or response.status != 422:
+                    return response
+
+                # After Gym's transport retries, but before its sidecar truncates
+                # the nested status behind potentially long request headers.
+                try:
+                    body = await response.content.readexactly(
+                        _GYM_VALIDATION_PREFIX_BYTES
+                    )
+                except asyncio.IncompleteReadError as end:
+                    body = end.partial
+                except (ClientError, TimeoutError):
+                    # Gym still classifies a failed body read by the received 422.
+                    body = b""
+                code = _webarena_seed_failure(body)
+                safe_body = (
+                    json.dumps({"detail": {"code": code}}).encode() if code else b""
+                )
+                await raise_for_status(response, content=safe_body)
+                return response
+
         # Resolve once before dispatch: synchronous config loads during each
         # rollout can block receipt delivery past its deadline. This helper is
         # bound to this deployment and replaced on every startup.
-        rollout_client = ServerClient.load_from_global_config(self.head_server_config)
+        rollout_client = RolloutServerClient.load_from_global_config(
+            self.head_server_config
+        )
 
         class DeploymentRolloutCollectionHelper(RolloutCollectionHelper):
             def setup_server_client(

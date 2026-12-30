@@ -30,13 +30,11 @@ not recognized as infrastructure is treated as data — an unrecognized exceptio
 likely a real bug than a transient blip, and the data path surfaces it loudly instead of
 retrying it into silence.
 
-**Classify where the information still exists.** An exception that crosses a Ray actor
-boundary arrives stripped: Ray pickles the cause, and anything unpicklable (aiohttp's
-``CIMultiDictProxy`` headers, for one) is replaced by a bare error carrying neither type
-nor ``.status``. Driver-side classification is then guessing. So failures raised inside
-an actor are converted to a picklable member of this taxonomy *before* they cross —
-:func:`http_status_is_infra` exists to keep that decision identical on both sides. See
-``_typed_gym_failure`` in ``nemo_rl/environments/nemo_gym.py``.
+**Classify where the information still exists.** Ray can lose the status of an
+unpicklable HTTP error. The Gym actor converts failures to picklable types before
+they cross that boundary. It shares :func:`http_status_is_infra` with the driver
+for ordinary errors, but also inspects HTTP 422 bodies for WebArena seed outages.
+The driver's status-only rule cannot recognize those even if the error pickles.
 """
 
 from __future__ import annotations
@@ -261,14 +259,9 @@ _INFRA_TYPE_NAMES: Final[frozenset[str]] = frozenset(
 
 
 def http_status_is_infra(status: int) -> bool:
-    """Whether an HTTP status means the endpoint is unwell rather than the request bad.
+    """Classify 5xx, 408 and 429 as infrastructure failures by status alone.
 
-    5xx and the retriable 4xx are infrastructure; any other 4xx describes the request
-    itself, so another shard would answer it identically.
-
-    Public because NeMo-Gym has to make this same call on the *raising* side of a Ray
-    actor boundary (see ``nemo_rl/environments/nemo_gym.py``), and the two copies of the
-    decision must not drift apart.
+    The Gym adapter also checks HTTP 422 bodies for wrapped seed outages.
     """
     return status >= 500 or status in _RETRIABLE_HTTP_STATUSES
 

@@ -2298,3 +2298,30 @@ def test_forest_unclosed_think_tag_exemption_requires_length_truncation(
     assert (
         result.metrics["finalize/penalty_count/malformed_think_tag"] == expected_penalty
     )
+
+
+@pytest.mark.parametrize("cap", [None, 1])
+def test_shared_scored_parent_still_checks_the_other_leaf(
+    forest: ForestCapture, cap: int | None
+) -> None:
+    records, _ = forest.capture([None, 0, 0])
+    # The scored path stops checking at the parent (1001). Only the other
+    # path can see a child token, even when the cap drops that path.
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [1002, 1003]}
+    )
+    forest.finalizer._forest_penalty_scope = "all_segments"
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[0])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=cap)],
+    )
+    assert result.valid_row_count == (2 if cap is None else 1)
+    assert [obs.reward for obs in result.reward_observations] == [0.0]
+    assert result.metrics["finalize/penalty_count/unwanted_token"] == 1

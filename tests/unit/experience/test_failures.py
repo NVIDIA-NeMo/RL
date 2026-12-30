@@ -23,11 +23,13 @@ import asyncio
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 import ray.exceptions
 from multidict import CIMultiDict, CIMultiDictProxy
+from omegaconf import OmegaConf
 from ray import cloudpickle as ray_cloudpickle
 from yarl import URL
 
@@ -54,6 +56,7 @@ from nemo_rl.experience.failures import (
     http_status_is_infra,
     is_terminal_gym_episode_failure,
 )
+from tests.unit.environments.test_nemo_gym_health import _fake_gym_startup, _unspun
 
 
 class ClientOSError(OSError):
@@ -252,19 +255,9 @@ def test_terminal_episode_detection_ignores_context_and_terminates_on_cycles() -
 
 
 class TestTheRayActorBoundary:
-    """The Ray actor boundary is where classification information goes to die.
+    """Gym converts header proxies for pickling; raw aiohttp errors stress the boundary.
 
-    Every NeMo-Gym HTTP failure is raised inside the ``NemoGym`` actor and has to cross
-    back to the driver to reach the retry policy. ``_response_error`` above -- and every
-    other case in this file -- builds a *headerless* ``ClientResponseError``, which
-    pickles cleanly. Production never produces that shape: aiohttp's
-    ``raise_for_status`` passes ``headers=self.headers``, a ``CIMultiDictProxy``, which
-    cloudpickle cannot serialize. Ray then drops the cause and the driver receives a bare
-    error carrying neither type nor ``.status`` -- so the status split below classified
-    every gym failure DATA, capping the gym path at 2 attempts and leaving the 5-attempt
-    infra budget unreachable on the path it was built for.
-
-    These pin the real shape so that cannot silently come back.
+    Even a serializable HTTP 422 needs its body classified before reaching the driver.
     """
 
     @staticmethod
@@ -283,7 +276,7 @@ class TestTheRayActorBoundary:
         )
 
     def test_the_realistic_error_cannot_survive_pickling(self):
-        """The premise of the fix. If this ever passes, _typed_gym_failure is dead weight."""
+        """Raw header proxies can prevent the driver from receiving the status."""
         with pytest.raises(Exception):
             ray_cloudpickle.dumps(self._realistic_response_error(503))
 
@@ -369,7 +362,7 @@ class TestTheRayActorBoundary:
         assert type(_typed_gym_failure(error)) is RolloutDataFailure
 
     def test_both_sides_of_the_boundary_share_one_status_policy(self):
-        """nemo_gym classifies at source, failures.py on the driver -- one rule, not two."""
+        """Ordinary statuses agree; only the Gym actor checks 422 bodies for outages."""
         for status in (400, 404, 408, 429, 500, 503):
             at_source = isinstance(
                 _typed_gym_failure(self._realistic_response_error(status)),
@@ -465,6 +458,73 @@ class TestGymFailureRowsKeepTheirRow:
         assert isinstance(transport, GymTransportError)
         assert type(undecodable) is RolloutDataFailure
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("header_length", [0, 2100])
+    @pytest.mark.parametrize(
+        ("status", "expected"), [(400, RolloutDataFailure), (500, GymTransportError)]
+    )
+    async def test_seed_status_survives_gym_sidecar(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        header_length: int,
+        status: int,
+        expected: type[Exception],
+    ) -> None:
+        """Exercise Gym's collector with the nested status before and after its cutoff."""
+        # Gym is optional outside the marked tests.
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import BaseServerConfig
+
+        _fake_gym_startup(monkeypatch, start=MagicMock(), ports=[11000])
+
+        def load(cls: type[ServerClient], head: BaseServerConfig) -> ServerClient:
+            config = {
+                "agent": {"responses_api_agents": {"webarena_agent": {}}},
+                "env": {
+                    "environment_servers": {
+                        "legacy_agent": {"agent_server": {"name": "agent"}}
+                    }
+                },
+            }
+            return cls(
+                head_server_config=head, global_config_dict=OmegaConf.create(config)
+            )
+
+        monkeypatch.setattr(ServerClient, "load_from_global_config", classmethod(load))
+        headers = CIMultiDictProxy(
+            CIMultiDict({"X-Test": "PRIVATE" + "x" * header_length})
+        )
+        request = aiohttp.RequestInfo(URL("http://gym/seed_session"), "POST", headers)
+        inner = aiohttp.ClientResponseError(request, (), status=status)
+        body = json.dumps(
+            {"detail": f'WebArenaRolloutError("WebArena seed failed: {inner!r}")'}
+        ).encode()
+        assert (body.index(b"status=") > 2000) == bool(header_length)
+        response = MagicMock(status=422, ok=False, content=asyncio.StreamReader())
+        response.content.feed_data(body)
+        response.content.feed_eof()
+        response.raise_for_status.side_effect = (
+            TestTheRayActorBoundary._realistic_response_error(422)
+        )
+        post = AsyncMock(return_value=response)
+        monkeypatch.setattr(ServerClient, "post", post)
+        actor = _unspun()
+        actor._spinup()
+        actor._tokenizer = object()
+        actor._forest_training = True
+        rows = [{"_rowidx": 3, "agent_ref": {"name": "agent"}}]
+
+        (item,) = [item async for item in actor._stream_rollouts(rows, "timing/t")]
+
+        post.assert_awaited_once()
+        assert post.await_args.kwargs["_resend_after_disconnect"] is False
+        assert isinstance(item, GymRowFailure) and item.rowidx == 3
+        assert type(item.error) is expected
+        captured = capsys.readouterr()
+        assert "HTTP 422" in captured.err
+        assert "PRIVATE" not in str(item.error) + captured.out + captured.err
+
     @pytest.mark.parametrize(
         ("status", "body", "expected"),
         [
@@ -505,6 +565,18 @@ class TestGymFailureRowsKeepTheirRow:
                 b'{"detail":[{"msg":"WebArena seed failed: status=500"}]}',
                 RolloutDataFailure,
             ),
+            (
+                422,
+                b'{"detail":[{"msg":"WebArena seed failed: status=500","input":"'
+                + b"x" * 2100
+                + b'"}]}',
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b'{"detail":"WebArena seed failed: status=500 ' + b"x" * 2100 + b'"}',
+                GymTransportError,
+            ),
             (503, b"unavailable", GymTransportError),
             (None, None, GymTransportError),
         ],
@@ -518,6 +590,8 @@ class TestGymFailureRowsKeepTheirRow:
             "coded-setup-error",
             "coded-browser-outage",
             "schema-error-with-misleading-text",
+            "truncated-schema-error",
+            "truncated-seed-outage",
             "unavailable",
             "no-reply",
         ],

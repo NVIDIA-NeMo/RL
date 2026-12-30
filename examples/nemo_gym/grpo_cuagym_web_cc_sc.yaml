@@ -1,8 +1,12 @@
 # CUA-Gym / WebArena SingleController GRPO with token capture, Forest training
 # and router replay. See fern/versions/nightly/pages/guides/context-compaction.md.
 #
-# Export NANO_OMNI_MODEL_NAME (checkpoint directory with chat_template.jinja),
-# CUAGYM_CC_DATA_PATH (training JSONL) and CC_RUN_ROOT (writable run directory).
+# Export NANO_OMNI_MODEL_NAME (checkpoint directory with chat_template.jinja)
+# and CC_RUN_ROOT (writable run directory). Set CUAGYM_CC_DATA_PATH to a JSONL
+# of trusted web tasks converted for cuagym_agent with CUA-Gym's
+# scripts/convert_to_nemo_gym.py. The resources server runs each task's setup and reward code.
+# Supply at least 32 usable rows for the default batch. The loader drops
+# incomplete batches, so Gym's five example tasks alone yield no training steps.
 # Export CUA_GYM_HUB_URL without a port (e.g. http://hub) and set
 # CUA_GYM_HUB_BASE_PORT (default 8000). Each browser node must reach all app ports.
 # Start CUA-Gym-Hub with `LC_ALL=C ./deploy-all.sh` so app ports match Gym.
