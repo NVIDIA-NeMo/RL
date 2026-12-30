@@ -624,6 +624,24 @@ def test_tito_interface_rejects_settings_that_cannot_serve_it(fields) -> None:
         )
 
 
+@pytest.mark.parametrize("mode", ["raw_logits", "processed_logits"])
+@pytest.mark.parametrize("source", ["vllm_cfg", "vllm_kwargs"])
+def test_tito_interface_rejects_logits(mode, source) -> None:
+    config = {
+        "vllm_cfg": {
+            "tito_interface": True,
+            "async_engine": True,
+            "expose_http_server": True,
+        },
+        "vllm_kwargs": {},
+    }
+    config[source]["logprobs_mode"] = mode
+    with pytest.raises(ValueError, match="requires log probabilities"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, config))
+    config["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
+    validate_vllm_async_actor_settings(cast(VllmConfig, config))
+
+
 def test_tito_interface_rejects_dynamo() -> None:
     with pytest.raises(ValueError, match="native server, not Dynamo"):
         validate_vllm_async_actor_settings(

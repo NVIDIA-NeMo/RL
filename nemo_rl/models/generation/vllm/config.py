@@ -462,6 +462,10 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
     if vllm_cfg is None:
         return
     if vllm_cfg.get("tito_interface"):
+        if resolve_vllm_logprobs_mode(config) in ("raw_logits", "processed_logits"):
+            raise ValueError(
+                "vllm_cfg.tito_interface requires log probabilities, not logits"
+            )
         if config.get("dynamo"):
             raise ValueError(
                 "vllm_cfg.tito_interface requires the native server, not Dynamo"

@@ -132,7 +132,12 @@ def route(monkeypatch):
         "vllm.entrypoints.serve": {},
         "vllm.entrypoints.serve.utils": {},
         "vllm.entrypoints.serve.utils.api_utils": {
-            "with_cancellation": lambda handler: handler
+            "get_max_tokens": lambda limit, requested, length, defaults, cap: min(
+                limit - length,
+                requested or defaults.get("max_tokens", limit),
+                cap or limit,
+            ),
+            "with_cancellation": lambda handler: handler,
         },
         "vllm.sampling_params": {
             "SamplingParams": SamplingParams,
@@ -147,6 +152,9 @@ def route(monkeypatch):
     worker = _worker()
     engine_client = MagicMock()
     engine_client.model_config.max_model_len = MAX_MODEL_LEN
+    engine_client.model_config.get_diff_sampling_param.return_value = {}
+    engine_client.model_config.generation_config = "auto"
+    engine_client.model_config.override_generation_config = {}
     engine_client.renderer.render_cmpl_async = AsyncMock(return_value=["engine-input"])
     generation = types.SimpleNamespace(
         index=0,
@@ -186,6 +194,7 @@ def route(monkeypatch):
         engine_client=engine_client,
         calls=calls,
         priorities=priorities,
+        generation=generation,
         abort=abort,
     )
 
@@ -395,6 +404,41 @@ def test_engine_failure_fails_the_capture(route):
     with pytest.raises(RuntimeError, match="boom"):
         asyncio.run(route.handler(request, MagicMock()))
 
+    route.abort.assert_awaited_once_with(request, "engine_error")
+    route.worker._finish_request_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("requested", [None, 10])
+@pytest.mark.parametrize("source", ["auto", "custom"])
+def test_output_cap_applies_with_or_without_a_request_limit(route, source, requested):
+    config = route.engine_client.model_config
+    config.generation_config = source
+    if source == "auto":
+        config.override_generation_config = {"max_new_tokens": 3}
+    else:
+        config.get_diff_sampling_param.return_value = {"max_tokens": 3}
+    app = _App()
+    register_tito_route(
+        app,
+        worker=route.worker,
+        engine_client=route.engine_client,
+        abort_request_capture=route.abort,
+        reject_root_reasons=frozenset(),
+    )
+    asyncio.run(
+        app.routes[TITO_GENERATE_ROUTE](_request(max_tokens=requested), MagicMock())
+    )
+    assert route.calls[0][1].max_tokens == 3
+
+
+def test_engine_error_choice_aborts_without_staging(route):
+    route.worker._capture_admission.return_value = _admission()
+    route.generation.finish_reason = "error"
+    route.generation.token_ids = []
+    route.generation.logprobs = []
+    request = _request(ng_capture={"model_call_id": "call-2"})
+    with pytest.raises(RuntimeError, match="failed to generate"):
+        asyncio.run(route.handler(request, MagicMock()))
     route.abort.assert_awaited_once_with(request, "engine_error")
     route.worker._finish_request_capture.assert_not_called()
 

@@ -107,7 +107,7 @@ def register_tito_route(
         reject_root_reasons: Gym root reasons that refuse a call.
     """
     # vLLM is optional outside the serving worker.
-    from vllm.entrypoints.serve.utils.api_utils import with_cancellation
+    from vllm.entrypoints.serve.utils.api_utils import get_max_tokens, with_cancellation
     from vllm.sampling_params import RequestOutputKind, SamplingParams
 
     def refusal(
@@ -125,6 +125,15 @@ def register_tito_route(
             status_code=400,
             headers=headers,
         )
+
+    # Match chat serving, including overrides from a custom generation config.
+    model_config = engine_client.model_config
+    defaults = model_config.get_diff_sampling_param()
+    override_max_tokens = (
+        defaults.get("max_tokens")
+        if model_config.generation_config not in ("auto", "vllm")
+        else model_config.override_generation_config.get("max_new_tokens")
+    )
 
     @app.post(TITO_GENERATE_ROUTE)
     @with_cancellation
@@ -170,7 +179,7 @@ def register_tito_route(
             except ValueError as error:
                 return refusal(str(error), param="ng_capture")
         prompt_token_ids = request.build_prompt(parent)
-        max_model_len = engine_client.model_config.max_model_len
+        max_model_len = model_config.max_model_len
         remaining = max_model_len - len(prompt_token_ids)
         if remaining <= 0:
             # Gym matches the literal "context length" to handle overflow.
@@ -182,7 +191,13 @@ def register_tito_route(
             )
         sampling_params = SamplingParams(
             **sampling,
-            max_tokens=min(request.max_tokens or remaining, remaining),
+            max_tokens=get_max_tokens(
+                max_model_len,
+                request.max_tokens,
+                len(prompt_token_ids),
+                defaults,
+                override_max_tokens,
+            ),
             seed=request.seed,
             logprobs=0,
             stop_token_ids=worker.cfg["stop_token_ids"],
@@ -211,6 +226,8 @@ def register_tito_route(
             if final_output is None:
                 raise RuntimeError("The engine returned no output")
             generation = final_output.outputs[0]
+            if generation.finish_reason == "error":
+                raise RuntimeError("vLLM failed to generate a TITO response")
             token_ids, logprobs = chat_generation_tokens(generation)
             # Capture stages a call from a chat-completion payload.
             content = await worker._run_capture_io(
