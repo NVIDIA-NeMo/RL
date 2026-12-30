@@ -44,12 +44,8 @@ def _check_draft_policy(policy):
     check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_draft_with_packing_and_pipeline_parallelism_is_rejected():
-    """Packed draft training must reject PP>1: the re-embed of the shifted
-    token ids needs the model embedding, which MCore constructs only on the
-    first pipeline stage while the draft runs on the last."""
-    with pytest.raises(ValueError, match="pipeline parallelism"):
-        _check_draft_policy(_draft_config(pipeline_model_parallel_size=2))
+def test_packed_draft_allows_pipeline_parallelism():
+    _check_draft_policy(_draft_config(pipeline_model_parallel_size=2))
 
 
 def test_draft_without_packing_allows_pipeline_parallelism():

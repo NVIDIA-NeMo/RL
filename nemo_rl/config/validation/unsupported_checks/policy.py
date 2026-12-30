@@ -311,7 +311,6 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     generation = policy.get("generation")
     draft = get_draft_config(policy)
     ddp = megatron.get("distributed_data_parallel_config")
-    pp_enabled = megatron["pipeline_model_parallel_size"] > 1
     packing_enabled = bool(packing and packing["enabled"])
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
     reward_model = policy.get("reward_model_cfg")
@@ -397,14 +396,6 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 feature="draft training + context parallel",
                 condition=f"using Megatron for {path}",
                 suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
-            )
-
-        # packed drafts need the first stage's embedding on the last stage
-        if packing_enabled and pp_enabled:
-            raise_unsupported_feature(
-                feature="pipeline parallelism",
-                condition=f"training a packed Megatron draft for {path}",
-                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1 or disable {path}.sequence_packing.",
             )
 
         # the fused path never materializes the teacher logits

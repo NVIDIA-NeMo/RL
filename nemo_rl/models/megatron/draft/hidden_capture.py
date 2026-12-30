@@ -14,15 +14,20 @@
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import ContextManager, Dict, List, Optional, Tuple
+from typing import Any, ContextManager, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from megatron.core import parallel_state
+from megatron.core.pipeline_parallel.p2p_communication import P2PCommunicator
 from megatron.core.utils import unwrap_model
 from torch import Tensor, nn
+
+
+_EMBEDDING = -1  # Policy layer indices are zero-based.
 
 
 def get_eagle3_aux_hidden_state_layers(num_layers: int) -> tuple[int, ...]:
@@ -34,15 +39,6 @@ def get_eagle3_aux_hidden_state_layers(num_layers: int) -> tuple[int, ...]:
     )
     valid_indices = sorted(set(candidate_indices))
     return tuple(valid_indices)
-
-
-_DTYPE_TO_CODE = {
-    torch.float16: 0,
-    torch.bfloat16: 1,
-    torch.float32: 2,
-}
-
-_CODE_TO_DTYPE = {code: dtype for dtype, code in _DTYPE_TO_CODE.items()}
 
 
 @dataclass
@@ -70,242 +66,154 @@ class HiddenStateCapture:
             else get_eagle3_aux_hidden_state_layers(self.num_layers)
         )
 
-        self.pp_size = parallel_state.get_pipeline_model_parallel_world_size()
-        self.pp_rank = parallel_state.get_pipeline_model_parallel_rank()
-        self.is_first_stage = parallel_state.is_pipeline_first_stage()
-        self.is_last_stage = parallel_state.is_pipeline_last_stage()
+        self.tensors: dict[int, Tensor] = {}
 
-        self._global_to_local: Dict[int, int] = {}
-        self._local_aux_indices: List[int] = []
-        self._compute_local_layer_mapping()
-        self._layer_owner_by_global_idx = self._compute_layer_owner_map()
-
-        self._captured: Dict[str, Tensor] = {}
-        self._hooks: List[torch.utils.hooks.RemovableHandle] = []
-
-    def _compute_local_layer_mapping(self) -> None:
-        for local_idx, layer in enumerate(self.model.decoder.layers):
-            global_idx = int(layer.layer_number) - 1
-            if global_idx in self.aux_layer_indices:
-                self._global_to_local[global_idx] = local_idx
-                self._local_aux_indices.append(local_idx)
-
-    def _compute_layer_owner_map(self) -> Dict[int, int]:
-        if self.pp_size == 1 or not dist.is_initialized():
-            return {layer_idx: 0 for layer_idx in range(self.num_layers)}
-
-        pp_group = parallel_state.get_pipeline_model_parallel_group()
-        local_owner_mask = torch.zeros(
-            self.num_layers,
-            dtype=torch.int64,
-            device=torch.cuda.current_device(),
-        )
-        for layer in self.model.decoder.layers:
-            global_idx = int(layer.layer_number) - 1
-            if 0 <= global_idx < self.num_layers:
-                local_owner_mask[global_idx] = 1
-
-        gathered_owner_masks = [
-            torch.zeros_like(local_owner_mask) for _ in range(self.pp_size)
-        ]
-        dist.all_gather(gathered_owner_masks, local_owner_mask, group=pp_group)
-
-        owner_map: Dict[int, int] = {}
-        for global_idx in range(self.num_layers):
-            for rank_idx, owner_mask in enumerate(gathered_owner_masks):
-                if int(owner_mask[global_idx].item()) == 1:
-                    owner_map[global_idx] = rank_idx
-                    break
-        return owner_map
-
-    def _make_layer_output_hook(self, global_idx: int):
+    def _capture(self, idx: int):
         def hook(_module, _args, output):
-            hidden_states = output[0] if isinstance(output, tuple) else output
-            if hidden_states is None:
-                return
-            self._captured[f"layer_{global_idx}"] = hidden_states.detach().clone()
+            value = output[0] if isinstance(output, tuple) else output
+            self.tensors[idx] = value.detach().clone()
 
         return hook
-
-    def _make_embedding_hook(self):
-        def hook(_module, _args, output):
-            self._captured["embeds"] = output.detach().clone()
-
-        return hook
-
-    def register_hooks(self) -> None:
-        self.clear_hooks()
-        self._captured.clear()
-
-        if self.is_first_stage and hasattr(self.model, "embedding"):
-            self._hooks.append(
-                self.model.embedding.register_forward_hook(self._make_embedding_hook())
-            )
-
-        for local_idx in self._local_aux_indices:
-            layer = self.model.decoder.layers[local_idx]
-            global_idx = int(layer.layer_number) - 1
-            self._hooks.append(
-                layer.register_forward_hook(self._make_layer_output_hook(global_idx))
-            )
-
-    def clear_hooks(self) -> None:
-        for handle in self._hooks:
-            handle.remove()
-        self._hooks.clear()
 
     @contextmanager
     def capture_context(self):
+        hooks = []
+        self.tensors.clear()
         try:
-            self.register_hooks()
+            if parallel_state.is_pipeline_first_stage():
+                hooks.append(
+                    self.model.embedding.register_forward_hook(
+                        self._capture(_EMBEDDING)
+                    )
+                )
+            for layer in self.model.decoder.layers:
+                idx = layer.layer_number - 1
+                if idx in self.aux_layer_indices:
+                    hooks.append(layer.register_forward_hook(self._capture(idx)))
             yield self
         finally:
-            self.clear_hooks()
+            for handle in hooks:
+                handle.remove()
 
-    def _assemble_local_states(self) -> CapturedStates:
-        embeds = self._captured.get("embeds")
-
-        hidden_chunks = []
-        for global_idx in sorted(self.aux_layer_indices):
-            tensor = self._captured.get(f"layer_{global_idx}")
-            if tensor is not None:
-                hidden_chunks.append(tensor)
-
-        if not hidden_chunks:
-            return CapturedStates(hidden_states=None, inputs_embeds=embeds)
-
+    def get_captured_states(self) -> CapturedStates | None:
+        """Assemble taps on the draft owner in checkpoint order."""
+        if not parallel_state.is_pipeline_last_stage():
+            return None
         return CapturedStates(
-            hidden_states=torch.cat(hidden_chunks, dim=-1),
-            inputs_embeds=embeds,
+            hidden_states=torch.cat(
+                [self.tensors[idx] for idx in self.aux_layer_indices], dim=-1
+            ),
+            inputs_embeds=self.tensors[_EMBEDDING],
         )
 
-    def _owner_rank_for_global_layer(self, global_layer_idx: int) -> int:
-        if self.pp_size == 1:
-            return 0
-        if global_layer_idx in self._layer_owner_by_global_idx:
-            return self._layer_owner_by_global_idx[global_layer_idx]
-        layers_per_rank = max(1, self.num_layers // self.pp_size)
-        return min(global_layer_idx // layers_per_rank, self.pp_size - 1)
 
-    @staticmethod
-    def _send_tensor(
-        tensor: Tensor,
-        dst_rank: int,
-        group: dist.ProcessGroup,
-    ) -> None:
-        dtype_code = _DTYPE_TO_CODE.get(tensor.dtype)
-        if dtype_code is None:
-            raise ValueError(f"Unsupported tensor dtype for send/recv: {tensor.dtype}")
+class DraftPipeline(P2PCommunicator):
+    """Match detached taps to the non-interleaved pipeline's backward order.
 
-        metadata = torch.tensor(
-            [tensor.shape[0], tensor.shape[1], tensor.shape[2], dtype_code],
-            dtype=torch.int64,
-            device=tensor.device,
-        )
-        dist.send(metadata, dst=dst_rank, group=group)
-        dist.send(tensor.contiguous(), dst=dst_rank, group=group)
+    Sending during a source forward can block the activation the last stage
+    needs to run that very forward. Instead, queue taps during warmup. Just
+    before a stage requests the gradient for microbatch i, the last stage
+    needs its taps for i. This also covers cooldown and short schedules.
+    """
 
-    @staticmethod
-    def _recv_tensor(
-        src_rank: int,
-        group: dist.ProcessGroup,
-        device: torch.device,
-    ) -> Tensor:
-        metadata = torch.empty(4, dtype=torch.int64, device=device)
-        dist.recv(metadata, src=src_rank, group=group)
-        seq_len, batch_size, hidden_size, dtype_code = [
-            int(x) for x in metadata.tolist()
-        ]
-        dtype = _CODE_TO_DTYPE.get(dtype_code)
-        if dtype is None:
+    def __init__(
+        self,
+        model: nn.Module,
+        draft_model: nn.Module | None,
+        pp_group: dist.ProcessGroup,
+        forward_only: bool,
+    ):
+        policy = unwrap_model(model)
+        super().__init__(pp_group, policy.config)
+        if self.virtual_pipeline_model_parallel_size is not None:
             raise ValueError(
-                f"Unsupported tensor dtype code in send/recv: {dtype_code}"
+                "Draft training requires non-interleaved pipeline parallelism."
             )
-
-        received = torch.empty(
-            seq_len,
-            batch_size,
-            hidden_size,
-            dtype=dtype,
-            device=device,
+        self.forward_only = forward_only
+        self.pending: deque[list[Tensor]] = deque()
+        # Discover uneven layer placement once, outside the microbatch loop.
+        stages: list[Any] = [None] * self.total_stages
+        layers = [layer.layer_number - 1 for layer in policy.decoder.layers]
+        ids = (
+            draft_model.config.eagle_aux_hidden_state_layer_ids
+            if draft_model is not None
+            else None
         )
-        dist.recv(received, src=src_rank, group=group)
-        return received
+        dist.all_gather_object(stages, (layers, ids), group=pp_group)
+        if not stages[-1][1]:
+            raise ValueError(
+                "The last pipeline stage must own an EAGLE draft with auxiliary layers."
+            )
+        self.aux_layer_indices = tuple(stages[-1][1])
+        self.taps = [
+            [idx for idx in self.aux_layer_indices if idx in owned]
+            for owned, _ in stages
+        ]
+        if sorted(idx for stage in self.taps for idx in stage) != sorted(
+            self.aux_layer_indices
+        ):
+            raise ValueError(
+                "Each EAGLE auxiliary layer must belong to one pipeline stage."
+            )
+        self.taps[0].insert(0, _EMBEDDING)
+        self.ranks = dist.get_process_group_ranks(pp_group)
 
-    def _gather_distributed(self) -> CapturedStates:
-        pp_group = parallel_state.get_pipeline_model_parallel_group()
-        last_rank = self.pp_size - 1
-        recv_device = torch.device("cuda", torch.cuda.current_device())
-
-        sample_tensor = None
-        for tensor in self._captured.values():
-            if tensor is not None:
-                sample_tensor = tensor
-                break
-
-        if sample_tensor is None and not self.is_last_stage:
-            return CapturedStates()
-
-        gathered_hidden_by_layer: Dict[int, Tensor] = {}
-
-        for global_idx in self.aux_layer_indices:
-            owner_rank = self._owner_rank_for_global_layer(global_idx)
-            key = f"layer_{global_idx}"
-
-            if self.pp_rank == owner_rank:
-                layer_tensor = self._captured.get(key)
-                if layer_tensor is None:
-                    continue
-                if self.is_last_stage:
-                    gathered_hidden_by_layer[global_idx] = layer_tensor
-                else:
-                    self._send_tensor(layer_tensor, dst_rank=last_rank, group=pp_group)
-            elif self.is_last_stage:
-                received = self._recv_tensor(
-                    src_rank=owner_rank,
-                    group=pp_group,
-                    device=recv_device,
+    def collect(self, captured: dict[int, Tensor], output: Tensor) -> None:
+        """Keep CP/SP shards local to each pipeline column."""
+        if not self.is_pp_last_stage:
+            taps = self.taps[self.current_stage]
+            if taps:
+                self.pending.append(
+                    [
+                        captured[i].to(self.config.pipeline_dtype).contiguous()
+                        for i in taps
+                    ]
                 )
-                gathered_hidden_by_layer[global_idx] = received
+            return
 
-        gathered_embeds = None
-        if self.is_first_stage:
-            embeds = self._captured.get("embeds")
-            if embeds is not None:
-                if self.is_last_stage:
-                    gathered_embeds = embeds
-                else:
-                    self._send_tensor(embeds, dst_rank=last_rank, group=pp_group)
-        elif self.is_last_stage:
-            gathered_embeds = self._recv_tensor(
-                src_rank=0,
-                group=pp_group,
-                device=recv_device,
-            )
+        batch, seq, _ = output.shape
+        if self.config.sequence_parallel:
+            seq //= self.config.tensor_model_parallel_size
+        ops = []
+        for stage, taps in enumerate(self.taps[:-1]):
+            for idx in taps:
+                buf = torch.empty(
+                    (seq, batch, self.config.hidden_size),
+                    device=output.device,
+                    dtype=self.config.pipeline_dtype,
+                )
+                captured[idx] = buf
+                ops.append(
+                    dist.P2POp(dist.irecv, buf, self.ranks[stage], self.pp_group)
+                )
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
 
-        if not self.is_last_stage:
-            return CapturedStates()
+    def _send_oldest(self) -> None:
+        if self.is_pp_last_stage or not self.taps[self.current_stage]:
+            return
+        ops = [
+            dist.P2POp(dist.isend, t, self.ranks[-1], self.pp_group)
+            for t in self.pending.popleft()
+        ]
+        for work in dist.batch_isend_irecv(ops):
+            work.wait()
 
-        if gathered_hidden_by_layer:
-            hidden_states = torch.cat(
-                [
-                    gathered_hidden_by_layer[layer]
-                    for layer in sorted(gathered_hidden_by_layer.keys())
-                ],
-                dim=-1,
-            )
-        else:
-            hidden_states = None
-
-        return CapturedStates(
-            hidden_states=hidden_states,
-            inputs_embeds=gathered_embeds,
+    def send_forward_recv_backward(self, output_tensors, tensor_shapes, is_last_stage):
+        self._send_oldest()
+        return super().send_forward_recv_backward(
+            output_tensors, tensor_shapes, is_last_stage
         )
 
-    def get_captured_states(self) -> CapturedStates:
-        if self.pp_size == 1:
-            return self._assemble_local_states()
-        return self._gather_distributed()
+    def recv_backward(self, tensor_shapes, is_last_stage):
+        self._send_oldest()
+        return super().recv_backward(tensor_shapes, is_last_stage)
+
+    def send_forward(self, output_tensors, is_last_stage):
+        super().send_forward(output_tensors, is_last_stage)
+        # Evaluation has no backward. Deliver after the activation is sent.
+        if self.forward_only:
+            self._send_oldest()
 
 
 def get_capture_context(
