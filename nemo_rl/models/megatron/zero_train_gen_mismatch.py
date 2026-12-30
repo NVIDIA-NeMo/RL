@@ -36,7 +36,10 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
 )
-from nemo_rl.models.generation.megatron.config import merged_inference_megatron_cfg
+from nemo_rl.models.generation.megatron.config import (
+    dedicated_inference_megatron_cfg,
+    merged_inference_megatron_cfg,
+)
 from nemo_rl.models.megatron.batch_invariant import batch_invariant_token_multiple
 
 if TYPE_CHECKING:
@@ -639,6 +642,17 @@ def _validate_training_matches_inference(
     """The training MoE forward runs generation's FlashInfer kernel; TE recompute backs it."""
     megatron_cfg = config["megatron_cfg"]
     prefix = "moe_training_matches_inference=true requires"
+    # A colocated shared model never repacks generation's FlashInfer expert weights.
+    if (
+        config["generation"]["colocated"]["enabled"]
+        and dedicated_inference_megatron_cfg(config) is None
+    ):
+        out.violations.append(
+            f"{prefix} a dedicated generation model: policy.generation.colocated.enabled"
+            "=true with the same layout and transformer_impl as training shares the "
+            "training model, so generation keeps the expert weights quantized at its "
+            "first forward. Use non-colocated generation."
+        )
     if megatron_cfg.get("transformer_impl") != "inference_optimized":
         out.violations.append(
             f"{prefix} policy.megatron_cfg.transformer_impl='inference_optimized' "

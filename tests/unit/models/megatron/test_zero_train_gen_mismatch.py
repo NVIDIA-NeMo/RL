@@ -603,6 +603,54 @@ def test_dedicated_generation_policy_passes_validation(precision):
     )
 
 
+def test_validate_rejects_training_side_non_flashinfer_backend():
+    """Generation keeps FlashInfer; only the training MoE forward is switched off it."""
+    config = _training_matches_inference_config("nvfp4")
+    config["megatron_cfg"]["inference_grouped_gemm_backend"] = "torch"
+    _set_generation(config, "inference_grouped_gemm_backend", "flashinfer")
+    assert any(
+        "policy.megatron_cfg.inference_grouped_gemm_backend='flashinfer'" in v
+        for v in _validate(config).violations
+    )
+
+
+def test_validate_zero_train_gen_kl_forwards_generation_only():
+    from nemo_rl.models.generation.megatron.config import (
+        merged_inference_megatron_cfg,
+    )
+
+    config = _training_matches_inference_config("nvfp4")
+    generation_policy = {
+        **config,
+        "megatron_cfg": merged_inference_megatron_cfg(config),
+    }
+
+    zgm.validate_zero_train_gen_kl(
+        generation_policy, check_environment=False, generation_only=True
+    )
+    with pytest.raises(ValueError, match="moe_training_matches_inference=true"):
+        zgm.validate_zero_train_gen_kl(generation_policy, check_environment=False)
+
+
+@pytest.mark.parametrize("precision", ["mxfp8", "nvfp4"])
+def test_validate_rejects_colocated_shared_model_with_training_matches_inference(
+    precision,
+):
+    config = _training_matches_inference_config(precision)
+    config["generation"]["colocated"]["enabled"] = True
+    assert any(
+        "a dedicated generation model" in v for v in _validate(config).violations
+    )
+
+
+def test_validate_accepts_colocated_dedicated_generation_model():
+    """A different generation layout builds a second model, which repacks its experts."""
+    config = _training_matches_inference_config("nvfp4")
+    config["generation"]["colocated"]["enabled"] = True
+    _set_generation(config, "tensor_model_parallel_size", 2)
+    assert _validate(config).violations == []
+
+
 # --------------------------------------------------------------------------- #
 # Package and platform gates
 # --------------------------------------------------------------------------- #
