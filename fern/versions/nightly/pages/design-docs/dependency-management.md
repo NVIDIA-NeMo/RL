@@ -63,7 +63,7 @@ The virtual environment location depends on your runtime environment:
 - **Container**: The container sets [`UV_PROJECT_ENVIRONMENT=/opt/nemo_rl_venv`](https://github.com/NVIDIA-NeMo/RL/blob/main/docker/Dockerfile#L67), so the environment is synced to `/opt/nemo_rl_venv`. Note that this location is ephemeral to the container instance.
 
 > [!WARNING]
-> If you see a ray version or python version mismatch between the server and the client, it indicates your container should be rebuilt since `ray` and/or `python` (and potentially several other packages) have drifted between your container and code. Rebuilding the container will lead to faster startup times since dependencies will not have to be synced on all the nodes simultaneously.
+> If the Ray server and client report a Ray or Python version mismatch, compare the installation selected by [`CC_RAY_BIN`](/environment-start/cluster#advanced-environment-configuration) with the driver and worker environments. Rebuild the image if its packages have drifted from the checkout. If the launcher uses a mounted environment, update that environment or select a matching Ray executable instead.
 
 <span id="source-venv-bin-activate"></span>
 

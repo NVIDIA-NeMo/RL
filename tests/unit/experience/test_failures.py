@@ -459,19 +459,30 @@ class TestGymFailureRowsKeepTheirRow:
         assert type(undecodable) is RolloutDataFailure
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("header_length", [0, 2100])
+    @pytest.mark.parametrize("padding", [0, 2100])
     @pytest.mark.parametrize(
-        ("status", "expected"), [(400, RolloutDataFailure), (500, GymTransportError)]
+        ("status_or_code", "expected", "reason"),
+        [
+            (400, RolloutDataFailure, "HTTP 422"),
+            (500, GymTransportError, "WebArena seed failed"),
+            (
+                "webarena_initial_setup_failed",
+                RolloutDataFailure,
+                "webarena_initial_setup_failed",
+            ),
+            ("webarena_seed_unavailable", GymTransportError, "WebArena seed failed"),
+        ],
     )
     async def test_seed_status_survives_gym_sidecar(
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
-        header_length: int,
-        status: int,
+        padding: int,
+        status_or_code: int | str,
         expected: type[Exception],
+        reason: str,
     ) -> None:
-        """Exercise Gym's collector with the nested status before and after its cutoff."""
+        """Exercise Gym's collector with the status or code on either side of its cutoff."""
         # Gym is optional outside the marked tests.
         from nemo_gym.client import ServerClient
         from nemo_gym.config import BaseServerConfig
@@ -492,15 +503,20 @@ class TestGymFailureRowsKeepTheirRow:
             )
 
         monkeypatch.setattr(ServerClient, "load_from_global_config", classmethod(load))
-        headers = CIMultiDictProxy(
-            CIMultiDict({"X-Test": "PRIVATE" + "x" * header_length})
-        )
-        request = aiohttp.RequestInfo(URL("http://gym/seed_session"), "POST", headers)
-        inner = aiohttp.ClientResponseError(request, (), status=status)
-        body = json.dumps(
-            {"detail": f'WebArenaRolloutError("WebArena seed failed: {inner!r}")'}
-        ).encode()
-        assert (body.index(b"status=") > 2000) == bool(header_length)
+        private = "PRIVATE" + "x" * padding
+        if isinstance(status_or_code, int):
+            headers = CIMultiDictProxy(CIMultiDict({"X-Test": private}))
+            request = aiohttp.RequestInfo(
+                URL("http://gym/seed_session"), "POST", headers
+            )
+            inner = aiohttp.ClientResponseError(request, (), status=status_or_code)
+            detail = f'WebArenaRolloutError("WebArena seed failed: {inner!r}")'
+            marker = b"status="
+        else:
+            detail = {"message": private, "code": status_or_code}
+            marker = b'"code"'
+        body = json.dumps({"detail": detail}).encode()
+        assert (body.index(marker) > 2000) == bool(padding)
         response = MagicMock(status=422, ok=False, content=asyncio.StreamReader())
         response.content.feed_data(body)
         response.content.feed_eof()
@@ -522,7 +538,8 @@ class TestGymFailureRowsKeepTheirRow:
         assert isinstance(item, GymRowFailure) and item.rowidx == 3
         assert type(item.error) is expected
         captured = capsys.readouterr()
-        assert "HTTP 422" in captured.err
+        for message in (str(item.error), captured.err):
+            assert "HTTP 422" in message and reason in message
         assert "PRIVATE" not in str(item.error) + captured.out + captured.err
 
     @pytest.mark.parametrize(

@@ -1536,7 +1536,7 @@ def _move_synchronizer_to_refit_actor(
 
 
 def _trainer_warmup_skip_reason(
-    master_config: MasterConfig, *, is_ppo: bool, opd: bool, steps_left: bool
+    master_config: MasterConfig, stage_cfg: AdvantageStageConfig, *, current_step: int
 ) -> Optional[str]:
     """Why the trainer warm-up does not apply to this run, or None if it does."""
     policy_config = master_config.policy
@@ -1546,15 +1546,17 @@ def _trainer_warmup_skip_reason(
         return "the trainer is not Megatron"
     if policy_config["generation"]["colocated"]["enabled"]:
         return "generation shares the trainer's GPUs"
-    if is_ppo:
+    if stage_cfg.is_ppo:
         return "PPO steps are not covered"
-    if opd:
+    if stage_cfg.teacher_logprobs_required:
         return "on-policy distillation is not covered"
+    if extra_fields := stage_cfg.objective_reduction.extra_fields:
+        return f"synthetic batches lack {', '.join(extra_fields)}"
     if master_config.loss_fn.score_centering:
         return "score centering is not covered"
     if sampler_replay_enabled(policy_config["generation"]):
         return "sampler replay is not covered"
-    if not steps_left:
+    if current_step >= stage_cfg.algo.max_num_steps:
         return "no train step is left"
     return None
 
@@ -1568,10 +1570,7 @@ def _trainer_warmup_kwargs(
         return None
     stage_cfg = AdvantageStageConfig.from_master_config(master_config)
     reason = _trainer_warmup_skip_reason(
-        master_config,
-        is_ppo=stage_cfg.is_ppo,
-        opd=stage_cfg.teacher_logprobs_required,
-        steps_left=current_step < stage_cfg.algo.max_num_steps,
+        master_config, stage_cfg, current_step=current_step
     )
     if reason is not None:
         print(f"  ⚠ Trainer warm-up skipped: {reason}.", flush=True)
