@@ -291,10 +291,14 @@ class _FakeTrainer:
     ) -> None:
         return None
 
-    def get_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         pass
 
-    def get_reference_policy_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_reference_policy_logprobs_from_meta(
+        self, meta: KVBatchMeta, *, stop_event: threading.Event
+    ) -> None:
         pass
 
     def prepare_for_training(self) -> None:
@@ -307,7 +311,11 @@ class _FakeTrainer:
         pass
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         pass
 
@@ -405,7 +413,11 @@ class _ShardCheckedTrainer(_FakeTrainer):
         self.chunk_sizes: list[int] = []
 
     def train_microbatches_from_meta(
-        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+        self,
+        meta: KVBatchMeta,
+        *,
+        train_fields: tuple[str, ...],
+        stop_event: threading.Event,
     ) -> None:
         self.chunk_sizes.append(len(meta.sample_ids))
         BatchedDataDict({"x": torch.zeros(len(meta.sample_ids))}).shard_by_batch_size(

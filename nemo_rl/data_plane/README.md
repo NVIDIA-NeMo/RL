@@ -144,14 +144,14 @@ meta.sequence_lengths:                           1204     # what seqpack uses âœ
 Each DP rank's `_fetch` would otherwise pad to its slice's local max, so two ranks in the same dispatch could forward at different seq dims.
 That breaks any collective that assumes cross-rank shape uniformity (mcore MoE all-to-all, CP, etc.). The driver gives each dispatch one shared padding target:
 
-* `TQDriverMixin._stamp_pad_seqlen(meta)` sets `meta.extra_info["global_forward_pad_seqlen"]` to `round_up(max(meta.sequence_lengths), lcm(make_sequence_length_divisible_by, pad_to_multiple, sequence_length_round))` if the metadata has sequence lengths and no target yet. The consuming model's configured alignment applies even when rollout metadata omits `pad_to_multiple` (for example, AutoModel HybridEP requires aligned token counts).
+* `TQDriverMixin._stamp_pad_seqlen(meta)` sets `meta.extra_info["global_forward_pad_seqlen"]` to `round_up(max(meta.sequence_lengths), lcm(make_sequence_length_divisible_by, pad_to_multiple, effective_round))` if the metadata has sequence lengths and no target yet. `effective_round` is `sequence_length_round` for dynamic batching and 1 for static or packed batches. The consuming model's configured alignment applies even when rollout metadata omits `pad_to_multiple` (for example, AutoModel HybridEP requires aligned token counts).
 * Training and logprob fan-out mint a fresh target for each dispatch's rows before `shard_meta_for_dp` propagates it to the DP shards. Pre-placed training metadata gets a fresh common target across its producer-assigned shards.
 * Worker `_fetch` and driver `read_columns` use the target carried by the metadata they receive when padding sequence-aligned columns. DP shards of one dispatch share a target; separate capped partitions in the same policy call can have different widths. A driver read of the whole batch can also use a different target from any given partition.
 
 Opt out in tests with `_fetch(..., dp_aligned_seq_len=False)` to observe per-rank local-pad behavior.
 
 ```
-# 4 DP ranks, slice maxes: [1208, 1320, 944, 1080]; sequence_length_round=64
+# Dynamic batching, 4 DP ranks, slice maxes: [1208, 1320, 944, 1080]; sequence_length_round=64
 global_forward_pad_seqlen = round_up(1320, 64) = 1344
 # All 4 ranks pad their materialized tensors to seq_dim=1344.
 ```

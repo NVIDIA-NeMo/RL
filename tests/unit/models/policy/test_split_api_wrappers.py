@@ -29,6 +29,8 @@ contracts cheaply:
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -273,18 +275,8 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
 
 
 class TestTQPolicySplitFanout:
-    @pytest.mark.parametrize(
-        "start,stop,train_widths,logprob_widths",
-        [
-            (0, 6, [24, 64], [64]),
-            (0, 4, [12, 64], [64]),
-            (4, 6, [24], [24]),
-        ],
-        ids=["full_batch", "streaming_first", "streaming_last"],
-    )
-    def test_dynamic_budgets_reach_workers(
-        self, start: int, stop: int, train_widths: list[int], logprob_widths: list[int]
-    ) -> None:
+    @pytest.fixture
+    def dynamic_batch(self) -> tuple[TQPolicy, MagicMock, KVBatchMeta]:
         policy, workers = _make_tq_policy()
         policy.dp_client = MagicMock()
         policy.use_dynamic_batches = True
@@ -306,7 +298,28 @@ class TestTQPolicySplitFanout:
             task_name="train",
             sample_ids=[f"s{i}" for i in range(6)],
             sequence_lengths=[64, 8, 48, 12, 24, 16],
-        ).slice(start, stop)
+        )
+        return policy, workers, meta
+
+    @pytest.mark.parametrize(
+        "start,stop,train_widths,logprob_widths",
+        [
+            (0, 6, [24, 64], [64]),
+            (0, 4, [12, 64], [64]),
+            (4, 6, [24], [24]),
+        ],
+        ids=["full_batch", "streaming_first", "streaming_last"],
+    )
+    def test_dynamic_budgets_reach_workers(
+        self,
+        dynamic_batch: tuple[TQPolicy, MagicMock, KVBatchMeta],
+        start: int,
+        stop: int,
+        train_widths: list[int],
+        logprob_widths: list[int],
+    ) -> None:
+        policy, workers, batch = dynamic_batch
+        meta = batch.slice(start, stop)
         policy.get_logprobs_from_meta(meta)
         policy.get_reference_policy_logprobs_from_meta(meta)
         policy.train_microbatches_from_meta(meta)
@@ -318,6 +331,30 @@ class TestTQPolicySplitFanout:
             assert len(shards) == 2
             for shard in shards:
                 assert shard.extra_info[MICRO_BATCH_LENGTHS] == [widths]
+
+    def test_dynamic_batch_splits_automatically_at_dp_multiple(
+        self, dynamic_batch: tuple[TQPolicy, MagicMock, KVBatchMeta]
+    ) -> None:
+        policy, workers, meta = dynamic_batch
+        # Two rows fit DP=2 but not the static microbatch alignment of four.
+        policy.cfg["train_max_physical_rows_per_dispatch"] = 2
+        policy.validate_dispatch_limits(train=True, logprobs=True)
+        policy.get_logprobs_from_meta(meta)
+        policy.get_reference_policy_logprobs_from_meta(meta)
+        policy.train_microbatches_from_meta(meta)
+
+        calls = workers.run_all_workers_sharded_data.call_args_list
+        assert len(calls) == 9
+        for stage, task in enumerate(("prev_lp", "ref_lp", "train")):
+            for index, width in enumerate((64, 48, 24)):
+                shards = calls[3 * stage + index].kwargs["meta"]
+                assert [shard.size for shard in shards] == [1, 1]
+                assert {shard.sample_ids[0] for shard in shards} == set(
+                    meta.sample_ids[2 * index : 2 * index + 2]
+                )
+                for shard in shards:
+                    assert shard.task_name == task
+                    assert shard.extra_info[MICRO_BATCH_LENGTHS] == [[width]]
 
     def test_dynamic_invalid_metadata_rejected_before_fanout(self):
         policy, worker_group = _make_tq_policy()
@@ -333,6 +370,33 @@ class TestTQPolicySplitFanout:
         with pytest.raises(ValueError, match="exceeds dynamic token budget"):
             policy.train_microbatches_from_meta(meta)
         worker_group.run_all_workers_sharded_data.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "dispatch",
+        [
+            TQPolicy.get_logprobs_from_meta,
+            TQPolicy.get_reference_policy_logprobs_from_meta,
+            TQPolicy.train_microbatches_from_meta,
+        ],
+    )
+    def test_cancellation_during_sharding_prevents_submission(
+        self, dispatch: Callable[..., None]
+    ) -> None:
+        policy, workers = _make_tq_policy()
+        stop_event = threading.Event()
+
+        def shard(
+            meta: KVBatchMeta, **kwargs: object
+        ) -> tuple[list[KVBatchMeta], None]:
+            stop_event.set()
+            return [meta.slice(0, 1), meta.slice(1, 2)], None
+
+        with patch(
+            "nemo_rl.models.policy.tq_policy.shard_meta_for_dp", side_effect=shard
+        ):
+            dispatch(policy, _meta(), stop_event=stop_event)
+        assert stop_event.is_set()
+        workers.run_all_workers_sharded_data.assert_not_called()
 
     def test_pause_with_offloading_waits_for_all_workers(self):
         p, wg = _make_tq_policy()
@@ -426,6 +490,30 @@ class TestTQPolicySplitFanout:
             [[10, 11, 12, 13], [14, 15, 16, 17]],
             [[18, 19], [20, 21]],
         ]
+
+    @pytest.mark.parametrize("configured,override", [(2, 1), (1, 2)])
+    def test_train_row_cap_uses_open_step_microbatch_size(
+        self, configured: int, override: int
+    ) -> None:
+        policy, workers = _make_tq_policy()
+        policy.cfg["train_micro_batch_size"] = configured
+        policy.cfg["train_max_physical_rows_per_dispatch"] = 2
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(8)],
+            sequence_lengths=[16] * 8,
+        )
+        with patch("nemo_rl.models.policy.tq_policy.ray"):
+            policy.begin_train_step(loss_fn="LF", mbs=override)
+        assert workers.run_all_workers_single_data.call_args.kwargs["mbs"] == override
+        if override == 1:
+            policy.train_microbatches_from_meta(meta)
+            assert workers.run_all_workers_sharded_data.call_count == 4
+        else:
+            with pytest.raises(ValueError, match="dispatch alignment 4"):
+                policy.train_microbatches_from_meta(meta)
+            workers.run_all_workers_sharded_data.assert_not_called()
 
     def test_train_microbatches_bound_physical_rows_with_packing_real_sharder(self):
         p, wg = _make_tq_policy()
@@ -616,6 +704,9 @@ class TestTQPolicySplitFanout:
             [3, 3, 3, 3],
             [3, 3, 3, 3],
         ]
+        assert [
+            call.kwargs["common_kwargs"]["micro_batch_size"] for call in dispatches
+        ] == [1, 1]
 
     def test_train_microbatches_fetches_only_requested_fields(self):
         p, _ = _make_tq_policy()

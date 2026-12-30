@@ -352,6 +352,19 @@ def _add_policy_dispatches(total: int | None, result: dict[str, Any]) -> int | N
     return None if total is None or count is None else total + count
 
 
+async def _run_policy_dispatch(
+    dispatch: Callable[..., None], meta: KVBatchMeta, **kwargs: Any
+) -> None:
+    """Stop further partitions on cancellation without waiting for in-flight workers."""
+    stop_event = threading.Event()
+    try:
+        await asyncio.to_thread(dispatch, meta, stop_event=stop_event, **kwargs)
+    except asyncio.CancelledError:
+        # Cancelling the await alone leaves the dispatch thread running.
+        stop_event.set()
+        raise
+
+
 def _selected_group_staleness_metrics(
     metas: list[KVBatchMeta], *, train_weight_version: int, include_buckets: bool
 ) -> dict[str, float]:
@@ -3739,11 +3752,11 @@ class SingleControllerActor:
                             ),
                         ):
                             if policy_logprobs_required:
-                                await asyncio.to_thread(
+                                await _run_policy_dispatch(
                                     self._trainer.get_logprobs_from_meta, train_meta
                                 )
                             if self._reference_logprobs_required:
-                                await asyncio.to_thread(
+                                await _run_policy_dispatch(
                                     self._trainer.get_reference_policy_logprobs_from_meta,
                                     train_meta,
                                 )
@@ -3859,7 +3872,7 @@ class SingleControllerActor:
                                             self._loss_fn,
                                         )
                                         step_open = True
-                                    await asyncio.to_thread(
+                                    await _run_policy_dispatch(
                                         self._trainer.train_microbatches_from_meta,
                                         train_meta,
                                         train_fields=self._train_fields,
