@@ -8007,3 +8007,16 @@ def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
         "_build_trainer",
     ]:
         patched_factories[name].assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["enabled", "forest_enabled"])
+def test_tito_requires_source_history_capture(missing: str) -> None:
+    config = _make_forest_master_config()
+    config.policy["generation"]["vllm_cfg"]["tito_interface"] = True
+    config.policy["generation"]["vllm_cfg"]["tito_model"] = "qwen3"
+    if missing == "forest_enabled":
+        config.token_capture.forest.enabled = False
+    else:
+        config.token_capture.enabled = False
+    with pytest.raises(ValueError, match="tito_model requires"):
+        validate_single_controller_config(config)

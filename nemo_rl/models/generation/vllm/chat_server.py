@@ -86,9 +86,11 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     wrap_parser_for_restore,
 )
 from nemo_rl.models.generation.tito import (
+    INCREMENTAL_TOKENIZERS,
     QUALIFICATION_TOOLS,
     TitoRootRejected,
     qualify_bridge,
+    qualify_incremental_tokenizer,
 )
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
@@ -106,6 +108,11 @@ from nemo_rl.models.generation.vllm.prompt_and_capture import (
     save_capture,
     set_max_tokens,
     start_capture,
+)
+from nemo_rl.models.generation.vllm.tito import (
+    REUSED_PROMPT_FIELD,
+    IncrementalContinuation,
+    plan_incremental_continuation,
 )
 from nemo_rl.models.generation.vllm.utils import (
     REASONING_ENDED_ARG,
@@ -315,6 +322,7 @@ class NeMoRLOpenAIServingMixin:
         *,
         admission,
         bridge=False,
+        incremental: Optional[IncrementalContinuation] = None,
     ) -> "RenderedChat":
         """Render history separately for prefix splicing and late system checks.
 
@@ -342,6 +350,10 @@ class NeMoRLOpenAIServingMixin:
         single_tool_call = getattr(request, "parallel_tool_calls", None) is False
         if single_tool_call:
             request.parallel_tool_calls = None
+        if incremental is not None:
+            request.kv_transfer_params = {
+                REUSED_PROMPT_FIELD: incremental.prompt_token_ids
+            }
         try:
             conversation, (engine_prompt,) = await super().preprocess_chat(
                 request=request, messages=messages, **render_kwargs
@@ -353,6 +365,17 @@ class NeMoRLOpenAIServingMixin:
         finally:
             if single_tool_call:
                 request.parallel_tool_calls = False
+            if incremental is not None:
+                request.kv_transfer_params = None
+
+        if (
+            incremental is not None
+            and engine_prompt["prompt_token_ids"] != incremental.prompt_token_ids
+        ):
+            raise RuntimeError(
+                "vLLM rendered a chat request instead of using the prompt token IDs "
+                "that vllm_cfg.tito_model built for it; unset vllm_cfg.tito_model"
+            )
 
         if admission is not None:
             await self._check_system_suffix(
@@ -364,7 +387,9 @@ class NeMoRLOpenAIServingMixin:
             ended = reasoning_ended(
                 request,
                 self._request_parser(request, render_kwargs),
-                engine_prompt["prompt_token_ids"],
+                engine_prompt["prompt_token_ids"]
+                if incremental is None
+                else incremental.suffix_token_ids,
             )
 
         # Inline assistant token fields cannot override RL's decision.
@@ -383,7 +408,7 @@ class NeMoRLOpenAIServingMixin:
             -1,
         )
         # Only replay-verified parents have evidence of matching render settings.
-        needs_history = (
+        needs_history = incremental is None and (
             not bridge
             or not managed_capture
             or any(
@@ -427,16 +452,20 @@ class NeMoRLOpenAIServingMixin:
         verify_retained_media = False
         rewritten_history = False
         if managed_capture:
-            decision = resolve_capture_input(
-                admission,
-                messages=messages_for_replace_prefix_tokens,
-                conversation=conversation,
-                renderer_is_hf=type(self.renderer) is HfRenderer,
-                rendered_prefix_is_stable=(
-                    bool(history_token_ids)
-                    and engine_prompt["prompt_token_ids"][: len(history_token_ids)]
-                    == history_token_ids
-                ),
+            decision = (
+                incremental.decision
+                if incremental is not None
+                else resolve_capture_input(
+                    admission,
+                    messages=messages_for_replace_prefix_tokens,
+                    conversation=conversation,
+                    renderer_is_hf=type(self.renderer) is HfRenderer,
+                    rendered_prefix_is_stable=(
+                        bool(history_token_ids)
+                        and engine_prompt["prompt_token_ids"][: len(history_token_ids)]
+                        == history_token_ids
+                    ),
+                )
             )
             admission = decision.storage
             serving_admission = decision.serving
@@ -505,6 +534,26 @@ class NeMoRLOpenAIServingMixin:
             skip_mm_cache = True
 
         bridge = bool(host.cfg["vllm_cfg"].get("tito_interface"))
+        incremental = None
+        tito_model = host.cfg["vllm_cfg"].get("tito_model")
+        if tito_model is not None:
+            chat_params = request.build_chat_params(
+                default_template, default_template_content_format
+            ).with_defaults(default_template_kwargs)
+            for message in messages:
+                if message.get("tool_calls"):
+                    message["tool_calls"] = list(message["tool_calls"])
+            incremental = await plan_incremental_continuation(
+                incremental_tokenizer=INCREMENTAL_TOKENIZERS[tito_model],
+                tokenizer=self.renderer.get_tokenizer(),
+                worker=host,
+                request=request,
+                messages=messages,
+                template_kwargs=chat_params.chat_template_kwargs,
+                run_blocking=functools.partial(
+                    host._run_capture_io, host._capture_read_executor
+                ),
+            )
         rendered = await self._render_chat_call(
             request,
             messages,
@@ -519,6 +568,7 @@ class NeMoRLOpenAIServingMixin:
             ),
             admission=admission,
             bridge=bridge,
+            incremental=incremental,
         )
         if bridge:
             root_reason = None if admission is None else admission.root_reason
@@ -567,6 +617,7 @@ class NeMoRLOpenAIServingMixin:
             tokenizer=self.renderer.tokenizer,
             thinking_markers=self._thinking_markers,
             bridge=bridge,
+            incremental=incremental,
         )
         await start_capture(
             host,
@@ -1032,6 +1083,16 @@ def build_chat_server(
                     model_stop_token_ids(model_config, cfg), tokenizer
                 ),
             )
+            tito_model = cfg["vllm_cfg"].get("tito_model")
+            if tito_model is not None:
+                qualify_incremental_tokenizer(
+                    tito_model, tokenizer=tokenizer, chat_template=template
+                )
+                if content_format != "string":
+                    raise ValueError(
+                        "vllm_cfg.tito_model requires the chat template to take "
+                        f"message content as a string, not as {content_format} parts"
+                    )
     online_renderer = NeMoRLOnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
