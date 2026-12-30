@@ -86,6 +86,17 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     # batch the estimator sees (a whole step; see OPDAdvantageEstimator).
     subtract_global_baseline: bool = False
 
+    @staticmethod
+    def check_flash_reinforce_loss(loss_fn: ClippedPGLossConfig) -> None:
+        """Reject reward-side KL at startup and in direct estimator construction."""
+        if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
+            raise ValueError(
+                "grpo.adv_estimator.name='flash_reinforce' does not support "
+                "loss_fn.use_kl_in_reward=true with "
+                f"loss_fn.reference_policy_kl_penalty={loss_fn.reference_policy_kl_penalty}. "
+                "Set loss_fn.use_kl_in_reward=false or loss_fn.reference_policy_kl_penalty=0."
+            )
+
 
 class GAEConfig(BaseModel, extra="allow"):
     """Configuration for the value-model advantage estimators (PPO)."""
@@ -422,39 +433,15 @@ class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
 
 
 class FlashREINFORCEAdvantageEstimator(AdvantageEstimator):
-    """One-Batch REINFORCE advantage estimator from FlashREINFORCE.
-
-    Centers scalar trajectory rewards against the step-level batch mean over
-    participating rows, without per-prompt sibling grouping or standard-deviation
-    scaling:
-
-        A_i = R_i - (1 / |V|) * sum_{j in V} R_j   for i in V,
-        A_i = 0                                     for i not in V.
-
-    Designed for critic-free, single-rollout (``num_generations_per_prompt=1``)
-    or multi-rollout one-pass asynchronous RL. Pair with
-    ``loss_fn.normalization=sequence_mean``, ``loss_fn.force_on_policy_ratio=true``
-    (or ``disable_ppo_ratio=true``), ``loss_fn.truncated_importance_sampling_type=seq-mask-tis``,
-    and ``loss_fn.is_correction_gating=binary_kl`` (or ``tv``).
-
-    Reference: https://arxiv.org/abs/2611.18627
-    """
+    """Center participating rewards across the rollout batch. See the GRPO guide for loss settings."""
 
     def __init__(
         self,
         estimator_config: AdvEstimatorConfig,
         loss_config: ClippedPGLossConfig | None = None,
-    ):
-        if (
-            loss_config is not None
-            and loss_config.use_kl_in_reward
-            and loss_config.reference_policy_kl_penalty > 0
-        ):
-            raise ValueError(
-                "flash_reinforce does not support loss_fn.use_kl_in_reward=true "
-                "with a nonzero loss_fn.reference_policy_kl_penalty; set "
-                "use_kl_in_reward=false or reference_policy_kl_penalty=0."
-            )
+    ) -> None:
+        if loss_config is not None:
+            estimator_config.check_flash_reinforce_loss(loss_config)
 
     @property
     def requires_global_batch(self) -> bool:
@@ -471,7 +458,7 @@ class FlashREINFORCEAdvantageEstimator(AdvantageEstimator):
         """Compute batch-centered scalar advantages expanded to token shape.
 
         Args:
-            prompt_ids: Unused (FlashREINFORCE centers across the full step batch,
+            prompt_ids: Unused (FlashREINFORCE centers across the rollout batch,
                 not within per-prompt sibling groups).
             rewards: Tensor of shape ``[batch_size]`` containing scalar rewards.
             mask: Response token mask of shape ``[batch_size, seq_len]`` used to

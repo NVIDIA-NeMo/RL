@@ -125,6 +125,36 @@ def clipped_pg_diagnostic_metrics(
     }
 
 
+def clipped_pg_ratios(
+    curr_logprobs: torch.Tensor,
+    *,
+    prev_logprobs: torch.Tensor,
+    token_mask: torch.Tensor,
+    ratio_clip_min: float,
+    ratio_clip_max: float,
+    disable_ppo_ratio: bool,
+    force_on_policy_ratio: bool,
+    sequence_level_importance_ratios: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute policy ratios for the actor or for ungated diagnostics."""
+    if force_on_policy_ratio:
+        # Ratio is one in the forward pass, but gradients still flow.
+        ratios = (curr_logprobs - curr_logprobs.detach()).exp()
+        ratios_clamped = ratios
+    elif not disable_ppo_ratio:
+        log_ratios = curr_logprobs - prev_logprobs
+        if sequence_level_importance_ratios:
+            seq_ratio = masked_mean(log_ratios, token_mask, dim=-1).unsqueeze(-1).exp()
+            ratios = seq_ratio.expand_as(curr_logprobs)
+        else:
+            ratios = log_ratios.exp()
+        ratios_clamped = ratios.clamp(1.0 - ratio_clip_min, 1.0 + ratio_clip_max)
+    else:
+        ratios = curr_logprobs
+        ratios_clamped = curr_logprobs
+    return ratios, ratios_clamped
+
+
 def clipped_pg_actor_objective(
     curr_logprobs: torch.Tensor,
     *,
@@ -146,21 +176,16 @@ def clipped_pg_actor_objective(
     per_response_weights: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute and reduce the actor objective in one compilable region."""
-    if force_on_policy_ratio:
-        # Ratio is one in the forward pass, but gradients still flow.
-        ratios = (curr_logprobs - curr_logprobs.detach()).exp()
-        ratios_clamped = ratios
-    elif not disable_ppo_ratio:
-        log_ratios = curr_logprobs - prev_logprobs
-        if sequence_level_importance_ratios:
-            seq_ratio = masked_mean(log_ratios, token_mask, dim=-1).unsqueeze(-1).exp()
-            ratios = seq_ratio.expand(-1, advantages.shape[1])
-        else:
-            ratios = log_ratios.exp()
-        ratios_clamped = ratios.clamp(1.0 - ratio_clip_min, 1.0 + ratio_clip_max)
-    else:
-        ratios = curr_logprobs
-        ratios_clamped = curr_logprobs
+    ratios, ratios_clamped = clipped_pg_ratios(
+        curr_logprobs,
+        prev_logprobs=prev_logprobs,
+        token_mask=token_mask,
+        ratio_clip_min=ratio_clip_min,
+        ratio_clip_max=ratio_clip_max,
+        disable_ppo_ratio=disable_ppo_ratio,
+        force_on_policy_ratio=force_on_policy_ratio,
+        sequence_level_importance_ratios=sequence_level_importance_ratios,
+    )
 
     if use_cispo:
         clip_loss = -advantages * ratios_clamped.detach() * curr_logprobs

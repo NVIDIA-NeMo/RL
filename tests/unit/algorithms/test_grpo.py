@@ -9162,19 +9162,13 @@ class TestFlashReinforceValidation:
     def reset_env_calls(self) -> None:
         """Configuration checks do not need the module's Ray environments."""
 
-    @pytest.mark.parametrize(
-        "entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER]
-    )
-    @pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
-    def test_flash_reinforce_rejects_dynamic_sampling(
-        self, grpo_validation_config, entrypoint, num_generations_per_prompt
-    ):
+    @pytest.fixture(params=[EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+    def flash_config(
+        self, grpo_validation_config: MasterConfig, request: pytest.FixtureRequest
+    ) -> tuple[MasterConfig | SingleControllerMasterConfig, EntryPoint]:
+        entrypoint = request.param
         config = grpo_validation_config
         config.grpo.adv_estimator = AdvEstimatorConfig(name="flash_reinforce")
-        config.grpo.num_generations_per_prompt = num_generations_per_prompt
-        config.policy["train_global_batch_size"] = (
-            config.grpo.num_prompts_per_step * num_generations_per_prompt
-        )
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             config = SingleControllerMasterConfig.model_construct(
                 checkpointing=config.checkpointing,
@@ -9191,11 +9185,73 @@ class TestFlashReinforceValidation:
                     min_groups_for_streaming_train=config.grpo.num_prompts_per_step
                 ),
             )
+        return config, entrypoint
+
+    @pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
+    def test_flash_reinforce_rejects_dynamic_sampling(
+        self,
+        flash_config: tuple[MasterConfig | SingleControllerMasterConfig, EntryPoint],
+        num_generations_per_prompt: int,
+    ) -> None:
+        config, entrypoint = flash_config
+        config.grpo.num_generations_per_prompt = num_generations_per_prompt
+        config.policy["train_global_batch_size"] = (
+            config.grpo.num_prompts_per_step * num_generations_per_prompt
+        )
+        config.grpo.use_dynamic_sampling = True
+        config.grpo.batch_multiplier = 3
+        with pytest.raises(
+            ValueError,
+            match="use_dynamic_sampling.*flash_reinforce.*batch_multiplier=1",
+        ):
+            check_incompatible_config(config, entrypoint=entrypoint)
+
+        config.grpo.use_dynamic_sampling = False
+        config.grpo.batch_multiplier = 1
         check_incompatible_config(config, entrypoint=entrypoint)
 
-        config.grpo.use_dynamic_sampling = True
-        with pytest.raises(ValueError, match="use_dynamic_sampling.*flash_reinforce"):
+    @pytest.mark.parametrize("force_ratio", [False, True])
+    def test_flash_reinforce_rejects_reward_kl_at_startup(
+        self,
+        flash_config: tuple[MasterConfig | SingleControllerMasterConfig, EntryPoint],
+        force_ratio: bool,
+    ) -> None:
+        config, entrypoint = flash_config
+        config.loss_fn.force_on_policy_ratio = force_ratio
+        config.loss_fn.use_kl_in_reward = True
+        config.loss_fn.reference_policy_kl_penalty = 0.01
+        with pytest.raises(ValueError, match="flash_reinforce.*use_kl_in_reward=false"):
             check_incompatible_config(config, entrypoint=entrypoint)
+
+        config.loss_fn.reference_policy_kl_penalty = 0.0
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize(
+        ("actor_min", "actor_max", "overlap"),
+        [(0.0, 0.2, False), (6.0, None, False), (0.0, 0.5, True), (5.0, None, True)],
+    )
+    def test_plain_tis_requires_overlapping_actor_bounds(
+        self,
+        grpo_validation_config: MasterConfig,
+        actor_min: float,
+        actor_max: float | None,
+        overlap: bool,
+    ) -> None:
+        config = grpo_validation_config
+        config.loss_fn = ClippedPGLossConfig(
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="tis",
+            truncated_importance_sampling_ratio_min=0.5,
+            truncated_importance_sampling_ratio=5.0,
+            actor_importance_sampling_ratio_min=actor_min,
+            actor_importance_sampling_ratio_max=actor_max,
+        )
+        with (
+            nullcontext()
+            if overlap
+            else pytest.raises(ValueError, match="must overlap")
+        ):
+            check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(

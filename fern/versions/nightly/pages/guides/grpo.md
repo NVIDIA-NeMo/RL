@@ -401,7 +401,7 @@ GRPO uses temperature, top-p (nucleus sampling), and top-k sampling during rollo
 
 ### Masked rewards in advantage statistics
 
-`grpo.masked_reward_policy` decides which rollout rows vote in the advantage statistics. It never changes the sample or token loss masks. It applies to synchronous GRPO, asynchronous GRPO and SingleController, and it covers GRPO's group baseline/std, GDPO's per-reward baseline/std and final batch normalization, Reinforce++'s optional group baseline and token-level batch normalization, the `env_baseline` behind the `baseline_reward/pct_*` diagnostics, and dynamic-sampling admission:
+`grpo.masked_reward_policy` decides which rollout rows vote in the advantage statistics. It never changes the sample or token loss masks. It applies to synchronous GRPO, asynchronous GRPO and SingleController, and it covers GRPO's group baseline/std, GDPO's per-reward baseline/std and final batch normalization, Reinforce++'s optional group baseline and token-level batch normalization, FlashREINFORCE's rollout-batch baseline, the `env_baseline` behind the `baseline_reward/pct_*` diagnostics, and dynamic-sampling admission:
 
 - `include`: every row with a nonzero dataset weight votes, including rows the environment flagged with `mask_sample`, truncated rows under `overlong_filtering`, and rows removed by sequence-logprob-error masking.
   Their rewards still shape their siblings' baselines although they contribute no loss. Rows whose dataset-level `loss_multiplier` is `0` never vote, on any trainer (see below). For the legacy loops the GRPO and GDPO group statistics are unchanged from earlier releases, which let every row vote: a dataset-level weight is shared by a whole prompt group, so excluding it moves no trainable row's baseline. SingleController previously excluded all of these rows (`valid_mask=final_sample_mask`) and now lets the masked, truncated and sequence-error rows vote under `include`.
@@ -411,6 +411,8 @@ GRPO uses temperature, top-p (nucleus sampling), and top-k sampling during rollo
 `grpo.policy_failure_kinds` defaults to the Gym kinds the policy causes: `agent_timeout`, `agent_command_not_allowed`, `agent_limit`, `agent_invalid_output` and `model_context_limit`. These are the model-fault kinds of Gym's shared list (`MODEL_FAULT_KINDS` in `nemo_gym/core/failure_kinds.py`) that a producer emits, without the model-call kinds `model_request_error` and `model_policy_response_timeout`: Gym's evaluation counts a failed or timed-out policy call as the model's result, but in training the policy server is part of the setup. Matching is exact, so an environment's namespaced `<server>:<kind>` names can be listed too. A recipe that sets the list replaces it, so list the defaults with any new name. Under `exclude_infra`, setup checks each name with Gym's `require_failure_kind` and stops on a name that Gym does not register; any namespaced name passes. Only `exclude_infra` reads the list; there is no list of infrastructure kinds, because any kind not known to be the policy's fault, including kinds added to Gym later, is treated as infrastructure. The rollout builders apply the rule: they give an infrastructure-failed row the dataset weight of an unusable row (`0`, see below), so every trainer leaves it out of the statistics and reports its share as `infra_failure_sample_rate`. It never trains either way, because `mask_sample` already removes it from the loss. Setting `env.should_mask_flagged_samples: false` drops flags supplied by the environment. On SingleController, `env.mask_sample_rules` can still flag a matching rollout. `exclude_infra` is the default. Set `include` to keep the behavior from before `exclude_infra` existed, where every masked reward votes.
 
 Participation is binary. A fractional `loss_multiplier` such as `0.5` still weights the loss, but the row votes with full weight in the statistics; only a weight of exactly `0` removes it under `exclude`. For example, with rewards `[1, 1, 0]`, a masked last row and leave-one-out disabled, the valid rows' baseline is `2/3` under `include` and `1` under `exclude` (and under `exclude_infra` when the masked row has no policy-caused `failure_kind`); with rewards `[0, 1]` and loss weights `[0.5, 0.5]` the baseline is `0.5` for both rows under any policy.
+
+With FlashREINFORCE, a masked rollout that still votes can change the advantage of every other prompt in the rollout batch. For example, suppose two prompts have one response each, with rewards `1` and `0`, and overlong filtering masks the second response. The first response's advantage is `0.5` under `include` and `0` under `exclude`.
 
 Rows whose dataset-level `loss_multiplier` is `0` never vote, on any trainer and under any policy. The data processors assign that weight to prompts that do not fit the sequence limit before any rollout happens, so their rollouts are unusable rows, not masked rewards; counting them would, for example, let their response tokens enter Reinforce++'s batch normalization, which earlier releases never did. SingleController reads the weight from its data-plane `sample_mask`, which also carries the token-capture placeholders (no usable tokens) that it excludes under both policies; the legacy trainers take it from `loss_multiplier` before their own filters rewrite that column, and carry no placeholder rows. An environment-masked row with a usable rollout is a masked reward; a placeholder or an over-length prompt is not.
 
@@ -674,11 +676,15 @@ To enable the importance sampling correction, set the config `use_importance_sam
 
 ##### Sequence masking and actor importance weights
 
-With `truncated_importance_sampling_type: seq-mask-tis`, the gate keeps or masks an entire physical row (a segment for Forest training). `is_correction_gating: ratio` (the default) compares the geometric mean of the valid-token importance ratios against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]`. `binary_kl` instead compares the mean sampled-token Bernoulli KL from rollout to training probabilities, and `tv` compares the mean absolute difference $|p_{\text{rollout}} - p_{\text{train}}|$. For `binary_kl` and `tv`, set `truncated_importance_sampling_ratio` to the upper divergence threshold $\delta$ and omit `truncated_importance_sampling_ratio_min` (defaults to `0.0`) or set it $\le 0$.
+With `truncated_importance_sampling_type: seq-mask-tis`, the gate keeps or masks an entire physical row. In [Forest training](/guides/context-compaction), a row is a segment and sequence masking requires Reinforce++ with the `ratio` gate and a positive lower bound.
+
+`is_correction_gating: ratio` (the default) compares the geometric mean of the valid-token importance ratios against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]`. `binary_kl` instead compares the mean sampled-token Bernoulli KL from rollout to training probabilities, and `tv` compares the mean absolute difference $|p_{\text{rollout}} - p_{\text{train}}|$. For `binary_kl` and `tv`, set `truncated_importance_sampling_ratio` to the upper divergence threshold $\delta$ and omit `truncated_importance_sampling_ratio_min` or set it to `null` or a nonpositive value. Both divergence gates reject a row if a valid token has a nonfinite rollout or trainer log probability.
 
 Passing the gate does not cap individual token importance weights. To bound them separately, set `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max`. The defaults (`0.0` and `null`) leave finite weights unchanged. Setting both to `1.0` gives each retained finite weight a value of `1.0`; rejected and non-finite weights stay at `0.0`.
 
-With `truncated_importance_sampling_type: icepop`, the filter checks the raw ratio against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]` before applying the actor bounds. For example, a ratio of `100` fails the `[0.5, 5.0]` filter even if `actor_importance_sampling_ratio_max` is `2.0`.
+ICE-POP and adaptive PPO clip filter raw ratios before applying the actor bounds. For example, with `truncated_importance_sampling_type: icepop`, a ratio of `100` fails the `[0.5, 5.0]` filter even if `actor_importance_sampling_ratio_max` is `2.0`.
+
+`is_oob_ratio` counts the fraction of rows rejected by the selected sequence statistic or the fraction of tokens filtered by ICE-POP or adaptive PPO clip. Plain `tis` instead reports the fraction of actor-bounded weights outside the TIS range, then clamps them to that range. The actor and TIS ranges must overlap.
 
 ##### Adaptive PPO clip
 
@@ -954,7 +960,7 @@ For raw token ratios, the metric is $\frac{1}{|T|}\sum_{t \in T}\frac{\pi_{\text
 
 Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), the raw ratio measures the bias between your inference backend and training framework rather than the variance, since it does not take the absolute value of the error. With some noise, the raw ratio should hover around 1.
 
-With [Importance Sampling Correction](#importance-sampling-correction), the metric reflects truncation, filtering, and actor weight bounds. Setting `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes only **retained finite weights** at `1.0`. Filtered tokens contribute zero and still count in the mean.
+Full metrics apply actor weight bounds even when [Importance Sampling Correction](#importance-sampling-correction) is off; in that case the weights do not affect the loss. With correction on, the metric also reflects truncation and filtering. Setting `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes only **retained finite weights** at `1.0`. Filtered tokens contribute zero and still count in the mean.
 
 For example, suppose two rows have the same number of valid tokens. If `seq-mask-tis` keeps one row and rejects the other, their token weights are `1` and `0`, so `sampling_importance_ratio` is `0.5`. Use the KL or probability-error metrics to diagnose raw inference/trainer mismatch when weights are bounded.
 
@@ -1057,15 +1063,20 @@ $$
 
 where $V$ is the set of participating rollouts selected by `grpo.masked_reward_policy`, $\bar{D}_i$ is the mean sampled-token divergence (`is_correction_gating: binary_kl` or `tv`), and $w_{i,t}$ is the token importance weight bounded by `actor_importance_sampling_ratio_{min,max}`.
 
-Because `flash_reinforce` centers rewards over the full optimizer step rather than within per-prompt sibling groups, it works directly with single-rollout training (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. In SingleController async training, `requires_global_batch` is `True`, so set `async_rl.min_groups_for_streaming_train == grpo.num_prompts_per_step`.
+`flash_reinforce` subtracts the mean reward across participating rows in the rollout batch, even if that batch feeds multiple optimizer updates. This works with one response per prompt (`num_generations_per_prompt: 1`) without a critic or standard-deviation whitening. Keep dynamic sampling off so homogeneous groups still participate. In SingleController async training, set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` so the estimator sees the entire batch.
 
 To reproduce the FlashREINFORCE objective from Equations 9–11 of the paper (batch-centered advantage, sequence-mean reduction, mean binary-KL sequence trust-region gate, and detached per-token importance ratios):
 
 ```yaml
 grpo:
   num_generations_per_prompt: 1
+  use_dynamic_sampling: false
+  batch_multiplier: 1
   adv_estimator:
     name: flash_reinforce
+
+policy:
+  train_global_batch_size: ${grpo.num_prompts_per_step}
 
 loss_fn:
   normalization: sequence_mean
@@ -1075,6 +1086,7 @@ loss_fn:
   truncated_importance_sampling_type: seq-mask-tis
   is_correction_gating: binary_kl
   truncated_importance_sampling_ratio: 0.01
+  truncated_importance_sampling_ratio_min: null
   actor_importance_sampling_ratio_min: 0.0
   actor_importance_sampling_ratio_max: null
 ```

@@ -109,6 +109,27 @@ def test_filters_by_advantage_sign_and_hard_outer_bound(
     assert loss_fn.metric_normalizations["is_oob_ratio"] == MetricNormalizer.TOKENS
 
 
+def test_adaptive_filter_checks_raw_ratios_before_actor_bounds() -> None:
+    loss_fn = _adaptive_loss(
+        truncated_importance_sampling_ratio_min=0.4,
+        truncated_importance_sampling_ratio=2.5,
+        actor_importance_sampling_ratio_min=0.5,
+        actor_importance_sampling_ratio_max=2.0,
+    )
+    inputs = _loss_inputs(
+        weights=[100.0, 100.0, 0.2, 3.0, 2.25, 0.45],
+        advantages=[1.0, -1.0, -1.0, 1.0, 1.0, -1.0],
+    )
+    loss, metrics = loss_fn(**inputs)
+    loss.backward()
+
+    grad = inputs["next_token_logprobs"].grad
+    expected = grad.new_tensor([[0, 0, 0, 0, -2.0, 0.5]]) / 6
+    torch.testing.assert_close(grad, expected)
+    torch.testing.assert_close(loss, expected.sum())
+    assert metrics["is_oob_ratio"] == pytest.approx(4 / 6)
+
+
 def test_filter_metric_respects_token_mask_and_global_denominator() -> None:
     loss_fn = _adaptive_loss()
     inputs = _loss_inputs([0.2, 0.2, 3.0], [-1.0, -1.0, 1.0])

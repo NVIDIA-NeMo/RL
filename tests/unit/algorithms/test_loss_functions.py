@@ -19,6 +19,10 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.advantage_estimator import (
+    AdvEstimatorConfig,
+    create_advantage_estimator,
+)
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
@@ -1998,6 +2002,73 @@ def test_seq_mask_tis_divergence_gate(gating, expected_loss, expected_oob, ratio
     assert metrics["is_oob_ratio"] == pytest.approx(expected_oob)
 
 
+@pytest.mark.parametrize("gating", ["binary_kl", "tv"])
+@pytest.mark.parametrize("ratio_clip_c", [None, 3.0])
+@pytest.mark.parametrize("keep", [(False, True), (True, True), (False, False)])
+def test_seq_mask_tis_rejects_overflow_before_ppo_backward(
+    gating: str, ratio_clip_c: float | None, keep: tuple[bool, bool]
+) -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=2, device="cpu")
+    data["advantages"][:, 1] = -1.0
+    data["generation_logprobs"][:, 1] = -0.5
+    data["prev_logprobs"][:, 1] = torch.where(torch.tensor(keep), -0.5, -100.0)
+    curr = torch.tensor([[-0.5], [-0.5 + math.log(1.1)]], requires_grad=True)
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            ratio_clip_c=ratio_clip_c,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating=gating,
+            truncated_importance_sampling_ratio=0.01,
+            actor_importance_sampling_ratio_min=1.0,
+            actor_importance_sampling_ratio_max=1.0,
+        )
+    )
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr,
+        data=data,
+        global_valid_seqs=torch.tensor(2.0),
+        global_valid_toks=torch.tensor(2.0),
+    )
+    loss.backward()
+
+    # Rejected rows would overflow exp(curr - prev), even with a zero IS weight.
+    expected = torch.tensor([[1.0], [1.1]]) * torch.tensor(keep)[:, None] / 2
+    torch.testing.assert_close(loss, expected.sum())
+    torch.testing.assert_close(curr.grad, expected)
+    assert metrics["is_oob_ratio"] == pytest.approx(1 - sum(keep) / 2)
+    assert metrics["sampling_importance_ratio"] == pytest.approx(sum(keep) / 2)
+    assert metrics["num_valid_samples"] == 2
+    assert metrics["probs_ratio_clamped"] == pytest.approx(
+        expected.sum().item() + 1.2 * (2 - sum(keep)) / 2
+    )
+
+
+@pytest.mark.parametrize("gating", ["binary_kl", "tv"])
+def test_seq_mask_tis_preserves_nan_on_kept_row(gating: str) -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(seq_len=2, device="cpu")
+    data["advantages"][0, 1] = -1.0
+    data["generation_logprobs"][0, 1] = data["prev_logprobs"][0, 1] = -0.5
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating=gating,
+            truncated_importance_sampling_ratio=0.01,
+        )
+    )
+    loss, metrics = loss_fn(
+        next_token_logprobs=torch.tensor([[math.nan]]),
+        data=data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(1.0),
+    )
+    assert metrics["is_oob_ratio"] == 0.0
+    assert torch.isnan(loss)
+
+
 def test_seq_mask_tis_pinned_weights_include_rejected_row_in_mean() -> None:
     data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=3, device="cpu")
     data["advantages"][:, 1:] = 1.0
@@ -2108,6 +2179,7 @@ def test_seq_mask_tis_binary_kl_retains_near_identical_policy():
 
 
 @pytest.mark.parametrize("gating", ["binary_kl", "tv"])
+@pytest.mark.parametrize("cutoff", [0.05, math.inf])
 @pytest.mark.parametrize(
     ("gen_bad", "prev_bad", "seq_len", "use_force_on_policy"),
     [
@@ -2120,10 +2192,11 @@ def test_seq_mask_tis_binary_kl_retains_near_identical_policy():
         ),  # +inf must not be hidden by probability clamping
         (float("-inf"), -0.5, 4, True),
         (float("-inf"), float("-inf"), 4, False),
+        (-6.0, float("-inf"), 4, False),
     ],
 )
 def test_seq_mask_tis_divergence_gate_rejects_nonfinite_tokens(
-    gating, gen_bad, prev_bad, seq_len, use_force_on_policy
+    gating, gen_bad, prev_bad, seq_len, use_force_on_policy, cutoff: float
 ):
     """Any non-finite valid-token logprob must drop the sequence regardless of length."""
     data, batch_size, _, _ = _setup_clipped_pg_test_data(
@@ -2135,7 +2208,7 @@ def test_seq_mask_tis_divergence_gate_rejects_nonfinite_tokens(
             use_importance_sampling_correction=True,
             truncated_importance_sampling_type="seq-mask-tis",
             is_correction_gating=gating,
-            truncated_importance_sampling_ratio=0.05,
+            truncated_importance_sampling_ratio=cutoff,
             force_on_policy_ratio=use_force_on_policy,
             disable_ppo_ratio=not use_force_on_policy,
         )
@@ -2302,6 +2375,7 @@ def test_binary_kl_gating_zero_complement_boundaries():
     assert torch.all(curr_lp.grad[0] != 0)
 
 
+@pytest.mark.parametrize("rejected_prob", [0.1, 0.37])
 @pytest.mark.parametrize("use_force_on_policy", [True, False])
 @pytest.mark.parametrize(
     ("actor_is_min", "actor_is_max", "expected_token0_grad"),
@@ -2313,14 +2387,13 @@ def test_binary_kl_gating_zero_complement_boundaries():
     ],
 )
 def test_flash_reinforce_end_to_end_objective_and_gradients(
-    use_force_on_policy, actor_is_min, actor_is_max, expected_token0_grad
+    use_force_on_policy,
+    actor_is_min,
+    actor_is_max,
+    expected_token0_grad,
+    rejected_prob: float,
 ):
     """FlashREINFORCE advantage + sequence_mean + binary_kl gate matches paper gradients."""
-    from nemo_rl.algorithms.advantage_estimator import (
-        AdvEstimatorConfig,
-        create_advantage_estimator,
-    )
-
     batch_size, seq_len = 3, 5
     data, _, _, _ = _setup_clipped_pg_test_data(
         batch_size=batch_size, seq_len=seq_len, device="cpu"
@@ -2359,15 +2432,13 @@ def test_flash_reinforce_end_to_end_objective_and_gradients(
     data["advantages"] = advantages
 
     log = lambda p: torch.log(torch.tensor(p)).item()  # noqa: E731
-    # Row 0: exact match (kept, adv=0)
-    # Row 1: small shift on 1/4 tokens -> binary KL ~0.005 <= 0.01 (kept, adv=-1, len=4, token-0 IS ratio=1.25)
-    # Row 2: large shift on 1/3 tokens -> binary KL ~0.128 > 0.01 (rejected, adv=+1)
+    # At 0.37 the last row's KL is 0.0114 over three tokens, but 0.0085 with padding.
     curr_lp = torch.full((batch_size, seq_len - 1), log(0.5), requires_grad=True)
     gen_lp = torch.tensor(
         [
             [log(0.5), log(0.5), log(0.5), log(0.5)],
             [log(0.4), log(0.5), log(0.5), log(0.5)],
-            [log(0.1), log(0.5), log(0.5), log(0.5)],
+            [log(rejected_prob), log(0.5), log(0.5), log(0.5)],
         ]
     )
     data["prev_logprobs"][:, 1:] = curr_lp.detach()

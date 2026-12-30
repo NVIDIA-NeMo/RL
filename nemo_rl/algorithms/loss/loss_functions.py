@@ -30,6 +30,7 @@ from nemo_rl.algorithms.loss.clipped_pg import (
     adaptive_ppo_clip_kept_mask,
     clipped_pg_actor_objective,
     clipped_pg_diagnostic_metrics,
+    clipped_pg_ratios,
     materialize_scalar_metrics,
 )
 from nemo_rl.algorithms.loss.draft import (
@@ -161,8 +162,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # If False (default), correction is applied at the token level as in the
     # original GRPO paper.
     sequence_level_importance_ratios: bool = False
-    # Bounds on finite generation-to-trainer IS weights. Non-finite weights
-    # (NaN / +-inf) are always mapped to 0.0.
+    # Actor bounds apply to finite weights. Nonfinite weights become zero
+    # before plain TIS applies its own floor, which can raise that zero.
     actor_importance_sampling_ratio_min: float = Field(
         default=0.0, ge=0, allow_inf_nan=False
     )
@@ -196,17 +197,13 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     #   "icepop"       – zero out tokens with IS weight outside [min, max]
     #   "adaptive-ppo-clip" – advantage-aware token filtering with an
     #                         entropy-adaptive upper bound
-    #   "seq-mask-tis" – zero out sequences by the ``is_correction_gating``
-    #                    statistic, non-truncated token IS correction
+    #   "seq-mask-tis" – gate whole sequences by the selected statistic.
+    #                    Actor weight bounds still apply to retained tokens.
     truncated_importance_sampling_type: Optional[
         Literal["tis", "icepop", "adaptive-ppo-clip", "seq-mask-tis"]
     ] = None
-    # Per-sequence statistic gated by seq-mask-tis:
-    #   "ratio"     – geometric-mean IS ratio, kept inside [min, max]
-    #   "binary_kl" – mean sampled-token Bernoulli KL(rollout || trainer)
-    #   "tv"        – mean sampled-token |p_rollout - p_trainer|
-    # Divergence gates keep sequences with stat <= truncated_importance_sampling_ratio
-    # and accept truncated_importance_sampling_ratio_min as None (defaults to 0) or <= 0.
+    # Geometric-mean ratio gating needs both bounds. Mean binary KL and TV
+    # use only an upper threshold; omit the minimum or set it to <= 0.
     is_correction_gating: Literal["ratio", "binary_kl", "tv"] = "ratio"
     truncated_importance_sampling_ratio: Optional[float] = None
     # Lower bound for TIS clipping, or ICE-POP / adaptive-ppo-clip /
@@ -579,6 +576,52 @@ class ClippedPGLossFn(LossFunction):
         assert tis_min is not None and tis_max is not None and cur_k is not None
         return tis_min, tis_max + cur_k
 
+    @torch.no_grad()
+    def _sequence_kept_mask(
+        self,
+        *,
+        prev_logprobs: torch.Tensor,
+        generation_logprobs: torch.Tensor,
+        token_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Select rows using valid-token statistics before bounding actor weights."""
+        upper = self.truncated_importance_sampling_ratio
+        assert upper is not None
+        if self.is_correction_gating == "ratio":
+            lower = self.truncated_importance_sampling_ratio_min
+            assert lower is not None
+            log_is_ratio = torch.nan_to_num(
+                prev_logprobs - generation_logprobs, nan=0.0, posinf=0.0, neginf=0.0
+            )
+            ratio = masked_mean(log_is_ratio, token_mask, dim=-1).exp()
+            return (ratio >= lower) & (ratio <= upper)
+
+        rollout_logprob = generation_logprobs.float()
+        train_logprob = prev_logprobs.float()
+        rollout_prob = rollout_logprob.exp()
+        if self.is_correction_gating == "binary_kl":
+            # Preserve tiny probabilities in log space; xlogy handles zero mass.
+            rollout_complement = (-torch.expm1(rollout_logprob)).clamp_min(0.0)
+            train_complement = (-torch.expm1(train_logprob)).clamp_min(0.0)
+            divergence = (
+                rollout_prob * (rollout_logprob - train_logprob)
+                + torch.xlogy(rollout_complement, rollout_complement)
+                - torch.xlogy(rollout_complement, train_complement)
+            )
+        else:
+            divergence = (rollout_prob - train_logprob.exp()).abs()
+
+        # Clamp roundoff, but reject invalid tokens even at an infinite cutoff.
+        finite = (
+            torch.isfinite(generation_logprobs)
+            & torch.isfinite(prev_logprobs)
+            & torch.isfinite(divergence)
+        )
+        divergence = torch.where(finite, divergence.clamp_min(0.0), torch.inf)
+        divergence = torch.where(token_mask.bool(), divergence, 0.0)
+        mean = masked_mean(divergence, token_mask, dim=-1)
+        return torch.isfinite(mean) & (mean <= upper)
+
     def _get_score_centering_is_bounds(self) -> tuple[float, float] | None:
         """Bounds that set the score-centering head and tail masses this step."""
         if self._score_centering_is_mode in ("tis", "icepop"):
@@ -851,48 +894,42 @@ class ClippedPGLossFn(LossFunction):
         # -------------------------------------------------------------
         # Off-policy (actor) importance-sampling correction
         # -------------------------------------------------------------
-        _is_filter_metrics: dict = {}  # populated for tis / icepop / adaptive-ppo-clip / seq-mask-tis
-        # See: docs/guides/grpo.md#importance-sampling-correction
-        if not need_importance_weights:
-            # No objective or emitted metric needs the actor/generation
-            # importance weights in this mode.
-            actor_importance_weights_expanded = None
-        elif self.sequence_level_importance_ratios:
-            # importance weight w_i = exp(Σ_t (log π_actor − log π_behaviour))
-            seq_lp_diff = ((prev_logprobs - generation_logprobs) * mask).sum(dim=-1)
-            actor_importance_weights = torch.exp(seq_lp_diff).detach()
-            # Broadcast to token dimension so we can reuse existing reduction
-            actor_importance_weights_expanded = actor_importance_weights.unsqueeze(-1)
-        else:
-            # Token-level correction
-            actor_importance_weights_expanded = torch.exp(
-                prev_logprobs - generation_logprobs
+        # is_oob_ratio uses global counts so microbatch contributions sum to the
+        # fraction of rejected rows or out-of-bounds tokens. Plain TIS checks bounded weights.
+        _is_filter_metrics: dict = {}
+        tis_type = self.truncated_importance_sampling_type
+        actor_curr, actor_prev = curr_logprobs, prev_logprobs
+        actor_generation, actor_advantages = generation_logprobs, advantages
+        seq_keep = None
+        if tis_type == "seq-mask-tis":
+            seq_kept_mask = self._sequence_kept_mask(
+                prev_logprobs=prev_logprobs,
+                generation_logprobs=generation_logprobs,
+                token_mask=token_mask,
             )
+            _is_filter_metrics["is_oob_ratio"] = masked_mean(
+                (~seq_kept_mask).float(),
+                sample_mask,
+                global_normalization_factor=global_valid_seqs,
+            )
+            # Zero weights alone cannot prevent 0 * inf in PPO or exp backward.
+            # Mask only actor inputs; KL, NLL and diagnostics keep their own support.
+            seq_keep = seq_kept_mask.unsqueeze(-1)
+            actor_curr = torch.where(seq_keep, curr_logprobs, 0.0)
+            actor_prev = torch.where(seq_keep, prev_logprobs, 0.0)
+            actor_generation = torch.where(seq_keep, generation_logprobs, 0.0)
+            actor_advantages = torch.where(seq_keep, advantages, 0.0)
 
-        # ---- Truncated Importance Sampling ----
-        # "tis"          – clamp IS weights to [min, max], where min defaults to 0
-        # "icepop"       – zero out tokens whose IS weight ∉ [min, max]   (ref bounds: 0.5–5)
-        # "adaptive-ppo-clip"
-        #                – zero out A<0 tokens whose IS weight < min, A>0 tokens
-        #                  whose IS weight > max + k (k adapts to entropy), and
-        #                  every token whose IS weight exceeds the outer bound
-        #   Paper: https://microsoft.ai/pdf/mai-thinking-1.pdf
-        # "seq-mask-tis" – zero out entire sequences whose is_correction_gating
-        #                  statistic ∉ [min, max]; retained sequences keep
-        #                  token-level IS weights bounded by
-        #                  actor_importance_sampling_ratio_{min,max}
-        #                  (ref bounds for the geometric-mean ratio: 0.999–1.002)
-        #   Blog: https://yingru.notion.site/When-Speed-Kills-Stability-Demystifying-RL-Collapse-from-the-Training-Inference-Mismatch-271211a558b7808d8b12d403fd15edda
-        # is_oob_ratio: fraction of tokens (tis/icepop/adaptive-ppo-clip) or sequences (seq-mask-tis)
-        # whose importance weight falls outside the truncation bounds. Each microbatch
-        # contributes its out-of-bounds count divided by the *global* valid token/seq
-        # count, so the np.sum aggregation in grpo.py recovers the correct global fraction.
-        is_icepop = self.truncated_importance_sampling_type == "icepop"
-        if actor_importance_weights_expanded is not None:
-            raw_weights = actor_importance_weights_expanded
+        actor_importance_weights = None
+        if need_importance_weights:
+            log_weights = actor_prev - actor_generation
+            if self.sequence_level_importance_ratios:
+                log_weights = (log_weights * mask).sum(dim=-1, keepdim=True).detach()
+            raw_weights = log_weights.exp()
             kept_mask = torch.isfinite(raw_weights)
-            if is_icepop:
-                # Actor bounds must not bring an out-of-range ratio back into the gate.
+            if seq_keep is not None:
+                kept_mask = kept_mask & seq_keep
+            elif tis_type == "icepop":
                 assert self.truncated_importance_sampling_ratio_min is not None
                 assert self.truncated_importance_sampling_ratio is not None
                 kept_mask = (
@@ -900,14 +937,24 @@ class ClippedPGLossFn(LossFunction):
                     & (raw_weights >= self.truncated_importance_sampling_ratio_min)
                     & (raw_weights <= self.truncated_importance_sampling_ratio)
                 )
-                _is_filter_metrics = {
-                    "is_oob_ratio": masked_mean(
-                        (~kept_mask).float(),
-                        mask,
-                        global_normalization_factor=global_valid_toks,
-                    ),
-                }
-            actor_importance_weights_expanded = torch.where(
+            elif tis_type == "adaptive-ppo-clip":
+                tis_min, tis_max = self._get_adaptive_ppo_clip_bounds()
+                kept_mask = kept_mask & adaptive_ppo_clip_kept_mask(
+                    raw_weights,
+                    advantages=advantages,
+                    lower_bound=tis_min,
+                    upper_bound=tis_max,
+                    outer_bound=self.truncated_importance_sampling_adaptive_outer_bound,
+                )
+            if tis_type in ("icepop", "adaptive-ppo-clip"):
+                _is_filter_metrics["is_oob_ratio"] = masked_mean(
+                    (~kept_mask).float(),
+                    mask,
+                    global_normalization_factor=global_valid_toks,
+                )
+
+            # Actor bounds must not bring an out-of-range ratio back into a gate.
+            actor_importance_weights = torch.where(
                 kept_mask,
                 raw_weights.clamp(
                     min=self.actor_importance_sampling_ratio_min,
@@ -916,129 +963,23 @@ class ClippedPGLossFn(LossFunction):
                 0.0,
             )
 
-        if self.truncated_importance_sampling_ratio is not None and not is_icepop:
-            if self.truncated_importance_sampling_type == "tis":
-                tis_min = self.truncated_importance_sampling_ratio_min
-                if tis_min is None:
-                    tis_min = 0.0
-                token_oob_mask = (
-                    actor_importance_weights_expanded
-                    > self.truncated_importance_sampling_ratio
-                ) | (actor_importance_weights_expanded < tis_min)
-                _is_filter_metrics = {
-                    "is_oob_ratio": masked_mean(
-                        token_oob_mask.float(),
-                        mask,
-                        global_normalization_factor=global_valid_toks,
-                    ),
-                }
-                actor_importance_weights_expanded = torch.clamp(
-                    actor_importance_weights_expanded,
-                    min=tis_min,
-                    max=self.truncated_importance_sampling_ratio,
-                )
-            elif self.truncated_importance_sampling_type == "adaptive-ppo-clip":
-                tis_min, tis_max = self._get_adaptive_ppo_clip_bounds()
-                token_kept_mask = adaptive_ppo_clip_kept_mask(
-                    actor_importance_weights_expanded,
-                    advantages=advantages,
-                    lower_bound=tis_min,
-                    upper_bound=tis_max,
-                    outer_bound=self.truncated_importance_sampling_adaptive_outer_bound,
-                )
-                _is_filter_metrics = {
-                    "is_oob_ratio": masked_mean(
-                        (~token_kept_mask).float(),
-                        mask,
-                        global_normalization_factor=global_valid_toks,
-                    ),
-                }
-                actor_importance_weights_expanded = torch.where(
-                    token_kept_mask,
-                    actor_importance_weights_expanded,
-                    torch.zeros_like(actor_importance_weights_expanded),
-                )
-            elif self.truncated_importance_sampling_type == "seq-mask-tis":
-                if self.is_correction_gating == "ratio":
-                    # geo_mean_i = exp( mean_t( log(π_prev / π_gen) ) )
-                    log_is_ratio = torch.nan_to_num(
-                        prev_logprobs - generation_logprobs,
-                        nan=0.0,
-                        posinf=0.0,
-                        neginf=0.0,
-                    )
-                    seq_log_is_ratio_mean = masked_mean(
-                        log_is_ratio, token_mask, dim=-1
-                    )  # [B]
-                    seq_gate_stat = torch.exp(seq_log_is_ratio_mean).detach()  # [B]
-                    assert self.truncated_importance_sampling_ratio_min is not None
-                    seq_gate_min = self.truncated_importance_sampling_ratio_min
-                else:
-                    finite_logprobs = torch.isfinite(
-                        generation_logprobs
-                    ) & torch.isfinite(prev_logprobs)
-                    rollout_logprob = generation_logprobs.float()
-                    train_logprob = prev_logprobs.float()
-                    rollout_prob = rollout_logprob.exp()
-                    if self.is_correction_gating == "binary_kl":
-                        # Preserve tiny probabilities in log space (avoid probability
-                        # flooring that would understate extreme trainer-vs-rollout
-                        # divergence); xlogy handles zero complementary mass safely.
-                        rollout_complement = (-torch.expm1(rollout_logprob)).clamp_min(
-                            0.0
-                        )
-                        train_complement = (-torch.expm1(train_logprob)).clamp_min(0.0)
-                        token_gate_stat = (
-                            rollout_prob * (rollout_logprob - train_logprob)
-                            + torch.xlogy(rollout_complement, rollout_complement)
-                            - torch.xlogy(rollout_complement, train_complement)
-                        )
-                    else:
-                        train_prob = train_logprob.exp()
-                        token_gate_stat = (rollout_prob - train_prob).abs()
-                    # Clamp finite rounding noise (e.g. tiny negative Bernoulli KL
-                    # from float32 cancellation on nearly identical policies) to
-                    # nonnegative, while mapping any non-finite valid-token input
-                    # or statistic to +inf so the row is rejected by the upper bound.
-                    valid_finite = finite_logprobs & torch.isfinite(token_gate_stat)
-                    token_gate_stat = torch.where(
-                        token_mask.bool(),
-                        torch.where(
-                            valid_finite,
-                            token_gate_stat.clamp_min(0.0),
-                            torch.full_like(token_gate_stat, torch.inf),
-                        ),
-                        torch.zeros_like(token_gate_stat),
-                    )
-                    seq_gate_stat = masked_mean(
-                        token_gate_stat, token_mask, dim=-1
-                    ).detach()  # [B]
-                    seq_gate_min = (
-                        0.0
-                        if self.truncated_importance_sampling_ratio_min is None
-                        else self.truncated_importance_sampling_ratio_min
-                    )
-                seq_kept_mask = (
-                    (seq_gate_stat >= seq_gate_min)
-                    & (seq_gate_stat <= self.truncated_importance_sampling_ratio)
-                ).float()  # [B]
-                _is_filter_metrics = {
-                    "is_oob_ratio": masked_mean(
-                        1.0 - seq_kept_mask,
-                        sample_mask,
-                        global_normalization_factor=global_valid_seqs,
-                    ),
-                }
-                actor_importance_weights_expanded = (
-                    actor_importance_weights_expanded * seq_kept_mask.unsqueeze(-1)
-                )
-            else:
-                raise ValueError(
-                    f"Invalid truncated importance sampling type: {self.truncated_importance_sampling_type}"
-                )
+        if tis_type == "tis":
+            assert actor_importance_weights is not None
+            assert self.truncated_importance_sampling_ratio is not None
+            tis_min = self.truncated_importance_sampling_ratio_min or 0.0
+            tis_max = self.truncated_importance_sampling_ratio
+            token_oob_mask = (actor_importance_weights > tis_max) | (
+                actor_importance_weights < tis_min
+            )
+            _is_filter_metrics["is_oob_ratio"] = masked_mean(
+                token_oob_mask.float(),
+                mask,
+                global_normalization_factor=global_valid_toks,
+            )
+            actor_importance_weights = actor_importance_weights.clamp(tis_min, tis_max)
+        elif self.truncated_importance_sampling_ratio is not None and tis_type is None:
+            raise ValueError(f"Invalid truncated importance sampling type: {tis_type}")
 
-        actor_importance_weights = actor_importance_weights_expanded
-        del actor_importance_weights_expanded
         if self.use_importance_sampling_correction:
             importance_weights_to_use = actor_importance_weights
         else:
@@ -1053,9 +994,9 @@ class ClippedPGLossFn(LossFunction):
             )
         actor_objective = self._compiled_actor_objective or clipped_pg_actor_objective
         actor_loss, ratios, ratios_clamped = actor_objective(
-            curr_logprobs,
-            prev_logprobs=prev_logprobs,
-            advantages=advantages,
+            actor_curr,
+            prev_logprobs=actor_prev,
+            advantages=actor_advantages,
             token_mask=token_mask,
             mask=mask,
             sample_mask=sample_mask,
@@ -1159,6 +1100,18 @@ class ClippedPGLossFn(LossFunction):
                 mask,
                 global_normalization_factor=global_valid_toks,
             )
+            if full_metrics and seq_keep is not None:
+                # Policy-ratio diagnostics include rejected rows, outside autograd.
+                ratios, ratios_clamped = clipped_pg_ratios(
+                    curr_logprobs,
+                    prev_logprobs=prev_logprobs,
+                    token_mask=token_mask,
+                    ratio_clip_min=self.ratio_clip_min,
+                    ratio_clip_max=self.ratio_clip_max,
+                    disable_ppo_ratio=self.disable_ppo_ratio,
+                    force_on_policy_ratio=self.force_on_policy_ratio,
+                    sequence_level_importance_ratios=self.sequence_level_importance_ratios,
+                )
         if full_metrics:
             metric_tensors.update(
                 clipped_pg_diagnostic_metrics(

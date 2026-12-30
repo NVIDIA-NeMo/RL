@@ -2737,7 +2737,7 @@ def _create_advantage_estimator(master_config: MasterConfig):
         master_config: The master configuration dictionary.
 
     Returns:
-        An advantage estimator instance (GRPO, GDPO, OPD, or ReinforcePlusPlus).
+        The configured advantage estimator.
 
     Raises:
         ValueError: If the advantage estimator name is not recognized.

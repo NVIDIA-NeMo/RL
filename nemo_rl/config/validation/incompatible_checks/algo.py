@@ -165,7 +165,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             if tis_min is not None and tis_min > 0:
                 raise ValueError(
                     f"loss_fn.is_correction_gating={gating!r} requires "
-                    f"loss_fn.truncated_importance_sampling_ratio_min <= 0 or null, got {tis_min}."
+                    f"loss_fn.truncated_importance_sampling_ratio_min <= 0 or null, got {tis_min}. "
+                    "For Forest with Reinforce++, keep a positive minimum and set "
+                    "loss_fn.is_correction_gating=ratio."
                 )
 
         # truncated importance sampling
@@ -188,6 +190,22 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             if tis_type != "tis" and gating == "ratio" and tis_min is None:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio_min."
+                )
+
+            # plain tis clamps actor weights a second time
+            if tis_type == "tis" and (
+                actor_min > tis_max
+                or (
+                    actor_max is not None
+                    and tis_min is not None
+                    and actor_max < tis_min
+                )
+            ):
+                raise ValueError(
+                    "With loss_fn.truncated_importance_sampling_type='tis', "
+                    f"loss_fn.actor_importance_sampling_ratio_min/max [{actor_min}, {actor_max}] "
+                    f"and loss_fn.truncated_importance_sampling_ratio_min/ratio [{tis_min}, {tis_max}] "
+                    "must overlap. Adjust the bounds or leave the actor bounds at 0 and null."
                 )
 
             # sequence-level ratios
@@ -415,6 +433,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "the filtered batch; include retains real loss-masked response tokens."
                 )
 
+        # flashreinforce cannot use reward kl even with a separate logprob pass
+        if grpo is not None and grpo.adv_estimator.name == "flash_reinforce":
+            grpo.adv_estimator.check_flash_reinforce_loss(loss_fn)
+
         # reward kl requires policy logprobs
         if (
             loss_fn.use_kl_in_reward
@@ -532,7 +554,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 "grpo.use_dynamic_sampling=true is incompatible with "
                 "grpo.adv_estimator.name='flash_reinforce'. Set grpo.use_dynamic_sampling=false "
-                "to keep the full batch, including single-rollout and homogeneous groups."
+                "and grpo.batch_multiplier=1 to keep the full batch, including single-rollout "
+                "and homogeneous groups."
             )
 
         # dynamic sampling
