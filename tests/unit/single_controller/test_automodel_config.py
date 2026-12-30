@@ -272,10 +272,24 @@ def test_vlm_full_batch_with_processor(config):
         )
 
 
-def test_ppo_unsupported(config):
+@pytest.mark.parametrize("name", ["ready_first", "weight_fifo", "windowed"])
+def test_vlm_full_batch_requires_in_order(config: dict[str, Any], name: str) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["async_rl"]["sampler"]["name"] = name
+    with pytest.raises(ValueError, match=r"async_rl\.sampler\.name.*in_order"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("name,minimum", [("in_order", 2), ("ready_first", 1)])
+def test_ppo_unsupported(config: dict[str, Any], name: str, minimum: int) -> None:
     config.pop("grpo")
-    config["ppo"] = PPOConfig()
-    with pytest.raises(ValueError, match="ppo.*SingleController"):
+    config["ppo"] = PPOConfig(num_prompts_per_step=2)
+    config["async_rl"]["sampler"]["name"] = name
+    config["async_rl"]["min_groups_for_streaming_train"] = minimum
+    with pytest.raises(ValueError, match=r"\bppo\b.*SingleController"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )

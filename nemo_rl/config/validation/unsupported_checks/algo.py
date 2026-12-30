@@ -523,7 +523,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         draft = get_draft_config(policy)
         is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
-        supported_samplers = ("in_order", "ready_first", "weight_fifo", "windowed")
+        supported_samplers = (
+            ("in_order",)
+            if is_vlm
+            else ("in_order", "ready_first", "weight_fifo", "windowed")
+        )
 
         # streaming training
         if grpo is not None and streaming and is_vlm:
@@ -540,7 +544,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
             )
         if (
-            streaming
+            grpo is not None
+            and streaming
             and sampler.name in supported_samplers
             and sampler.name != "in_order"
         ):
@@ -623,7 +628,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
                     f"a supported async_rl.sampler.name ({', '.join(supported_samplers)}), "
                     "and no prompt drops, or switch to Megatron. "
-                    "For VLM, use full-batch, full-parameter GRPO with CP=1 and vLLM. "
+                    "For VLM, use full-batch, full-parameter GRPO with in_order sampling, CP=1 and vLLM. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),
