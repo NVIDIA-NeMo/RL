@@ -51,7 +51,7 @@ policy:
         enable_block_reuse: true
         avg_seq_len: 2048
         mamba_state_config:
-          # Prompt-end (0) and one-block-back (32) snapshots for GRPO group prefix reuse.
+          # 32 lets a prompt's other generations reuse its prefix; 0 (prompt end) only helps longer prompts.
           additional_snapshot_offsets_from_end: [0, 32]
       disable_mm_encoder: true
 logger:
