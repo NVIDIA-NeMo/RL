@@ -33,7 +33,9 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
-from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 
@@ -69,7 +71,7 @@ def test_dispatch_limit_requires_a_consumer(config, entrypoint, path, stage):
         else MasterConfig.model_construct(teacher=block)
     )
     with pytest.raises(ValueError, match=rf"{path}\.{field}"):
-        check_policy(master, entrypoint=entrypoint)
+        check_policy_support(master, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
