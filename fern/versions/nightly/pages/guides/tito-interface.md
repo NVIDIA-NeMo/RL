@@ -1,21 +1,25 @@
 ---
-title: "Token-in/token-out inference interface"
+title: "TITO Inference Interface"
 ---
 
-An opt-in token-only HTTP route continues captured parents with appended token IDs. Existing chat preprocessing is unchanged.
+The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the chat bridge renders and tokenizes the full conversation, then replaces its historical portion with the exact tokens the parent call produced.
+
+The interface is off by default. The existing chat path is unchanged when it is off.
 
 ## Configuration
 
 | Key | Values | Behavior |
 | --- | --- | --- |
-| `policy.generation.vllm_cfg.tito_interface` | `false` (default), `true` | Serve `/v1/tito/generate`. |
-| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Reject a token-only call with HTTP 400 when its admission starts a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
+| `policy.generation.vllm_cfg.tito_interface` | `false` (default), `true` | Serve `/v1/tito/generate` and bridge chat continuations onto their parent's tokens. |
+| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
 
 Requirements, checked when the run starts:
 
 | Requirement | Reason |
 | --- | --- |
 | Native vLLM server with `vllm_cfg.async_engine: true` and `vllm_cfg.expose_http_server: true` | Send token requests directly to a native worker. Dynamo and the generation router do not serve this route. |
+| vLLM's Hugging Face renderer | Bridging uses the tokenizer's chat template. |
+| The chat template passes qualification | See [Qualification](#qualification). |
 | No routed experts, media capture, sampler top-k capture, or generation-prefix cuts | The interface does not carry them yet. |
 
 ## The token-only route
@@ -54,6 +58,32 @@ The route answers with HTTP 400 and generates nothing when:
 - the admission restores a generation prefix,
 - the prompt fills the model's context.
 
+## Chat requests
+
+`/v1/chat/completions` keeps its request and response format. With the interface enabled, the server prepares the engine prompt differently:
+
+| Request | Engine prompt |
+| --- | --- |
+| No parent (first call, or a new root) | The chat template's rendering of the request. |
+| Parent selected by Gym's capture ledger | The parent's tokens, then the rendered tokens after the parent's turn close. |
+| Parent tokens sent inline (`required_prefix_token_ids`, or token fields on the last assistant message) | The same, with the inline tokens as the parent. |
+
+The server locates a captured parent's turn close by counting turn-close tokens. For inline parents and stored parents without verified replay settings, it renders the history with the current tools and template before splicing, so a tool change does not shift the next message. A separate render also verifies late system messages and preserves a closing thinking tag immediately before the turn end after interrupted reasoning.
+
+Omit `truncate_prompt_tokens` on continuations. Truncating the prompt can remove the boundary between the parent and the new messages. Only `/tokenize` accepts `ng_measure_only: true`.
+
+Requests with media fail on this path.
+
+## Qualification
+
+At startup the server replays fixed conversations through the chat template and requires that the bridged tokens:
+
+- contain the appended messages in order and nothing from the history,
+- do not depend on what the parent generated,
+- start with the template's turn close when the parent ended without one.
+
+The server runs these checks both with and without tools. A template that fails any check stops the server from starting. The turn-close tokens are the configured `stop_token_ids`, the model's generation EOS, and the tokenizer's EOS.
+
 ## Measuring roots
 
 With token capture enabled, these metrics are available with or without the interface. Training logs average each metric over consumed prompt groups with at least one captured call. Calls without a recorded reason contribute to neither metric.
@@ -67,6 +97,6 @@ With Forest disabled (the default), Gym usually leaves the reason unset, so a gr
 
 ## Limits
 
-- The token-only route and its root-reason rejection are on the vLLM backend.
+- The route, the chat adapter, and `tito_reject_root_reasons` are on the vLLM backend.
 - Text prompts only.
 - Parent matching, root reasons, and training rows are unchanged; see the [token capture ledger](../design-docs/token-capture-ledger.md).
