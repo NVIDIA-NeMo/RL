@@ -2856,15 +2856,11 @@ def test_megatron_save_checkpoint_records_scheduler_position(monkeypatch):
     assert saved_consumed_samples == [96]
 
 
-@pytest.mark.parametrize("cache_active", [True, False])
-def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
-    monkeypatch, cache_active
-):
-    """Only an active unsafe NVRx cache should terminate the persistent writer."""
+def _make_nvrx_finalize_worker(monkeypatch, *, cfg, cache_active):
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
-    worker.cfg = {"generation": {"colocated": {"enabled": True}}}
+    worker.cfg = cfg
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(
             checkpoint=SimpleNamespace(
@@ -2903,6 +2899,19 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         "empty_cache",
         lambda: events.append(("empty_cache", None)),
     )
+    return worker_module, worker, events
+
+
+@pytest.mark.parametrize("cache_active", [True, False])
+def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
+    monkeypatch, cache_active
+):
+    """Only an active unsafe NVRx cache should terminate the persistent writer."""
+    worker_module, worker, events = _make_nvrx_finalize_worker(
+        monkeypatch,
+        cfg={"generation": {"colocated": {"enabled": True}}},
+        cache_active=cache_active,
+    )
 
     worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
 
@@ -2917,6 +2926,59 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         assert worker._async_checkpoint_cuda_cache_active is False
     else:
         assert events == [("finalize", False)]
+
+
+@pytest.mark.parametrize(
+    (
+        "offload_policy_before_refit",
+        "offload_optimizer_for_refit",
+        "optimizer_cpu_offload",
+        "expected_release",
+    ),
+    [
+        (True, True, False, True),
+        (False, True, False, False),
+        (True, False, False, False),
+        (True, True, True, False),
+    ],
+)
+def test_megatron_finalize_async_save_non_colocated_nvrx_cache_release(
+    monkeypatch,
+    offload_policy_before_refit,
+    offload_optimizer_for_refit,
+    optimizer_cpu_offload,
+    expected_release,
+):
+    """Non-colocated refit releases NVRx CUDA IPC cache iff optimizer offload runs."""
+    worker_module, worker, events = _make_nvrx_finalize_worker(
+        monkeypatch,
+        cfg={
+            "generation": {"colocated": {"enabled": False}},
+            "offload_policy_before_refit": offload_policy_before_refit,
+        },
+        cache_active=True,
+    )
+    worker.offload_optimizer_for_refit = offload_optimizer_for_refit
+    worker.optimizer_cpu_offload = optimizer_cpu_offload
+
+    assert (
+        worker_module.MegatronPolicyWorkerImpl._requires_nvrx_cuda_cache_release(worker)
+        is expected_release
+    )
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
+
+    assert events[0] == ("finalize", expected_release)
+    if expected_release:
+        assert events[1:] == [
+            ("cleanup_tensor_caches", None),
+            ("gc_collect", None),
+            ("ipc_collect", None),
+            ("empty_cache", None),
+        ]
+        assert worker._async_checkpoint_cuda_cache_active is False
+    else:
+        assert events == [("finalize", False)]
+        assert worker._async_checkpoint_cuda_cache_active is True
 
 
 # Both Megatron workers that train across data-parallel ranks take manual_gc.
