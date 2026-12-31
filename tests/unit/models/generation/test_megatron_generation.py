@@ -1864,6 +1864,7 @@ def test_finish_generation_clears_router_replay_record_state(monkeypatch):
         RouterReplay.clear_global_router_replay_instances()
 
 
+@pytest.mark.mcore
 @pytest.mark.parametrize("cache_active", [True, False])
 def test_reshard_into_inference_model_releases_nvrx_cuda_cache_before_offload(
     monkeypatch, cache_active
@@ -1872,7 +1873,7 @@ def test_reshard_into_inference_model_releases_nvrx_cuda_cache_before_offload(
     from nemo_rl.models.generation.megatron import megatron_worker as worker_module
 
     events = []
-    worker = object.__new__(MegatronGenerationMixin)
+    worker = object.__new__(worker_module.MegatronGenerationRefitMixin)
     worker.inference_model = object()
     worker.model = object()
     worker.cfg = {
