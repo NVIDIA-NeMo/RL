@@ -485,63 +485,7 @@ sbatch \
 
 ## X-Token Off-Policy Distillation
 
-We support off-policy distillation between a student and a teacher that **do not share a tokenizer** (cross-tokenizer, or "x-token", distillation) — for example, distilling a `Qwen/Qwen3-4B` teacher into a `meta-llama/Llama-3.2-1B` student. The reference recipe trains on the ungated, CC-BY-4.0 [Nemotron-Pretraining-Specialized-v1.1](https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1.1) corpus (`Nemotron-Pretraining-Formal-Logic` subset).
-
-You can read about the details of the x-token distillation implementation [here](fern/versions/nightly/pages/guides/cross-tokenizer-distillation.md) and [here](https://arxiv.org/abs/2605.21699), including how the (student, teacher) projection matrix is built and how the loss modes work.
-
-Before launching a run, build the projection matrix for your (student, teacher) tokenizer pair:
-
-```sh
-./tools/cross_tokenizer/projection_based/build_projection_matrix.sh \
-  --student-model meta-llama/Llama-3.2-1B \
-  --teacher-model Qwen/Qwen3-4B \
-  --runtime-top-k 4 \
-  --final-output cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt
-```
-
-> [!NOTE]
-> X-token distillation runs on the Automodel backend only, and the student and teacher must be colocated on the same node (teacher logits travel via CUDA IPC).
-
-### X-Token Off-Policy Distillation Single Node
-
-To run x-token distillation on a single node using `meta-llama/Llama-3.2-1B` as the student and `Qwen/Qwen3-4B` as the teacher:
-
-```sh
-uv run python examples/run_cross_tokenizer_distillation.py \
-  teachers.0.aligner.projection_matrix_path=cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt
-```
-
-By default, this uses the configuration in `examples/configs/xtoken_off_policy_distillation.yaml`. The projection matrix path (per teacher) is the only required override. You can customize other parameters with command-line overrides. For example:
-
-```sh
-uv run python examples/run_cross_tokenizer_distillation.py \
-  teachers.0.aligner.projection_matrix_path=cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt \
-  policy.model_name="meta-llama/Llama-3.2-1B" \
-  teachers.0.model_name="Qwen/Qwen3-4B" \
-  cluster.gpus_per_node=8
-```
-
-### X-Token Off-Policy Distillation Multi-node
-
-```sh
-# Run from the root of NeMo RL repo
-NUM_ACTOR_NODES=2
-
-COMMAND="uv run ./examples/run_cross_tokenizer_distillation.py --config examples/configs/xtoken_off_policy_distillation.yaml teachers.0.aligner.projection_matrix_path='cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt' cluster.num_nodes=2 cluster.gpus_per_node=8 checkpointing.checkpoint_dir='results/xtoken_distill_2nodes' logger.wandb_enabled=True logger.wandb.name='xtoken-distill-2nodes'" \
-CONTAINER=YOUR_CONTAINER \
-MOUNTS="$PWD:$PWD" \
-sbatch \
-    --nodes=${NUM_ACTOR_NODES} \
-    --account=YOUR_ACCOUNT \
-    --job-name=YOUR_JOBNAME \
-    --partition=YOUR_PARTITION \
-    --time=4:0:0 \
-    --gres=gpu:8 \
-    ray.sub
-```
-
-> [!NOTE]
-> For GB200 systems with 4 GPUs per node, use `--gres=gpu:4` instead.
+Cross-tokenizer (X-Token) off-policy distillation lives in [`research/cross_tokenizer_distillation/`](research/cross_tokenizer_distillation/README.md). See [its README](research/cross_tokenizer_distillation/README.md) for setup, projection matrix construction, and launch commands.
 
 ## Supervised Fine-Tuning (SFT)
 

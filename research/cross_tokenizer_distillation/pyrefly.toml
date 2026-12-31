@@ -1,0 +1,14 @@
+python-version = "3.13.14"
+search-path = [".", "../.."]
+project-includes = ["cross_tokenizer_distillation/**/*.py", "run_cross_tokenizer_distillation.py"]
+# Match core's treatment of optional libraries and untyped actor APIs.
+replace-imports-with-any = [
+  "nemo_automodel.*",
+  "ray.*",
+  "numpy.*",
+  "datasets.*",
+  "transformers.*",
+]
+
+[errors]
+missing-attribute = false

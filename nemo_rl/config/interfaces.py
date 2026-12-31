@@ -29,4 +29,3 @@ class EntryPoint(str, Enum):
     SFT = "sft"
     SFT_V2 = "sft_v2"
     SINGLE_CONTROLLER = "single_controller"
-    XTOKEN_OFF_POLICY_DISTILLATION = "xtoken_off_policy_distillation"

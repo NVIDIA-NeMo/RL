@@ -81,7 +81,6 @@ from nemo_rl.models.automodel.setup import (
     validate_and_prepare_config,
 )
 from nemo_rl.models.automodel.train import (
-    FullLogitsPostProcessor,
     LogprobsPostProcessor,
     LossPostProcessor,
     ScorePostProcessor,
@@ -106,7 +105,6 @@ from nemo_rl.models.policy.utils import (
     LoraRefitMode,
     broadcast_hf_buckets_via_distributed_impl,
     enable_deterministic_algorithms,
-    ensure_teacher_ipc_buffer,
     get_runtime_env_for_policy_worker,
     iter_named_tensor_buckets,
     materialize_refit_tensor,
@@ -715,16 +713,6 @@ class AutomodelPolicyWorkerImpl(
 
         # Initialize checkpoint manager
         self.checkpoint_manager: Optional[AutomodelCheckpointManager] = None
-
-        # Persistent CUDA IPC buffer for cross-tokenizer teacher logits.
-        # Allocated once on first ``get_full_logits_ipc`` call (or
-        # reallocated if dims grow), with fresh logits ``.copy_()``-ed into
-        # each microbatch slot per step and exposed via a stable IPC handle
-        # captured at allocation. Persistent storage means the producer never
-        # frees between steps, so the consumer can safely hold a view into the
-        # IPC-imported storage without pinning an orphaned producer allocation.
-        self._teacher_ipc_storage: Optional[torch.Tensor] = None
-        self._teacher_ipc_handle: Optional[tuple[Any, ...]] = None
 
         # Validate configuration and prepare runtime settings
         runtime_config = validate_and_prepare_config(
@@ -1868,148 +1856,6 @@ class AutomodelPolicyWorkerImpl(
             out_topk_idx, target_len=seq_dim_size
         ).cpu()
         return ret
-
-    def get_full_logits_ipc(
-        self,
-        data: BatchedDataDict[Any],
-        micro_batch_size: Optional[int] = None,
-    ) -> dict[str, Any]:
-        """Teacher forward; full-vocab logits exposed via persistent CUDA IPC storage.
-
-        Used by cross-tokenizer distillation; supports heterogeneous teacher
-        TP/CP. Each microbatch writes into slot
-        ``self._teacher_ipc_storage[buf_idx]`` and shares one cached IPC
-        handle. Returns ``{"per_sample_handles": list, "dp_rank": int}`` where
-        each handle carries ``buf_idx`` and ``sample_index_in_buf`` for the
-        consumer to index the slot view, plus the TP/CP shard metadata
-        (``vocab_start_index``, ``global_seq_start``, ...) the consumer uses to
-        route shards across heterogeneous teacher/student TP/CP.
-        """
-        self._raise_if_pipeline_parallel("get_full_logits_ipc")
-        forward_batch_size = (
-            micro_batch_size
-            if micro_batch_size is not None
-            else self.cfg["logprob_batch_size"]
-        )
-        sequence_dim, seq_dim_size = check_sequence_dim(data)
-        target_local_seq = (
-            seq_dim_size // self.cp_size if self.cp_size > 1 else seq_dim_size
-        )
-
-        self.model.eval()
-
-        post_processor = FullLogitsPostProcessor(
-            cfg=self.cfg,
-            cp_mesh=self.cp_mesh,
-            cp_size=self.cp_size,
-            enable_seq_packing=self.enable_seq_packing,
-        )
-
-        tp_rank = self.tp_mesh.get_local_rank() if self.tp_mesh is not None else 0
-        cp_rank = self.cp_mesh.get_local_rank() if self.cp_mesh is not None else 0
-        dp_rank = self.dp_mesh.get_local_rank() if self.dp_mesh is not None else 0
-        world_rank = torch.distributed.get_rank()
-        full_seq_len = target_local_seq * self.cp_size
-        global_seq_start = cp_rank * full_seq_len // self.cp_size
-
-        per_sample_handles: list[dict[str, Any]] = []
-        storage: Optional[torch.Tensor] = None
-        payload_ipc: Optional[tuple[Any, ...]] = None
-        with torch.no_grad():
-            data.to("cuda")
-            processed_iterator, iterator_len = get_microbatch_iterator(
-                data,
-                self.cfg,
-                forward_batch_size,
-                self.dp_mesh,
-                tokenizer=self.tokenizer,
-            )
-            for buf_idx, processed_mb in enumerate(processed_iterator):
-                processed_inputs = processed_mb.processed_inputs
-                prepared = prepare_model_forward(
-                    self.model,
-                    processed_inputs,
-                    device_mesh=self.device_mesh,
-                    cp_size=self.cp_size,
-                    padding_token_id=self.tokenizer.pad_token_id or 0,
-                    allow_flash_attn_args=self.allow_flash_attn_args,
-                )
-                with prepared.model_context_factory(), self._autocast_context():
-                    vals, _metrics, _ = forward_with_post_processing_fn(
-                        model=self.model,
-                        prepared=prepared,
-                        post_processing_fn=post_processor,
-                        processed_mb=processed_mb,
-                        sampling_params=self.sampling_params,
-                        sequence_dim=sequence_dim,
-                    )
-                if buf_idx >= iterator_len:
-                    continue
-                # Pad to canonical seq so the cached IPC handle stays shape-stable.
-                pad_needed = target_local_seq - vals.shape[1]
-                if pad_needed > 0:
-                    vals = torch.nn.functional.pad(
-                        vals, (0, 0, 0, pad_needed, 0, 0), mode="constant", value=0.0
-                    )
-                batch_size_mb, seq_len_mb, local_vocab_size = vals.shape
-
-                self._teacher_ipc_storage, self._teacher_ipc_handle = (
-                    ensure_teacher_ipc_buffer(
-                        self._teacher_ipc_storage,
-                        self._teacher_ipc_handle,
-                        iterator_len,
-                        batch_size_mb,
-                        target_local_seq,
-                        local_vocab_size,
-                        vals.dtype,
-                        vals.device,
-                    )
-                )
-                storage = self._teacher_ipc_storage
-                payload_ipc = self._teacher_ipc_handle
-                storage[buf_idx, :batch_size_mb, :seq_len_mb, :local_vocab_size].copy_(
-                    vals
-                )
-                del vals
-                full_vocab_size = local_vocab_size * self.tp_size
-                vocab_start_index = tp_rank * local_vocab_size
-                vocab_end_index = (tp_rank + 1) * local_vocab_size
-                for sample_index_in_buf in range(batch_size_mb):
-                    per_sample_handles.append(
-                        {
-                            "payload_ipc": payload_ipc,
-                            "buf_idx": buf_idx,
-                            "sample_index_in_buf": sample_index_in_buf,
-                            "storage_shape": tuple(storage.shape),
-                            "actual_shape": (target_local_seq, local_vocab_size),
-                            "dtype": storage.dtype,
-                            "tp_rank": tp_rank,
-                            "cp_rank": cp_rank,
-                            "tp_size": self.tp_size,
-                            "cp_size": self.cp_size,
-                            "world_rank": world_rank,
-                            "vocab_start_index": vocab_start_index,
-                            "vocab_end_index": vocab_end_index,
-                            "global_seq_start": global_seq_start,
-                            "full_vocab_size": full_vocab_size,
-                            "full_seq_len": full_seq_len,
-                            "vocab_sharded": self.tp_size > 1,
-                            "sequence_sharded": self.cp_size > 1,
-                        }
-                    )
-        # The storage copies above are async on the current stream; force them
-        # to complete before the IPC handles are consumed by the student
-        # process, so the consumer can't observe a partially written buffer
-        # (ports the sync added upstream for the single-buffer export path).
-        torch.cuda.synchronize()
-        return {"per_sample_handles": per_sample_handles, "dp_rank": dp_rank}
-
-    def release_ipc_buffer(self) -> None:
-        """Free the persistent teacher-logit IPC storage. Called once at end of training/validation."""
-        self._teacher_ipc_storage = None
-        self._teacher_ipc_handle = None
-        gc.collect()
-        torch.cuda.empty_cache()
 
     @contextmanager
     def use_reference_model(self) -> Generator[None, None, None]:

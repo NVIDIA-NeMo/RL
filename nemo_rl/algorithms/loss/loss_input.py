@@ -23,9 +23,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
 )
-from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import (
-    prepare_xtoken_cross_tokenizer_loss_input,
-)
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.utils import (
     _pack_input_ids,
@@ -481,85 +478,6 @@ def prepare_loss_input(
             "teacher_topk_logprobs": teacher_topk_logprobs,
             "H_all": H_all,
         }
-
-    elif loss_fn.input_type == LossInputType.DISTILLATION_CROSS_TOKENIZER:
-        # Rebuild each teacher's full-vocab logits from its per-rank CUDA IPC
-        # handles and do the shared CP-resolution the loss needs; the loss fn
-        # does the per-teacher projection / chunk-average / KL reductions and
-        # aggregates them by ``kd_loss_mode``. ``projection_matrix_paths`` drives
-        # the teacher count and which teachers are same-tokenizer (``None``). The
-        # TP group is derived from the student logits' own device mesh.
-        (
-            student_logits_contig,
-            teacher_full_logits_by_idx,
-            aligns_by_idx,
-            tp_group,
-            cp_group,
-        ) = prepare_xtoken_cross_tokenizer_loss_input(
-            logits,
-            data,
-            projection_matrix_paths=loss_fn.projection_matrix_paths,
-            vocab_parallel_group=vocab_parallel_group,
-            context_parallel_group=context_parallel_group,
-            cp_sharder=cp_sharder,
-        )
-        loss_input = {
-            "logits": logits,
-            "student_logits_contig": student_logits_contig,
-            "teacher_full_logits_by_idx": teacher_full_logits_by_idx,
-            "aligns_by_idx": aligns_by_idx,
-            "tp_group": tp_group,
-            "cp_group": cp_group,
-        }
-        if cp_sharder is not None:
-            next_token_logprobs = get_cp_sharded_next_token_logprobs(
-                logits,
-                data["input_ids"],
-                cp_sharder,
-                chunk_size=chunk_size,
-            )
-            # The sharder gathers canonical log-probabilities on every CP rank.
-            # Give each rank one disjoint canonical window for CE backward so
-            # every token contributes exactly once across the CP group. Append
-            # the unused final-token slot first so partitioning uses the original
-            # sequence length rather than the next-token length.
-            full_logprobs = torch.cat(
-                [next_token_logprobs, torch.zeros_like(next_token_logprobs[:, :1])],
-                dim=1,
-            )
-            cp_size = (
-                torch.distributed.get_world_size(context_parallel_group)
-                if context_parallel_group is not None
-                else 1
-            )
-            full_seq_len = full_logprobs.shape[1]
-            if full_seq_len % cp_size != 0:
-                raise ValueError(
-                    "Student sequence length must be divisible by the student "
-                    "context parallel size, but got "
-                    f"sequence_length={full_seq_len}, cp_size={cp_size}. "
-                    "Set policy.make_sequence_length_divisible_by to a multiple of "
-                    "policy.automodel_cfg.context_parallel_size."
-                )
-            cp_rank = (
-                torch.distributed.get_rank(context_parallel_group)
-                if context_parallel_group is not None
-                else 0
-            )
-            local_seq_len = full_seq_len // cp_size
-            seq_start = cp_rank * local_seq_len
-            next_token_mask = (
-                data["token_mask"].to(full_logprobs.device).roll(shifts=-1, dims=1)
-            )
-            next_token_mask[:, -1] = 0
-            loss_input.update(
-                student_next_token_logprobs=full_logprobs.narrow(
-                    1, seq_start, local_seq_len
-                ).contiguous(),
-                student_next_token_mask=next_token_mask.narrow(
-                    1, seq_start, local_seq_len
-                ).contiguous(),
-            )
 
     elif loss_fn.input_type == LossInputType.DRAFT:
         from megatron.core.transformer.multi_token_prediction import roll_tensor

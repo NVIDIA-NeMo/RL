@@ -52,7 +52,6 @@ from nemo_rl.models.automodel.router_replay import (
     router_replay_gates,
 )
 from nemo_rl.models.automodel.train import (
-    FullLogitsPostProcessor,
     LossPostProcessor,
     _cp_gather_logits,
     prepare_model_forward,
@@ -398,82 +397,12 @@ def test_standard_distillation_statistics_follow_automodel_sequence_layout() -> 
 
 
 @pytest.mark.automodel
-def test_full_logits_postprocessor_emits_contiguous_cp_window() -> None:
-    local_logits = torch.randn(1, 3, 4, dtype=torch.bfloat16)
-    full_logits = torch.randn(1, 6, 4)
-    cp_group = object()
-    cp_mesh = MagicMock()
-    cp_mesh.get_group.return_value = cp_group
-    cp_sharder = MagicMock()
-    cp_sharder.gather_token_tensor.return_value = full_logits
-    processor = FullLogitsPostProcessor(
-        cfg={},
-        cp_mesh=cp_mesh,
-        cp_size=2,
-    )
-
-    with patch("torch.distributed.get_rank", return_value=1) as get_rank:
-        actual = processor(
-            logits=local_logits,
-            data_dict=BatchedDataDict({}),
-            processed_inputs=MagicMock(),
-            original_batch_size=1,
-            original_seq_len=6,
-            cp_sharder=cp_sharder,
-        )
-
-    torch.testing.assert_close(actual, full_logits[:, 3:6].float())
-    gathered_logits = cp_sharder.gather_token_tensor.call_args.args[0]
-    torch.testing.assert_close(gathered_logits, local_logits.float())
-    assert cp_sharder.gather_token_tensor.call_args.kwargs == {
-        "seq_dim": 1,
-        "trim": True,
-    }
-    get_rank.assert_called_once_with(cp_group)
-
-
-@pytest.mark.automodel
-def test_full_logits_postprocessor_rejects_non_divisible_cp_sequence() -> None:
-    local_logits = torch.randn(1, 3, 4)
-    cp_mesh = MagicMock()
-    cp_sharder = MagicMock()
-    cp_sharder.gather_token_tensor.return_value = torch.randn(1, 5, 4)
-    processor = FullLogitsPostProcessor(
-        cfg={},
-        cp_mesh=cp_mesh,
-        cp_size=2,
-    )
-
-    with pytest.raises(
-        ValueError,
-        match=(
-            "X-token teacher sequence length must be divisible by the teacher "
-            "context parallel size"
-        ),
-    ):
-        processor(
-            logits=local_logits,
-            data_dict=BatchedDataDict({}),
-            processed_inputs=MagicMock(),
-            original_batch_size=1,
-            original_seq_len=5,
-            cp_sharder=cp_sharder,
-        )
-
-    cp_sharder.gather_token_tensor.assert_called_once_with(
-        local_logits.float(), seq_dim=1, trim=True
-    )
-    cp_mesh.get_group.assert_not_called()
-
-
-@pytest.mark.automodel
 @pytest.mark.parametrize(
     ("input_type", "expected_fanout"),
     [
         (LossInputType.LOGIT, 2),
         (LossInputType.LOGPROB, 2),
         (LossInputType.DISTILLATION, 2),
-        (LossInputType.DISTILLATION_CROSS_TOKENIZER, 1),
     ],
 )
 def test_loss_cp_gradient_fanout_contract(

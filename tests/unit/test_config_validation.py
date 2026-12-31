@@ -24,9 +24,6 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ValidationError
 
-from nemo_rl.algorithms.cross_tokenizer_distillation import (
-    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
-)
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
@@ -191,12 +188,6 @@ def _check_required_keys(
         # SingleController configs also carry a grpo or ppo block, so match them first.
         master_config_class = SingleControllerMasterConfig
         entrypoint = EntryPoint.SINGLE_CONTROLLER
-    elif "teachers" in config_dict or (
-        "loss_fn" in config_dict and "projection_matrix_path" in config_dict["loss_fn"]
-    ):
-        # Match xtoken first because its configs also have a distillation block.
-        master_config_class = XTokenOffPolicyDistillationMasterConfig
-        entrypoint = EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
     elif "distillation" in config_dict:
         master_config_class = DistillationMasterConfig
         entrypoint = EntryPoint.DISTILLATION
