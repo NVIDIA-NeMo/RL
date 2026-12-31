@@ -431,6 +431,27 @@ def test_reinforce_k_forest_requires_full_step_token_reduction() -> None:
         check_single_controller(cfg)
 
 
+@pytest.mark.parametrize(
+    ("groups", "lookahead", "forest", "beta"),
+    [(2, 0, True, 0.001), (1, 1, True, 0.001), (2, 1, False, 0.001), (2, 1, True, 0.0)],
+    ids=["zero-lookahead", "single-group", "non-forest", "ordinary-grpo"],
+)
+def test_reinforce_k_forest_allows_safe_weight_fifo_cases(
+    groups: int, lookahead: int, forest: bool, beta: float
+) -> None:
+    cfg = _master_config(
+        num_prompts_per_step=groups,
+        sampler=WeightFifoSamplerConfig(max_staleness_versions=lookahead),
+    )
+    cfg.loss_fn.reinforce_k_beta = beta
+    cfg.loss_fn.force_on_policy_ratio = True
+    if forest:
+        cfg.token_capture = TokenCaptureConfig(
+            enabled=True, forest=ForestConfig(enabled=True)
+        )
+    check_single_controller(cfg)
+
+
 def _single_forward_config() -> MasterConfig:
     cfg = _master_config()
     cfg.loss_fn.seq_logprob_error_in_loss = True

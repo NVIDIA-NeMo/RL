@@ -594,7 +594,7 @@ def test_clipped_pg_loss_reinforce_mode():
 @pytest.mark.parametrize("normalization", ["sequence_mean", "global_token_mean"])
 @pytest.mark.parametrize("metrics_level", ["full", "minimal"])
 def test_reinforce_k_loss_and_gradient(normalization: str, metrics_level: str) -> None:
-    """Check Eqs. 8–9 on unequal response lengths, including ratios far outside PPO bounds."""
+    """Check the ratio surrogate and its gradient for response- and token-mean actors."""
     beta = 0.25
     loss_fn = ClippedPGLossFn(
         ClippedPGLossConfig(

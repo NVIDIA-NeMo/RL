@@ -446,7 +446,8 @@ class ClippedPGLossFn(LossFunction):
         # placeholder global_valid_*=1 normalization without maintaining a
         # consumer-side table. Keep in sync with __call__'s return dict.
         self.metric_normalizations: dict[str, MetricNormalizer] = {
-            # Normalized like the gradient (by the objective reduction).
+            # Split training uses the actor divisor for loss and reference KL.
+            # REINFORCE-K requires a token divisor here to match rollout KL.
             "loss": MetricNormalizer.LOSS_DIVISOR,
             KL_PENALTY_KEY: MetricNormalizer.LOSS_DIVISOR,
             # Token-normalized diagnostics, independent of loss_type.
@@ -1100,9 +1101,8 @@ class ClippedPGLossFn(LossFunction):
         # for the Python-facing metric dictionary. This avoids a synchronization
         # for every individual metric while preserving the historical values.
 
-        # If you provided a global_valid_{seqs/toks}, all metrics here are globally normalized
-        # by either sequence or token count, depending on particular metric.
-        # To get the true metric, you'll need to sum over the microbatch.
+        # Sum microbatch contributions to recover the total loss: REINFORCE-K
+        # can combine a response-mean actor loss with a token-mean rollout KL.
         metric_tensors = {"loss": loss.detach()}
         if rollout_kl is not None:
             metric_tensors["reinforce_k_kl"] = rollout_kl.detach()

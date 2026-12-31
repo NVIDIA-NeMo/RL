@@ -47,6 +47,7 @@ from nemo_rl.algorithms.grpo import refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import generation as incompatible
 from nemo_rl.config.validation.unsupported_checks import generation as unsupported
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -3271,6 +3272,115 @@ def test_generation_requires_processed_logprobs_for_filtering(
     vllm_config["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
     with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
         check_generation(vllm_config)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+@pytest.mark.parametrize(
+    "temperature,mode,kwargs_mode,error",
+    [
+        (1.0, None, None, None),
+        (1.0, "raw_logprobs", None, None),
+        (1.0, None, "raw_logits", "log probabilities"),
+        (1.0, None, "processed_logits", "log probabilities"),
+        (0.5, None, None, "processed_logprobs"),
+        (0.5, None, "processed_logprobs", None),
+        (0.5, "raw_logprobs", "processed_logprobs", "processed_logprobs"),
+        (0.5, "processed_logprobs", "raw_logits", None),
+        (0.0, "processed_logprobs", None, "finite positive"),
+        (-1.0, "processed_logprobs", None, "finite positive"),
+        (float("nan"), "processed_logprobs", None, "finite positive"),
+        (float("inf"), "processed_logprobs", None, "finite positive"),
+    ],
+)
+def test_reinforce_k_vllm_sampler_distribution(
+    entrypoint: EntryPoint,
+    temperature: float,
+    mode: str | None,
+    kwargs_mode: str | None,
+    error: str | None,
+) -> None:
+    generation = deepcopy(basic_vllm_test_config)
+    generation["temperature"] = temperature
+    generation["colocated"]["enabled"] = False
+    if mode is not None:
+        generation["vllm_cfg"]["logprobs_mode"] = mode
+    if kwargs_mode is not None:
+        generation["vllm_kwargs"]["logprobs_mode"] = kwargs_mode
+    config = single_controller_config({"generation": generation})
+    incompatible.check_generation(config, entrypoint=entrypoint)
+
+    config.loss_fn.reinforce_k_beta = 0.001
+    with (
+        pytest.raises(ValueError, match=f"REINFORCE-K.*{error}")
+        if error
+        else contextlib.nullcontext()
+    ):
+        incompatible.check_generation(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+@pytest.mark.parametrize(
+    "backend,section",
+    [
+        ("vllm", "vllm_cfg"),
+        ("trtllm", "trtllm_cfg"),
+        ("megatron", "mcore_generation_config"),
+    ],
+)
+@pytest.mark.parametrize(
+    "sampling", [{"temperature": 0.5}, {"top_k": 20}, {"top_p": 0.9}]
+)
+def test_reinforce_k_requires_processed_logprobs(
+    entrypoint: EntryPoint, backend: str, section: str, sampling: dict
+) -> None:
+    generation = deepcopy(basic_vllm_test_config)
+    generation.update(
+        backend=backend,
+        colocated={"enabled": False},
+        trtllm_cfg={"async_engine": True},
+        mcore_generation_config={
+            "kv_cache_management_mode": "persist",
+            "logprobs_mode": "raw_logprobs",
+        },
+    )
+    config = single_controller_config(
+        {"generation": generation, "megatron_cfg": {"enabled": True}}
+    )
+    config.loss_fn.reinforce_k_beta = 0.001
+    incompatible.check_generation(config, entrypoint=entrypoint)
+
+    generation.update(sampling)
+    with pytest.raises(
+        ValueError, match=rf"REINFORCE-K.*{section}\.logprobs_mode=processed_logprobs"
+    ):
+        incompatible.check_generation(config, entrypoint=entrypoint)
+    generation[section]["logprobs_mode"] = "processed_logprobs"
+    incompatible.check_generation(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+@pytest.mark.parametrize("filters", [{"top_k": 20}, {"top_p": 0.9}])
+def test_reinforce_k_sglang_rejects_filtering(
+    entrypoint: EntryPoint, filters: dict
+) -> None:
+    generation = {
+        "backend": "sglang",
+        "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+        "temperature": 0.5,
+        "top_k": -1,
+        "top_p": 1.0,
+    }
+    config = single_controller_config({"generation": generation})
+    config.async_rl.generation_fleet_health.refit_timeout_s = None
+    config.loss_fn.reinforce_k_beta = 0.001
+    incompatible.check_generation(config, entrypoint=entrypoint)
+    unsupported.check_generation(config, entrypoint=entrypoint)
+
+    generation.update(filters)
+    with pytest.raises(ValueError, match="REINFORCE-K.*SGLang.*top-k/top-p"):
+        unsupported.check_generation(config, entrypoint=entrypoint)
+    config.loss_fn.reinforce_k_beta = 0.0
+    unsupported.check_generation(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize(

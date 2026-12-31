@@ -459,6 +459,20 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    top_k = generation.get("top_k")
+    top_p = generation.get("top_p")
+
+    # sglang can report log probabilities before top-k/top-p filtering
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and config.loss_fn.reinforce_k_beta > 0
+        and ((top_k is not None and top_k > 0) or (top_p is not None and top_p != 1.0))
+    ):
+        raise_unsupported_feature(
+            feature="REINFORCE-K",
+            condition="using SGLang with top-k/top-p filtering",
+            suggestion="set policy.generation.top_k=null and policy.generation.top_p=1.0.",
+        )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor

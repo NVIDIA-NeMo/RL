@@ -17,12 +17,12 @@ $$
 
 which is, in general, not equivalent to the full-batch loss. To fix this, we need each microbatch to have information about how many tokens are in the other microbatches in the global batch.
 
-In NeMo RL, this information is passed to the loss function directly. Each loss function is expected to fall into one of two categories, token-level or sequence-level, which is an attribute of the loss function itself (see [loss_functions.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/loss/loss_functions.py) for some examples). The policy then uses this information to compute the global normalization factor using the full batch (for token-level losses, this is the total number of tokens in the batch. For sequence-level losses, this is the number of valid sequences in the batch). The normalization factor is then passed to the loss function, which uses it to normalize the microbatch loss. To get the loss for the global batch, the policy simply sums across all microbatch losses.
+For full-batch training, the policy passes the global valid token and sequence counts to the [loss function](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/loss/loss_functions.py).
+When a loss combines token and sequence means, normalize each term by its corresponding global count before adding them. Summing the microbatch contributions then recovers the full-batch loss.
 
-For policy-gradient losses, `loss_fn.normalization` selects a named internal
-reducer: `GlobalTokenMeanReduction` sums valid token losses, while
-`SequenceMeanReduction` first averages tokens within each response. Each reducer
-owns both that formula (shared by actor loss and KL) and its denominator rule.
+For policy-gradient losses, `loss_fn.normalization` selects the reduction formula and denominator for the actor loss and reference KL.
+`GlobalTokenMeanReduction` averages valid tokens across the batch, while `SequenceMeanReduction` first averages tokens within each response.
+[REINFORCE-K](/guides/grpo#reinforce-k) computes rollout KL separately as a global token mean, even when the actor uses a sequence mean.
 The public loss-call arguments and the `LossType` contract remain available to
 existing trainers and losses.
 

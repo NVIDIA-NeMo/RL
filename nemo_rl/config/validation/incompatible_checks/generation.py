@@ -852,6 +852,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     top_k_enabled = top_k is not None and top_k > 0
     top_p_enabled = top_p is not None and top_p != 1.0
     filtered = top_k_enabled or top_p_enabled
+    loss_fn = getattr(config, "loss_fn", None)
+    score_centering = (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and loss_fn is not None
+        and loss_fn.score_centering
+    )
     transport = generation.get("refit_transport")
     checkpoint_engine = transport == "nixl" or (
         isinstance(transport, str) and ":" in transport
@@ -880,7 +886,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         async_rl = config.async_rl
         top_logprobs = generation.get("top_logprobs", 0)
-        score_centering = config.loss_fn.score_centering
         fleet_health = async_rl.generation_fleet_health
         router = async_rl.generation_router
         rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
@@ -908,24 +913,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
             )
-
-        # vllm sampler distribution
-        if score_centering and backend == "vllm":
-            temperature = generation["temperature"]
-            logprobs_mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
-            if temperature <= 0 or not math.isfinite(temperature):
-                raise ValueError(
-                    "loss_fn.score_centering requires a finite positive sampling temperature"
-                )
-            if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
-                raise ValueError(
-                    "loss_fn.score_centering requires log probabilities, not raw/processed logits"
-                )
-            if logprobs_mode != "processed_logprobs" and temperature != 1.0:
-                raise ValueError(
-                    "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
-                    "processed_logprobs when policy.generation.temperature != 1.0"
-                )
 
         # sampler head size
         if (
@@ -1037,13 +1024,53 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "policy.generation.top_logprobs >= top_k"
             )
 
-    # training replays filtering on the policy logits
-    if entrypoint != EntryPoint.EVAL and filtered and backend in ("vllm", "trtllm"):
+    # sampler distribution
+    sampler_loss = None
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and loss_fn is not None
+        and loss_fn.reinforce_k_beta > 0
+    ):
+        sampler_loss = "REINFORCE-K"
+    elif score_centering and backend == "vllm":
+        sampler_loss = "loss_fn.score_centering"
+
+    if sampler_loss:
+        temperature = generation["temperature"]
+        if temperature <= 0 or not math.isfinite(temperature):
+            raise ValueError(
+                f"{sampler_loss} requires a finite positive sampling temperature, "
+                f"got {path}.temperature={temperature}."
+            )
+
+    # training replays filtering and temperature scaling on the policy logits
+    if (
+        entrypoint != EntryPoint.EVAL and filtered and backend in ("vllm", "trtllm")
+    ) or (sampler_loss and backend in ("vllm", "trtllm", "megatron")):
+        mode_path = f"{path}.{backend}_cfg.logprobs_mode"
         if backend == "vllm":
             mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
-        else:
+        elif backend == "trtllm":
             mode = cast("TrtllmConfig", generation)["trtllm_cfg"].get("logprobs_mode")
-        if mode != "processed_logprobs":
+        else:
+            mode_path = f"{path}.mcore_generation_config.logprobs_mode"
+            mcore = cast("MCoreGenerationConfig", generation)["mcore_generation_config"]
+            mode = mcore["logprobs_mode"]
+
+        if sampler_loss:
+            if mode not in (None, "raw_logprobs", "processed_logprobs"):
+                raise ValueError(
+                    f"{sampler_loss} requires log probabilities, not raw/processed logits "
+                    f"(got {mode!r}). Set {mode_path}=processed_logprobs."
+                )
+            if mode != "processed_logprobs" and (
+                filtered or generation["temperature"] != 1.0
+            ):
+                raise ValueError(
+                    f"{sampler_loss} requires {mode_path}=processed_logprobs with "
+                    f"top-k/top-p filtering or {path}.temperature != 1.0 (got {mode!r})."
+                )
+        elif mode != "processed_logprobs":
             raise ValueError(
                 "generation.top_k/top_p filtering requires "
                 f"generation.{backend}_cfg.logprobs_mode=processed_logprobs, since the "

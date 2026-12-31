@@ -124,7 +124,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 if actual != required:
                     raise ValueError(
                         f"REINFORCE-K (loss_fn.reinforce_k_beta={loss_fn.reinforce_k_beta}) "
-                        f"requires loss_fn.{name}={required}, got {actual}."
+                        f"requires loss_fn.{name}={'null' if required is None else required}, got {actual}."
                     )
 
             if algo.seq_logprob_error_threshold is not None:
@@ -979,6 +979,20 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 "REINFORCE-K Forest needs all rollout lengths before backward. "
                 f"Set async_rl.min_groups_for_streaming_train={algo.num_prompts_per_step} "
                 f"to match num_prompts_per_step, got {min_groups}."
+            )
+
+        if (
+            forest.enabled
+            and sampler.name == "weight_fifo"
+            and sampler.max_staleness_versions > 0
+            and algo.num_prompts_per_step > 1
+        ):
+            raise ValueError(
+                "REINFORCE-K Forest can stall with async_rl.sampler.name=weight_fifo, "
+                f"async_rl.sampler.max_staleness_versions={sampler.max_staleness_versions} "
+                f"and num_prompts_per_step={algo.num_prompts_per_step}: a refit can "
+                "leave too few groups at the oldest weight version to fill a step. "
+                "Set async_rl.sampler.name=ready_first or async_rl.sampler.max_staleness_versions=0."
             )
 
     # legacy async settings

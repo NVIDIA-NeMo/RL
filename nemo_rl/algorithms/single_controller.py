@@ -3597,6 +3597,17 @@ class SingleControllerActor:
                             )
                         if forest_training:
                             if (
+                                chunks_dispatched
+                                and not no_op_trainer
+                                and self._advantage_stage_config.reinforce_k_forest
+                            ):
+                                raise ValueError(
+                                    "REINFORCE-K Forest requires one chunk per step. "
+                                    f"Already dispatched {groups_dispatched} group(s), "
+                                    f"got {num_groups} more. Have the sampler return "
+                                    "all remaining eligible groups together."
+                                )
+                            if (
                                 not has_logical_owners(train_meta)
                                 or len(train_meta.tags or []) != train_meta.size
                                 or any(
@@ -6180,6 +6191,8 @@ class SingleControllerActor:
         # default pool of 0 would otherwise report a layout it never examined.
         if shards is not None:
             decline = ""
+        elif stage_cfg.reinforce_k_forest:
+            decline = " (REINFORCE-K Forest needs all rollout lengths in one batch)"
         elif not stage_cfg.shardable:
             decline = (
                 f" (estimator {stage_cfg.algo.adv_estimator.name!r} is not "

@@ -985,9 +985,8 @@ class AdvantageComputer:
             )
             opd_gap_sum = float(raw_gap.detach().double().sum())
 
-        # OPD accumulates its statistics from the estimator output above. The
-        # ordinary advantage metrics and policy training use the clipped values,
-        # matching the legacy paths.
+        # OPD statistics use raw values; GRPO advantage statistics use clipped values.
+        # REINFORCE-K Forest applies length weights only after recording those statistics.
         if not cfg.is_ppo and owner_batch is None:
             assert isinstance(cfg.algo, GRPOConfig)
             advantages = _clip_grpo_advantages(advantages, cfg.algo)

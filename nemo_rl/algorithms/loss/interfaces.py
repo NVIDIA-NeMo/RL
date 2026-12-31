@@ -71,9 +71,9 @@ class MetricNormalizer(enum.Enum):
     Losses advertise the mapping via a ``metric_normalizations:
     dict[str, MetricNormalizer]`` instance attribute, built in ``__init__``
     from the same flags that pick the denominators, so it lives next to the
-    metric definitions instead of in a consumer-side table. Objective terms
-    (``loss``, KL) advertise ``LOSS_DIVISOR`` so they are logged with the
-    gradient's own denominator, whatever the reduction. Metrics absent
+    metric definitions instead of in a consumer-side table. For split-API
+    training, ``loss`` and reference KL use ``LOSS_DIVISOR`` to match the
+    gradient. REINFORCE-K rollout KL always uses ``TOKENS``. Metrics absent
     from the mapping fall back to the gradient normalization (the
     objective denominator) in split-API trainers. Survivor rescaling
     requires every returned metric to be listed.
@@ -180,9 +180,8 @@ class ObjectiveReduction:
     ) -> torch.Tensor:
         """Reduce per-token values to this call's scalar share of the objective.
 
-        Every loss term that is normalized like the gradient (actor, KL,
-        score-centering correction, OPD-full divergence) goes through this
-        method, so all of them share one formula and one denominator.
+        The actor, reference KL, score-centering correction and OPD-full divergence
+        share this reduction. REINFORCE-K rollout KL uses a separate token mean.
 
         Args:
             values: Per-token values ``[B, S - 1]``.

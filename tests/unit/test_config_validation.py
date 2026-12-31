@@ -403,6 +403,45 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_policy_failure_kinds(deepcopy(config))
 
 
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        (None, None),
+        ("async_rl.min_groups_for_streaming_train=1", "min_groups_for_streaming_train"),
+        ("async_rl.sampler.name=weight_fifo", "weight_fifo.*ready_first"),
+        ("loss_fn.ratio_clip_c=3", r"loss_fn\.ratio_clip_c=null"),
+    ],
+)
+def test_reinforce_k_forest_dispatch(override: str | None, error: str | None) -> None:
+    raw = load_config_with_inheritance(
+        configs_dir / "grpo_math_1B_megatron_single_controller.yaml"
+    )
+    raw.async_rl.sampler = {"name": "ready_first", "max_staleness_versions": 1}
+    raw.merge_with_dotlist(
+        [
+            "token_capture.enabled=true",
+            "token_capture.forest.enabled=true",
+            "env.should_use_nemo_gym=true",
+            "grpo.calculate_advantages_on_gpu=false",
+            "loss_fn.reinforce_k_beta=0.001",
+            "loss_fn.force_on_policy_ratio=true",
+            "loss_fn.reference_policy_kl_penalty=0",
+            "loss_fn.use_importance_sampling_correction=true",
+        ]
+    )
+    if override is not None:
+        raw.merge_with_dotlist([override])
+    config = SingleControllerMasterConfig.model_validate(
+        OmegaConf.to_container(raw, resolve=True)
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=rf"REINFORCE-K.*{error}"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_unsupported_feature(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 def test_single_controller_check_accepts_in_loss_filter():
     """The check passes the threshold to the loss, as training does.
 

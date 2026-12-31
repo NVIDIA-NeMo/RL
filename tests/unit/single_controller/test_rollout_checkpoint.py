@@ -1210,6 +1210,18 @@ def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty
     ) is token_penalty
 
 
+def test_old_bootstrap_anchor_accepts_only_disabled_reinforce_k(tmp_path: Path) -> None:
+    def identity(**loss: float) -> BootstrapCompatibilityIdentity:
+        return bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig({"loss_fn": loss}))
+        )
+
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=identity())
+    validate_bootstrap_anchor(anchor, identity=identity(reinforce_k_beta=0.0))
+    with pytest.raises(ValueError, match="reinforce_k_beta"):
+        validate_bootstrap_anchor(anchor, identity=identity(reinforce_k_beta=0.001))
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_old_forest_bootstrap_anchor_checks_rewritten_history(
     tmp_path: Path, enabled: bool
