@@ -58,7 +58,7 @@ jq -c '.responses_create_params.tools |= (.[0:1])' 3rdparty/Gym-workspace/Gym/da
 jq -c '.responses_create_params.tools |= (.[0:1])' 3rdparty/Gym-workspace/Gym/data/workplace_assistant/validation.jsonl > $VALIDATION_PATH
 
 # Token capture is only wired up on the SingleController path.
-uv run --no-sync examples/run_single_controller.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
     logger.log_dir=$LOG_DIR \
@@ -75,7 +75,7 @@ uv run --no-sync examples/run_single_controller.py \
     $@ \
     2>&1 | tee $RUN_LOG
 
-uv run --no-sync tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
+uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
 # The recipe must have switched the batch-invariant kernels on.
 grep -F -q "[zero_train_gen_mismatch] batch-invariant kernels enabled: backend=te_native collective=ordered flash_attention_version=4" $RUN_LOG
@@ -90,7 +90,7 @@ fi
 # gen_kl_error is exactly 0, and token_mult_prob_error is exactly 1 on every step.
 # The finalize/* gates are the capture health signal: a rejected or poisoned rollout
 # means capture or recovery lost a rollout's tokens.
-uv run --no-sync tests/check_metrics.py $JSON_METRICS \
+uv run tests/check_metrics.py $JSON_METRICS \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
     'max(data["train/gen_prev_logprob_mismatch_tokens"]) == 0' \
