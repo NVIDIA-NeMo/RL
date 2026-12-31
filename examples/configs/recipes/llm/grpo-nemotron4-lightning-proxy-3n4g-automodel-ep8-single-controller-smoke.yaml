@@ -1,0 +1,110 @@
+# Two-step plumbing check on a 12-layer cut of Nemotron Shortcut Lightning made by
+# tools/nemotron4/make_layer_proxy.py: 2 AutoModel nodes (EP8) and 1 vLLM node (TP4/EP4).
+# Rewards are not meaningful.
+defaults: ../../grpo_math_1B_automodel_single_controller.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 4
+  max_num_steps: 2
+  use_leave_one_out_baseline: false
+  skip_reference_policy_logprobs_calculation: true  # no reference KL (reference_policy_kl_penalty is 0)
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2
+  ratio_clip_max: 0.28
+  ratio_clip_c: 10
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron4-lightning-proxy-smoke
+  keep_top_k: 1
+  save_period: 1
+policy:
+  model_name: /path/to/Nemotron-4-Lightning-12layers
+  train_micro_batch_size: 1
+  max_total_sequence_length: 2048
+  make_sequence_length_divisible_by: 64
+  logprob_chunk_size: 1024
+  offload_optimizer_for_logprob: true  # frees GPU memory for the log-probability pass
+  router_replay:
+    enabled: true  # replay vLLM's top-10 expert routes in the trainer
+  optimizer:
+    name: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
+    kwargs:
+      lr: 1.0e-6
+      weight_decay: 0.0
+      adam_w_mode: true
+      bias_correction: true
+      master_weights: true
+      master_weight_dtype: torch.float32
+      store_param_remainders: true  # FP32 master weights as BF16 parameters plus int16 remainders
+      exp_avg_dtype: torch.bfloat16
+      exp_avg_sq_dtype: torch.bfloat16
+  scheduler:
+    - name: torch.optim.lr_scheduler.LinearLR
+      kwargs:
+        start_factor: 1.0e-08
+        end_factor: 1.0
+        total_iters: 10
+    - name: torch.optim.lr_scheduler.ConstantLR
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: [10]
+  automodel_cfg:
+    expert_parallel_size: 8
+    activation_checkpointing: true
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    moe_parallelizer:
+      ignore_router_for_ac: true
+      reshard_after_forward: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.BackendConfig
+        attn: fa4  # needs FlashAttention-4 built from the AutoModel-pinned ref
+        linear: torch
+        rms_norm: torch_fp32
+        gated_delta_product: cudnn
+        experts: torch_mm
+        dispatcher: hybridep
+        dispatcher_hybridep_max_tokens_per_rank: 2048
+        compile_hc: false
+        compile_norm: false
+      build_vision_tower: false  # text-only training
+  generation:
+    max_new_tokens: 1024
+    vllm_cfg:
+      skip_tokenizer_init: false
+      tensor_parallel_size: 4
+      expert_parallel_size: 4
+      gpu_memory_utilization: 0.8
+      enforce_eager: true  # skip CUDA graph capture to shorten the smoke
+    vllm_kwargs:
+      limit_mm_per_prompt:
+        image: 0  # text-only rollouts
+        video: 0
+      max_num_batched_tokens: 2048
+    colocated:
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4
+async_rl:
+  generation_fleet_health:
+    refit_timeout_s: 1800
+data:
+  max_input_seq_length: 1024  # max_total_sequence_length (2048) minus generation.max_new_tokens (1024)
+  train:
+    dataset_name: DAPOMath17K
+  validation: null
+  default:
+    prompt_file: null
+env:
+  math:
+    num_workers: 8
+    math_verify_impl: dapo_math_verify
+logger:
+  log_dir: logs/grpo-nemotron4-lightning-proxy-smoke
+cluster:
+  num_nodes: 3
+  gpus_per_node: 4
