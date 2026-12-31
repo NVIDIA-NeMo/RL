@@ -3198,6 +3198,18 @@ class TestSetup:
         ):
             check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_sglang_generation_rejects_kv_cache_recompute_opt_out(self):
+        mc = _make_master_config(colocated=False, backend="sglang")
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.async_rl.recompute_kv_cache_after_weight_updates = False
+        with pytest.raises(
+            ValueError,
+            match="recompute_kv_cache_after_weight_updates=false is not supported "
+            "when using SGLang",
+        ):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
     def test_nemo_gym_accepts_top_k_for_supported_backends(self, backend):
         if backend == "trtllm":
