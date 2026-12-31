@@ -84,6 +84,8 @@ class SGLangGeneration(GenerationInterface):
         self,
         cluster: RayVirtualCluster,
         sglang_cfg: SGLangConfig,
+        *,
+        reinforce_k_enabled: bool = False,
     ):
         # __del__ also runs when validation or resource allocation fails.
         # Establish inert cleanup state before either can raise.
@@ -101,6 +103,7 @@ class SGLangGeneration(GenerationInterface):
         )
         self.cluster = cluster
         self.sglang_cfg = sglang_cfg
+        self._reinforce_k_enabled = reinforce_k_enabled
         # GenerationInterface consumers (create_weight_synchronizer, the refit
         # transports) read ``cfg``; keep the sglang-specific name as the alias.
         self.cfg = sglang_cfg
@@ -220,6 +223,9 @@ class SGLangGeneration(GenerationInterface):
         sglang_runtime_env_base.update(
             get_nsight_config_if_pattern_matches("sglang_generation_worker")
         )
+        # SGLang reads this at import; REINFORCE-K needs scores after temperature scaling.
+        if self._reinforce_k_enabled and self.sglang_cfg["temperature"] != 1.0:
+            sglang_runtime_env_base["env_vars"]["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "0"
 
         local_all_engines = []
         for i in range(len(self.all_engines)):

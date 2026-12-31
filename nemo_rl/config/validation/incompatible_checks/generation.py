@@ -1025,12 +1025,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # sampler distribution
-    sampler_loss = None
-    if (
+    reinforce_k = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and loss_fn is not None
         and loss_fn.reinforce_k_beta > 0
-    ):
+    )
+    sampler_loss = None
+    if reinforce_k:
         sampler_loss = "REINFORCE-K"
     elif score_centering and backend == "vllm":
         sampler_loss = "loss_fn.score_centering"
@@ -1043,6 +1044,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"got {path}.temperature={temperature}."
             )
 
+        # SGLang switches to greedy decoding below its sampling epsilon.
+        if backend == "sglang" and temperature < 1e-6:
+            raise ValueError(
+                f"REINFORCE-K requires {path}.temperature >= 1e-6 with SGLang, "
+                f"got {temperature}."
+            )
+
     # training replays filtering and temperature scaling on the policy logits
     if (
         entrypoint != EntryPoint.EVAL and filtered and backend in ("vllm", "trtllm")
@@ -1050,12 +1058,39 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         mode_path = f"{path}.{backend}_cfg.logprobs_mode"
         if backend == "vllm":
             mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
+            # Gym requests can restrict the vocabulary after config validation.
+            if (
+                reinforce_k
+                and mode != "processed_logprobs"
+                and (enable_nemo_gym or generation.get("bad_words"))
+            ):
+                raise ValueError(
+                    f"REINFORCE-K requires {mode_path}=processed_logprobs with "
+                    f"NeMo Gym or {path}.bad_words because raw scores precede "
+                    f"vocabulary restrictions (got {mode!r})."
+                )
         elif backend == "trtllm":
+            if reinforce_k and top_k == 1:
+                raise ValueError(
+                    f"REINFORCE-K cannot use TRT-LLM with {path}.top_k=1 because "
+                    f"greedy requests return raw log probabilities. Set {path}.top_k=null."
+                )
             mode = cast("TrtllmConfig", generation)["trtllm_cfg"].get("logprobs_mode")
         else:
             mode_path = f"{path}.mcore_generation_config.logprobs_mode"
             mcore = cast("MCoreGenerationConfig", generation)["mcore_generation_config"]
             mode = mcore["logprobs_mode"]
+            speculative = mcore["num_speculative_tokens"]
+            if speculative > 0 and (
+                filtered
+                or generation["temperature"] != 1.0
+                or mode == "processed_logprobs"
+            ):
+                raise ValueError(
+                    "REINFORCE-K cannot use processed log probabilities with "
+                    f"{path}.mcore_generation_config.num_speculative_tokens={speculative}. "
+                    f"Set {path}.mcore_generation_config.num_speculative_tokens=0."
+                )
 
         if sampler_loss:
             if mode not in (None, "raw_logprobs", "processed_logprobs"):

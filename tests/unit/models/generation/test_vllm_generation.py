@@ -3319,6 +3319,32 @@ def test_reinforce_k_vllm_sampler_distribution(
 
 
 @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
+@pytest.mark.parametrize("gym", [False, True], ids=["native-bans", "gym-overrides"])
+@pytest.mark.parametrize("mode", [None, "raw_logprobs"])
+def test_reinforce_k_vllm_vocabulary_restrictions(
+    entrypoint: EntryPoint, gym: bool, mode: str | None
+) -> None:
+    generation = deepcopy(basic_vllm_test_config)
+    generation["colocated"]["enabled"] = False
+    generation["vllm_cfg"]["async_engine"] = True
+    if mode:
+        generation["vllm_cfg"]["logprobs_mode"] = mode
+    config = single_controller_config({"generation": generation})
+    if gym:
+        # Gym can restrict the vocabulary per request even with no configured bans.
+        config.env["should_use_nemo_gym"] = True
+    else:
+        generation["bad_words"] = ["forbidden"]
+    incompatible.check_generation(config, entrypoint=entrypoint)
+
+    config.loss_fn.reinforce_k_beta = 0.001
+    with pytest.raises(ValueError, match="REINFORCE-K.*processed_logprobs"):
+        incompatible.check_generation(config, entrypoint=entrypoint)
+    generation["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
+    incompatible.check_generation(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER])
 @pytest.mark.parametrize(
     "backend,section",
     [
@@ -3341,6 +3367,7 @@ def test_reinforce_k_requires_processed_logprobs(
         mcore_generation_config={
             "kv_cache_management_mode": "persist",
             "logprobs_mode": "raw_logprobs",
+            "num_speculative_tokens": 0,
         },
     )
     config = single_controller_config(

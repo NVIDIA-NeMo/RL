@@ -914,6 +914,7 @@ def _build_generation(
         gen = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=sglang_config,
+            reinforce_k_enabled=master_config.loss_fn.reinforce_k_beta > 0,
         )
 
     elif backend == "megatron":

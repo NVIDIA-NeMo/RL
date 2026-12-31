@@ -1259,6 +1259,7 @@ def setup(
         pg = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=generation_config,
+            reinforce_k_enabled=loss_config.reinforce_k_beta > 0,
         )
         pg.finish_generation()
         return pg, time.perf_counter() - t0

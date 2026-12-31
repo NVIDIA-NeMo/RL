@@ -152,6 +152,8 @@ LossNormalization = Literal["global_token_mean", "sequence_mean", "group_token_m
 
 
 class ClippedPGLossConfig(BaseModel, extra="allow"):
+    """Configure the policy gradient objective, importance sampling, and KL penalties."""
+
     # --- Loss type ---
     disable_ppo_ratio: bool = False
     # None selects global_token_mean.

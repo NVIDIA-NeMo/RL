@@ -333,6 +333,56 @@ def test_custom_queue_concurrency_uses_effective_bound(
         _init_controller(config, args)
 
 
+@pytest.mark.parametrize(
+    ("target", "lookahead", "prompts", "rejected"),
+    [
+        ("WeightFifoSampler", 1, 2, True),
+        ("WeightFifoSampler", 0, 2, False),
+        ("WeightFifoSampler", 1, 1, False),
+        ("ReadyFirstSampler", 1, 2, False),
+    ],
+)
+def test_reinforce_k_forest_custom_sampler_lookahead(
+    target: str,
+    lookahead: int,
+    prompts: int,
+    rejected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    config = _grpo_master_config(tmp_path)
+    config.grpo.max_num_epochs = None
+    config.grpo.num_prompts_per_step = prompts
+    config.policy["train_global_batch_size"] = (
+        prompts * config.grpo.num_generations_per_prompt
+    )
+    config.loss_fn = ClippedPGLossConfig(
+        reinforce_k_beta=0.001,
+        reference_policy_kl_penalty=0.0,
+        force_on_policy_ratio=True,
+        use_importance_sampling_correction=True,
+    )
+    config.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
+    config.env["should_use_nemo_gym"] = True
+    config.async_rl.max_inflight_prompts = 1
+    config.async_rl.min_groups_for_streaming_train = prompts
+    config.async_rl.sampler = CustomSamplerConfig(
+        target=f"nemo_rl.algorithms.async_utils.staleness_sampler:{target}",
+        max_staleness_versions=lookahead,
+    )
+
+    if rejected:
+        with pytest.raises(ValueError, match="REINFORCE-K Forest.*ready_first"):
+            _init_controller(config, _actor_args_for_init())
+    else:
+        controller = _init_controller(config, _actor_args_for_init())
+        assert controller._advantage_stage_config.reinforce_k_forest
+        assert controller._sampler.is_on_policy == (lookahead == 0)
+
+
 def test_ready_version_provider_uses_live_restored_trainer_clock(
     monkeypatch, tmp_path
 ) -> None:

@@ -425,10 +425,12 @@ def test_nccl_reshard_requires_non_colocated_generation() -> None:
     check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_build_generation_passes_sglang_config():
+@pytest.mark.parametrize("beta", [0.0, 0.001])
+def test_build_generation_passes_sglang_config(beta: float) -> None:
     """SGLangGeneration receives the complete generation config by keyword."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
+    master_config.loss_fn.reinforce_k_beta = beta
     inference_cluster = MagicMock(name="inference_cluster")
 
     with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:
@@ -440,6 +442,7 @@ def test_build_generation_passes_sglang_config():
     mock_sglang.assert_called_once_with(
         cluster=inference_cluster,
         sglang_cfg=master_config.policy["generation"],
+        reinforce_k_enabled=beta > 0,
     )
     assert master_config.policy["generation"]["sglang_cfg"]["model_path"] == (
         "Qwen/Qwen3-0.6B"

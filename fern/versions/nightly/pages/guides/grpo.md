@@ -694,7 +694,12 @@ loss_fn:
 
 Set `policy.train_global_batch_size` to `grpo.num_prompts_per_step * grpo.num_generations_per_prompt`. Leave importance-weight truncation, sequence-level ratios, dual clipping, and sequence-logprob filtering disabled. PPO and on-policy distillation are not supported.
 
-Use a finite, positive sampling temperature. The rollout must report log probabilities from the distribution that sampled the tokens, not logits. With temperature other than `1.0` or with top-k/top-p filtering, set `logprobs_mode: processed_logprobs` under `policy.generation.vllm_cfg`, `policy.generation.trtllm_cfg` or `policy.generation.mcore_generation_config` for the corresponding backend. With SGLang, disable filtering (`top_k: null`, `top_p: 1.0`).
+Use a finite, positive sampling temperature. The rollout must report log probabilities from the distribution that sampled the tokens, not logits. With temperature other than `1.0` or with top-k/top-p filtering, set `logprobs_mode: processed_logprobs` in the backend block under `policy.generation` (`vllm_cfg`, `trtllm_cfg` or `mcore_generation_config`).
+
+- **vLLM:** Also use `processed_logprobs` with `bad_words` or NeMo Gym. Gym can restrict the vocabulary per request even when the configured ban list is empty.
+- **TRT-LLM:** Use `top_k: null` or a value greater than one. With `top_k: 1`, the engine returns raw scores regardless of the configured mode.
+- **Megatron:** Set `mcore_generation_config.num_speculative_tokens: 0` when using processed log probabilities. Speculative decoding requires raw log probabilities, unit temperature and no filtering.
+- **SGLang:** Disable filtering (`top_k: null`, `top_p: 1.0`) and use a temperature of at least `1e-6` to avoid greedy decoding. For non-unit temperatures, the generation workers set `SGLANG_RETURN_ORIGINAL_LOGPROB=0` so that scores include temperature scaling.
 
 For **SingleController GRPO**, use `loss_fn.normalization: global_token_mean`. This averages both terms over tokens unless Forest is enabled. With [Forest](/guides/single-controller), set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` and use `ready_first` for multi-group steps with lookahead. The actor then weights each logical rollout equally across its segments, while the penalty still averages over tokens.
 
