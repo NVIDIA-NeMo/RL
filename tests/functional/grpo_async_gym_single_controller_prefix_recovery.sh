@@ -182,7 +182,6 @@ COMMON_OVERRIDES=(
     # The trainer replays the top_p filter, so it needs vLLM's logprobs after
     # that filter (#5006).
     ++policy.generation.vllm_cfg.logprobs_mode=processed_logprobs
-    '~env.nemo_gym.code_gen'
     # Keep each step's prompt membership fixed across runs.
     data.shuffle=false
     data.train.data_path="$TEST_DATA"

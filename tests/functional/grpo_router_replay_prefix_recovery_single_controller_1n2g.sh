@@ -157,7 +157,6 @@ COMMON_OVERRIDES=(
     # raw logprobs with filtered ones. This test needs no predictable decode.
     policy.generation.temperature=1.0
     policy.generation.top_p=1.0
-    '~env.nemo_gym.code_gen'
     '~env.nemo_gym.workplace_assistant_environment_server'
     "env.nemo_gym.config_paths=[responses_api_models/vllm_model/configs/vllm_model_for_training.yaml,resources_servers/string_match/configs/string_match.yaml]"
     ++env.nemo_gym.string_match_simple_agent.responses_api_agents.simple_agent.max_steps=1
