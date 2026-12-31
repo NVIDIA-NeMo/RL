@@ -424,7 +424,7 @@ while IFS=$'\t' read -r venv_name stage extras; do
     UV_PROJECT_ENVIRONMENT="$venv_path" UV_LINK_MODE=hardlink uv sync --frozen $extras --no-install-project
 done < /opt/actor_venvs.tsv
 
-# Patch Mooncake libraries in the layer that creates the cache and venvs.
+# Preserve licenses for the Mooncake wheels in the venvs and cache.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 
 apt-get purge -y libnvidia-ml-dev
@@ -655,7 +655,7 @@ while IFS=$'\t' read -r venv_name stage extras; do
         uv sync --frozen $extras --no-install-project
 done < /opt/actor_venvs.tsv
 
-# Patch Mooncake libraries in the layer that creates the cache and venvs.
+# Preserve licenses for the Mooncake wheels in the venvs and cache.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 
 # The main venv was never touched (the build ran in the throwaway venv), so
@@ -846,7 +846,7 @@ if [[ -n "${NEMO_GYM_PREFETCH_CONFIGS:-}" ]]; then
     UV_LINK_MODE=symlink uv run python examples/nemo_gym/prefetch_venvs.py $NEMO_GYM_PREFETCH_CONFIGS
     rm -f "${GYM_VLLM_OVERRIDE}"
 fi
-# Patch any Mooncake copies added by release-stage installs or Gym prefetch.
+# Preserve licenses for any Mooncake wheels added during release or Gym prefetch.
 bash /usr/local/libexec/install_mooncake.sh "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" "${UV_CACHE_DIR}"
 # Release-stage editable installs and Gym prefetch can cache old build-only
 # setuptools again. Prune after the final uv install, not just backend warmups.
