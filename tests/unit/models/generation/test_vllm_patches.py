@@ -1466,3 +1466,37 @@ def test_packed_capture_refuses_an_unchecked_vllm(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
+
+
+def _deny_patch_locks(monkeypatch):
+    real_open = open
+
+    def fake_open(path, mode="r", *args, **kwargs):
+        if str(path).endswith(".patch_lock"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(patches, "open", fake_open, raising=False)
+
+
+def test_locked_file_patch_reads_patched_file_without_lock(tmp_path, monkeypatch):
+    target = tmp_path / "module.py"
+    target.write_text("patched\n")
+    _deny_patch_locks(monkeypatch)
+
+    with patches._locked_file_patch(str(target)) as (content, _write_back):
+        assert content == "patched\n"
+
+    assert target.read_text() == "patched\n"
+
+
+def test_locked_file_patch_write_without_lock_raises(tmp_path, monkeypatch):
+    target = tmp_path / "module.py"
+    target.write_text("unpatched\n")
+    _deny_patch_locks(monkeypatch)
+
+    with pytest.raises(RuntimeError, match="needs patching"):
+        with patches._locked_file_patch(str(target)) as (_content, write_back):
+            write_back("patched\n")
+
+    assert target.read_text() == "unpatched\n"

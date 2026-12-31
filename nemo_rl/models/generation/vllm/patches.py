@@ -158,7 +158,29 @@ def _locked_file_patch(file_path: str):
     import fcntl
 
     lock_path = file_path + ".patch_lock"
-    lock_fd = open(lock_path, "w")
+    lock_error = None
+    try:
+        lock_fd = open(lock_path, "w")
+    except OSError as e:
+        lock_fd = None
+        lock_error = e
+
+    if lock_fd is None:
+        # Read-only vLLM install (e.g. a non-root container). Patches already
+        # applied at image build time are no-ops and never call the writer.
+        with open(file_path, "r") as f:
+            content = f.read()
+
+        def fail_write(new_content: str):
+            raise RuntimeError(
+                f"{file_path} needs patching, but {lock_path} cannot be opened "
+                f"({lock_error}). Apply the vLLM patches when building the "
+                "image, or make the vLLM install writable."
+            ) from lock_error
+
+        yield content, fail_write
+        return
+
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
 
