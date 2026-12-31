@@ -2586,8 +2586,7 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
         MegatronPolicyWorkerImpl,
     )
 
-    moved = []
-    finalize_calls = []
+    events = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
     _disable_opd_full(worker)
     worker.model = object()
@@ -2596,12 +2595,12 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
     worker.offload_optimizer_for_refit = offload_optimizer
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": False}}
-    worker.finalize_async_save = lambda *, release_cuda_cache=False: (
-        finalize_calls.append(release_cuda_cache)
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
     )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: model
-    worker.move_optimizer = lambda device: moved.append(device)
+    worker.move_optimizer = lambda device: events.append(("move_optimizer", device))
 
     class _AllocatorWakeup:
         def cuda(self):
@@ -2614,8 +2613,9 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
 
     MegatronPolicyWorkerImpl.offload_before_refit(worker)
 
-    assert finalize_calls == [offload_optimizer]
-    assert moved == (["cpu"] if offload_optimizer else [])
+    assert events == [("finalize_async_save", offload_optimizer)] + (
+        [("move_optimizer", "cpu")] if offload_optimizer else []
+    )
 
 
 @pytest.mark.parametrize("clear_caches", [True, False])
@@ -3022,6 +3022,44 @@ def test_megatron_uses_nvrx_cuda_ipc_cache_depends_only_on_ckpt_flags(
         worker_module.MegatronPolicyWorkerImpl._uses_nvrx_cuda_ipc_cache(worker)
         is expect_ipc_cache
     )
+
+
+@pytest.mark.parametrize("use_cpu_shm", [False, True])
+def test_megatron_save_checkpoint_marks_nvrx_cache_active_before_save(
+    monkeypatch, use_cpu_shm
+):
+    """A failed save may still have shared CUDA handles, so it must mark the cache active."""
+    worker_module, worker, _ = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=False, async_ckpt_use_cpu_shm=use_cpu_shm
+    )
+    worker.mcore_state.cfg.checkpoint.save = "original_path"
+    worker.mcore_state.train_state = SimpleNamespace(floating_point_operations_so_far=0)
+    worker.model = _FakeTrainableModel()
+    worker.model.training = False
+    worker.optimizer = None
+    worker.scheduler = None
+    worker.should_disable_forward_pre_hook = False
+    worker.checkpointing_context = None
+    worker.move_model = lambda model, device, **kwargs: model
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        worker_module, "maybe_finalize_async_save", lambda *args, **kwargs: None
+    )
+
+    active_during_save = []
+
+    def _failing_save(**kwargs):
+        active_during_save.append(worker._async_checkpoint_cuda_cache_active)
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(worker_module, "save_checkpoint", _failing_save)
+
+    with pytest.raises(RuntimeError, match="save failed"):
+        worker.save_checkpoint(weights_path="ckpt/weights")
+
+    assert active_during_save == [not use_cpu_shm]
+    assert worker._async_checkpoint_cuda_cache_active is not use_cpu_shm
 
 
 @pytest.mark.parametrize(
