@@ -36,6 +36,7 @@ from nemo_rl.data_plane.schema import (
     PROMPT_IDX_TAG,
     ROLLOUT_CATEGORY_TAG,
     ROUTED_EXPERTS_FIELD,
+    SAMPLER_TOPK_FIELDS,
     TRUNCATED,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -172,7 +173,10 @@ def record_to_train_batch(
         add_grpo_token_loss_masks_and_generation_logprobs,
         extract_initial_prompt_messages,
     )
-    from nemo_rl.data.llm_message_utils import batched_message_log_to_flat_message
+    from nemo_rl.data.llm_message_utils import (
+        batched_message_log_to_flat_message,
+        get_keys_from_message_log,
+    )
     from nemo_rl.experience.rollouts import (
         _mask_sample_flags,
         backfill_missing_routed_experts,
@@ -190,16 +194,18 @@ def record_to_train_batch(
         _add_message_violation_masks(message_logs)
     prompt_lengths = torch.full((n,), prompt_token_count, dtype=torch.long)
 
-    # Must precede the prompt extraction: it reuses the same message dicts, so
-    # backfilling here also covers the prompt flatten below. Doing it only inside
-    # add_grpo_token_loss_masks_and_generation_logprobs would be too late.
+    # Count missing routes before the loss-mask helper fills them in.
     routed_experts_backfilled = backfill_missing_routed_experts(message_logs)
     for counts, backfilled in zip(violation_counts, routed_experts_backfilled):
         counts["num_routed_experts_backfilled"] = backfilled
 
     prompt_message_logs = extract_initial_prompt_messages(message_logs, prompt_lengths)
+    # Advantage grouping needs only IDs. Avoid stacking the sampler heads twice.
+    prompt_tokens = [
+        get_keys_from_message_log(log, ["token_ids"]) for log in prompt_message_logs
+    ]
     prompt_flat, _ = batched_message_log_to_flat_message(
-        prompt_message_logs,
+        cast(list[LLMMessageLogType], prompt_tokens),
         pad_value_dict=dict(pad_value_dict),  # type: ignore
     )
 
@@ -237,8 +243,9 @@ def record_to_train_batch(
         _VIOLATION_COUNTS_KEY: violation_counts,
         **reward_component_columns([c.reward_components for c in completions]),
     }
-    if ROUTED_EXPERTS_FIELD in flat:
-        train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
+    for field in (ROUTED_EXPERTS_FIELD, *SAMPLER_TOPK_FIELDS):
+        if field in flat:
+            train_data[field] = flat[field]
     if include_message_violation_fields:
         train_data[INVALID_TOOL_CALL_MASK] = flat[INVALID_TOOL_CALL_MASK]
         train_data[MALFORMED_THINKING_MASK] = flat[MALFORMED_THINKING_MASK]

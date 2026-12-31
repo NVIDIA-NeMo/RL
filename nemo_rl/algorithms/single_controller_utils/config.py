@@ -523,18 +523,14 @@ class ForestConfig(BaseModel, extra="allow"):
         return value
 
 
-class TokenCaptureConfig(BaseModel, extra="allow"):
-    """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
+_DEFAULT_STAGING_PARTITION = "rollout_staging"
 
-    Dormant by default: with ``enabled=False`` every legacy codepath behaves
-    exactly as before — no staging partition is registered, no ledger is
-    installed, and rollouts ride the token-echo path.
-    """
+
+class TokenCaptureConfig(BaseModel, extra="allow"):
+    """Ledger-authoritative token capture for NeMo Gym rollouts."""
 
     enabled: bool = False
-    # TQ partition holding per-call staged token deltas (cleared by the
-    # finalizer; distinct from the canonical rollout partition).
-    staging_partition: str = "rollout_staging"
+    staging_partition: str = _DEFAULT_STAGING_PARTITION
     # Drop the whole group when fewer than this fraction of its rollouts
     # produced valid rows (None keeps every group).
     min_valid_fraction_per_group: Optional[float] = None
@@ -785,6 +781,15 @@ class MasterConfig(BaseModel, extra="allow"):
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
     token_capture: TokenCaptureConfig = Field(default_factory=TokenCaptureConfig)
+
+    @property
+    def rollout_staging_partition(self) -> str | None:
+        """TQ partition for Gym token capture or native sampler candidates."""
+        if self.token_capture.enabled:
+            return self.token_capture.staging_partition
+        if self.policy["generation"].get("top_logprobs"):
+            return _DEFAULT_STAGING_PARTITION
+        return None
 
 
 def _forest_consumer_row_multiple(

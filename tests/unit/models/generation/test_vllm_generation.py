@@ -56,6 +56,7 @@ from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_LOW,
     RayVirtualCluster,
 )
+from nemo_rl.experience.failures import SamplerStagingTimeout
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -68,6 +69,8 @@ from nemo_rl.models.generation.vllm import (
     VllmConfig,
     VllmGeneration,
     generation_cut_route,
+    request_pipeline,
+    vllm_generation,
 )
 from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
@@ -1048,7 +1051,7 @@ class _ScriptedAsyncLLM:
     def __init__(self, generated: list[int], finish_reason: str = "stop") -> None:
         self.generated = generated
         self.finish_reason = finish_reason
-        self.calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        self.calls: list[tuple[dict[str, Any], Any]] = []
 
     async def generate(self, prompt, sampling_params, request_id):
         self.calls.append((prompt, sampling_params))
@@ -1061,7 +1064,9 @@ class _ScriptedAsyncLLM:
                     token_ids=self.generated,
                     # The second token has no reported logprob.
                     logprobs=[
-                        {} if i == 1 else {t: types.SimpleNamespace(logprob=-0.5)}
+                        {}
+                        if i == 1
+                        else {t: types.SimpleNamespace(logprob=-0.5, rank=1)}
                         for i, t in enumerate(self.generated)
                     ],
                     finish_reason=self.finish_reason,
@@ -1095,6 +1100,7 @@ async def _generate_one(
     worker: VllmAsyncGenerationWorkerImpl,
     prompt: list[int],
     stop_strings: list[str] | None = None,
+    sampler_key: str | None = None,
 ) -> BatchedDataDict:
     data = BatchedDataDict(
         {
@@ -1103,6 +1109,8 @@ async def _generate_one(
             "stop_strings": [stop_strings],
         }
     )
+    if sampler_key:
+        data["sampler_staging_key"] = [sampler_key]
     ((sample_idx, output),) = [item async for item in worker.generate_async(data)]
     assert sample_idx == 0
     return output
@@ -1135,6 +1143,175 @@ async def test_async_vllm_generate_async_samples_and_returns_the_rollout() -> No
         "unpadded_sequence_lengths",
         "truncated",
     }
+
+
+@pytest.mark.asyncio
+async def test_async_vllm_generate_async_stages_sampler_topk() -> None:
+    llm = _ScriptedAsyncLLM([10])
+    worker = _rollout_worker(llm, top_logprobs=1)
+    worker.SamplingParams = types.SimpleNamespace
+
+    worker._sampler_store = MagicMock()
+    output = await _generate_one(worker, [1, 2, 3], sampler_key="turn")
+
+    assert llm.calls[0][1].logprobs == 1
+    key, columns = worker._sampler_store.put.call_args.args
+    assert key == "turn"
+    assert columns["sampler_topk_token_ids"].tolist() == [[[10]]]
+    assert columns["sampler_topk_logprobs"].tolist() == [[[-0.5]]]
+    assert not columns.keys() & output.keys()
+    assert output["logprobs"][0, -1] == -0.5
+
+
+@pytest.mark.asyncio
+async def test_native_sampler_cancellation_drains_put_without_clearing() -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def put(key, columns):
+        started.set()
+        assert release.wait(5)
+
+    worker = _rollout_worker(_ScriptedAsyncLLM([10]), top_logprobs=1)
+    worker.SamplingParams = types.SimpleNamespace
+    worker._sampler_store = MagicMock()
+    worker._sampler_store.put.side_effect = put
+    producer = asyncio.create_task(_generate_one(worker, [1, 2], sampler_key="turn"))
+    assert await asyncio.to_thread(started.wait, 5)
+
+    # Cancel while the dispatcher is waiting for the worker's first yield.
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.weight_synchronizer = None
+    generation.worker_group = MagicMock()
+    stream = generation.worker_group.run_single_worker_single_data.return_value
+    stream.__anext__.side_effect = asyncio.CancelledError
+    stream.completed.return_value = producer
+    results = generation._generate_on_shard(
+        data=BatchedDataDict({"sampler_staging_key": ["turn"]}),
+        method_name="generate_async",
+        greedy=False,
+        dp_shard_idx=0,
+        leader_worker_idx=0,
+    )
+    cancelled = asyncio.Event()
+
+    def cancel(proxy):
+        assert proxy is stream
+        producer.cancel()
+        cancelled.set()
+
+    with patch.object(ray, "cancel", side_effect=cancel):
+        dispatch = asyncio.create_task(anext(results))
+        try:
+            await asyncio.wait_for(cancelled.wait(), 5)
+            dispatch.cancel()  # A sibling also times out during the PUT.
+            producer.cancel()
+            await asyncio.sleep(0)
+            assert not producer.done() and not dispatch.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+    assert producer.cancelled()
+    worker._sampler_store.clear.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_completion", [False, True], ids=["never", "late"])
+async def test_cancelled_sampler_releases_shard_on_staging_timeout(
+    late_completion: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.weight_synchronizer = None
+    generation.cfg = {"vllm_cfg": {"async_engine": True}}
+    generation.worker_group = MagicMock()
+    generation.worker_group.get_dp_leader_worker_idx.return_value = 7
+    generation.fleet_selector = MagicMock()
+    generation.fleet_selector.next_shard.return_value = 2
+    stream = generation.worker_group.run_single_worker_single_data.return_value
+    stream.__anext__.side_effect = asyncio.CancelledError
+    cancel = MagicMock()
+    if late_completion:
+        # Only advance the staging clock. The outer wait_for uses the real loop.
+        clock = MagicMock()
+        clock.time.return_value = 0.0
+        local_asyncio = MagicMock(wraps=asyncio, CancelledError=asyncio.CancelledError)
+        local_asyncio.get_running_loop.return_value = clock
+        monkeypatch.setattr(vllm_generation, "asyncio", local_asyncio)
+        monkeypatch.setattr(request_pipeline, "asyncio", local_asyncio)
+
+        def slow_cancel(_proxy: object) -> None:
+            clock.time.return_value = 29.0
+
+        async def finish_late() -> None:
+            clock.time.return_value = 31.0
+
+        cancel.side_effect = slow_cancel
+        stream.completed.side_effect = finish_late
+    else:
+        monkeypatch.setattr(request_pipeline, "_STAGING_DRAIN_TIMEOUT_S", 0.01)
+        stream.completed.return_value = asyncio.get_running_loop().create_future()
+
+    results = generation._async_generate_base(
+        BatchedDataDict({"sampler_staging_key": ["turn"]}),
+        method_name="generate_async",
+        data_validation_fn=lambda _: True,
+    )
+    with (
+        patch.object(ray, "cancel", cancel),
+        pytest.raises(SamplerStagingTimeout, match=r"generation shard 2 \(worker 7\)"),
+    ):
+        await asyncio.wait_for(asyncio.shield(anext(results)), timeout=1)
+    cancel.assert_called_once_with(stream)
+    generation.fleet_selector.release.assert_called_once_with(2)
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+async def test_native_packed_logprobs_without_gym() -> None:
+    # Only the vLLM shard installs the engine.
+    from vllm import SamplingParams
+    from vllm.logprobs import FlatLogprobs
+    from vllm.sampling_params import RequestOutputKind
+    from vllm.v1.engine.logprobs import LogprobsProcessor
+
+    from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+
+    llm = _ScriptedAsyncLLM([10])
+    llm.output_processor = types.SimpleNamespace(
+        request_states={}, add_request=lambda request: None
+    )
+    worker = _rollout_worker(llm, top_logprobs=1)
+    worker._init_token_capture_state()
+    worker.SamplingParams = SamplingParams
+    worker.cfg["vllm_cfg"].update(flat_logprobs=True, packed_capture_logprobs=True)
+
+    worker.is_model_owner = True
+    with patch("nemo_rl.data_plane.build_data_plane_client"):
+        await worker.setup_native_sampler_staging(MagicMock(), "staging")
+    worker._sampler_store = MagicMock()
+    for key in ("turn", None):
+        await _generate_one(worker, [1, 2, 3], sampler_key=key)
+        params = llm.calls[-1][1]
+        history = FlatLogprobs() if params.flat_logprobs else []
+        lp = LogprobsProcessor(
+            tokenizer=None,
+            logprobs=history,
+            prompt_logprobs=None,
+            cumulative_logprob=0.0,
+            num_logprobs=params.logprobs,
+            num_prompt_logprobs=None,
+        )
+        request_id = key or "validation"
+        llm.output_processor.request_states[request_id] = types.SimpleNamespace(
+            logprobs_processor=lp, output_kind=params.output_kind
+        )
+        llm.output_processor.add_request(types.SimpleNamespace(request_id=request_id))
+        if key is not None:
+            assert params.output_kind == RequestOutputKind.FINAL_ONLY
+            assert isinstance(lp.logprobs, PackedSelectedLogprobs)
+        else:
+            assert lp.logprobs is history
+    worker._sampler_store.put.assert_called_once()
 
 
 @pytest.mark.asyncio

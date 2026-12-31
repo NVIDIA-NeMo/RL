@@ -29,6 +29,7 @@ silently shifts the advantage of every sibling in the group.
 import asyncio
 import contextlib
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 import ray.exceptions
@@ -46,6 +47,7 @@ from nemo_rl.experience.failures import (
     RolloutFailure,
     RolloutRedispatchExhausted,
     RolloutTimeout,
+    SamplerStagingTimeout,
     UnsupportedOutputCap,
     classify_rollout_failure,
 )
@@ -180,6 +182,7 @@ def _make_manager(buffer, impl, retry_policy=None) -> RolloutManager:
     """Build a RolloutManager without firing the real __init__."""
     manager = object.__new__(RolloutManager)
     manager._impl = impl
+    manager._stage_sampler_candidates = False
     manager._tokenizer = None
     manager._num_generations_per_prompt = 1
     manager._tq_buffer = buffer
@@ -277,6 +280,100 @@ class TestNoPartialCompletionSurvives:
 
         assert buffer.commits == [], "a failed generation must not be committed"
         assert len(buffer.removals) == 1, "the reserved slot must be released"
+
+
+class TestNativeSamplerStaging:
+    @pytest.mark.parametrize("sibling_failed", [False, True])
+    def test_unconfirmed_write_stops_without_retry_or_clear(self, sibling_failed):
+        calls = 0
+
+        async def generate(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if sibling_failed and calls == 1:
+                await asyncio.sleep(0)
+                raise GenerationUnavailable("sibling failed")
+            if sibling_failed:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.Event().wait()
+            raise SamplerStagingTimeout("unconfirmed PUT")
+
+        count = 2 if sibling_failed else 1
+        impl = _make_impl(_FakeGeneration([]), num_generations=count)
+        impl._generate_response = generate
+        buffer = _RecordingBuffer()
+        manager = _make_manager(
+            buffer,
+            impl,
+            RolloutRetryPolicy.single_attempt(
+                max_infra_attempts=2, max_data_attempts=2
+            ),
+        )
+        manager._stage_sampler_candidates = True
+        manager._clear_sampler_staging = AsyncMock()
+        with pytest.raises(SamplerStagingTimeout):
+            asyncio.run(
+                asyncio.wait_for(manager.generate_and_push(_sample()), timeout=5)
+            )
+        assert calls == count
+        manager._clear_sampler_staging.assert_not_awaited()
+        assert len(buffer.removals) == 1
+        assert not buffer.commits
+
+    def test_keys_follow_each_turn_when_siblings_finish_out_of_order(
+        self, monkeypatch, terminating_env
+    ):
+        def continue_rollout(*args):
+            step = terminating_env(*args)
+            step.terminateds.fill_(False)
+            return step
+
+        monkeypatch.setattr(
+            "nemo_rl.experience.rollout_manager.calculate_rewards", continue_rollout
+        )
+        tracked = []
+        requests = {}
+        second_turn = asyncio.Event()
+
+        class Generation:
+            async def generate_async(self, data):
+                key = data["sampler_staging_key"][0]
+                assert key in tracked
+                token = len(requests) + 1
+                requests[token] = key
+                # Let the second sibling generate both replies before the first.
+                if token == 1:
+                    await asyncio.wait_for(second_turn.wait(), timeout=5)
+                elif token == 3:
+                    second_turn.set()
+                ids = torch.cat([data["input_ids"], torch.tensor([[token]])], dim=1)
+                yield (
+                    0,
+                    {
+                        "output_ids": ids,
+                        "unpadded_sequence_lengths": torch.tensor([ids.shape[1]]),
+                    },
+                )
+
+        impl = _make_impl(Generation(), num_generations=2, max_turns=2)
+        record = asyncio.run(impl.run_rollout(_sample(), sampler_keys=tracked))
+        assert len(set(requests.values())) == len(tracked) == 4
+        for completion in record.completions:
+            replies = [m for m in completion.message_log if m["role"] == "assistant"]
+            assert len(replies) == 2
+            for reply in replies:
+                assert (
+                    reply["sampler_staging_key"] == requests[reply["token_ids"].item()]
+                )
+
+    def test_lost_reply_leaves_request_key_tracked_for_cleanup(self):
+        generation = _FakeGeneration([ray.exceptions.RayActorError()])
+        tracked = []
+        with pytest.raises(GenerationUnavailable):
+            asyncio.run(
+                _make_impl(generation).run_rollout(_sample(), sampler_keys=tracked)
+            )
+        assert tracked == generation.inputs[0]["sampler_staging_key"]
 
 
 class TestOutputCaps:

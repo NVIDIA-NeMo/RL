@@ -251,8 +251,8 @@ class SamplerReplayConfig(BaseModel, extra="allow"):
 
     # Renormalize the trainer's top-k/top-p log-probs over the support the sampler
     # actually drew from (its captured top-K head) instead of recomputing the
-    # filters. Requires top_logprobs >= top_k and token capture. False: the
-    # trainer recomputes top_k/top_p on its own logits.
+    # filters. Requires top_logprobs >= top_k. When disabled, the trainer
+    # recomputes top_k/top_p on its own logits.
     enabled: bool = False
 
 
@@ -391,6 +391,7 @@ class GenerationDatumSpec(TypedDict):
     stop_strings: NotRequired[list[str]]
     max_new_tokens_for_sample: NotRequired[list[int | None]]
     sampling_params: NotRequired[list[GenerationSamplingParams]]
+    sampler_staging_key: NotRequired[list[str]]
     __extra__: Any
 
 
@@ -684,6 +685,14 @@ class GenerationInterface(ABC):
         raise NotImplementedError(
             "async_rl.generation_fleet_health.enabled=true is not supported for the "
             f"{type(self).__name__} generation backend"
+        )
+
+    def setup_native_sampler_staging(
+        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+    ) -> None:
+        """Stage native rollout sampler candidates in the data plane."""
+        raise NotImplementedError(
+            f"Native sampler staging is not supported by {type(self).__name__}"
         )
 
     def setup_token_capture(

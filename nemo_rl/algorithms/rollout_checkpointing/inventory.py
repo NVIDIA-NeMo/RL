@@ -131,7 +131,7 @@ async def validate_replay_inventory(
 
 
 async def list_staging_keys(dp_client: Any, staging_partition: str) -> frozenset[str]:
-    """List the token-capture staging rows TQ holds.
+    """List TQ keys for Gym capture or native sampler candidates.
 
     List once per cut and pass the result to every check under that cut.
     """

@@ -26,6 +26,7 @@ from nemo_rl.models.generation.rollout_result import (
     rollout_result_from_wire,
     rollout_result_to_wire,
 )
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
     rollout_result,
@@ -69,11 +70,12 @@ def _final_output(
     )
 
 
-def _result(final_output, *, input_length=3, r3=False) -> RolloutResult:
+def _result(final_output, *, input_length=3, r3=False, top_logprobs=0) -> RolloutResult:
     return rollout_result(
         final_output,
         input_length=input_length,
         return_routed_experts=r3,
+        top_logprobs=top_logprobs,
         routed_experts_dtype=torch.int16,
         device=torch.device("cpu"),
     )
@@ -126,3 +128,52 @@ def test_wire_carries_non_finite_logprobs_as_strict_json() -> None:
     wire = json.loads(json.dumps(rollout_result_to_wire(result), allow_nan=False))
     logprobs = rollout_result_from_wire(wire).logprobs
     assert logprobs[:2] == [-0.5, float("-inf")] and math.isnan(logprobs[2])
+
+
+def test_sampler_topk_extraction_across_logprob_containers() -> None:
+    # The draw can be outside the recorded head. Filtered entries retain -inf.
+    ids = [[9, 10, 11], [20, 20, 21]]
+    lps = [[-3.0, -0.5, -1.5], [0.0, 0.0, -math.inf]]
+    ranks = [7, 1]
+    nested = [
+        {
+            token: SimpleNamespace(logprob=lp, rank=rank)
+            for token, lp, rank in zip(row_ids, row_lps, [sample_rank, 1, 2])
+        }
+        for row_ids, row_lps, sample_rank in zip(ids, lps, ranks)
+    ]
+    flat = SimpleNamespace(
+        start_indices=[0, 3],
+        end_indices=[3, 6],
+        token_ids=ids[0] + ids[1],
+        logprobs=lps[0] + lps[1],
+    )
+    packed = PackedSelectedLogprobs(SimpleNamespace, width=3)
+    packed.append_arrays(np.array(ids), np.array(lps), np.array(ranks))
+
+    final = _final_output([9, 20])
+    for container in (nested, flat, packed):
+        final.outputs[0].logprobs = container
+        result = _result(final, top_logprobs=2)
+        assert result.logprobs == [-3.0, 0.0]
+        ids, logprobs = result.sampler_topk
+        torch.testing.assert_close(
+            ids, torch.tensor([[10, 11], [20, 21]], dtype=torch.int32)
+        )
+        torch.testing.assert_close(
+            logprobs, torch.tensor([[-0.5, -1.5], [0.0, -math.inf]])
+        )
+
+
+def test_sampler_topk_needs_the_sampled_token_logprob() -> None:
+    final = _final_output([7, 8])
+    final.outputs[0].logprobs[1] = {9: _logprob(-0.1)}
+    with pytest.raises(RuntimeError, match="did not include the selected token"):
+        _result(final, top_logprobs=1)
+
+
+def test_nothing_generated_preserves_sampler_topk_schema() -> None:
+    result = RolloutResult.nothing_generated(top_logprobs=3)
+    ids, lps = result.sampler_topk
+    assert ids.shape == (0, 3) and ids.dtype == torch.int32
+    assert lps.shape == (0, 3) and lps.dtype == torch.float32

@@ -190,6 +190,10 @@ class RestoredHarnessChanged(RuntimeError):
     """
 
 
+class SamplerStagingTimeout(RuntimeError):
+    """A cancelled sampler write may still reach TQ. Reusing its index is unsafe."""
+
+
 class UnsupportedOutputCap(ValueError):
     """A per-sample ``max_new_tokens_for_sample`` cap the generation path cannot honor.
 

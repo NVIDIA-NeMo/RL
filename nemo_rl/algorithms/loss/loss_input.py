@@ -65,8 +65,8 @@ def _validate_score_centering_data(data: BatchedDataDict[Any]) -> None:
     if missing:
         raise ValueError(
             f"Score centering and sampler replay require {', '.join(missing)}: "
-            "use SingleController with NeMo Gym + vLLM, token_capture.enabled=true "
-            "and policy.generation.top_logprobs > 0."
+            "use SingleController with async vLLM and policy.generation.top_logprobs > 0. "
+            "NeMo Gym also requires token_capture.enabled=true."
         )
 
 

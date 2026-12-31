@@ -113,6 +113,7 @@ class _ScriptedImpl:
 def _make_manager(buffer, impl, policy) -> RolloutManager:
     manager = object.__new__(RolloutManager)
     manager._impl = impl
+    manager._stage_sampler_candidates = False
     manager._tokenizer = None
     manager._num_generations_per_prompt = 1
     manager._tq_buffer = buffer
