@@ -672,6 +672,29 @@ By multiplying the first term of the loss function by the importance weights $\f
 
 To enable the importance sampling correction, set the config `use_importance_sampling_correction=True` in the `ClippedPGLossConfig`. By default, we set this config to False to align with standard GRPO.
 
+##### REINFORCE-K
+
+[REINFORCE-K](https://doi.org/10.83249/qmm1-w919) uses the unclipped learner-to-rollout probability ratio for each action token. It penalizes divergence from the **rollout policy**, not a frozen reference model. For a token with log ratio $d = \log \pi_\theta - \log \pi_\text{rollout}$, the actor uses weight $\exp(d)$ and the penalty is $\beta d^2/2$ without another importance weight.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `loss_fn.reinforce_k_beta` | `0.0` (off) | A positive finite coefficient enables REINFORCE-K. `reinforce_k_kl` reports the token mean of $d^2/2$ before scaling. |
+
+Apply these overrides to `grpo_math_1B.yaml` for a response-mean actor and token-mean penalty:
+
+```yaml
+loss_fn:
+  reinforce_k_beta: 0.001
+  force_on_policy_ratio: true
+  use_importance_sampling_correction: true
+  reference_policy_kl_penalty: 0.0
+  normalization: sequence_mean
+```
+
+Set `policy.train_global_batch_size` to `grpo.num_prompts_per_step * grpo.num_generations_per_prompt`. Leave importance-weight truncation, sequence-level ratios, dual clipping, and sequence-logprob filtering disabled. PPO and on-policy distillation are not supported.
+
+For **SingleController GRPO**, use `loss_fn.normalization: global_token_mean`. This averages both terms over tokens unless Forest is enabled. With Forest, set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` so all segment lengths are available before backward. The actor then weights each logical rollout equally across its segments, while the penalty still averages over tokens.
+
 ##### Adaptive PPO clip
 
 `truncated_importance_sampling_type: adaptive-ppo-clip` filters tokens by importance weight $w$ according to the sign of their advantage, with an upper bound that adapts to policy entropy. It is intended for async RL and requires `force_on_policy_ratio: true`. It also requires `metrics_level: full` (the default), because the trainer reads `approx_entropy` to update the bound:

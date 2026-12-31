@@ -213,6 +213,7 @@ class AdvantageStageConfig:
     # computation moved here.
     train_data_dump_dir: Optional[str]
     filtering_on: bool = False
+    reinforce_k_forest: bool = False
     # Which writer the dump uses; ignored while train_data_dump_dir is None.
     debug_writer: DebugWriterConfig = field(default_factory=DebugWriterConfig)
     # token_capture.forest.owner_failure_scope; only Forest batches read it.
@@ -240,6 +241,7 @@ class AdvantageStageConfig:
         loss_cfg = master_config.loss_fn
         forest = master_config.token_capture.forest
         owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
+        reinforce_k_forest = loss_cfg.reinforce_k_beta > 0 and forest.enabled
         return cls(
             filtering_on=need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
@@ -258,7 +260,9 @@ class AdvantageStageConfig:
                 algo_cfg.invalid_tool_call_advantage is not None
                 or algo_cfg.malformed_thinking_advantage is not None
             ),
-            shardable=not create_advantage_estimator(
+            reinforce_k_forest=reinforce_k_forest,
+            shardable=not reinforce_k_forest
+            and not create_advantage_estimator(
                 algo_cfg.adv_estimator, loss_cfg
             ).requires_global_batch,
             objective_reduction=make_objective_reduction(
@@ -989,6 +993,21 @@ class AdvantageComputer:
             advantages = _clip_grpo_advantages(advantages, cfg.algo)
         response_advantages = torch.masked_select(advantages, mask.bool())
         advantage_partial = AdvantagePartial.from_values(response_advantages)
+
+        if cfg.reinforce_k_forest:
+            if owner_batch is None:
+                raise ValueError("REINFORCE-K Forest requires logical rollout owners")
+            # The worker divides both gradients by N tokens. Only the actor
+            # needs N/(B*T_i) so each rollout votes once across all its traces.
+            lengths = owner_batch.action_token_counts(mask[:, 1:])
+            active = owner_batch.valid_mask.bool()
+            if (active & (lengths <= 0)).any():
+                raise ValueError(
+                    "REINFORCE-K requires action tokens in each active rollout"
+                )
+            if has_valid_training_tokens:
+                weights = lengths[active].mean() / lengths.clamp_min(1)
+                advantages = advantages * owner_batch.fanout(weights).unsqueeze(-1)
 
         train_data_dump_s = 0.0
         train_data_dump_receipt = None

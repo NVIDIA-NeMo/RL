@@ -591,6 +591,193 @@ def test_clipped_pg_loss_reinforce_mode():
     torch.testing.assert_close(actual_loss, expected_loss)
 
 
+@pytest.mark.parametrize("normalization", ["sequence_mean", "global_token_mean"])
+@pytest.mark.parametrize("metrics_level", ["full", "minimal"])
+def test_reinforce_k_loss_and_gradient(normalization: str, metrics_level: str) -> None:
+    """Check Eqs. 8–9 on unequal response lengths, including ratios far outside PPO bounds."""
+    beta = 0.25
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reinforce_k_beta=beta,
+            reference_policy_kl_penalty=0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            normalization=normalization,
+            metrics_level=metrics_level,
+        )
+    )
+    data, *_ = _setup_clipped_pg_test_data(batch_size=3, seq_len=4, device="cpu")
+    del data["prev_logprobs"], data["reference_policy_logprobs"]
+    data["sample_mask"][2] = 0
+    data["token_mask"][1, 2:] = 0
+    data["advantages"] = torch.tensor(
+        [[0, 2, 2, 2], [0, -2, math.nan, math.nan], [0, math.nan, 0, 0]],
+        requires_grad=True,
+    )
+    data["generation_logprobs"] = torch.tensor(
+        [[0, -1, -3, -1], [0, -2, -math.inf, 0], [0, math.nan, 0, 0]],
+        requires_grad=True,
+    )
+    curr = torch.tensor(
+        [[-1, -1, -2], [-0.5, -math.inf, math.nan], [math.nan, 0, 0]],
+        requires_grad=True,
+    )
+    loss, metrics = loss_fn(curr, data, torch.tensor(2), torch.tensor(4))
+    loss.backward()
+
+    log_w = torch.tensor([0.0, 2.0, -1.0, 1.5])
+    pg = -torch.tensor([2.0, 2.0, 2.0, -2.0]) * log_w.exp()
+    divisors = torch.tensor([6, 6, 6, 2]) if normalization == "sequence_mean" else 4
+    kl = log_w.square().mean() / 2
+    expected = (pg / divisors).sum() + beta * kl
+    expected_grad = torch.zeros_like(curr)
+    expected_grad.view(-1)[:4] = pg / divisors + beta * log_w / 4
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(curr.grad, expected_grad)
+    assert data["advantages"].grad is None
+    assert data["generation_logprobs"].grad is None
+    assert metrics["loss"] == pytest.approx(expected.item())
+    assert metrics["reinforce_k_kl"] == pytest.approx(kl.item())
+    assert metrics["kl_penalty"] == 0
+    assert metrics["sampling_importance_ratio"] == pytest.approx(
+        log_w.exp().mean().item()
+    )
+    assert loss_fn.metric_normalizations["reinforce_k_kl"] is MetricNormalizer.TOKENS
+
+
+def test_reinforce_k_uses_global_counts_and_actor_support() -> None:
+    """A packed fragment must use the batch divisors and ignore unsupported tokens."""
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reinforce_k_beta=0.1,
+            reference_policy_kl_penalty=0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            normalization="sequence_mean",
+        )
+    )
+    data, *_ = _setup_clipped_pg_test_data(seq_len=3, device="cpu")
+    data["generation_logprobs"] = torch.tensor([[0, -13, -1]], dtype=torch.float16)
+    data["advantages"][:, 1:] = 0.5
+    curr = torch.tensor([[-1, -math.inf]], dtype=torch.float16, requires_grad=True)
+    loss, metrics = loss_fn(
+        curr,
+        data,
+        torch.tensor(5),
+        torch.tensor(21),
+        policy_support_mask=torch.tensor([[True, False]]),
+    )
+    loss.backward()
+    assert metrics["reinforce_k_kl"] == pytest.approx(0.5 * 12**2 / 21)
+    assert loss.item() == pytest.approx(-0.5 * math.exp(12) / 5 + 0.1 * 72 / 21)
+    assert curr.grad[0, 1] == 0
+    assert curr.grad[0, 0].item() == pytest.approx(
+        -0.5 * math.exp(12) / 5 + 0.1 * 12 / 21, rel=1e-3
+    )
+
+
+@pytest.mark.parametrize("normalization", ["sequence_mean", "global_token_mean"])
+def test_reinforce_k_microbatch_gradients_from_logits(normalization: str) -> None:
+    """Splitting a weighted batch, including an empty fragment, preserves the update."""
+    beta = 0.1
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reinforce_k_beta=beta,
+            reference_policy_kl_penalty=0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            normalization=normalization,
+        )
+    )
+    data, *_ = _setup_clipped_pg_test_data(batch_size=3, seq_len=4, device="cpu")
+    data["input_ids"].zero_()
+    data["sample_mask"] = torch.tensor([0.5, 1.0, 0.0])
+    data["token_mask"] = torch.tensor([[0, 1, 0, 0], [0, 1, 0, 1], [0, 1, 1, 1]])
+    data["generation_logprobs"].fill_(-1.5)
+    data["advantages"][0].fill_(1)
+    data["advantages"][1].fill_(-1)
+    logits = torch.linspace(-1, 1, 24).reshape(3, 4, 2).requires_grad_()
+    total = logits.new_zeros(())
+    for i in range(3):
+        inputs, fragment = prepare_loss_input(
+            logits[i : i + 1], data.slice(i, i + 1), loss_fn
+        )
+        loss, _ = loss_fn(
+            **inputs,
+            data=fragment,
+            global_valid_seqs=torch.tensor(1.5),
+            global_valid_toks=torch.tensor(2.5),
+        )
+        total = total + loss
+
+    # Only positions predicting tokens 1, 1 and 3 receive a gradient.
+    log_w = logits.log_softmax(-1)[[0, 1, 1], [0, 0, 2], 0] + 1.5
+    w = log_w.exp()
+    if normalization == "sequence_mean":
+        pg = (-0.5 * w[0] + w[1:].mean()) / 1.5
+    else:
+        pg = (-0.5 * w[0] + w[1:].sum()) / 2.5
+    kl = (0.5 * log_w[0].square() + log_w[1:].square().sum()) / (2 * 2.5)
+    expected = pg + beta * kl
+    torch.testing.assert_close(total, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(total, logits)[0], torch.autograd.grad(expected, logits)[0]
+    )
+
+
+def test_reinforce_k_does_not_silently_drop_overflowing_weights() -> None:
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reinforce_k_beta=0.001,
+            reference_policy_kl_penalty=0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            metrics_level="minimal",
+        )
+    )
+    data, *_ = _setup_clipped_pg_test_data(seq_len=2, device="cpu")
+    data["generation_logprobs"][0, 1] = -100
+    data["advantages"][0, 1] = 1
+    with pytest.raises(FloatingPointError, match="REINFORCE-K"):
+        loss_fn(torch.tensor([[-1.0]]), data, torch.tensor(1), torch.tensor(1))
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("force_on_policy_ratio", False),
+        ("use_importance_sampling_correction", False),
+        ("truncated_importance_sampling_type", "seq-mask-tis"),
+        ("truncated_importance_sampling_ratio", 3.0),
+        ("truncated_importance_sampling_ratio_min", 0.1),
+        ("sequence_level_importance_ratios", True),
+        ("disable_ppo_ratio", True),
+        ("ratio_clip_c", 3.0),
+        ("use_cispo", True),
+        ("score_centering", True),
+        ("seq_logprob_error_in_loss", True),
+        ("reference_policy_kl_penalty", 0.01),
+        ("use_kl_in_reward", True),
+        ("use_on_policy_kl_approximation", True),
+        ("positive_example_nll_weight", 0.1),
+    ],
+)
+def test_reinforce_k_rejects_conflicts(option: str, value: object) -> None:
+    cfg = ClippedPGLossConfig(
+        reinforce_k_beta=0.001,
+        reference_policy_kl_penalty=0,
+        force_on_policy_ratio=True,
+        use_importance_sampling_correction=True,
+    )
+    with pytest.raises(ValueError, match=f"REINFORCE-K.*loss_fn.{option}"):
+        check_common(
+            MasterConfig.model_construct(
+                grpo=GRPOConfig(), loss_fn=cfg.model_copy(update={option: value})
+            ),
+            entrypoint=EntryPoint.GRPO,
+        )
+
+
 @pytest.mark.parametrize("force_on_policy_ratio", [False, True])
 @pytest.mark.parametrize("reference_policy_kl_penalty", [0.0, 0.01])
 @pytest.mark.parametrize("metrics_level", ["full", "minimal"])

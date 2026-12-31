@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 import warnings
 from typing import (
     TYPE_CHECKING,
@@ -182,6 +183,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # Async GRPO requires importance sampling correction enabled
     # Set to true when async_grpo.enabled is true
     use_importance_sampling_correction: bool = False
+    # REINFORCE-K: coefficient of the token-mean rollout KL estimate (0 disables).
+    reinforce_k_beta: float = Field(default=0.0, ge=0, allow_inf_nan=False)
     # --- Truncated importance sampling ---
     # Type of truncated importance sampling:
     #   "tis"          – clamp IS weights to [min, max], where min defaults to 0
@@ -273,6 +276,7 @@ class ClippedPGLossFn(LossFunction):
     - PPO (Clipped) - https://arxiv.org/abs/1707.06347
     - GRPO - https://arxiv.org/abs/2402.03300
     - REINFORCE/RLOO (set disable_ppo_ratio = True and ignores ratio_clip_min/ratio_clip_max) - https://arxiv.org/abs/2402.14740
+    - REINFORCE-K (reinforce_k_beta > 0): unclipped token IS and rollout KL - https://doi.org/10.83249/qmm1-w919
     - GSPO (set sequence_level_importance_ratios = True and normalization = "sequence_mean") - https://arxiv.org/abs/2507.18071
     - CISPO (set use_cispo = True) - https://arxiv.org/abs/2506.13585
     - Truly on-policy (set force_on_policy_ratio = True to force ratio = 1.0, requires one update per rollout)
@@ -383,6 +387,7 @@ class ClippedPGLossFn(LossFunction):
         self.kl_input_clamp_value = cfg.kl_input_clamp_value
         self.kl_output_clamp_value = cfg.kl_output_clamp_value
         self.use_importance_sampling_correction = cfg.use_importance_sampling_correction
+        self.reinforce_k_beta = cfg.reinforce_k_beta
         # Type of truncated importance sampling:
         # "tis" | "icepop" | "adaptive-ppo-clip" | "seq-mask-tis"
         self.truncated_importance_sampling_type = cfg.truncated_importance_sampling_type
@@ -514,6 +519,8 @@ class ClippedPGLossFn(LossFunction):
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
             )
+        if self.reinforce_k_beta > 0:
+            self.metric_normalizations["reinforce_k_kl"] = MetricNormalizer.TOKENS
         if self.opd_full is not None:
             # opd_full returns its own metric set from _opd_full_call; the
             # policy-gradient diagnostics above are never produced there.
@@ -671,6 +678,12 @@ class ClippedPGLossFn(LossFunction):
             None if self.force_on_policy_ratio else data["prev_logprobs"][:, 1:]
         )
         generation_logprobs = data["generation_logprobs"][:, 1:]
+        if self.reinforce_k_beta > 0:
+            # Unclipped ratios can overflow in fp16 even for finite logprobs.
+            curr_logprobs = curr_logprobs.to(
+                torch.promote_types(curr_logprobs.dtype, torch.float32)
+            )
+            generation_logprobs = generation_logprobs.detach().to(curr_logprobs.dtype)
         if self.reference_policy_kl_penalty != 0:
             reference_policy_logprobs = data["reference_policy_logprobs"][:, 1:]
             curr_logprobs_unfiltered = data.get(
@@ -763,7 +776,7 @@ class ClippedPGLossFn(LossFunction):
         curr_logprobs = torch.where(mask.bool(), curr_logprobs, 0.0)
         prev_logprobs = torch.where(mask.bool(), prev_logprobs, 0.0)
         generation_logprobs = torch.where(mask.bool(), generation_logprobs, 0.0)
-        if self.score_centering:
+        if self.score_centering or self.reinforce_k_beta > 0:
             advantages = torch.where(mask.bool(), advantages.detach(), 0.0)
         if self.seq_logprob_error_in_loss:
             seq_error_metrics["seq_logprob_error_valid_tokens"] = mask.sum().item()
@@ -848,9 +861,11 @@ class ClippedPGLossFn(LossFunction):
             actor_importance_weights_expanded = torch.exp(
                 prev_logprobs - generation_logprobs
             )
-            actor_importance_weights_expanded = torch.nan_to_num(
-                actor_importance_weights_expanded, nan=0.0, posinf=0.0, neginf=0.0
-            )
+            # A nonfinite raw weight must fail the REINFORCE-K step, not drop a token.
+            if self.reinforce_k_beta == 0:
+                actor_importance_weights_expanded = torch.nan_to_num(
+                    actor_importance_weights_expanded, nan=0.0, posinf=0.0, neginf=0.0
+                )
         # ---- Truncated Importance Sampling ----
         # "tis"          – clamp IS weights to [min, max], where min defaults to 0
         # "icepop"       – zero out tokens whose IS weight ∉ [min, max]   (ref bounds: 0.5–5)
@@ -1064,6 +1079,23 @@ class ClippedPGLossFn(LossFunction):
             )
 
         loss = actor_loss + kl + self.positive_example_nll_weight * nll_loss
+        rollout_kl = None
+        if self.reinforce_k_beta > 0:
+            # Eq. 8: force_on_policy_ratio supplies the score gradient and IS supplies
+            # w. The rollout KL is averaged over tokens without another factor of w.
+            rollout_kl = masked_mean(
+                calculate_kl(
+                    curr_logprobs,
+                    generation_logprobs,
+                    kl_type="k2",
+                    input_clamp_value=None,
+                    output_clamp_value=None,
+                ),
+                mask,
+                global_normalization_factor=global_valid_toks,
+            )
+            loss = loss + self.reinforce_k_beta * rollout_kl
+
         # Keep all reductions on device and perform one scalar materialization
         # for the Python-facing metric dictionary. This avoids a synchronization
         # for every individual metric while preserving the historical values.
@@ -1072,6 +1104,8 @@ class ClippedPGLossFn(LossFunction):
         # by either sequence or token count, depending on particular metric.
         # To get the true metric, you'll need to sum over the microbatch.
         metric_tensors = {"loss": loss.detach()}
+        if rollout_kl is not None:
+            metric_tensors["reinforce_k_kl"] = rollout_kl.detach()
         with torch.no_grad():
             lp_error = torch.abs(generation_logprobs - prev_logprobs)
             metric_tensors["gen_prev_logprob_mismatch_tokens"] = (
@@ -1115,8 +1149,14 @@ class ClippedPGLossFn(LossFunction):
             }
         )
         metric_tensors["policy_support_excluded_tokens"] = (kl_mask - mask).sum()
+        scalar_metrics = materialize_scalar_metrics(metric_tensors, loss.dtype)
+        if self.reinforce_k_beta > 0 and not math.isfinite(scalar_metrics["loss"]):
+            raise FloatingPointError(
+                "Non-finite REINFORCE-K loss. Check advantages, rollout and learner "
+                "logprobs, and policy lag for overflowing IS weights."
+            )
         return loss, {
-            **materialize_scalar_metrics(metric_tensors, loss.dtype),
+            **scalar_metrics,
             **seq_error_metrics,
             **({ROW_OUTPUTS_KEY: row_outputs} if row_outputs else {}),
         }

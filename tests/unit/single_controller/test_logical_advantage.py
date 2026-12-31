@@ -243,6 +243,32 @@ def _controller(
     return ctrl
 
 
+def test_reinforce_k_forest_uses_whole_step_not_segment_lengths() -> None:
+    meta, data = _batch(
+        [("a", [(1.0, 2), (0.0, 1)]), ("b", [(0.0, 1), (1.0, 1)])],
+        padding=True,
+    )
+    data["token_mask"][2, 2] = 0
+    ctrl = _controller(
+        meta,
+        data,
+        loss={
+            "reinforce_k_beta": 0.001,
+            "force_on_policy_ratio": True,
+            "use_importance_sampling_correction": True,
+            "ratio_clip_c": None,
+            "reference_policy_kl_penalty": 0.0,
+        },
+    )
+    assert not ctrl._advantage_stage_config.shardable
+    asyncio.run(ctrl._advantage_stage(meta))
+    # Nine valid tokens, four equally weighted rollouts; the first spans two rows.
+    weights = (data["advantages"] * data["token_mask"]).sum(dim=1) / 9
+    torch.testing.assert_close(
+        weights, torch.tensor([0.0625, 0.0625, -0.125, -0.125, 0.125, 0.0])
+    )
+
+
 @pytest.mark.parametrize("threshold", [None, 2.0])
 @pytest.mark.parametrize("bad_rows", [[], [1], [0, 1, 2, 3]])
 @pytest.mark.parametrize("reorder", [False, True])

@@ -98,6 +98,41 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         tis_max = loss_fn.truncated_importance_sampling_ratio
         tis_min = loss_fn.truncated_importance_sampling_ratio_min
 
+        # reinforce-k
+        if loss_fn.reinforce_k_beta > 0:
+            for name, actual, required in (
+                ("force_on_policy_ratio", loss_fn.force_on_policy_ratio, True),
+                ("use_importance_sampling_correction", correction, True),
+                ("sequence_level_importance_ratios", sequence_ratios, False),
+                ("truncated_importance_sampling_type", tis_type, None),
+                ("truncated_importance_sampling_ratio", tis_max, None),
+                ("truncated_importance_sampling_ratio_min", tis_min, None),
+                ("disable_ppo_ratio", loss_fn.disable_ppo_ratio, False),
+                ("ratio_clip_c", loss_fn.ratio_clip_c, None),
+                ("use_cispo", loss_fn.use_cispo, False),
+                ("score_centering", loss_fn.score_centering, False),
+                ("seq_logprob_error_in_loss", loss_fn.seq_logprob_error_in_loss, False),
+                ("reference_policy_kl_penalty", loss_fn.reference_policy_kl_penalty, 0),
+                ("use_kl_in_reward", loss_fn.use_kl_in_reward, False),
+                (
+                    "use_on_policy_kl_approximation",
+                    loss_fn.use_on_policy_kl_approximation,
+                    False,
+                ),
+                ("positive_example_nll_weight", loss_fn.positive_example_nll_weight, 0),
+            ):
+                if actual != required:
+                    raise ValueError(
+                        f"REINFORCE-K (loss_fn.reinforce_k_beta={loss_fn.reinforce_k_beta}) "
+                        f"requires loss_fn.{name}={required}, got {actual}."
+                    )
+
+            if algo.seq_logprob_error_threshold is not None:
+                raise ValueError(
+                    f"REINFORCE-K requires {path}.seq_logprob_error_threshold=null, "
+                    f"got {algo.seq_logprob_error_threshold}."
+                )
+
         # group token mean
         if normalization == "group_token_mean":
             # positive example loss
@@ -929,6 +964,22 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     opd = config.on_policy_distillation
     opd_enabled = opd is not None and opd.enabled
     full = opd.full if opd_enabled else None
+
+    # reinforce-k
+    if loss_fn.reinforce_k_beta > 0:
+        # The split trainer applies a single token divisor to actor and rollout KL.
+        if loss_fn.resolved_normalization != "global_token_mean":
+            raise ValueError(
+                "SingleController REINFORCE-K requires loss_fn.normalization=global_token_mean, "
+                f"got {loss_fn.resolved_normalization}."
+            )
+
+        if forest.enabled and min_groups != algo.num_prompts_per_step:
+            raise ValueError(
+                "REINFORCE-K Forest needs all rollout lengths before backward. "
+                f"Set async_rl.min_groups_for_streaming_train={algo.num_prompts_per_step} "
+                f"to match num_prompts_per_step, got {min_groups}."
+            )
 
     # legacy async settings
     if grpo is not None and grpo.async_grpo is not None:

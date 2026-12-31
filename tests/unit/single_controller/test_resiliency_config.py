@@ -37,6 +37,8 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
+from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
@@ -376,6 +378,56 @@ def test_weight_fifo_inflight_limits(
             "colocated": {"enabled": True},
         }
     with expectation:
+        check_single_controller(cfg)
+
+
+def test_reinforce_k_requires_unfiltered_rollout_ratios() -> None:
+    cfg = _master_config()
+    cfg.loss_fn.reinforce_k_beta = 0.001
+    cfg.loss_fn.force_on_policy_ratio = True
+    cfg.grpo.seq_logprob_error_threshold = None
+    cfg.policy["megatron_cfg"] = {"enabled": True}
+    check_common(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_common_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(cfg)
+    assert skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
+
+    cfg.grpo.seq_logprob_error_threshold = 2.0
+    with pytest.raises(ValueError, match="REINFORCE-K.*seq_logprob_error_threshold"):
+        check_common(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("mode", ["ppo", "opd"])
+def test_reinforce_k_rejects_unsupported_objectives(mode: str) -> None:
+    cfg = _master_config()
+    cfg.loss_fn.reinforce_k_beta = 0.001
+    cfg.loss_fn.force_on_policy_ratio = True
+    if mode == "ppo":
+        cfg.grpo = None
+        cfg.ppo = PPOConfig.model_construct()
+    else:
+        cfg.on_policy_distillation = OnPolicyDistillationConfig.model_construct(
+            enabled=True
+        )
+    with pytest.raises(ValueError, match="REINFORCE-K is not supported"):
+        check_common_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_reinforce_k_forest_requires_full_step_token_reduction() -> None:
+    cfg = _master_config()
+    cfg.loss_fn.reinforce_k_beta = 0.001
+    cfg.loss_fn.force_on_policy_ratio = True
+    cfg.token_capture = TokenCaptureConfig.model_construct(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
+    cfg.loss_fn.normalization = "sequence_mean"
+    with pytest.raises(ValueError, match="REINFORCE-K.*global_token_mean"):
+        check_single_controller(cfg)
+
+    cfg.loss_fn.normalization = "global_token_mean"
+    cfg.async_rl.min_groups_for_streaming_train = 1
+    with pytest.raises(ValueError, match="REINFORCE-K.*min_groups_for_streaming_train"):
         check_single_controller(cfg)
 
 
