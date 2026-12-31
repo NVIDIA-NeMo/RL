@@ -35,6 +35,16 @@ env:
           agent_server:
             type: responses_api_agents
             name: code_gen_simple_agent
+    # Same for math_with_judge, which grades in a no-network verifier sandbox. Only the dry run accepts this:
+    # a real math_with_judge server refuses legacy_agent at startup, so do not copy it into a training recipe.
+    math_with_judge_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: math_with_judge_simple_agent
     skip_venv_if_present: true
     port_range_low: 5000
     port_range_high: 5999

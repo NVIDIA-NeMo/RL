@@ -16,6 +16,25 @@ env:
         code_gen:
           sandbox_config:
             image: prefetch-placeholder
+    # The bundled math_with_judge and code_gen Environment Servers grade in a no-network sandbox, which
+    # the local provider cannot apply. legacy_agent starts none. Only the dry run accepts it for
+    # math_with_judge, so do not copy these blocks into a training recipe.
+    math_with_judge_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: math_with_judge_simple_agent
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
     swe_pivot_single_step_tool_use_with_argument_comparison_environment_server:
       environment_servers:
         _delete_key: single_agent_turn_legacy

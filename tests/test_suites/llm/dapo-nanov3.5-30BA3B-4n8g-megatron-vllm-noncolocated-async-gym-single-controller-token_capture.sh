@@ -23,6 +23,7 @@ MAX_STEPS=5
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
 # Five steps cover a refit with requests in flight and a checkpoint save.
 NUM_MINUTES=130  # Initial 4-node budget; calibrate against a completed run.
+USES_OPENSANDBOX=1
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached

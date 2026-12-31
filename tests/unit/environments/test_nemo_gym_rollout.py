@@ -14,6 +14,7 @@
 
 import json
 import math
+import os
 from copy import deepcopy
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,6 +46,14 @@ _CASES_PATH = Path(__file__).parent / "nemo_gym_test_data/l0_rollout_acceptance.
 # the conceptual L2 contract: a real Gym environment rolls out through NeMo RL.
 _POLICY_MODEL_CONFIG = (
     "responses_api_models/vllm_model/configs/vllm_model_for_training.yaml"
+)
+_SANDBOX_PROVIDER_CONFIG = (
+    "nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml"
+)
+# Cases marked requires_sandbox grade in a no-network sandbox. They run where OpenSandbox is
+# configured (the nanov3 Gym nightly tests) and are skipped elsewhere, GitHub CI included.
+_SANDBOX_AVAILABLE = all(
+    os.environ.get(name) for name in ("OPENSANDBOX_API_KEY", "CODE_GEN_SANDBOX_IMAGE")
 )
 _REQUIRED_L0_CASES = {
     "code_gen",
@@ -525,36 +534,18 @@ def scripted_openai_base_url():
 @pytest.fixture(scope="module")
 def l0_nemo_gym(scripted_openai_base_url):
     """Start all acceptance environments in one real Gym actor."""
-    config_paths = [_POLICY_MODEL_CONFIG] + [case["config_path"] for case in _L0_CASES]
+    config_paths = [_POLICY_MODEL_CONFIG] + [
+        case["config_path"]
+        for case in _L0_CASES
+        if _SANDBOX_AVAILABLE or not case.get("requires_sandbox")
+    ]
+    if _SANDBOX_AVAILABLE:
+        config_paths.append(_SANDBOX_PROVIDER_CONFIG)
     tokenizer = ByT5Tokenizer()
     env = spinup_nemo_gym_actor(
         {
             "nemo_gym": {
                 "config_paths": config_paths,
-                "code_gen": {
-                    "resources_servers": {
-                        "code_gen": {
-                            # GitHub CI has no sandbox service. Gym's local provider runs the
-                            # checker as a host subprocess and ignores the image.
-                            "sandbox_provider": {"local": {}},
-                            "sandbox_config": {"image": "local"},
-                        }
-                    }
-                },
-                # The bundled code_gen Environment Server grades in a no-network sandbox
-                # group, which the local provider cannot apply. legacy_agent starts no group.
-                "code_gen_environment_server": {
-                    "environment_servers": {
-                        "_delete_key": "single_agent_turn_legacy",
-                        "legacy_agent": {
-                            "entrypoint": "app.py",
-                            "agent_server": {
-                                "type": "responses_api_agents",
-                                "name": "code_gen_simple_agent",
-                            },
-                        },
-                    }
-                },
                 "skip_venv_if_present": True,
             }
         },
@@ -581,7 +572,20 @@ def l0_nemo_gym(scripted_openai_base_url):
 
 @pytest.mark.nemo_gym
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("case", _L0_CASES, ids=[case["name"] for case in _L0_CASES])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(
+            case,
+            id=case["name"],
+            marks=pytest.mark.skipif(
+                bool(case.get("requires_sandbox")) and not _SANDBOX_AVAILABLE,
+                reason="needs OPENSANDBOX_API_KEY and CODE_GEN_SANDBOX_IMAGE",
+            ),
+        )
+        for case in _L0_CASES
+    ],
+)
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "rejected"])
 def test_l0_gym_environments_roll_out_through_nemo_rl(l0_nemo_gym, case, accepted):
     """A pinned Gym example must preserve its contract across the NeMo RL boundary."""

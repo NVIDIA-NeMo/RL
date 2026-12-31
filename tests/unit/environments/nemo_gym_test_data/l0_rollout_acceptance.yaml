@@ -1,5 +1,6 @@
 cases:
   - name: math_with_judge
+    requires_sandbox: true
     config_path: resources_servers/math_with_judge/configs/math_with_judge.yaml
     data_path: resources_servers/math_with_judge/data/example.jsonl
     example_index: 0
@@ -18,6 +19,7 @@ cases:
       library_reward: 1.0
 
   - name: code_gen
+    requires_sandbox: true
     config_path: resources_servers/code_gen/configs/code_gen.yaml
     data_path: resources_servers/code_gen/data/example.jsonl
     example_index: 4

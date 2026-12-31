@@ -201,7 +201,7 @@ uv run examples/run_single_controller.py --config examples/configs/grpo_rm_1B_me
 
 ## NeMo Gym Code Generation Sandbox
 
-NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh OpenSandbox sandbox. Recipes that load `code_gen` also load Gym's OpenSandbox provider config (`nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`), which reads three variables from the launch environment:
+NeMo Gym's `code_gen` and `math_with_judge` environments grade only in a sandbox with no network access, which their Environment Server lends for each check: `code_gen` runs the candidate program's tests there, and `math_with_judge` runs Math-Verify. Nothing grades on the host. Recipes that load either environment also load Gym's OpenSandbox provider config (`nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml`), which reads these variables from the launch environment:
 
 | Variable | Purpose |
 |---|---|
@@ -209,27 +209,11 @@ NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh
 | `OPENSANDBOX_DOMAIN` | The OpenSandbox endpoint, for example `https://opensandbox.example.com`. If unset, the provider uses an in-cluster address that works only inside the OpenSandbox Kubernetes cluster. |
 | `OPENSANDBOX_API_KEY` | Your OpenSandbox access key. If unset, the config fails to load. Only NeMo Gym reads it, so it stays out of the configuration NeMo RL logs. |
 
-To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths`, grade `code_gen` with Gym's local provider, and route its Environment Server through `legacy_agent`. The bundled `code_gen` Environment Server grades in a sandbox with no network access, which the local provider cannot apply:
+`math_with_judge` starts its sandbox from `python:3.13-slim` by default, so the OpenSandbox deployment must be able to pull that image and must enforce network policy.
 
-```yaml
-env:
-  nemo_gym:
-    code_gen:
-      resources_servers:
-        code_gen:
-          sandbox_provider: {local: {}}
-          sandbox_config: {image: local}
-    code_gen_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: code_gen_simple_agent
-```
+Both environments need Gym's bundled `single_agent_turn_legacy` Environment Server, or a `single_agent_turn` one with a `verifier_sandbox` block. Do not route them through `legacy_agent`: it cannot lend a sandbox, so `math_with_judge` stops at startup and every `code_gen` check is rejected.
 
-The local provider runs the model's code directly on the host, without isolation. Use it only for tests.
+To run without OpenSandbox, load another Gym provider config that can block network access, such as `nemo_gym/sandbox/providers/docker/configs/docker.yaml`, in place of `opensandbox.yaml`. Gym's local provider cannot, so it no longer works for these two environments.
 
 ## Registering Custom Environments
 

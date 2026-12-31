@@ -44,6 +44,8 @@ env:
     config_paths:
       - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
       - resources_servers/math_with_judge/configs/math_with_judge.yaml
+      # math_with_judge grades in OpenSandbox. Set OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+      - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     # Changing config_paths does not clear overrides inherited from the Workplace
     # Assistant recipe. Disable its wrapper and code-generation server override.
     workplace_assistant_environment_server: null
@@ -69,7 +71,13 @@ env:
           agent_server:
             type: responses_api_agents
             name: math_with_judge_simple_agent
-    # Grade locally with math-verify; no judge-model calls.
+          # Lend a no-network sandbox when Math-Verify grades (same block as Gym's bundled server).
+          verifier_sandbox:
+            provider: sandbox
+            ttl_s: 25200
+            resources:
+              memory_mib: 6144
+    # Grade with math-verify; no judge-model calls.
     math_with_judge:
       resources_servers:
         math_with_judge:
