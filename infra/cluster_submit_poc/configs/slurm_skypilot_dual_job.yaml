@@ -1,0 +1,128 @@
+name: slurm-sky-dual
+
+execution: parallel
+primary_tasks: [trainer]
+
+---
+name: trainer
+
+resources:
+  infra: slurm/<SLURM_CLUSTER>/batch
+  accelerators: H100:1
+  cpus: 16
+  memory: 128
+  image_id: docker:<NEMO_RL_SQUASHFS_IMAGE>
+
+run: |
+  set -euo pipefail
+  echo "=== SLURM-SKYPILOT-DUAL TRAINER START: $(date -Is) ==="
+  echo "HOST=$(hostname) NPROC=$(nproc) SLURM_JOB_ID=${SLURM_JOB_ID:-unset}"
+  nvidia-smi -L
+
+  ORIG_UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/nemo_rl_cache/uv}"
+  source /mnt/export_env_vars.sh
+  if [ -d "$ORIG_UV_CACHE_DIR" ]; then
+    export UV_CACHE_DIR="$ORIG_UV_CACHE_DIR"
+  fi
+  export PATH="/opt/nemo_rl_venv/bin:$PATH"
+  export RAY_USAGE_STATS_ENABLED=0
+
+  COORD_DIR="<NEMO_RL_REPO_PATH>/test_assets/A4_cluster_schedule/coord_slurm_sky_dual"
+  mkdir -p "${COORD_DIR}"
+  rm -f "${COORD_DIR}/head_addr" "${COORD_DIR}/done"
+
+  HEAD_IP=$(hostname -i | awk '{print $1}')
+  RAY_PORT=6389
+  echo "=== Starting NeMo-RL Ray head at ${HEAD_IP}:${RAY_PORT} ($(date -Is)) ==="
+  /opt/nemo_rl_venv/bin/ray start --head \
+    --node-ip-address="${HEAD_IP}" \
+    --port="${RAY_PORT}" \
+    --num-cpus=16 \
+    --num-gpus=1 \
+    --disable-usage-stats
+  trap 'touch "${COORD_DIR}/done" || true; /opt/nemo_rl_venv/bin/ray stop --force || true' EXIT
+
+  echo "${HEAD_IP}:${RAY_PORT}" > "${COORD_DIR}/head_addr"
+  export RAY_ADDRESS="${HEAD_IP}:${RAY_PORT}"
+
+  echo "=== Waiting for generator node (2 GPUs total) in Ray cluster ==="
+  /opt/nemo_rl_venv/bin/python -u -c '
+  import os, time, ray
+  ray.init(address=os.environ["RAY_ADDRESS"])
+  for i in range(180):
+      res = ray.cluster_resources()
+      nodes = [n for n in ray.nodes() if n["Alive"]]
+      if res.get("GPU", 0) >= 2 and len(nodes) >= 2:
+          print(f"Ray cluster ready after {i*5}s: nodes={len(nodes)}, resources={res}", flush=True)
+          break
+      if i % 6 == 0:
+          g = res.get("GPU", 0)
+          print(f"Waiting for generator... ({i*5}s) nodes={len(nodes)} GPU={g}", flush=True)
+      time.sleep(5)
+  else:
+      raise RuntimeError("Timed out waiting for generator node to join Ray")
+  ray.shutdown()
+  '
+
+  cd <NEMO_RL_REPO_PATH>
+  export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+
+  echo "=== Launching run_single_controller.py (2 nodes x 1 GPU) ($(date -Is)) ==="
+  /opt/nemo_rl_venv/bin/python -u examples/run_single_controller.py \
+    --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+    cluster.num_nodes=2 \
+    cluster.gpus_per_node=1 \
+    policy.generation.colocated.enabled=false \
+    policy.generation.colocated.resources.num_nodes=1 \
+    policy.generation.colocated.resources.gpus_per_node=1 \
+    grpo.max_num_steps=100 \
+    logger.wandb_enabled=true \
+    logger.wandb.project=a4-cluster-schedule \
+    logger.wandb.name=slurm-skypilot-dual \
+    logger.tensorboard_enabled=false
+
+  echo "=== SLURM-SKYPILOT-DUAL TRAINER DONE: $(date -Is) ==="
+
+---
+name: generator
+
+resources:
+  infra: slurm/<SLURM_CLUSTER>/batch
+  accelerators: H100:1
+  cpus: 16
+  memory: 128
+  image_id: docker:<NEMO_RL_SQUASHFS_IMAGE>
+
+run: |
+  set -euo pipefail
+  echo "=== SLURM-SKYPILOT-DUAL GENERATOR START: $(date -Is) ==="
+  echo "HOST=$(hostname) NPROC=$(nproc) SLURM_JOB_ID=${SLURM_JOB_ID:-unset}"
+  nvidia-smi -L
+
+  ORIG_UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/nemo_rl_cache/uv}"
+  source /mnt/export_env_vars.sh
+  if [ -d "$ORIG_UV_CACHE_DIR" ]; then
+    export UV_CACHE_DIR="$ORIG_UV_CACHE_DIR"
+  fi
+  export PATH="/opt/nemo_rl_venv/bin:$PATH"
+  export RAY_USAGE_STATS_ENABLED=0
+
+  COORD_DIR="<NEMO_RL_REPO_PATH>/test_assets/A4_cluster_schedule/coord_slurm_sky_dual"
+  echo "=== Waiting for Ray head address in ${COORD_DIR}/head_addr ==="
+  for i in $(seq 1 180); do
+    if [ -s "${COORD_DIR}/head_addr" ]; then
+      break
+    fi
+    sleep 5
+  done
+  HEAD_ADDR=$(cat "${COORD_DIR}/head_addr")
+  WORKER_IP=$(hostname -i | awk '{print $1}')
+  echo "=== Joining Ray head ${HEAD_ADDR} from ${WORKER_IP} ($(date -Is)) ==="
+  trap '/opt/nemo_rl_venv/bin/ray stop --force || true' EXIT
+  /opt/nemo_rl_venv/bin/ray start \
+    --address="${HEAD_ADDR}" \
+    --node-ip-address="${WORKER_IP}" \
+    --num-cpus=16 \
+    --num-gpus=1 \
+    --disable-usage-stats \
+    --block

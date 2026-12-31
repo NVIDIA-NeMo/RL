@@ -1,0 +1,111 @@
+diff --git a/src/dstack/_internal/core/backends/slurm/cluster.py b/src/dstack/_internal/core/backends/slurm/cluster.py
+index ecac2fe7..ee75dd7f 100644
+--- a/src/dstack/_internal/core/backends/slurm/cluster.py
++++ b/src/dstack/_internal/core/backends/slurm/cluster.py
+@@ -23,6 +23,8 @@ class SlurmCluster:
+         self.hostname = config.hostname
+         self.port = config.port or 22
+         self.user = config.user
++        self.account = config.account
++        self.container_mounts = config.container_mounts
+ 
+         self._private_key = config.private_key.content
+         self._cpu_partitions = config.cpu_partitions
+diff --git a/src/dstack/_internal/core/backends/slurm/compute.py b/src/dstack/_internal/core/backends/slurm/compute.py
+index 6ae156a7..d46bbeed 100644
+--- a/src/dstack/_internal/core/backends/slurm/compute.py
++++ b/src/dstack/_internal/core/backends/slurm/compute.py
+@@ -59,7 +59,7 @@ SLURM_JOB_NAME_MAX_LENGTH = 64
+ 
+ SLURM_JOB_OUTPUT = "/dev/null"
+ 
+-PROVISIONING_TIMEOUT = 60
++PROVISIONING_TIMEOUT = 300
+ 
+ PRE_RUNNER_COMMANDS = [
+     # enroot creates the rootfs directory group-writable but OpenSSH in strict mode requires
+@@ -257,7 +257,21 @@ class SlurmCompute(
+                 "#SBATCH --ntasks-per-node=1",
+                 f"#SBATCH --cpus-per-task={requested_resources.cpu_count}",
+                 f"#SBATCH --mem={requested_resources.memory_mib}M",
++                "#SBATCH --time=02:30:00",
+             ]
++            if cluster.account:
++                sbatch_directives.append(f"#SBATCH --account={cluster.account}")
++            res_nodes = client.exec(f"squeue -u {shlex.quote(cluster.user)} -t R,CG -h -o '%N'")
++            if res_nodes.ok:
++                busy_nodes = sorted(
++                    {
++                        n.strip()
++                        for n in res_nodes.stdout.decode().splitlines()
++                        if n.strip() and not n.strip().startswith("cpu")
++                    }
++                )
++                if busy_nodes:
++                    sbatch_directives.append(f"#SBATCH --exclude={','.join(busy_nodes)}")
+             srun_options = [
+                 f"--cpus-per-task={requested_resources.cpu_count}",
+                 f"--container-image={_build_image_uri(job.job_spec.image_name)}",
+@@ -266,6 +280,8 @@ class SlurmCompute(
+                 "--container-writable",
+                 "--no-container-mount-home",
+             ]
++            if cluster.container_mounts:
++                srun_options.append(f"--container-mounts={','.join(cluster.container_mounts)}")
+             if requested_resources.gpu_count > 0:
+                 sbatch_directives.append(f"#SBATCH --gres=gpu:{requested_resources.gpu_count}")
+             else:
+@@ -471,6 +487,8 @@ def _adjust_resources(resources: Resources, requested_resources: RequestedResour
+ 
+ 
+ def _build_image_uri(image_name: str) -> str:
++    if image_name.startswith("/") or image_name.endswith((".sqsh", ".squashfs")):
++        return image_name
+     # https://github.com/NVIDIA/pyxis/wiki/Usage#image-uri-formats
+     image = parse_image_name(image_name)
+     image_uri: str
+diff --git a/src/dstack/_internal/core/backends/slurm/models.py b/src/dstack/_internal/core/backends/slurm/models.py
+index 2f9d7bce..4dd3facb 100644
+--- a/src/dstack/_internal/core/backends/slurm/models.py
++++ b/src/dstack/_internal/core/backends/slurm/models.py
+@@ -54,6 +54,14 @@ class BaseSlurmClusterConfig(CoreModel):
+             ),
+         ),
+     ] = None
++    account: Annotated[
++        Optional[str],
++        Field(description="Optional Slurm account (`--account`) for sbatch submissions"),
++    ] = None
++    container_mounts: Annotated[
++        Optional[list[str]],
++        Field(description="Optional Pyxis `--container-mounts` entries (`src:dst[:flags]`)"),
++    ] = None
+ 
+ 
+ class SlurmClusterConfig(BaseSlurmClusterConfig):
+diff --git a/src/dstack/_internal/core/services/ssh/tunnel.py b/src/dstack/_internal/core/services/ssh/tunnel.py
+index f2cdb41d..25c0f6c0 100644
+--- a/src/dstack/_internal/core/services/ssh/tunnel.py
++++ b/src/dstack/_internal/core/services/ssh/tunnel.py
+@@ -25,7 +25,7 @@ SSH_DEFAULT_OPTIONS = {
+     "UserKnownHostsFile": "/dev/null",
+     "ExitOnForwardFailure": "yes",
+     "StreamLocalBindUnlink": "yes",
+-    "ConnectTimeout": "3",
++    "ConnectTimeout": "15",
+ }
+ _VIA_MASTER_DESTINATION = "dstack-via-master.invalid"
+ """A placeholder destination for `ssh -S <socket> -W`. `.invalid` never resolves (RFC 2606)."""
+diff --git a/src/dstack/_internal/server/services/jobs/configurators/base.py b/src/dstack/_internal/server/services/jobs/configurators/base.py
+index 34be1114..f11d3711 100644
+--- a/src/dstack/_internal/server/services/jobs/configurators/base.py
++++ b/src/dstack/_internal/server/services/jobs/configurators/base.py
+@@ -636,6 +636,8 @@ def _join_shell_commands(commands: List[str]) -> str:
+ def _get_image_config_and_cpu_architectures(
+     image: str, registry_auth: Optional[RegistryAuth]
+ ) -> tuple[ImageConfig, set[gpuhunt.CPUArchitecture]]:
++    if image.startswith("/") or image.endswith((".sqsh", ".squashfs")):
++        return ImageConfig(), {gpuhunt.CPUArchitecture.X86}
+     try:
+         image_config, cpu_architectures = get_image_config_and_cpu_architectures(
+             image, registry_auth

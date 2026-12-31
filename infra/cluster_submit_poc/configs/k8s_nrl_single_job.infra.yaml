@@ -1,0 +1,141 @@
+# nrl-k8s single-worker-pod (2xGB300) 100-step GRPO benchmark on <K8S_CLUSTER> (Private EKS)
+#
+# Usage:
+#   nrl-k8s run examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+#     --infra infra/cluster_submit_poc/configs/k8s_nrl_single_job.infra.yaml \
+#     --rayjob --shutdown --wait
+
+_shared:
+  headNodeSelector: &head_node_selector
+    nodeGroup: customer-cpu
+  workerNodeSelector: &worker_node_selector
+    nvidia.com/gpu.product: NVIDIA-GB300
+  userSecretEnvFrom: &user_secret_env_from
+    - secretRef:
+        name: ${user:}-secrets
+        optional: true
+  sharedEnv: &shared_env
+    - {name: HF_HOME,                        value: "/mnt/rl-workspace/${user:}/hf_home"}
+    - {name: NCCL_DEBUG,                     value: WARN}
+    - {name: RAY_USAGE_STATS_ENABLED,        value: "0"}
+    - {name: RAY_memory_monitor_refresh_ms,  value: "0"}
+  headResources: &head_resources
+    limits:   {cpu: "16", memory: "64Gi"}
+    requests: {cpu: "8",  memory: "32Gi"}
+  gpuWorkerResources: &gpu_worker_resources
+    limits:
+      cpu: "32"
+      memory: "200Gi"
+      nvidia.com/gpu: "2"
+    requests:
+      cpu: "24"
+      memory: "160Gi"
+      nvidia.com/gpu: "2"
+  gpuHeadPorts: &gpu_head_ports
+    - {containerPort: 6379,  name: gcs-server}
+    - {containerPort: 8265,  name: dashboard}
+    - {containerPort: 10001, name: client}
+  codeMounts: &code_mounts
+    - {mountPath: /dev/shm, name: dshm}
+    - {mountPath: /mnt/rl-workspace, name: rl-workspace}
+  headVolumes: &head_volumes
+    - name: dshm
+      emptyDir: {medium: Memory, sizeLimit: 16Gi}
+    - name: rl-workspace
+      persistentVolumeClaim: {claimName: rl-workspace}
+  workerVolumes: &worker_volumes
+    - name: dshm
+      emptyDir: {medium: Memory, sizeLimit: 32Gi}
+    - name: rl-workspace
+      persistentVolumeClaim: {claimName: rl-workspace}
+
+image: <NEMO_RL_K8S_IMAGE>
+imagePullSecrets: [nvcr-secret]
+serviceAccount: nemo-rl-endpoint-registry
+
+labels:
+  nrl-k8s/owner: ${user:}
+
+submit:
+  submitter: portForward
+
+launch:
+  mode: attach
+  runMode: batch
+  codeSource: image
+  codePath: /opt/nemo-rl
+  attach:
+    training: ${user:}-k8s-nrl-single
+  peerWatcher: false
+  env: {}
+  entrypoint: |
+    set -euo pipefail
+    echo "=== K8S-NRL-SINGLE START: $(date -Is) ==="
+    cd /opt/nemo-rl
+    export PATH="/opt/nemo_rl_venv/bin:\${PATH}"
+    export PYTHONPATH="$PWD:\${PYTHONPATH:-}"
+    export RAY_USAGE_STATS_ENABLED=0
+
+    python -u examples/run_single_controller.py \
+      --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+      grpo.max_num_steps=100 \
+      logger.wandb_enabled=true \
+      logger.wandb.project=a4-cluster-schedule \
+      logger.wandb.name=k8s-nrl-single-serial \
+      logger.tensorboard_enabled=false
+
+    echo "=== K8S-NRL-SINGLE DONE: $(date -Is) ==="
+
+kuberay:
+  training:
+    name: ${user:}-k8s-nrl-single
+    segmentSize: 1
+    labels:
+      kai.scheduler/queue: rl
+    spec:
+      rayVersion: "2.52.0"
+      headGroupSpec:
+        rayStartParams:
+          dashboard-host: "0.0.0.0"
+          no-monitor: "true"
+          num-gpus: "0"
+          object-store-memory: "200000000"
+        template:
+          spec:
+            schedulerName: kai-scheduler
+            dnsPolicy: ClusterFirst
+            nodeSelector: *head_node_selector
+            containers:
+              - name: ray-head
+                env: *shared_env
+                envFrom: *user_secret_env_from
+                resources: *head_resources
+                ports: *gpu_head_ports
+                volumeMounts: *code_mounts
+            volumes: *head_volumes
+      workerGroupSpecs:
+        - groupName: gpu-workers
+          replicas: 1
+          minReplicas: 1
+          maxReplicas: 1
+          numOfHosts: 1
+          rayStartParams:
+            num-gpus: "2"
+            object-store-memory: "200000000"
+          template:
+            spec:
+              schedulerName: kai-scheduler
+              dnsPolicy: ClusterFirst
+              nodeSelector: *worker_node_selector
+              tolerations:
+                - operator: Exists
+              containers:
+                - name: ray-worker
+                  env: *shared_env
+                  envFrom: *user_secret_env_from
+                  resources: *gpu_worker_resources
+                  securityContext:
+                    capabilities:
+                      add: [IPC_LOCK]
+                  volumeMounts: *code_mounts
+              volumes: *worker_volumes

@@ -1,0 +1,17 @@
+# Example ~/.dstack/server/config.yml for Slurm with Pyxis/Enroot (patched dstack)
+projects:
+  - name: main
+    backends:
+      - type: slurm
+        clusters:
+          - name: <SLURM_CLUSTER>
+            hostname: <SLURM_LOGIN_HOST>
+            user: <YOUR_USER>
+            private_key:
+              path: ~/.ssh/id_ed25519
+            account: <YOUR_SLURM_ACCOUNT>
+            gpu_partitions: [batch]
+            cpu_partitions: [cpu_interactive]
+            container_mounts:
+              - <SHARED_FS>:<SHARED_FS>
+              - /home/<YOUR_USER>/script/export_env_vars.sh:/mnt/export_env_vars.sh:ro

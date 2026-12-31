@@ -1,0 +1,64 @@
+type: task
+name: slurm-dstack-generator
+
+image: <NEMO_RL_SQUASHFS_IMAGE>
+
+backends: [slurm]
+
+resources:
+  cpu: 16..
+  memory: 128GB..
+  gpu: H100:1
+
+commands:
+  - |
+    bash -euo pipefail << 'EOS'
+    echo "=== SLURM-DSTACK-DUAL GENERATOR START: $(date -Is) ==="
+    echo "HOST=$(hostname) NPROC=$(nproc) SLURM_JOB_ID=${SLURM_JOB_ID:-unset}"
+    nvidia-smi -L
+
+    ORIG_UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/nemo_rl_cache/uv}"
+    source /mnt/export_env_vars.sh
+    if [ -d "$ORIG_UV_CACHE_DIR" ]; then
+      export UV_CACHE_DIR="$ORIG_UV_CACHE_DIR"
+    fi
+    export PATH="/opt/nemo_rl_venv/bin:$PATH"
+    export RAY_USAGE_STATS_ENABLED=0
+
+    COORD_DIR="<NEMO_RL_REPO_PATH>/test_assets/A4_cluster_schedule/coord_slurm_dstack_dual"
+    echo "=== Waiting for Ray head address in ${COORD_DIR}/head_addr ==="
+    for i in $(seq 1 180); do
+      if [ -s "${COORD_DIR}/head_addr" ]; then
+        break
+      fi
+      if [ -f "${COORD_DIR}/done" ]; then
+        echo "Trainer already exited before head_addr was written."
+        exit 0
+      fi
+      sleep 5
+    done
+    HEAD_ADDR=$(cat "${COORD_DIR}/head_addr")
+    WORKER_IP=$(hostname -i | awk '{print $1}')
+    echo "=== Joining Ray head ${HEAD_ADDR} from ${WORKER_IP} ($(date -Is)) ==="
+    trap '/opt/nemo_rl_venv/bin/ray stop --force || true' EXIT
+    /opt/nemo_rl_venv/bin/ray start \
+      --address="${HEAD_ADDR}" \
+      --node-ip-address="${WORKER_IP}" \
+      --num-cpus="$(nproc)" \
+      --num-gpus=1 \
+      --disable-usage-stats
+
+    echo "=== Monitoring trainer sentinel (${COORD_DIR}/done) & Ray head liveness ==="
+    while true; do
+      if [ -f "${COORD_DIR}/done" ]; then
+        echo "=== Trainer DONE sentinel detected ($(date -Is)), exiting cleanly ==="
+        break
+      fi
+      if ! /opt/nemo_rl_venv/bin/ray status --address="${HEAD_ADDR}" >/dev/null 2>&1; then
+        echo "=== Ray head ${HEAD_ADDR} unreachable ($(date -Is)), exiting cleanly ==="
+        break
+      fi
+      sleep 10
+    done
+    echo "=== SLURM-DSTACK-DUAL GENERATOR DONE: $(date -Is) ==="
+    EOS

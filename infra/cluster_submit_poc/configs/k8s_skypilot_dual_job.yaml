@@ -1,0 +1,305 @@
+# SkyPilot dual-independent-pod + dedicated CPU head (1 CPU head + 2x1GB300 workers)
+# 100-step GRPO benchmark on <K8S_CLUSTER> (Private EKS) — mirrors nrl-k8s dual-worker topology
+#
+# Usage:
+#   sky jobs launch -y -n k8s-sky-dual infra/cluster_submit_poc/configs/k8s_skypilot_dual_job.yaml
+
+name: k8s-sky-dual
+
+execution: parallel
+primary_tasks: [head]
+
+---
+name: head
+
+resources:
+  infra: k8s/<K8S_CLUSTER>
+  cpus: 8
+  memory: 32
+  image_id: docker:<NEMO_RL_K8S_IMAGE>
+
+config:
+  kubernetes:
+    pod_config:
+      metadata:
+        labels:
+          kai.scheduler/queue: rl
+          nrl-k8s/owner: <YOUR_USER>
+          poc.nemo-rl/run: k8s-sky-dual
+          poc.nemo-rl/role: head
+      spec:
+        schedulerName: kai-scheduler
+        nodeSelector:
+          nodeGroup: customer-cpu
+        imagePullSecrets:
+          - name: nvcr-secret
+        volumes:
+          - name: rl-workspace
+            persistentVolumeClaim:
+              claimName: rl-workspace
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 16Gi
+        containers:
+          - envFrom:
+              - secretRef:
+                  name: <YOUR_USER>-secrets
+                  optional: true
+            volumeMounts:
+              - name: rl-workspace
+                mountPath: /mnt/rl-workspace
+              - name: dshm
+                mountPath: /dev/shm
+
+envs:
+  HF_HOME: /mnt/rl-workspace/<YOUR_USER>/hf_home
+  NCCL_DEBUG: WARN
+  NCCL_SHM_DISABLE: "1"
+  NCCL_P2P_DISABLE: "1"
+  RAY_USAGE_STATS_ENABLED: "0"
+  RAY_memory_monitor_refresh_ms: "0"
+
+run: |
+  set -euo pipefail
+  echo "=== K8S-SKY-DUAL HEAD START: $(date -Is) ==="
+  echo "HOST=$(hostname) NPROC=$(nproc)"
+
+  export PATH="/opt/nemo_rl_venv/bin:$PATH"
+  export RAY_USAGE_STATS_ENABLED=0
+
+  HEAD_IP=$(hostname -i | awk '{print $1}')
+  RAY_PORT=6389
+  echo "=== Starting isolated NeMo-RL Ray CPU head at ${HEAD_IP}:${RAY_PORT} ($(date -Is)) ==="
+  ray start --head \
+    --node-ip-address="${HEAD_IP}" \
+    --port="${RAY_PORT}" \
+    --num-cpus=8 \
+    --num-gpus=0 \
+    --disable-usage-stats
+
+  export RAY_ADDRESS="${HEAD_IP}:${RAY_PORT}"
+
+  echo "=== Waiting for 2x1GB300 worker pods (trainer + generator) to join Ray cluster ==="
+  python -u -c '
+  import os, time, ray
+  ray.init(address=os.environ["RAY_ADDRESS"])
+  for i in range(180):
+      res = ray.cluster_resources()
+      nodes = [n for n in ray.nodes() if n["Alive"]]
+      if res.get("GPU", 0) >= 2 and len(nodes) >= 3:
+          print(f"Ray cluster ready after {i*5}s: nodes={len(nodes)}, resources={res}", flush=True)
+          break
+      if i % 6 == 0:
+          g = res.get("GPU", 0)
+          print(f"Waiting for GPU workers... ({i*5}s) nodes={len(nodes)} GPU={g}", flush=True)
+      time.sleep(5)
+  else:
+      raise RuntimeError("Timed out waiting for GPU worker pods to join Ray")
+  ray.shutdown()
+  '
+
+  cd /opt/nemo-rl
+  export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+
+  echo "=== Launching run_single_controller.py (2 GPU pods x 1 GPU + 1 CPU head) ($(date -Is)) ==="
+  python -u examples/run_single_controller.py \
+    --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+    cluster.num_nodes=2 \
+    cluster.gpus_per_node=1 \
+    policy.generation.colocated.enabled=false \
+    policy.generation.colocated.resources.num_nodes=1 \
+    policy.generation.colocated.resources.gpus_per_node=1 \
+    grpo.max_num_steps=100 \
+    logger.wandb_enabled=true \
+    logger.wandb.project=a4-cluster-schedule \
+    logger.wandb.name=k8s-skypilot-dual-serial \
+    logger.tensorboard_enabled=false
+
+  echo "=== K8S-SKY-DUAL HEAD DONE: $(date -Is) ==="
+
+---
+name: trainer
+
+resources:
+  infra: k8s/<K8S_CLUSTER>
+  accelerators: GB300:1
+  cpus: 12
+  memory: 80
+  image_id: docker:<NEMO_RL_K8S_IMAGE>
+
+config:
+  kubernetes:
+    pod_config:
+      metadata:
+        labels:
+          kai.scheduler/queue: rl
+          nrl-k8s/owner: <YOUR_USER>
+          poc.nemo-rl/run: k8s-sky-dual
+          poc.nemo-rl/role: trainer
+      spec:
+        schedulerName: kai-scheduler
+        imagePullSecrets:
+          - name: nvcr-secret
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  labelSelector:
+                    matchLabels:
+                      poc.nemo-rl/run: k8s-sky-dual
+                  topologyKey: kubernetes.io/hostname
+        volumes:
+          - name: rl-workspace
+            persistentVolumeClaim:
+              claimName: rl-workspace
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 32Gi
+        containers:
+          - envFrom:
+              - secretRef:
+                  name: <YOUR_USER>-secrets
+                  optional: true
+            volumeMounts:
+              - name: rl-workspace
+                mountPath: /mnt/rl-workspace
+              - name: dshm
+                mountPath: /dev/shm
+            securityContext:
+              capabilities:
+                add:
+                  - IPC_LOCK
+
+envs:
+  HF_HOME: /mnt/rl-workspace/<YOUR_USER>/hf_home
+  NCCL_DEBUG: WARN
+  NCCL_SHM_DISABLE: "1"
+  NCCL_P2P_DISABLE: "1"
+  RAY_USAGE_STATS_ENABLED: "0"
+  RAY_memory_monitor_refresh_ms: "0"
+
+run: |
+  set -euo pipefail
+  echo "=== K8S-SKY-DUAL TRAINER START: $(date -Is) ==="
+  echo "HOST=$(hostname) NPROC=$(nproc)"
+  nvidia-smi -L
+
+  export PATH="/opt/nemo_rl_venv/bin:$PATH"
+  export RAY_USAGE_STATS_ENABLED=0
+
+  RAY_PORT=6389
+  echo "=== Resolving CPU head DNS (head-0.k8s-sky-dual) and waiting for port ${RAY_PORT} ==="
+  HEAD_IP=""
+  for i in $(seq 1 180); do
+    HEAD_IP=$(getent hosts head-0.k8s-sky-dual 2>/dev/null | awk '{print $1}' | head -n 1 || true)
+    if [ -n "${HEAD_IP}" ] && python -c "import socket; s=socket.create_connection(('${HEAD_IP}', ${RAY_PORT}), 2); s.close()" 2>/dev/null; then
+      break
+    fi
+    sleep 3
+  done
+  HEAD_ADDR="${HEAD_IP}:${RAY_PORT}"
+  WORKER_IP=$(hostname -i | awk '{print $1}')
+  echo "=== Joining Ray head ${HEAD_ADDR} from ${WORKER_IP} ($(date -Is)) ==="
+  ray start \
+    --address="${HEAD_ADDR}" \
+    --node-ip-address="${WORKER_IP}" \
+    --num-cpus=12 \
+    --num-gpus=1 \
+    --disable-usage-stats \
+    --block
+
+---
+name: generator
+
+resources:
+  infra: k8s/<K8S_CLUSTER>
+  accelerators: GB300:1
+  cpus: 12
+  memory: 80
+  image_id: docker:<NEMO_RL_K8S_IMAGE>
+
+config:
+  kubernetes:
+    pod_config:
+      metadata:
+        labels:
+          kai.scheduler/queue: rl
+          nrl-k8s/owner: <YOUR_USER>
+          poc.nemo-rl/run: k8s-sky-dual
+          poc.nemo-rl/role: generator
+      spec:
+        schedulerName: kai-scheduler
+        imagePullSecrets:
+          - name: nvcr-secret
+        affinity:
+          podAntiAffinity:
+            preferredDuringSchedulingIgnoredDuringExecution:
+              - weight: 100
+                podAffinityTerm:
+                  labelSelector:
+                    matchLabels:
+                      poc.nemo-rl/run: k8s-sky-dual
+                  topologyKey: kubernetes.io/hostname
+        volumes:
+          - name: rl-workspace
+            persistentVolumeClaim:
+              claimName: rl-workspace
+          - name: dshm
+            emptyDir:
+              medium: Memory
+              sizeLimit: 32Gi
+        containers:
+          - envFrom:
+              - secretRef:
+                  name: <YOUR_USER>-secrets
+                  optional: true
+            volumeMounts:
+              - name: rl-workspace
+                mountPath: /mnt/rl-workspace
+              - name: dshm
+                mountPath: /dev/shm
+            securityContext:
+              capabilities:
+                add:
+                  - IPC_LOCK
+
+envs:
+  HF_HOME: /mnt/rl-workspace/<YOUR_USER>/hf_home
+  NCCL_DEBUG: WARN
+  NCCL_SHM_DISABLE: "1"
+  NCCL_P2P_DISABLE: "1"
+  RAY_USAGE_STATS_ENABLED: "0"
+  RAY_memory_monitor_refresh_ms: "0"
+
+run: |
+  set -euo pipefail
+  echo "=== K8S-SKY-DUAL GENERATOR START: $(date -Is) ==="
+  echo "HOST=$(hostname) NPROC=$(nproc)"
+  nvidia-smi -L
+
+  export PATH="/opt/nemo_rl_venv/bin:$PATH"
+  export RAY_USAGE_STATS_ENABLED=0
+
+  RAY_PORT=6389
+  echo "=== Resolving CPU head DNS (head-0.k8s-sky-dual) and waiting for port ${RAY_PORT} ==="
+  HEAD_IP=""
+  for i in $(seq 1 180); do
+    HEAD_IP=$(getent hosts head-0.k8s-sky-dual 2>/dev/null | awk '{print $1}' | head -n 1 || true)
+    if [ -n "${HEAD_IP}" ] && python -c "import socket; s=socket.create_connection(('${HEAD_IP}', ${RAY_PORT}), 2); s.close()" 2>/dev/null; then
+      break
+    fi
+    sleep 3
+  done
+  HEAD_ADDR="${HEAD_IP}:${RAY_PORT}"
+  WORKER_IP=$(hostname -i | awk '{print $1}')
+  echo "=== Joining Ray head ${HEAD_ADDR} from ${WORKER_IP} ($(date -Is)) ==="
+  ray start \
+    --address="${HEAD_ADDR}" \
+    --node-ip-address="${WORKER_IP}" \
+    --num-cpus=12 \
+    --num-gpus=1 \
+    --disable-usage-stats \
+    --block

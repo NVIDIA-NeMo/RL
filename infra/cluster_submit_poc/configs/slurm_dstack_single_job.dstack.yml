@@ -1,0 +1,53 @@
+type: task
+name: slurm-dstack-single
+
+image: <NEMO_RL_SQUASHFS_IMAGE>
+
+backends: [slurm]
+
+resources:
+  cpu: 16..
+  memory: 128GB..
+  gpu: H100:2
+
+commands:
+  - |
+    bash -euo pipefail << 'EOS'
+    echo "=== SLURM-DSTACK-SINGLE START: $(date -Is) ==="
+    echo "HOST=$(hostname) NPROC=$(nproc) SLURM_JOB_ID=${SLURM_JOB_ID:-unset}"
+    nvidia-smi -L
+
+    ORIG_UV_CACHE_DIR="${UV_CACHE_DIR:-/opt/nemo_rl_cache/uv}"
+    source /mnt/export_env_vars.sh
+    if [ -d "$ORIG_UV_CACHE_DIR" ]; then
+      export UV_CACHE_DIR="$ORIG_UV_CACHE_DIR"
+    fi
+    export PATH="/opt/nemo_rl_venv/bin:$PATH"
+    export RAY_USAGE_STATS_ENABLED=0
+
+    HEAD_IP=$(hostname -i | awk '{print $1}')
+    RAY_PORT=6389
+    echo "=== Starting isolated NeMo-RL Ray head at ${HEAD_IP}:${RAY_PORT} ($(date -Is)) ==="
+    /opt/nemo_rl_venv/bin/ray start --head \
+      --node-ip-address="${HEAD_IP}" \
+      --port="${RAY_PORT}" \
+      --num-cpus="$(nproc)" \
+      --num-gpus=2 \
+      --disable-usage-stats
+    trap '/opt/nemo_rl_venv/bin/ray stop --force || true' EXIT
+
+    export RAY_ADDRESS="${HEAD_IP}:${RAY_PORT}"
+    cd <NEMO_RL_REPO_PATH>
+    export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+
+    echo "=== Launching run_single_controller.py ($(date -Is)) ==="
+    /opt/nemo_rl_venv/bin/python -u examples/run_single_controller.py \
+      --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+      grpo.max_num_steps=100 \
+      logger.wandb_enabled=true \
+      logger.wandb.project=a4-cluster-schedule \
+      logger.wandb.name=slurm-dstack-single \
+      logger.tensorboard_enabled=false
+
+    echo "=== SLURM-DSTACK-SINGLE DONE: $(date -Is) ==="
+    EOS

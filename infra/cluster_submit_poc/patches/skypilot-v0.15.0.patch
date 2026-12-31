@@ -1,0 +1,109 @@
+diff --git a/sky/adaptors/slurm.py b/sky/adaptors/slurm.py
+index f9372a1..d3f345d 100644
+--- a/sky/adaptors/slurm.py
++++ b/sky/adaptors/slurm.py
+@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
+ # and other special characters.
+ SEP = r'\x1f'
+ 
+-_INFO_NODES_CMD = (f'sinfo -h --Node -o '
++_INFO_NODES_CMD = (f'sinfo -h -o '
+                    f'"%N{SEP}%t{SEP}%G{SEP}%c{SEP}%m{SEP}%P"')
+ # Not `-o`: the one-line form runs the free-text fields below into the
+ # attributes that follow them, with nothing to mark where they end.
+@@ -188,13 +188,16 @@ def _parse_info_nodes_output(stdout: str) -> List[NodeInfo]:
+         if len(parts) != 6:
+             raise RuntimeError(f'Unexpected output format from sinfo: {line!r}')
+         try:
+-            node_info = NodeInfo(node=parts[0],
+-                                 state=parts[1],
+-                                 gres=parts[2],
+-                                 cpus=int(parts[3]),
+-                                 memory_gb=int(parts[4]) / 1024.0,
+-                                 partition=parts[5])
+-            nodes.append(node_info)
++            cpus = int(parts[3].rstrip('+'))
++            memory_gb = int(parts[4].rstrip('+')) / 1024.0
++            for node_name in hostlist_utils.expand_hostlist(parts[0]):
++                node_info = NodeInfo(node=node_name,
++                                     state=parts[1],
++                                     gres=parts[2],
++                                     cpus=cpus,
++                                     memory_gb=memory_gb,
++                                     partition=parts[5])
++                nodes.append(node_info)
+         except ValueError as e:
+             raise RuntimeError(
+                 f'Failed to parse node info from line: {line!r}. '
+diff --git a/sky/backends/cloud_vm_ray_backend.py b/sky/backends/cloud_vm_ray_backend.py
+index b209bbc..8c40d21 100644
+--- a/sky/backends/cloud_vm_ray_backend.py
++++ b/sky/backends/cloud_vm_ray_backend.py
+@@ -7292,6 +7292,11 @@ class CloudVmRayBackend(backends.Backend['CloudVmRayResourceHandle']):
+             requested_cpus = handle.launched_resources.cpus
+         if requested_cpus is not None:
+             resources_dict['CPU'] = float(requested_cpus.rstrip('+'))
++        elif handle.launched_resources.instance_type is not None:
++            vcpus, _ = clouds.Slurm.get_vcpus_mem_from_instance_type(
++                handle.launched_resources.instance_type)
++            if vcpus is not None:
++                resources_dict['CPU'] = float(vcpus)
+         return resources_dict
+ 
+     def _execute_task_one_node(self, handle: CloudVmRayResourceHandle,
+diff --git a/sky/provision/kubernetes/instance.py b/sky/provision/kubernetes/instance.py
+--- a/sky/provision/kubernetes/instance.py
++++ b/sky/provision/kubernetes/instance.py
+@@ -2778,7 +2778,8 @@ def run_instances(region: str, cluster_name: str,
+     try:
+         nvidia_runtime_exists = kubernetes_utils.check_nvidia_runtime_class(
+             context=context)
+-    except kubernetes.kubernetes.client.ApiException as e:
++    except (kubernetes.kubernetes.client.ApiException,
++            exceptions.KubeAPIUnreachableError) as e:
+         logger.warning('run_instances: Error occurred while checking for '
+                        f'nvidia RuntimeClass - '
+                        f'{common_utils.format_exception(e)}'
+@@ -3199,6 +3200,18 @@ def _cleanup_services(cluster_name: str, namespace: str, context: str) -> None:
+             label_selector=label_selector,
+             _request_timeout=config_lib.DELETION_TIMEOUT)
+     except kubernetes.api_exception() as e:
++        if e.status == 403:
++            try:
++                svcs = kubernetes.core_api(context).list_namespaced_service(
++                    namespace, label_selector=label_selector).items
++                for svc in svcs:
++                    kubernetes.core_api(context).delete_namespaced_service(
++                        svc.metadata.name,
++                        namespace,
++                        _request_timeout=config_lib.DELETION_TIMEOUT)
++                return
++            except kubernetes.api_exception() as e2:
++                e = e2
+         logger.warning(f'Failed to cleanup services for cluster '
+                        f'{cluster_name}: {e}')
+ 
+diff --git a/sky/provision/slurm/instance.py b/sky/provision/slurm/instance.py
+index 5a56f8b..bec1d04 100644
+--- a/sky/provision/slurm/instance.py
++++ b/sky/provision/slurm/instance.py
+@@ -1691,6 +1691,7 @@ done < <(enroot list)
+                 f'--job-name={_CONTAINER_KEEPER_STEP_NAME} '
+                 f'{"--label " if num_nodes > 1 else ""}--unbuffered '
+                 f'--nodes={num_nodes} --ntasks-per-node=1 '
++                f'--cpus-per-task={math.ceil(float(resources["cpus"]))} '
+                 f'--container-image={shlex.quote(container_image)} '
+                 f'{pyxis_args} bash -c {container_cmd} &\n'
+                 f'CONTAINER_PIDS+=("$!")')
+diff --git a/sky/provision/slurm/utils.py b/sky/provision/slurm/utils.py
+index 9a7bf03..5752fb2 100644
+--- a/sky/provision/slurm/utils.py
++++ b/sky/provision/slurm/utils.py
+@@ -1600,6 +1600,7 @@ def srun_sshd_command(
+             '--nodes=1',
+             '--ntasks=1',
+             '--ntasks-per-node=1',
++            '--cpu-bind=none',
+             '-w',
+             target_node,
+             '--container-remap-root',

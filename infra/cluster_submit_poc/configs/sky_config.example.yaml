@@ -1,0 +1,22 @@
+# Example ~/.sky/config.yaml for Slurm (Pyxis/Enroot) + AWS private EKS
+jobs:
+  controller:
+    consolidation_mode: true
+  status_check:
+    network_check: false
+
+slurm:
+  cluster_configs:
+    <SLURM_CLUSTER>:
+      sbatch_options:
+        account: <YOUR_SLURM_ACCOUNT>
+        time: "02:30:00"
+      prolog_scripts: []
+      container_args:
+        - "--container-mounts=<SHARED_FS>:<SHARED_FS>,/home/<YOUR_USER>/script/export_env_vars.sh:/mnt/export_env_vars.sh:ro"
+
+kubernetes:
+  networking: portforward
+  pod_config:
+    spec:
+      serviceAccountName: nemo-rl-endpoint-registry
