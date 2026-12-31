@@ -2476,7 +2476,9 @@ def test_megatron_offload_before_refit_finalizes_async_save_first(monkeypatch):
     worker.optimizer_cpu_offload = False
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": False}}
-    worker.finalize_async_save = lambda: events.append("finalize_async_save")
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: (
         events.append(("move_model", move_grads)) or model
@@ -2501,8 +2503,10 @@ def test_megatron_offload_before_refit_finalizes_async_save_first(monkeypatch):
 
     MegatronPolicyWorkerImpl.offload_before_refit(worker)
 
-    assert events[0] == "finalize_async_save"
-    assert events.index("finalize_async_save") < events.index(("move_model", True))
+    assert events[0] == ("finalize_async_save", False)
+    assert events.index(("finalize_async_save", False)) < events.index(
+        ("move_model", True)
+    )
 
 
 @pytest.mark.parametrize("hooks_enabled", [True, False])
@@ -2583,6 +2587,7 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
     )
 
     moved = []
+    finalize_calls = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
     _disable_opd_full(worker)
     worker.model = object()
@@ -2591,7 +2596,9 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
     worker.offload_optimizer_for_refit = offload_optimizer
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": False}}
-    worker.finalize_async_save = lambda: None
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: (
+        finalize_calls.append(release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: model
     worker.move_optimizer = lambda device: moved.append(device)
@@ -2607,6 +2614,7 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
 
     MegatronPolicyWorkerImpl.offload_before_refit(worker)
 
+    assert finalize_calls == [offload_optimizer]
     assert moved == (["cpu"] if offload_optimizer else [])
 
 
@@ -2629,7 +2637,7 @@ def test_megatron_offload_before_refit_clears_transient_caches_when_configured(
     worker.optimizer_cpu_offload = False
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": clear_caches}}
-    worker.finalize_async_save = lambda: None
+    worker.finalize_async_save = lambda **_kwargs: None
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: model
 
@@ -2695,7 +2703,9 @@ def test_megatron_offload_after_refit_finalizes_before_model_move(
     worker.is_generation_colocated = colocated
     worker.inference_model = object() if has_inference_model else None
     worker._colocated_reshard_plan = None
-    worker.finalize_async_save = lambda: events.append("finalize_async_save")
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: shared_buffer
     worker.move_model = lambda model, device, **kwargs: (
         events.append("move_model") or move_kwargs.append(kwargs) or model
@@ -2720,15 +2730,21 @@ def test_megatron_offload_after_refit_finalizes_before_model_move(
 
     MegatronPolicyWorkerImpl.offload_after_refit(worker)
 
-    assert events[0] == "finalize_async_save"
-    assert events.index("finalize_async_save") < events.index("move_model")
+    assert events[0] == ("finalize_async_save", expect_move_params)
+    assert events.index(("finalize_async_save", expect_move_params)) < events.index(
+        "move_model"
+    )
     assert events.index("eval") < events.index("move_model")
     assert move_kwargs[0]["move_params"] is expect_move_params
     assert move_kwargs[0]["move_grads"] is expect_move_grads
 
 
-def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
-    """Mamba decode caches must refresh before CUDA parameter storage is released."""
+@pytest.mark.parametrize("cache_active", [False, True])
+def test_megatron_finish_inference_evals_before_model_offload(
+    monkeypatch, cache_active
+):
+    """Mamba decode caches must refresh before CUDA parameter storage is released,
+    and an active NVRx CUDA IPC cache must be dropped before moving params."""
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
     )
@@ -2737,6 +2753,10 @@ def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
     move_kwargs = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
     _disable_opd_full(worker)
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker.model = _FakeTrainableModel()
     worker.model.eval = lambda: events.append("eval")
     worker.move_model = lambda model, device, **kwargs: (
@@ -2747,7 +2767,12 @@ def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
 
     MegatronPolicyWorkerImpl.finish_inference(worker)
 
-    assert events == ["eval", "move_model"]
+    expected_events = (
+        [("finalize_async_save", True), "eval", "move_model"]
+        if cache_active
+        else ["eval", "move_model"]
+    )
+    assert events == expected_events
     assert move_kwargs == [{"move_params": True, "move_grads": False}]
 
 
@@ -2856,18 +2881,26 @@ def test_megatron_save_checkpoint_records_scheduler_position(monkeypatch):
     assert saved_consumed_samples == [96]
 
 
-def _make_nvrx_finalize_worker(monkeypatch, *, cfg, cache_active):
+def _make_nvrx_finalize_worker(
+    monkeypatch,
+    *,
+    cache_active: bool = True,
+    async_save: bool = True,
+    use_persistent_ckpt_worker: bool = True,
+    ckpt_assume_constant_structure: bool = True,
+    async_ckpt_use_cpu_shm: bool = False,
+):
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
-    worker.cfg = cfg
+    worker.cfg = {}
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(
             checkpoint=SimpleNamespace(
-                async_save=True,
-                use_persistent_ckpt_worker=True,
-                ckpt_assume_constant_structure=True,
-                async_ckpt_use_cpu_shm=False,
+                async_save=async_save,
+                use_persistent_ckpt_worker=use_persistent_ckpt_worker,
+                ckpt_assume_constant_structure=ckpt_assume_constant_structure,
+                async_ckpt_use_cpu_shm=async_ckpt_use_cpu_shm,
             )
         )
     )
@@ -2902,21 +2935,29 @@ def _make_nvrx_finalize_worker(monkeypatch, *, cfg, cache_active):
     return worker_module, worker, events
 
 
-@pytest.mark.parametrize("cache_active", [True, False])
-def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
-    monkeypatch, cache_active
+@pytest.mark.parametrize(
+    "release_cuda_cache, cache_active, expect_release",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ],
+)
+def test_megatron_finalize_async_save_releases_nvrx_cuda_cache_on_request(
+    monkeypatch, release_cuda_cache, cache_active, expect_release
 ):
-    """Only an active unsafe NVRx cache should terminate the persistent writer."""
+    """Only an active NVRx CUDA IPC cache released on offload closes the writer."""
     worker_module, worker, events = _make_nvrx_finalize_worker(
-        monkeypatch,
-        cfg={"generation": {"colocated": {"enabled": True}}},
-        cache_active=cache_active,
+        monkeypatch, cache_active=cache_active
     )
 
-    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=release_cuda_cache
+    )
 
-    assert events[0] == ("finalize", cache_active)
-    if cache_active:
+    assert events[0] == ("finalize", expect_release)
+    if expect_release:
         assert events[1:] == [
             ("cleanup_tensor_caches", None),
             ("gc_collect", None),
@@ -2926,59 +2967,125 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         assert worker._async_checkpoint_cuda_cache_active is False
     else:
         assert events == [("finalize", False)]
+        assert worker._async_checkpoint_cuda_cache_active is cache_active
+
+
+def test_megatron_finalize_async_save_defers_cache_release_until_offload(monkeypatch):
+    """A plain finalize keeps the cache flag active until an offload releases it."""
+    worker_module, worker, events = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=True
+    )
+
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
+    assert events == [("finalize", False)]
+    assert worker._async_checkpoint_cuda_cache_active is True
+
+    events.clear()
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=True
+    )
+    assert events == [
+        ("finalize", True),
+        ("cleanup_tensor_caches", None),
+        ("gc_collect", None),
+        ("ipc_collect", None),
+        ("empty_cache", None),
+    ]
+    assert worker._async_checkpoint_cuda_cache_active is False
+
+    events.clear()
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=True
+    )
+    assert events == [("finalize", False)]
 
 
 @pytest.mark.parametrize(
-    (
-        "offload_policy_before_refit",
-        "offload_optimizer_for_refit",
-        "optimizer_cpu_offload",
-        "expected_release",
-    ),
+    "ckpt_overrides, expect_ipc_cache",
     [
-        (True, True, False, True),
-        (False, True, False, False),
-        (True, False, False, False),
-        (True, True, True, False),
+        ({}, True),
+        ({"async_save": False}, False),
+        ({"use_persistent_ckpt_worker": False}, False),
+        ({"ckpt_assume_constant_structure": False}, False),
+        ({"async_ckpt_use_cpu_shm": True}, False),
     ],
 )
-def test_megatron_finalize_async_save_non_colocated_nvrx_cache_release(
-    monkeypatch,
-    offload_policy_before_refit,
-    offload_optimizer_for_refit,
-    optimizer_cpu_offload,
-    expected_release,
+def test_megatron_uses_nvrx_cuda_ipc_cache_depends_only_on_ckpt_flags(
+    monkeypatch, ckpt_overrides, expect_ipc_cache
 ):
-    """Non-colocated refit releases NVRx CUDA IPC cache iff optimizer offload runs."""
-    worker_module, worker, events = _make_nvrx_finalize_worker(
-        monkeypatch,
-        cfg={
-            "generation": {"colocated": {"enabled": False}},
-            "offload_policy_before_refit": offload_policy_before_refit,
-        },
-        cache_active=True,
+    """CUDA IPC cache detection must not depend on colocated or refit config."""
+    worker_module, worker, _ = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=False, **ckpt_overrides
     )
-    worker.offload_optimizer_for_refit = offload_optimizer_for_refit
-    worker.optimizer_cpu_offload = optimizer_cpu_offload
 
     assert (
-        worker_module.MegatronPolicyWorkerImpl._requires_nvrx_cuda_cache_release(worker)
-        is expected_release
+        worker_module.MegatronPolicyWorkerImpl._uses_nvrx_cuda_ipc_cache(worker)
+        is expect_ipc_cache
     )
-    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
 
-    assert events[0] == ("finalize", expected_release)
-    if expected_release:
-        assert events[1:] == [
-            ("cleanup_tensor_caches", None),
-            ("gc_collect", None),
-            ("ipc_collect", None),
-            ("empty_cache", None),
-        ]
-        assert worker._async_checkpoint_cuda_cache_active is False
+
+@pytest.mark.parametrize(
+    "keep_train_buffers, optimizer_cpu_offload, offload_for_logprob, cache_active, expect_release",
+    [
+        (False, False, True, True, True),
+        (False, False, True, False, False),
+        (False, False, False, True, False),
+        (True, False, True, True, False),
+        (False, True, True, True, False),
+    ],
+)
+def test_megatron_prepare_for_lp_inference_releases_nvrx_cache_before_optimizer_offload(
+    monkeypatch,
+    keep_train_buffers,
+    optimizer_cpu_offload,
+    offload_for_logprob,
+    cache_active,
+    expect_release,
+):
+    """Logprob optimizer offload must release an active NVRx CUDA IPC cache first."""
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    events = []
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    _disable_opd_full(worker)
+    worker.rank = 0
+    worker._log_gpu_mem = lambda *_args, **_kwargs: None
+    worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
+    worker.model = _FakeTrainableModel()
+    worker.optimizer = object()
+    worker.optimizer_cpu_offload = optimizer_cpu_offload
+    worker.offload_optimizer_for_logprob = offload_for_logprob
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
+    worker.move_model = lambda model, device, **kwargs: (
+        events.append(("move_model", device, kwargs)) or model
+    )
+    worker.move_optimizer = lambda device: events.append(("move_optimizer", device))
+
+    class _AllocatorWakeup:
+        def cuda(self):
+            pass
+
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: _AllocatorWakeup())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    MegatronPolicyWorkerImpl.prepare_for_lp_inference(
+        worker, keep_train_buffers=keep_train_buffers
+    )
+
+    if expect_release:
+        assert ("finalize_async_save", True) in events
+        assert events.index(("finalize_async_save", True)) < events.index(
+            ("move_optimizer", "cpu")
+        )
     else:
-        assert events == [("finalize", False)]
-        assert worker._async_checkpoint_cuda_cache_active is True
+        assert not any(
+            isinstance(e, tuple) and e[0] == "finalize_async_save" for e in events
+        )
 
 
 # Both Megatron workers that train across data-parallel ranks take manual_gc.
@@ -3275,17 +3382,15 @@ def test_megatron_poll_async_save_finalizes_without_blocking(monkeypatch, finish
     assert done is finished
 
 
-def test_megatron_poll_async_save_keeps_blocking_finalize_for_unsafe_ipc_cache(
+def test_megatron_poll_async_save_preserves_active_cuda_cache_flag(
     monkeypatch,
 ):
-    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1,))
+    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1, 0))
     worker._async_checkpoint_cuda_cache_active = True
-    worker._requires_nvrx_cuda_cache_release = lambda: True
-    worker.finalize_async_save = MagicMock()
 
     assert worker_module.MegatronPolicyWorkerImpl.poll_async_save(worker) is True
-    worker.finalize_async_save.assert_called_once_with()
-    assert events == []
+    assert events == [("finalize", False)]
+    assert worker._async_checkpoint_cuda_cache_active is True
 
 
 def test_megatron_poll_async_save_rejects_an_open_train_step(monkeypatch):
@@ -3658,7 +3763,7 @@ def test_offload_after_refit_uses_standard_cleanup(monkeypatch):
 
     worker.offload_after_refit()
 
-    worker.finalize_async_save.assert_called_once_with()
+    worker.finalize_async_save.assert_called_once_with(release_cuda_cache=True)
     worker.move_model.assert_called_once_with(
         model, "cpu", move_params=True, move_grads=True
     )

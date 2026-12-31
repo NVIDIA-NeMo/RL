@@ -2242,7 +2242,7 @@ class TestPauseTrainStepWithOffloading:
             w.model.eval.assert_not_called()
             w.move_optimizer.assert_not_called()
         else:
-            w.finalize_async_save.assert_called_once()
+            w.finalize_async_save.assert_called_once_with(release_cuda_cache=True)
             w.model.eval.assert_called_once()
             w.move_optimizer.assert_called_once_with("cpu")
 

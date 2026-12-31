@@ -4915,6 +4915,8 @@ class MegatronPolicyWorkerImpl(
             and not self.optimizer_cpu_offload
             and self.offload_optimizer_for_logprob
         ):
+            if self._async_checkpoint_cuda_cache_active:
+                self.finalize_async_save(release_cuda_cache=True)
             self.move_optimizer("cpu")
 
         # No teacher projection happens during logprob inference, so the head can
@@ -4977,7 +4979,7 @@ class MegatronPolicyWorkerImpl(
                 "reuse_grad_buf_for_mxfp8_param_ag=False"
             )
 
-        self.finalize_async_save()
+        self.finalize_async_save(release_cuda_cache=True)
         # eval may materialize model-specific caches; do it before CPU offload.
         self.model.eval()
         state["offloaded"] = True
@@ -5024,6 +5026,8 @@ class MegatronPolicyWorkerImpl(
 
     def finish_inference(self) -> None:
         """Offload model params to CPU after inference. Only used in PPO."""
+        if self._async_checkpoint_cuda_cache_active:
+            self.finalize_async_save(release_cuda_cache=True)
         # MambaMixer.eval() recomputes and caches a state transition decay,
         # -torch.exp(self.A_log.float()). Set the model in inference mode
         # before offloading the model parameters (including self.A_log).
@@ -5103,15 +5107,24 @@ class MegatronPolicyWorkerImpl(
             and generation_cfg.get("refit_transport") == "nccl_reshard"
         )
 
+    def _should_offload_optimizer_for_refit(self) -> bool:
+        return bool(
+            hasattr(self, "optimizer")
+            and self.optimizer is not None
+            and not self.optimizer_cpu_offload
+            and self.offload_optimizer_for_refit
+        )
+
     @wrap_with_nvtx_name("megatron_policy_worker/offload_before_refit")
     def offload_before_refit(self):
         """Offload optimizer state and buffers that are safe to release."""
         self._release_opd_full_teacher_lm_head()
+        should_offload_optimizer = self._should_offload_optimizer_for_refit()
         # An in-flight async checkpoint keeps references to the CUDA tensors in
         # its sharded state dict until the write is finalized. Offloading swaps
         # those tensors for CPU storage, so the checkpoint references would keep
         # the old CUDA storage alive and defeat the offload.
-        self.finalize_async_save()
+        self.finalize_async_save(release_cuda_cache=should_offload_optimizer)
 
         no_grad = torch.no_grad()
         no_grad.__enter__()
@@ -5142,12 +5155,7 @@ class MegatronPolicyWorkerImpl(
             clear_transient_megatron_caches(self.model)
 
         torch.randn(1).cuda()  # wake up torch allocator
-        if (
-            hasattr(self, "optimizer")
-            and self.optimizer is not None
-            and not self.optimizer_cpu_offload
-            and self.offload_optimizer_for_refit
-        ):
+        if should_offload_optimizer:
             self.move_optimizer("cpu")
 
         gc.collect()
@@ -5164,13 +5172,6 @@ class MegatronPolicyWorkerImpl(
     @wrap_with_nvtx_name("megatron_policy_worker/offload_after_refit")
     def offload_after_refit(self):
         """Offload as much as possible on the CPU."""
-        # Finalize before replacing model-buffer storage. With cached NVRx async
-        # saves, the persistent writer otherwise retains CUDA IPC handles to the
-        # old storage after the model is moved to CPU.
-        self.finalize_async_save()
-
-        no_grad = torch.no_grad()
-        no_grad.__enter__()
         keep_shared_buffer = self._uses_mxfp8_overlap_shared_param_buffer()
         # Non-reshard colocated serves both models from the same param buffers.
         generation_cfg = self.cfg.get("generation")
@@ -5181,6 +5182,14 @@ class MegatronPolicyWorkerImpl(
             and self.inference_model is None
             and self._colocated_reshard_plan is None
         )
+        move_params = not (keep_shared_buffer or keep_params_for_generation)
+        # Finalize before replacing model-buffer storage. With cached NVRx async
+        # saves, the persistent writer otherwise retains CUDA IPC handles to the
+        # old storage after the model is moved to CPU.
+        self.finalize_async_save(release_cuda_cache=move_params)
+
+        no_grad = torch.no_grad()
+        no_grad.__enter__()
         # MambaMixer.eval() recomputes and caches a state transition decay,
         # -torch.exp(self.A_log.float()). Set the model in inference mode
         # before offloading the model parameters (including self.A_log).
@@ -5188,7 +5197,7 @@ class MegatronPolicyWorkerImpl(
         self.model = self.move_model(
             self.model,
             "cpu",
-            move_params=not (keep_shared_buffer or keep_params_for_generation),
+            move_params=move_params,
             move_grads=not keep_shared_buffer,
         )
         torch.randn(1).cuda()  # wake up torch allocator
@@ -5301,7 +5310,7 @@ class MegatronPolicyWorkerImpl(
 
         original_save_path = self.mcore_state.cfg.checkpoint.save
         is_async = self.mcore_state.cfg.checkpoint.async_save
-        if is_async and self._requires_nvrx_cuda_cache_release():
+        if is_async and self._uses_nvrx_cuda_ipc_cache():
             # Set this before saving so an exception path can still tear down a
             # writer that may already have received CUDA IPC handles.
             self._async_checkpoint_cuda_cache_active = True
@@ -5392,46 +5401,36 @@ class MegatronPolicyWorkerImpl(
         finally:
             self.mcore_state.cfg.checkpoint.save = original_save_path
 
-    def _requires_nvrx_cuda_cache_release(self) -> bool:
-        """Whether checkpoint finalization must also drop cached CUDA IPC handles."""
+    def _uses_nvrx_cuda_ipc_cache(self) -> bool:
+        """Whether async saves cache CUDA IPC handles in the persistent NVRx writer."""
         ckpt_cfg = self.mcore_state.cfg.checkpoint
-        generation_cfg = self.cfg.get("generation") or {}
-        colocated_cfg = generation_cfg.get("colocated") or {}
         return bool(
             ckpt_cfg.async_save
             and getattr(ckpt_cfg, "use_persistent_ckpt_worker", False)
             and getattr(ckpt_cfg, "ckpt_assume_constant_structure", False)
             and not getattr(ckpt_cfg, "async_ckpt_use_cpu_shm", False)
-            and (
-                colocated_cfg.get("enabled", False)
-                or (
-                    self.cfg["offload_policy_before_refit"]
-                    and self.offload_optimizer_for_refit
-                    and not self.optimizer_cpu_offload
-                )
-            )
         )
 
-    def finalize_async_save(self):
-        """Finalize an async write and release CUDA IPC caches before offload.
+    def finalize_async_save(self, *, release_cuda_cache: bool = False):
+        """Finalize an async write and optionally release cached CUDA IPC handles.
 
         NVRx constant-structure saves cache CUDA tensor handles in the persistent
-        writer. Even non-colocated refits can replace optimizer storage during
-        CPU offload, leaving the writer holding the old allocation. In that case,
-        close the completed writer and invalidate its training-side cache; NVRx
-        starts a fresh persistent writer lazily for the next checkpoint.
+        writer. Callers about to replace model or optimizer GPU storage pass
+        ``release_cuda_cache=True`` to close the completed writer and clear its
+        training-side cache; NVRx starts a fresh writer lazily on the next save.
         """
-        release_cuda_cache = bool(
-            self._async_checkpoint_cuda_cache_active
-            and self._requires_nvrx_cuda_cache_release()
+        should_release_cuda_cache = bool(
+            release_cuda_cache
+            and self._async_checkpoint_cuda_cache_active
+            and self._uses_nvrx_cuda_ipc_cache()
         )
         maybe_finalize_async_save(
             self.mcore_state,
             ckpt_cfg=self.mcore_state.cfg.checkpoint,
             blocking=True,
-            terminate=release_cuda_cache,
+            terminate=should_release_cuda_cache,
         )
-        if release_cuda_cache:
+        if should_release_cuda_cache:
             FileSystemWriterAsync.cleanup_tensor_caches()
             gc.collect()
             torch.cuda.ipc_collect()
@@ -5452,14 +5451,6 @@ class MegatronPolicyWorkerImpl(
             )
         ckpt_cfg = self.mcore_state.cfg.checkpoint
         if not ckpt_cfg.async_save or is_empty_async_queue(self.mcore_state):
-            return True
-        if (
-            self._async_checkpoint_cuda_cache_active
-            and self._requires_nvrx_cuda_cache_release()
-        ):
-            # The CUDA IPC cache must be released with the write; keep
-            # the blocking path for that case.
-            self.finalize_async_save()
             return True
         maybe_finalize_async_save(self.mcore_state, ckpt_cfg=ckpt_cfg, blocking=False)
         return is_empty_async_queue(self.mcore_state)
