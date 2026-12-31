@@ -4016,7 +4016,7 @@ wheels = [
 
 [[package]]
 name = "mooncake-transfer-engine-cuda13"
-version = "0.3.13.post1"
+version = "0.3.14"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -4024,8 +4024,8 @@ dependencies = [
     { name = "requests" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/6d/650a7c2a35f79eb4d456a4a9174d631a11415928347c88f70111e27893b2/mooncake_transfer_engine_cuda13-0.3.13.post1-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:0b20c7f2d1cc8f2775bcd6b788e1a2f7816d4a5e834ea5b84e428a055fe6a2c3", size = 74329292, upload-time = "2026-08-31T11:34:26.437Z" },
-    { url = "https://files.pythonhosted.org/packages/22/36/2c8a5dfb53dadc0f2c93b674fbc40e8f9bed1fd8951b6106f5cec9cf0ced/mooncake_transfer_engine_cuda13-0.3.13.post1-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:4bb1fd45e4ca03105dcec194dd77fa53255e71bf26306707d599261e8e0f4b03", size = 97873992, upload-time = "2026-08-31T11:34:34.384Z" },
+    { url = "https://files.pythonhosted.org/packages/81/19/667cd6a58ba2c51d07e3d0b2cf8475c9974ce51470ba40eb796ed2e645b1/mooncake_transfer_engine_cuda13-0.3.14-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:1ab47d346d935b66d5a4df07ed6138aba4fd720b3ebae3b3e0059bfe58d75f63", size = 29715631, upload-time = "2026-11-03T14:12:19.315Z" },
+    { url = "https://files.pythonhosted.org/packages/41/2c/7f076ef2e6dd9510488ca0ae51aca2d32ad8ffa186feb2c9ce0af193a6b7/mooncake_transfer_engine_cuda13-0.3.14-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:504d4a9aa848dd417f61eb4acb349b4a23f2e033469657c41f63b4fe32b4c6c6", size = 49709624, upload-time = "2026-11-03T14:12:22.997Z" },
 ]
 
 [[package]]

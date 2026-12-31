@@ -44,9 +44,12 @@ print("[Automodel integration test successful]")
 EOF
 
 # Sync just to return the environment to the original base state
-uv sync --link-mode symlink --locked --no-install-project
-uv sync --link-mode symlink --locked --extra vllm --no-install-project
-uv sync --link-mode symlink --locked --extra mcore --no-install-project
-uv sync --link-mode symlink --locked --extra automodel --no-install-project
-uv sync --link-mode symlink --locked --all-groups --no-install-project
+# `--locked` overrides UV_FROZEN, so take the lock flag from the shared helper.
+source "$SCRIPT_DIR/../scripts/uv_lock_flag.sh"
+LOCK_FLAG=$(uv_lock_flag)
+uv sync --link-mode symlink $LOCK_FLAG --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --extra vllm --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --extra mcore --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --extra automodel --no-install-project
+uv sync --link-mode symlink $LOCK_FLAG --all-groups --no-install-project
 echo Success

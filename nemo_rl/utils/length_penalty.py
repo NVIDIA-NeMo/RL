@@ -34,10 +34,11 @@ from __future__ import annotations
 import logging
 import math
 import statistics
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
@@ -115,12 +116,6 @@ class ProfileBandChannel(BaseModel, extra="forbid"):
     b: float
     f: float = Field(ge=0, le=1)
 
-    @model_validator(mode="after")
-    def validate_b_gt_a(self) -> "ProfileBandChannel":
-        if self.b <= self.a:
-            raise ValueError(f"profile band requires b > a, got a={self.a}, b={self.b}")
-        return self
-
 
 class ProfileBandDefaults(BaseModel, extra="forbid"):
     total: Optional[ProfileBandChannel] = None
@@ -161,21 +156,15 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
                 defaults[f"profile_band_{channel}"] = True
         return defaults
 
-    @model_validator(mode="after")
-    def validate_resolved_agent_params(self) -> "LengthPenaltyConfig":
-        # Agents run on default merged with their override, so a block that is valid alone can still break.
+    def resolved_agent_params(self) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Yield defaults and each agent's effective length penalty settings."""
         defaults = self.resolved_defaults()
-        resolved = [("default", defaults)] + [
-            (
+        yield "default", defaults
+        for agent in self.agent_overrides or {}:
+            yield (
                 f"agent {agent!r} (default merged with its override)",
                 _resolve_agent_params(agent, self.agent_overrides, defaults),
             )
-            for agent in self.agent_overrides or {}
-        ]
-        for name, params in resolved:
-            if params["enabled"]:
-                _validate_resolved_params(name, params)
-        return self
 
 
 # Length adjustments are defined for binary (0/1) single-reward env rewards
@@ -280,7 +269,7 @@ def _scored_text_lengths(
     return len(texts[0]), len(texts[1])
 
 
-def _split_length_settings_in_use(params: dict[str, Any]) -> list[str]:
+def split_length_settings_in_use(params: dict[str, Any]) -> list[str]:
     """Return the enabled settings that read reasoning or answer length alone."""
     in_use = [
         key
@@ -308,50 +297,6 @@ def _split_length_settings_in_use(params: dict[str, Any]) -> list[str]:
     ):
         in_use.append("group_length_penalty_profile_gate_channel")
     return in_use
-
-
-def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
-    """Reject an enabled agent's settings that would be silently ignored.
-
-    - ``zero_over_max`` sets over-cap rewards to 0, so a nonzero
-      ``profiled_length_penalty`` next to it would do nothing.
-    - ``profiled_length_allow_non_binary_rewards`` only applies to
-      ``zero_over_max``; every other length penalty needs binary rewards.
-    - ``all_generated_tokens`` has no reasoning/answer split, so a setting
-      that reads either alone would see length 0.
-
-    Args:
-        name: Which settings these are (``default`` or an agent), for the error.
-        params: The agent's ``default`` merged with its override.
-
-    Raises:
-        ValueError: One of the combinations above.
-    """
-    zero_over_max = params["profiled_length_penalty_type"] == "zero_over_max"
-    if zero_over_max and params["profiled_length_penalty"] != 0.0:
-        raise ValueError(
-            f"{name}: profiled_length_penalty_type is zero_over_max, which sets "
-            "over-cap rewards to 0, so profiled_length_penalty="
-            f"{params['profiled_length_penalty']} would be ignored. Set "
-            "profiled_length_penalty_type: constant_over_n_std to subtract the "
-            "constant, or leave profiled_length_penalty at 0."
-        )
-    if params["profiled_length_allow_non_binary_rewards"] and not zero_over_max:
-        raise ValueError(
-            f"{name}: profiled_length_allow_non_binary_rewards only applies to "
-            "profiled_length_penalty_type: zero_over_max; every other length "
-            "penalty requires binary (0/1) rewards. Set it to false, or use "
-            "zero_over_max."
-        )
-    if params["length_type"] == "all_generated_tokens":
-        in_use = _split_length_settings_in_use(params)
-        if in_use:
-            raise ValueError(
-                f"{name}: length_type all_generated_tokens counts generated "
-                "tokens with no reasoning/answer split, so it cannot drive "
-                f"{in_use}. Use total-length settings only, or length_type "
-                "tokens or chars."
-            )
 
 
 @dataclass(frozen=True)
