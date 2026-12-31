@@ -4448,9 +4448,10 @@ def test_mtp_drafter_refit_enabled_warns_once_without_drafter(caplog):
 
 @pytest.mark.vllm
 def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
-    """Trip-wire: both installed vLLM model runners assign the proposer under a name
+    """Trip-wire: the installed vLLM model runner assigns the proposer under a name
     ``_get_drafter_model`` looks at, so a future rename fails here, not as 0% MTP
-    acceptance in a nightly."""
+    acceptance in a nightly. vLLM 0.35 removed the legacy runner, so only the v2
+    runner is left to check."""
     import inspect
 
     from nemo_rl.models.generation.vllm.speculator_runtime import (
@@ -4458,11 +4459,10 @@ def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
     )
 
     pytest.importorskip("vllm")
-    from vllm.v1.worker import gpu_model_runner as legacy_runner_module
     from vllm.v1.worker.gpu import model_runner as v2_runner_module
 
     known = tuple(attr for attr, _ in DRAFTER_OWNER_ATTRS)
-    for module in (legacy_runner_module, v2_runner_module):
+    for module in (v2_runner_module,):
         source = inspect.getsource(module.GPUModelRunner)
         assigned = {
             attr for attr in ("drafter", "speculator") if f"self.{attr} = " in source
@@ -5057,7 +5057,7 @@ def test_eagle3_full_stream_alias_guard_still_fires():
 
 
 @pytest.mark.vllm
-def test_disable_draft_module_sharing_forces_ownership():
+def test_disable_draft_module_sharing_forces_ownership(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
@@ -5066,27 +5066,16 @@ def test_disable_draft_module_sharing_forces_ownership():
         disable_draft_module_sharing,
     )
 
-    # The pinned vLLM's dspark utils module doesn't define _should_share at
-    # all (unlike eagle/dflash, which import it from eagle's utils module);
-    # disable_draft_module_sharing() assigns it unconditionally regardless,
-    # so the "original" to restore may be absence, not a prior value.
-    _missing = object()
-    originals = [
-        (module, getattr(module, "_should_share", _missing))
-        for module in (eagle_utils, dspark_utils, dflash_utils)
-    ]
-    try:
-        disable_draft_module_sharing()
-        for module, _ in originals:
-            assert (
-                module._should_share(None, "has_own_embed_tokens", None, None) is False
-            )
-    finally:
-        for module, original in originals:
-            if original is _missing:
-                del module._should_share
-            else:
-                module._should_share = original
+    # The dspark loader shares through eagle's helpers, which read
+    # eagle_utils._should_share. If dspark gets its own copy, it needs patching.
+    assert not hasattr(dspark_utils, "_should_share")
+    for module in (eagle_utils, dflash_utils):
+        # setattr with the current value so monkeypatch restores it afterwards.
+        monkeypatch.setattr(module, "_should_share", module._should_share)
+
+    disable_draft_module_sharing()
+    for module in (eagle_utils, dflash_utils):
+        assert module._should_share(None, "has_own_embed_tokens", None, None) is False
 
 
 class _FakeHfToVllmMapper:
@@ -5256,10 +5245,17 @@ def test_prepare_reload_weight_iterator_drops_tied_aliases(
 @pytest.mark.vllm
 def test_vllm_exposes_the_tied_embedding_detector_the_refit_filter_relies_on():
     """If upstream renames it, `_tied_embedding_aliases` silently returns {} and
-    tied-embedding refits regress to the 0.29 alias assertion."""
+    tied-embedding refits regress to the 0.29 alias assertion.
+
+    vLLM 0.35 removed the alias assertion itself (``_check_skipped_aliases``)
+    but still skips aliases through the same detector, which is what the refit
+    filter must match.
+    """
+    import inspect
+
     from vllm.model_executor.models.utils import (  # noqa: F401
         AutoWeightsLoader,
         _get_tied_embedding_params,
     )
 
-    assert hasattr(AutoWeightsLoader, "_check_skipped_aliases")
+    assert "_get_tied_embedding_params(" in inspect.getsource(AutoWeightsLoader)

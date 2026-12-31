@@ -14,7 +14,7 @@ NUM_MINUTES=90
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     ppo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \

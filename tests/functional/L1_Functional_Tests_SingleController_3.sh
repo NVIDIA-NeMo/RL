@@ -53,6 +53,8 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_nixl_tq_recovery.
 # Deterministic process restart with an admitted group held before canonical TQ
 # commit, followed by exact-once redispatch at its stable group ID.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_unfinished_recovery.sh
+# Compare two-source training before and after a checkpoint restart.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_multiple_dataloaders_single_controller.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then

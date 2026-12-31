@@ -785,9 +785,8 @@ class LossPostProcessor:
                 context_parallel_group=get_context_parallel_group(),
             )
             if "student_logits" in data_dict:
-                # draft + use_fused_linear_logprobs is rejected at setup in
-                # lm_policy.py (the fused path never materializes the full
-                # next-token logits the teacher needs), so no check here.
+                # Entrypoint validation rejects fused logprobs for drafts because
+                # the fused path never materializes the teacher's next-token logits.
                 # Keep the draft head's packed logits out of the policy-loss
                 # data so the per-sequence packing slicers never see them.
                 student_logits = data_dict.pop("student_logits")

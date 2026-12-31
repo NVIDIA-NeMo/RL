@@ -1,7 +1,7 @@
 ---
 title: "Dynamo serving for vLLM generation"
 ---
-SingleController runs (`examples/run_grpo_single_controller.py`) with non-colocated vLLM generation can serve their rollouts through [Dynamo](https://github.com/ai-dynamo/dynamo)'s OpenAI frontend and KV-aware router. Add one line:
+SingleController runs (`examples/run_single_controller.py`) with non-colocated vLLM generation can serve their rollouts through [Dynamo](https://github.com/ai-dynamo/dynamo)'s OpenAI frontend and KV-aware router. Add one line:
 
 ```yaml
 policy:
@@ -135,7 +135,7 @@ bash docker/dynamo/install.sh
 Use any non-colocated SingleController vLLM recipe and add the switch:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/grpo_math_1B_megatron_single_controller.yaml \
   ++policy.generation.dynamo=true
 ```

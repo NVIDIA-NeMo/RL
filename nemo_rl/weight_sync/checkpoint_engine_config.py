@@ -14,12 +14,12 @@
 
 from typing import Any, cast
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.interfaces import (
     CheckpointEngineConfig,
     GenerationConfig,
 )
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmCheckpointEnginePluginConfig,
     VllmConfig,
     normalize_vllm_refit_config,

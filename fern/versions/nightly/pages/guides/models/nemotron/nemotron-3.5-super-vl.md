@@ -103,7 +103,7 @@ Settings specific to this recipe, on top of the model-specific settings above:
 
 #### Megatron PPO, batch 360
 
-[`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) uses the same text-only Gym task with PPO and a learned critic. It runs through `examples/run_grpo_single_controller.py`, which selects PPO when the config contains a `ppo` block. Gym handles the multi-step tool loop within each outer rollout.
+[`ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml) uses the same text-only Gym task with PPO and a learned critic. It runs through `examples/run_single_controller.py`, which selects PPO when the config contains a `ppo` block. Gym handles the multi-step tool loop within each outer rollout.
 
 | Setting | PPO batch 360 | Published GRPO reference |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ export MODEL_DIR=/path/to/prepared/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
 export CHECKPOINT_DIR=/path/to/shared/ppo-super-vl-b360
 export NRL_MEGATRON_CHECKPOINT_DIR=/path/to/shared/megatron-initial-super-vl
 
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncolocated-async-gym-single-controller.yaml \
   policy.model_name="$MODEL_DIR" \
   checkpointing.checkpoint_dir="$CHECKPOINT_DIR" \

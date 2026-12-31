@@ -1,16 +1,25 @@
 name: Request NVSkills CI
+run-name: "Request NVSkills CI ${{ inputs.pr_number && format('#{0}', inputs.pr_number) || github.ref_name }}"
 
+# An organization automation dispatches this workflow on the default branch when a maintainer
+# comments /nvskills-ci on a pull request.
 on:
-  issue_comment:
-    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number of the /nvskills-ci comment
+        required: true
+        type: string
+      comment_id:
+        description: ID of the /nvskills-ci comment
+        required: true
+        type: string
   push:
 
 jobs:
   request:
     if: >
-      (github.event_name == 'issue_comment' &&
-        github.event.issue.pull_request &&
-        startsWith(github.event.comment.body, '/nvskills-ci')) ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' &&
         github.actor == (vars.NVSKILLS_SIGNATURE_PUSH_ACTOR || 'nv-skills-ci[bot]') &&
         startsWith(github.event.head_commit.message, vars.NVSKILLS_SIGNATURE_COMMIT_TITLE || 'Attach NVSkills validation signatures'))
@@ -18,6 +27,9 @@ jobs:
       contents: read
       pull-requests: read
       id-token: write
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_nvskills_request.yml@8f1d0be4ca56756c0e8990fe0adce8e32bb5dba8
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_nvskills_request.yml@0585b9a3463545db70cadb0a9657dd1ea6970a5e
+    with:
+      pr-number: ${{ inputs.pr_number }}
+      comment-id: ${{ inputs.comment_id }}
     secrets:
       OIDC_EXCHANGE_URL: ${{ secrets.OIDC_EXCHANGE_URL }}

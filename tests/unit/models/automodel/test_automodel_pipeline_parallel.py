@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,12 +26,14 @@ from torch import nn
 
 from nemo_rl.algorithms.loss.interfaces import LossInputType, LossType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 
 try:
     from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
     from nemo_rl.models.automodel.pipeline_parallel import (
         ExecutionBatch,
         PipelineCallContext,
+        PipelineWeightExporter,
         pipeline_loss_fn,
         plan_execution_batches,
     )
@@ -429,3 +432,143 @@ def test_plan_execution_batches_checks_model_chunk_dims(monkeypatch, chunk_dims)
         assert execution_batch.model_inputs["position_ids"].shape == (4, _SEQ_LEN)
     # The hook sees one microbatch's inputs, not the concatenated batch.
     assert model.seen_position_ids_shapes == [(2, _SEQ_LEN)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_pipeline_weight_exporter_with_packed_broadcast_producer(monkeypatch):
+    """PipelineWeightExporter streams across PP stages into packed_broadcast_producer.
+
+    Exercises multi-buffer packing, an oversized tensor that drains streams, and
+    repeated refit rounds with updated weights.
+    """
+    stage_tensors_by_round = [
+        [
+            [
+                (
+                    "embed.weight",
+                    torch.full((4,), 1.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+                (
+                    "layer0.weight",
+                    torch.full((16,), 2.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+            ],
+            [
+                (
+                    "layer1.weight",
+                    torch.full((6,), 3.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+                (
+                    "lm_head.weight",
+                    torch.full((4,), 4.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+            ],
+        ],
+        [
+            [
+                (
+                    "embed.weight",
+                    torch.full((4,), 5.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+                (
+                    "layer0.weight",
+                    torch.full((16,), 6.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+            ],
+            [
+                (
+                    "layer1.weight",
+                    torch.full((6,), 7.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+                (
+                    "lm_head.weight",
+                    torch.full((4,), 8.0, dtype=torch.bfloat16, device="cuda"),
+                ),
+            ],
+        ],
+    ]
+    current_round = 0
+
+    fake_group = object()
+    fake_pipeline = SimpleNamespace(
+        pp_mesh=SimpleNamespace(get_group=lambda: fake_group)
+    )
+
+    def fake_all_gather_object(gathered, obj, group=None):
+        assert group is fake_group
+        for rank in range(2):
+            gathered[rank] = [
+                (name, tuple(tensor.shape), tensor.dtype)
+                for name, tensor in stage_tensors_by_round[0][rank]
+            ]
+
+    stage_lookup_by_round = [
+        {
+            rank: {name: tensor for name, tensor in entries}
+            for rank, entries in enumerate(round_entries)
+        }
+        for round_entries in stage_tensors_by_round
+    ]
+    broadcast_order = [
+        name for entries in stage_tensors_by_round[0] for name, _ in entries
+    ]
+    broadcast_cursor = 0
+
+    def fake_broadcast(tensor, src, group=None):
+        nonlocal broadcast_cursor
+        assert group is fake_group
+        name = broadcast_order[broadcast_cursor % len(broadcast_order)]
+        broadcast_cursor += 1
+        expected = stage_lookup_by_round[current_round][src][name]
+        tensor.copy_(expected)
+
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(
+        torch.distributed, "get_global_rank", lambda group, group_rank: group_rank
+    )
+    monkeypatch.setattr(torch.distributed, "all_gather_object", fake_all_gather_object)
+    monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+
+    exporter = PipelineWeightExporter(
+        fake_pipeline,
+        local_params=lambda: iter(stage_tensors_by_round[current_round][0]),
+    )
+    refit_info = exporter.refit_info()
+    assert list(refit_info) == broadcast_order
+
+    class _RecordingGroup:
+        def __init__(self) -> None:
+            self.chunks: list[torch.Tensor] = []
+
+        def broadcast(self, tensor: torch.Tensor, src: int) -> None:
+            assert src == 0
+            # Clone on the caller's stream so alternating buffers can reuse storage.
+            self.chunks.append(tensor.clone())
+
+    for round_idx in range(2):
+        current_round = round_idx
+        recording_group = _RecordingGroup()
+        # 16 bytes holds embed (8B) and splits before oversized layer0 (32B),
+        # then packs layer1 (12B) + lm_head (8B) across alternating buffers.
+        packed_broadcast_producer(
+            iterator=exporter.iter_params(),
+            group=recording_group,
+            src=0,
+            post_iter_func=lambda item: item[1],
+            buffer_size_bytes=16,
+            num_buffers=2,
+        )
+        received_bytes = torch.cat(recording_group.chunks, dim=0)
+        offset = 0
+        for name, (shape, dtype) in refit_info.items():
+            nbytes = int(torch.empty(shape, dtype=dtype).numel()) * dtype.itemsize
+            restored = (
+                received_bytes[offset : offset + nbytes].view(dtype).reshape(shape)
+            )
+            offset += nbytes
+            owner = 0 if name in stage_lookup_by_round[round_idx][0] else 1
+            torch.testing.assert_close(
+                restored, stage_lookup_by_round[round_idx][owner][name]
+            )
+        assert offset == received_bytes.numel()

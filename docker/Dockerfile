@@ -27,6 +27,8 @@
 #   --build-arg BUILD_DYNAMO=1
 # Optional: drop the uv cache from the image (smaller, but no offline `uv run --extra`):
 #   --build-arg STRIP_UV_CACHE=1
+# Optional: install packages over the locked ones in the worker venvs (see fern/versions/nightly/pages/docker.md), e.g. for Rubin:
+#   --build-arg VENV_PACKAGE_OVERRIDES_DIR=docker/venv_overrides/rubin
 
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.05-cuda13.2-devel-ubuntu24.04
 # Global so every stage's uv cache mount id (BASE_IMAGE-UV_VERSION-HYBRID_EP_MULTINODE)
@@ -755,6 +757,9 @@ EOF
 # Potentially not necessary if the repo is passed in as a complete repository (w/ full git history),
 # so do a quick check before trying to unshallow.
 RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallow || true
+# Opt-in, off by default: <dir>/<extra>.txt is installed over the locked packages in every worker
+# venv that carries that extra. Rules and limits: fern/versions/nightly/pages/docker.md, "Overriding Packages in the Worker Venvs".
+ARG VENV_PACKAGE_OVERRIDES_DIR=
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 # Same materialize/sync-back/strip dance as the dependency-install and
@@ -789,6 +794,9 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
+if [[ -n "${VENV_PACKAGE_OVERRIDES_DIR:-}" ]]; then
+    bash docker/override_venv_packages.sh /opt/actor_venvs.tsv "${VENV_PACKAGE_OVERRIDES_DIR}"
+fi
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
 # unconditional even when STRIP_UV_CACHE is set -- see the dependency layer's chown above

@@ -26,6 +26,7 @@ from nemo_rl.utils.venvs import (
     create_local_venv,
     driver_env_for_workers,
     make_actor_runtime_env,
+    uv_lock_flag,
 )
 from tests.unit.conftest import TEST_ASSETS_DIR
 
@@ -215,3 +216,61 @@ def test_failed_venv_build_is_retried_and_releases_placement_group(
         == python_path
     )
     assert make_pg.call_count == build.call_count == remove_pg.call_count == 2
+
+
+@pytest.mark.parametrize("uv_frozen", [None, "", "0", "1", "TRUE", " on ", "yes"])
+def test_shell_uv_lock_flag_matches_python(
+    monkeypatch: pytest.MonkeyPatch, uv_frozen: str | None
+) -> None:
+    if uv_frozen is None:
+        monkeypatch.delenv("UV_FROZEN", raising=False)
+    else:
+        monkeypatch.setenv("UV_FROZEN", uv_frozen)
+    helper = Path(__file__).resolve().parents[2] / "scripts" / "uv_lock_flag.sh"
+    shell_flag = subprocess.run(
+        ["bash", "-c", 'source "$1" && uv_lock_flag', "_", str(helper)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert shell_flag == uv_lock_flag()
+
+
+@pytest.mark.parametrize(
+    "uv_frozen, expected_flag",
+    [
+        pytest.param(None, "--locked", id="default_locked"),
+        pytest.param("1", "--frozen", id="uv_frozen_enabled"),
+    ],
+)
+def test_create_local_venv_base_sync_lock_flag(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    uv_frozen: str | None,
+    expected_flag: str,
+) -> None:
+    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
+    if uv_frozen is None:
+        monkeypatch.delenv("UV_FROZEN", raising=False)
+    else:
+        monkeypatch.setenv("UV_FROZEN", uv_frozen)
+    create_local_venv.cache_clear()
+    try:
+        with patch.object(venv_module.subprocess, "run") as mock_run:
+            python_path = create_local_venv(
+                py_executable=f"uv run {expected_flag} --extra vllm",
+                venv_name="lock_flag_check",
+            )
+    finally:
+        create_local_venv.cache_clear()
+
+    assert python_path == str(tmp_path / "lock_flag_check" / "bin" / "python")
+    sync_call = mock_run.call_args_list[1]
+    assert sync_call.args[0] == [
+        "uv",
+        "sync",
+        expected_flag,
+        "--inexact",
+        "--directory",
+        venv_module.git_root,
+    ]

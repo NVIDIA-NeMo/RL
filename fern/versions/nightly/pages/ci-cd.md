@@ -118,4 +118,4 @@ All release workflows are manual (`workflow_dispatch`) with dry-run defaults:
 | `healthcheck_vms.yml` | schedule (07:00 UTC), dispatch | GPU runner health |
 | `automodel-submodule-checks.yml` | PR | Submodule validation |
 | `close-inactive-issue-pr.yml` | schedule (01:30 UTC) | Stale issue/PR cleanup |
-| `pr-checks-comment.yml` | PR | Post submodule check results |
+| `pr-checks-comment.yml` | dispatch (on PR events) | Post submodule check results |

@@ -8,7 +8,7 @@ The [Muse Glimmer 30B 4k GRPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/mai
 Start a Ray cluster on four nodes with eight H100 80 GB GPUs per node using the [cluster guide](/environment-start/cluster). Run the following command on the head node from the repository root:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k.yaml
 ```
 

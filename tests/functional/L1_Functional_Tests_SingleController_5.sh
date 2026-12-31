@@ -41,6 +41,7 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_con
 # deltas from MCore rather than the vLLM worker. The vLLM run above cannot
 # cover that custody path.
 run_test fast env SC_SIBLING_RECOVERY_GENERATION_BACKEND=megatron uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_sibling_recovery.sh
+run_test fast env SC_SIBLING_RECOVERY_ADV_ESTIMATOR=gdpo uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_sibling_recovery.sh
 # Two-process Gym turn-level recovery against a stateful Workplace Assistant
 # server: a restored episode resumes on its Gym instance as its next attempt.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_turn_recovery.sh

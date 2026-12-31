@@ -25,7 +25,7 @@ DATA_FILTER='del(.task_source) | .agent_ref = {type: "responses_api_agents", nam
 jq -c "${DATA_FILTER}" data/workplace_assistant/train.jsonl > "${DATA_DIR}/train.jsonl"
 jq -c "${DATA_FILTER}" data/workplace_assistant/validation.jsonl > "${DATA_DIR}/validation.jsonl"
 cd "${PROJECT_ROOT}"
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "${CONFIG_PATH}" \
     logger.log_dir="${LOG_DIR}" \
     logger.wandb_enabled=True \

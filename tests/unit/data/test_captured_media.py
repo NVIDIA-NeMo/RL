@@ -96,13 +96,19 @@ class Span:
     is_embed: torch.Tensor | None = None
 
 
-def engine_prompt(tokens, images=()):
-    """Images are ordered (span, CHW pixels) pairs, like vLLM processor outputs."""
+def engine_prompt(tokens, images=(), patch_size=1):
+    """Images are ordered (span, CHW pixels) pairs.
+
+    Each image is handed over patch-packed, as vLLM's dynamic-resolution tiler does.
+    """
     items = []
     for span, pixels in images:
+        sizes = list(pixels.shape[-2:])
         data = {
-            "pixel_values_flat": pixels,
-            "imgs_sizes": list(pixels.shape[-2:]),
+            "pixel_values_flat": pack_images(
+                pixels.unsqueeze(0), torch.tensor([sizes]), patch_size=patch_size
+            )[0],
+            "imgs_sizes": sizes,
             "num_tokens_per_image": span.length
             if span.is_embed is None
             else int(span.is_embed.sum()),
@@ -408,10 +414,10 @@ def test_patch_order_matches_bridge_dynamic_images():
 def test_pixel_snapshot_owns_storage_and_preserves_dtype(dtype):
     a = torch.arange(18, dtype=dtype).reshape(3, 2, 3)
     original = packed(a.clone())
-    media = capture_processed_media(
-        engine_prompt([18, 18], [(Span(0, 2), a)]), prev_len=0
-    )
-    a.zero_()
+    prompt = engine_prompt([18, 18], [(Span(0, 2), a)])
+    media = capture_processed_media(prompt, prev_len=0)
+    # Zero the tensor the capture actually read; the CHW input `a` was copied by packing.
+    prompt["mm_kwargs"]["image"][0].get_data()["pixel_values_flat"].zero_()
     torch.testing.assert_close(media.tensors["imgs"][0], original, rtol=0, atol=0)
 
 
@@ -1217,6 +1223,58 @@ def test_video_requires_every_committed_column(dp, column, reason):
     )
 
 
+def test_prepacked_image_is_captured_as_is():
+    """vLLM 0.35 hands over dynamic-resolution images already patch-packed."""
+    from nemo_rl.data import captured_media
+
+    chw = torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24)
+    expected = pack_images(chw.unsqueeze(0), torch.tensor([[16, 24]]), patch_size=8)
+
+    def tensors(pixels):
+        return captured_media._processed_omni_tensors(
+            {"pixel_values_flat": pixels, "imgs_sizes": [16, 24]},
+            "image",
+            patch_size=8,
+        )
+
+    from_packed, packed_sizes = tensors(expected[0])
+    torch.testing.assert_close(from_packed, expected, rtol=0, atol=0)
+    assert packed_sizes.tolist() == [[16, 24]]
+    with pytest.raises(MediaCaptureRejected, match="patch layout"):
+        tensors(expected[0][:-1])
+    with pytest.raises(MediaCaptureRejected, match="patch-packed"):
+        tensors(chw)
+
+
+@pytest.mark.vllm
+def test_real_vllm_packed_image_layout_matches_pack_images():
+    """vLLM's own image packing must match pack_images element for element.
+
+    Capture stores vLLM's packed pixels as-is, and the trainer reads them in
+    pack_images' layout, so a reordered patch axis would scramble every image.
+    """
+    from vllm.transformers_utils.processors.nano_nemotron_vl import (
+        DynamicResolutionImageTiler,
+    )
+
+    images = [
+        torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24),
+        torch.rand(3, 8, 32),
+    ]
+    # The processor packs each request's images with this static method.
+    packed = DynamicResolutionImageTiler.stack(images, 8)
+    expected = torch.cat(
+        [
+            pack_images(
+                image.unsqueeze(0), torch.tensor([list(image.shape[-2:])]), patch_size=8
+            )
+            for image in images
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(packed, expected, rtol=0, atol=0)
+
+
 def test_native_video_rejects_inconsistent_frame_count():
     prompt = video_prompt([18, 18], [(Span(0, 2), torch.ones(4, 3, 2, 2))])
     prompt["mm_kwargs"]["video"][0].get_data()["video_num_patches"] = torch.tensor(2)
@@ -1255,9 +1313,11 @@ def test_real_vllm_video_replacement_round_trips(dp, temporal_patch_size):
     tokens = replacement.full
     frames = torch.arange(48, dtype=torch.float32).reshape(4, 3, 2, 2)
     processor = object.__new__(NanoNemotronVLMultiModalProcessor)
+    # As vLLM 0.35's processor emits them: one pixel tensor per video.
     hf_inputs = BatchFeature(
         data={
-            "pixel_values_flat_video": frames,
+            "pixel_values_flat_video": [frames],
+            "video_frame_sizes": torch.tensor([[2, 2]]),
             "video_num_patches": torch.tensor([4]),
             "frames_indices": torch.tensor([[0, 3, 6, 9]]),
             "frame_duration_ms": torch.tensor([100]),

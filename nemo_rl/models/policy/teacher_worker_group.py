@@ -23,13 +23,15 @@ from __future__ import annotations
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import numpy as np
 import ray
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.opd import TeacherResourceConfig
+from nemo_rl.config.validation.incompatible_checks.policy import check_megatron_settings
+from nemo_rl.config.validation.unsupported_checks.policy import check_megatron_support
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane import DataPlaneConfig, KVBatchMeta
 from nemo_rl.data_plane.column_io import round_up
@@ -50,6 +52,9 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
+
+if TYPE_CHECKING:
+    from nemo_rl.models.policy import PolicyConfig
 
 
 @dataclass
@@ -190,16 +195,12 @@ class TeacherWorkerGroup:
 
         # Teachers run Megatron inference-only. Don't let the student's other
         # backend or parameter-adding features leak onto the frozen teacher.
-        if cfg.get("automodel_cfg", {}).get("enabled", False):
-            raise ValueError(
-                f"Teacher '{self.alias}': only the Megatron backend is supported "
-                "for teachers, but the policy config has automodel_cfg.enabled=True."
-            )
         if "automodel_cfg" in cfg:
             cfg["automodel_cfg"]["enabled"] = False
         if "peft" in cfg["megatron_cfg"]:
             cfg["megatron_cfg"]["peft"]["enabled"] = False
         cfg.pop("draft", None)
+        cfg["megatron_cfg"]["freeze_params_regex"] = None
         # Router replay keeps the student's rollout and training logprobs
         # consistent. A frozen teacher has no training pass, and its
         # TQ fetch does not carry routed_experts, so replay must stay off.
@@ -234,6 +235,12 @@ class TeacherWorkerGroup:
         # Teachers always use the plain Megatron worker, not the student's
         # explicitly configured (or automatically filled) extension class.
         cfg.pop("worker_extension_cls_fqn", None)
+
+        # TODO: remove these calls once startup validation sees resolved teacher overrides
+        path = f"OPD teacher '{self.alias}'"
+        teacher_policy = cast("PolicyConfig", cfg)
+        check_megatron_settings(teacher_policy, path=path)
+        check_megatron_support(teacher_policy, path=path)
 
         tp = teacher_cfg.tensor_model_parallel_size
         pp = teacher_cfg.pipeline_model_parallel_size

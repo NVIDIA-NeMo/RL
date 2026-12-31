@@ -119,8 +119,6 @@ class IPCWeightSynchronizer(WeightSynchronizer):
 
     def _compute_buffer_size(self) -> int:
         if self._refit_buffer_size_gb is not None:
-            if self._refit_buffer_size_gb <= 0:
-                raise ValueError("refit_buffer_size_gb must be > 0")
             return int(self._refit_buffer_size_gb * (1024**3))
 
         memory_ratio_raw = os.getenv("NRL_REFIT_BUFFER_MEMORY_RATIO", "0.3")

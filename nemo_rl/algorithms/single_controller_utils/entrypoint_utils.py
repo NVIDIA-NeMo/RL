@@ -14,7 +14,7 @@
 
 """Driver-side launch path shared by the SingleController entrypoints.
 
-``examples/run_grpo_single_controller.py`` (training) and
+``examples/run_single_controller.py`` (training) and
 ``examples/run_single_controller_simulator.py`` (simulator) parse their own
 flags and hand over to :func:`run_single_controller`.
 """
@@ -28,10 +28,7 @@ from omegaconf import OmegaConf
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.single_controller import SingleControllerActor
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    is_ppo_run,
-)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.algorithms.single_controller_utils.setup import setup_single_controller
 from nemo_rl.algorithms.single_controller_utils.simulator import (
     SimulatorConfig,
@@ -44,6 +41,8 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
+from nemo_rl.config.utils import is_ppo_run
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
@@ -63,7 +62,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 # A command-line override with this prefix addresses the simulator YAML.
 _SIMULATOR_OVERRIDE_PREFIX = "simulator."
@@ -143,11 +141,12 @@ def _load_config(
         # recipe; before resolving, so keys derived from cluster.num_nodes follow it.
         apply_simulator_node_count(config, simulator)
     raw_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
-    check_outdated_config(raw_config)
     if simulator is not None:
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
-    master_config = MasterConfig.model_validate(raw_config)
+    master_config = validate_config(
+        raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
     # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even
     # when a video recipe requests (and caches) 64 frames.
@@ -157,24 +156,6 @@ def _load_config(
     )
     print("Applied CLI overrides")
 
-    if is_ppo_run(master_config):
-        legacy_async_block = "ppo.async_ppo"
-        legacy_async = master_config.ppo.async_ppo
-    else:
-        legacy_async_block = "grpo.async_grpo"
-        legacy_async = master_config.grpo.async_grpo
-    if legacy_async is not None:
-        raise ValueError(
-            f"SC requires `{legacy_async_block}: null`; use `async_rl.*` instead. "
-            "See docs/guides/single-controller.md#migrating-a-legacy-async-config."
-        )
-
-    dp_cfg = master_config.data_plane
-    if not dp_cfg["enabled"]:
-        raise ValueError(
-            "The SingleController entrypoints require data_plane.enabled=true. "
-            "Use examples/run_grpo.py for the legacy / sync paths."
-        )
     return master_config
 
 
@@ -191,9 +172,6 @@ def _configure_generation(
         tokenizer: Tokenizer used by the policy.
         simulator: The simulator config, or None on a training run.
     """
-    assert config.policy["generation"] is not None, (
-        "A generation config is required for SC-driven async GRPO"
-    )
     if simulator is None:
         has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
         megatron_cfg = config.policy.get("megatron_cfg") or {}

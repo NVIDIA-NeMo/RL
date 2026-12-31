@@ -35,7 +35,7 @@ Use the standard NeMo RL environment described in the [installation guide](/abou
 export HF_HOME=<path-to-shared-huggingface-cache>
 export WANDB_API_KEY=<your-wandb-api-key>  # or pass logger.wandb_enabled=false
 
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml
 ```
 

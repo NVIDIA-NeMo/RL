@@ -16,7 +16,6 @@ from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
-from pydantic import ValidationError
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.utils.config import load_config
@@ -39,12 +38,6 @@ def test_normalization_roundtrip(fields: dict, expected: str) -> None:
     reloaded = ClippedPGLossConfig.model_validate_json(config.model_dump_json())
     assert reloaded.model_dump() == saved
     assert ClippedPGLossFn(reloaded).normalization == expected
-
-
-@pytest.mark.parametrize("legacy", [True, False, None])
-def test_removed_normalization_selector_is_rejected(legacy: bool | None) -> None:
-    with pytest.raises(ValidationError, match=r"loss_fn\.token_level_loss was removed"):
-        ClippedPGLossConfig(token_level_loss=legacy)
 
 
 def test_normalization_yaml_inheritance(tmp_path: Path) -> None:
