@@ -206,6 +206,27 @@ bash examples/nemo_gym/nemotron-3.5-lightning/lightning35_launch.sh
 
 ## DAPO math RL with the automodel backend
 
+### Experimental SoloSpec performance comparison on GB200
+
+The [four-node GRPO recipe](../../../../examples/configs/recipes/llm/performance/grpo-nemotron35-lightning-30ba3b-4n4g-automodel-ep8-noncolocated-solospec.yaml) uses eight training GPUs and eight independent single-GPU rollout engines. It measures 20 steps on DAPO Math with 128 responses per step and a 4,096-token output cap. The adapter stays frozen while GRPO updates the shared BF16 policy.
+
+Install the [SoloSpec vLLM runtime](https://github.com/NVlabs/SoloSpec/tree/da016f3991ee90392d6876de5abee8eaa7bd7219/serving/vllm/nemotron-lightning) in each rollout worker environment. The stock vLLM 0.35.0 package lacks this method. Prepare the [public Lightning adapter](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-SoloSpec) with the upstream `prepare.py --chain` option and mount the resulting directory at `/models/solospec-chain` on each worker. LiteTree cannot return the selected-token log probabilities needed for GRPO in this build.
+
+Run each command in a separate allocation with the same GPU topology and runtime. Keep prefix caching off in both runs. Use different log directories to avoid combining their measurements.
+
+```bash
+recipe=examples/configs/recipes/llm/performance/grpo-nemotron35-lightning-30ba3b-4n4g-automodel-ep8-noncolocated-solospec.yaml
+uv run examples/run_grpo.py --config "$recipe" \
+  policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=0 \
+  logger.log_dir=logs/lightning-ar logger.wandb.name=lightning-ar
+uv run examples/run_grpo.py --config "$recipe" \
+  logger.log_dir=logs/lightning-solospec logger.wandb.name=lightning-solospec
+```
+
+Compare `timing/train/total_step_time` and generated tokens over the same steps after warmup. Check that only SoloSpec reports positive `train/vllm/spec_num_drafts`. Keep `policy.draft.enabled=false` and the default refit transport. The two NVFP4 training paths remain unsupported.
+
+### BF16 training on H100
+
 The recipe `examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml` trains [`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) with DAPO on math data using the Automodel training backend and colocated vLLM generation. It runs on 4 nodes of 8x H100 80GB and is also exercised as a nightly test (`tests/test_suites/llm/dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.sh`).
 
 ### Overview
