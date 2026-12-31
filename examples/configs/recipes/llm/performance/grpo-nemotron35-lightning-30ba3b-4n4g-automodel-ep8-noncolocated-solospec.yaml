@@ -25,6 +25,7 @@ policy:
         num_nodes: 2
         gpus_per_node: 4
     vllm_cfg:
+      load_format: auto  # Match startup weights in both runs.
       tensor_parallel_size: 1
       async_engine: true
       enforce_eager: false

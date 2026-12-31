@@ -4333,14 +4333,19 @@ def test_solospec_requires_one_gpu_per_engine(
         check_generation(config)
 
 
-def test_disabled_solospec_preserves_prefix_caching() -> None:
+def test_disabled_solospec_preserves_prefix_caching_and_startup_weights() -> None:
     config = deepcopy(basic_vllm_test_config)
     config["vllm_kwargs"]["speculative_config"] = {
         "method": "solospec",
         "num_speculative_tokens": 0,
     }
     config["vllm_cfg"]["enable_prefix_caching"] = True
+    config["vllm_cfg"]["load_format"] = "dummy"
     check_generation(config)
+    configured = configure_generation_config(
+        config, MagicMock(pad_token_id=0, eos_token_id=1)
+    )
+    assert configured["vllm_cfg"]["load_format"] == "dummy"
 
 
 def test_vllm_accepts_default_non_colocated_reload_refit():
