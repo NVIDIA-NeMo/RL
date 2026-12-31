@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Union, cast
 
 import torch
@@ -502,6 +502,44 @@ def get_first_index_that_differs(str1: str, str2: str) -> int:
     return min(len(str1), len(str2))
 
 
+# Stands in for a message's text, so its end can be found in a rendered conversation.
+_TEXT_MARKER = "NEMO_RL_TEXT_MARKER"
+
+
+def _get_current_turn_after_history_rewrite(
+    messages: Sequence[Mapping[str, Any]],
+    render: Callable[[Sequence[Mapping[str, Any]]], str],
+) -> Optional[str]:
+    """Get the last message's rendered text when the template rewrote earlier turns.
+
+    Only the text after the previous message's content is compared, because templates
+    such as Qwen3's drop the reasoning before that content once a new turn follows.
+
+    Args:
+        messages: Conversation up to and including the current message.
+        render: Applies the chat template to a list of messages.
+
+    Returns:
+        The current turn's text, or None if the previous message has no text to locate.
+    """
+    *history, previous, current = messages
+    content = previous.get("content")
+    marked_content = (
+        [
+            {**item, "text": _TEXT_MARKER} if item["type"] == "text" else item
+            for item in content
+        ]
+        if isinstance(content, list)
+        else _TEXT_MARKER
+    )
+    marked = [*history, {**previous, "content": marked_content}]
+    _, previous_marker, previous_tail = render(marked).rpartition(_TEXT_MARKER)
+    _, marker, tail = render([*marked, current]).rpartition(_TEXT_MARKER)
+    if not (previous_marker and marker):
+        return None
+    return tail[get_first_index_that_differs(previous_tail, tail) :]
+
+
 def _tokenize_preformatted_message_log(
     message_log: LLMMessageLogType,
     tokenizer: TokenizerType,
@@ -542,6 +580,9 @@ def get_formatted_message_log(
     chat_template_preapplied: bool = False,
 ) -> LLMMessageLogType:
     """Format and tokenize chat messages using the specified template.
+
+    Each turn keeps the text it had as the latest turn, even if the template later
+    rewrites it, e.g. to drop reasoning from history.
 
     Args:
         message_log: List of message dicts with 'role' and 'content' keys
@@ -632,22 +673,23 @@ def get_formatted_message_log(
             + message_log_strs[first_user_msg_id + 1 :]
         )
 
-    for i, message in enumerate(message_log_strs):
+    def _render(messages: Sequence[Mapping[str, Any]]) -> str:
         # If enabled, add_generation_prompt is only used on user messages to include
         # the assistant's generation prompt as part of the user message.
 
         # Only pass tools parameter if tools exist
         template_kwargs: dict[str, Any] = {
             "add_generation_prompt": add_generation_prompt
-            and message["role"] in ["user", "tool"],
+            and messages[-1]["role"] in ["user", "tool"],
             "tokenize": False,
         }
         if tools is not None:
             template_kwargs["tools"] = tools
 
-        formatted_message: str = tokenizer.apply_chat_template(  # type: ignore
-            message_log_strs[: i + 1], **template_kwargs
-        )
+        return tokenizer.apply_chat_template(messages, **template_kwargs)  # type: ignore
+
+    for i, message in enumerate(message_log_strs):
+        formatted_message = _render(message_log_strs[: i + 1])
 
         ## get the length of the previous message, excluding the eos token (if present)
         prev_message_len_no_eos: int = get_first_index_that_differs(
@@ -657,6 +699,14 @@ def get_formatted_message_log(
 
         ## pull out the chunk corresponding to the current message
         message_chunk = formatted_message[prev_message_len_no_eos:]
+
+        if not formatted_message.startswith(prev_formatted_message):
+            # The template rewrote an earlier turn, so message_chunk may repeat it.
+            current_turn = _get_current_turn_after_history_rewrite(
+                message_log_strs[: i + 1], _render
+            )
+            if current_turn is not None and message_chunk.endswith(current_turn):
+                message_chunk = current_turn
 
         # Debug: Print each message turn separately
         if debug:
