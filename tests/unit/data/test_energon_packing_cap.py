@@ -113,18 +113,14 @@ def test_loader_identity_records_task_encoder_packing_cap(
 
 
 @pytest.mark.mcore
-@pytest.mark.parametrize("algorithm", ["balanced_greedy_knapsack", "greedy_knapsack"])
-def test_task_encoder_balancing_delta(
-    monkeypatch: pytest.MonkeyPatch,
-    algorithm: str,
-) -> None:
+def test_task_encoder_balancing_delta(monkeypatch: pytest.MonkeyPatch) -> None:
     from nemo_rl.data.energon import sft_dataloader as module
 
     config = EnergonLoaderConfig(
         model_family="qwen",
         task_encoder={
             "packing": {
-                "name": algorithm,
+                "name": "balanced_greedy_knapsack",
                 "buffer_size": 10,
                 "options": {"balanced_knapsack_delta": 5},
             }
@@ -132,28 +128,21 @@ def test_task_encoder_balancing_delta(
     )
     monkeypatch.setattr(module.TASK_ENCODER_REGISTRY, "resolve_configured", Mock())
 
-    def build_encoder():
-        return module._task_encoder(
-            loader_config=config,
-            adapter=object(),
-            include_source_ids=True,
-            max_sequence_length=128,
-            tokenizer=object(),
-            only_unmask_final=False,
-            sequence_length_pad_multiple=8,
-        )
-
-    if algorithm == "balanced_greedy_knapsack":
-        build_encoder()
-        packer = module.TASK_ENCODER_REGISTRY.resolve_configured.return_value.call_args.kwargs[
+    module._task_encoder(
+        loader_config=config,
+        adapter=object(),
+        include_source_ids=True,
+        max_sequence_length=128,
+        tokenizer=object(),
+        only_unmask_final=False,
+        sequence_length_pad_multiple=8,
+    )
+    packer = (
+        module.TASK_ENCODER_REGISTRY.resolve_configured.return_value.call_args.kwargs[
             "packer"
         ]
-        assert packer.balanced_knapsack_delta == 5
-    else:
-        with pytest.raises(
-            ValueError, match="balanced_knapsack_delta is only supported"
-        ):
-            build_encoder()
+    )
+    assert packer.balanced_knapsack_delta == 5
 
 
 @pytest.mark.mcore

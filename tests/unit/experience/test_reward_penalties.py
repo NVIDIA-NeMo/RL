@@ -481,29 +481,6 @@ class TestPenalizeUnwantedTokens:
         counts = apply_reward_penalties([result], self.CFG)
         assert result["full_result"]["reward"] == 1.0
 
-    def test_unwanted_token_ids_must_be_explicit(self):
-        with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            resolve_reward_penalty_config(
-                {"penalize_unwanted_tokens": True}, _FakeTokenizer(eos_token_id=2)
-            )
-
-    def test_null_token_ids_requires_explicit_unwanted(self):
-        with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            resolve_reward_penalty_config(
-                {"penalize_unwanted_tokens": True, "token_ids": None},
-                _FakeTokenizer(eos_token_id=2),
-            )
-
-    def test_empty_unwanted_list_requires_explicit_unwanted(self):
-        with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            resolve_reward_penalty_config(
-                {
-                    "penalize_unwanted_tokens": True,
-                    "token_ids": {"unwanted": []},
-                },
-                _FakeTokenizer(eos_token_id=2),
-            )
-
     def test_missing_unwanted_direct_apply_raises(self):
         result = _make_result(
             reward=1.0,

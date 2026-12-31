@@ -482,6 +482,7 @@ class NemoRLChatEngine:
             rendered,
             resolve_prefix=self._capture.resolve_prefix,
             turn_end_token_ids=info["turn_end_token_ids"],
+            thinking_markers=info["thinking_markers"],
             max_model_len=info["max_model_len"],
             measure_only=extras.ng_measure,
         )

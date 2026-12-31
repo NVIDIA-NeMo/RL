@@ -21,6 +21,7 @@ Megatron-Bridge submodule moves the Megatron-LM pointer underneath us, so these 
 fail the moment upstream's own pin changes and the floor needs a second look.
 """
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -133,6 +134,40 @@ def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
     ), f"{package} must not be resolved in uv.lock"
 
 
+@pytest.mark.parametrize(
+    "dockerfile", ["docker/Dockerfile", "docker/Dockerfile.ngc_pytorch"]
+)
+def test_required_uv_version_matches_dockerfile(dockerfile: str) -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    specifiers = list(SpecifierSet(required))
+    assert len(specifiers) == 1 and specifiers[0].operator == "==", (
+        f"expected a single exact uv pin in pyproject.toml, got '{required}'"
+    )
+    installed = re.findall(
+        r"^ARG\s+UV_VERSION=([^\s#]+)",
+        (REPO_ROOT / dockerfile).read_text(),
+        re.MULTILINE,
+    )
+    assert installed == [specifiers[0].version], (
+        f"{dockerfile} installs uv {installed} but pyproject.toml requires '{required}'. "
+        f"Set both to the same version and run `uv lock` with it in the same commit."
+    )
+
+
+def test_install_docs_name_the_required_uv_version() -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    version = required.removeprefix("==")
+    docs = (REPO_ROOT / "docs/about/installation.md").read_text()
+    assert f"astral.sh/uv/{version}/install.sh" in docs and f"uv=={version}" in docs, (
+        f"docs/about/installation.md must install uv {version}, the version "
+        f"pyproject.toml requires"
+    )
+
+
 def test_torch_split_shims_are_still_needed() -> None:
     """Trip-wire: both shims exist only while an inference extra pins torch below 2.13."""
     pinned = [
@@ -165,8 +200,8 @@ def test_trtllm_rl_workarounds_are_still_needed() -> None:
     )
     assert ref == expected_ref, (
         "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
-        "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
-        "(nemo_rl/models/generation/trtllm/config.py): drop once "
+        "1. requires_kv_cache_manager_v1 and the in-flight update checks in "
+        "nemo_rl/config/validation/incompatible_checks/generation.py: drop once "
         "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
         "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
     )

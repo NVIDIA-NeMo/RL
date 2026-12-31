@@ -265,7 +265,9 @@ class _AdmittedRequests:
         return self._admitted.get(id(request))
 
 
-def _build_server(monkeypatch, serving_chat_kwargs, *, capture_requests=(), app=None):
+def _build_server(
+    monkeypatch, serving_chat_kwargs, *, capture_requests=(), app=None, tokenizer=None
+):
     """Run the real server setup and hand back the three consumer stubs."""
     _install_fake_vllm(monkeypatch)
 
@@ -277,7 +279,7 @@ def _build_server(monkeypatch, serving_chat_kwargs, *, capture_requests=(), app=
     }
     worker.llm = MagicMock(model_config="model-config", renderer="renderer")
     worker._http_engine_client = MagicMock(
-        model_config="http-model-config", renderer="http-renderer"
+        model_config="http-model-config", renderer=SimpleNamespace(tokenizer=tokenizer)
     )
     worker.llm_async_engine_args = MagicMock()
     worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
@@ -743,9 +745,17 @@ def test_capture_bypasses_upstream_route_encoding_without_changing_plain_request
 
 
 @pytest.mark.parametrize(
-    "capture_media,empty_prefix", [(False, False), (True, False), (False, True)]
+    "capture_media,prefix,expected_turn",
+    [
+        (False, [10, 77, 31, 2], [10, 77, 31, 2]),
+        (True, [10, 77, 31, 2], [10, 77, 31, 2]),
+        (False, [], [10, 31, 2]),
+        pytest.param(True, [10, 77, 80], [10, 77, 80, 31, 2], id="thinking-cutoff"),
+    ],
 )
-def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefix):
+def test_prefix_splice_remaps_image_once(
+    monkeypatch, capture_media, prefix, expected_turn
+):
     """Captured and ordinary requests must use the same final image positions."""
 
     @dataclass(frozen=True)
@@ -755,7 +765,7 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
         is_embed: object = None
 
     template_tokens = [10, 31, 2, 11, 18, 18, 12]
-    final_tokens = [10, 77, 31, 2, 11, 18, 18, 12]
+    image_offset = len(expected_turn) + 1
     prompt = {
         "prompt_token_ids": template_tokens,
         "mm_placeholders": {"image": [Span(4, 2)]},
@@ -775,7 +785,10 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
     captured = []
     admission = (
         SimpleNamespace(
-            mode="token_in", prev_len=4, request_replay=None, generation_cut=None
+            mode="token_in",
+            prev_len=len(prefix),
+            request_replay=None,
+            generation_cut=None,
         )
         if capture_media
         else None
@@ -818,7 +831,7 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
     monkeypatch.setattr(
         VllmAsyncGenerationWorkerImpl,
         "_resolve_admission_prefix",
-        lambda self, admission: [10, 77, 31, 2],
+        lambda self, admission: prefix,
     )
     monkeypatch.setattr(
         VllmAsyncGenerationWorkerImpl, "_capture_request_media", capture
@@ -826,13 +839,22 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
     monkeypatch.setattr(
         VllmAsyncGenerationWorkerImpl, "_begin_request_capture", MagicMock()
     )
-    renderers, _, _ = _build_server(monkeypatch, {})
-    renderer = renderers[0]
-    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
-    renderer.model_config = SimpleNamespace(max_model_len=64)
-    request = SimpleNamespace(
-        required_prefix_token_ids=[] if empty_prefix else [10, 77, 31, 2]
+    tokenizer = SimpleNamespace(
+        eos_token_id=2,
+        get_added_vocab=MagicMock(
+            return_value={
+                "<|im_start|>": 10,
+                "<think>": 77,
+                "</think>": 31,
+                "<|im_end|>": 2,
+            }
+        ),
     )
+    renderers, _, _ = _build_server(monkeypatch, {}, tokenizer=tokenizer)
+    renderer = renderers[0]
+    renderer.renderer = SimpleNamespace(tokenizer=tokenizer)
+    renderer.model_config = SimpleNamespace(max_model_len=64)
+    request = SimpleNamespace(required_prefix_token_ids=prefix)
     request.model_copy = lambda **kwargs: request
     result = asyncio.run(
         renderer.preprocess_chat(
@@ -845,14 +867,11 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
     )
 
     engine_prompt = result[1][0]
-    assert engine_prompt["prompt_token_ids"] == (
-        template_tokens if empty_prefix else final_tokens
-    )
-    assert engine_prompt["mm_placeholders"]["image"][0].offset == (
-        4 if empty_prefix else 5
-    )
+    tokenizer.get_added_vocab.assert_called_once_with()
+    assert engine_prompt["prompt_token_ids"] == [*expected_turn, 11, 18, 18, 12]
+    assert engine_prompt["mm_placeholders"]["image"][0].offset == (image_offset)
     if capture_media:
-        assert captured[0].items[0].placeholder_offset == 5
+        assert captured[0].items[0].placeholder_offset == image_offset
 
 
 @pytest.mark.parametrize("capture_media", [False, True])

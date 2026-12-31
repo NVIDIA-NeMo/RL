@@ -22,10 +22,6 @@ from typing import Any
 
 import ray
 
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-    normalize_vllm_refit_config,
-)
 from nemo_rl.utils.timer import Timer
 from nemo_rl.utils.weight_transfer_http import (
     G_VLLM_REFIT_FLUSH_PATH,
@@ -38,48 +34,10 @@ from nemo_rl.utils.weight_transfer_http import (
 )
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
-_REMOTE_SPARSE_TRANSPORTS = {
+REMOTE_SPARSE_TRANSPORTS = {
     "vllm_s3_sparse": "s3",
     "vllm_zmq_sparse": "zmq",
 }
-
-
-def validate_vllm_remote_sparse_refit(
-    config: VllmConfig,
-    *,
-    colocated: bool,
-    megatron_enabled: bool,
-) -> str | None:
-    """Validate the optional config and return its internal transport name."""
-    transport = config.get("refit_transport")
-    if transport is None:
-        return None
-    if transport not in _REMOTE_SPARSE_TRANSPORTS:
-        raise ValueError(f"Unsupported vLLM refit transport {transport!r}.")
-    vllm_cfg = config["vllm_cfg"]
-    refit_config = normalize_vllm_refit_config(config)
-    assert refit_config is not None
-    sparse_config = refit_config.sparse
-    if (
-        colocated
-        or not megatron_enabled
-        or vllm_cfg["precision"] == "fp8"
-        or vllm_cfg["kv_cache_dtype"].startswith("fp8")
-        or config.get("quant_cfg")
-        or config.get("real_quant")
-    ):
-        raise ValueError(
-            f"{transport} requires a non-colocated Megatron policy, BF16/FP16 "
-            "vLLM, and an unquantized rollout."
-        )
-    if transport == "vllm_s3_sparse" and not (
-        sparse_config.storage.s3_bucket and sparse_config.storage.s3_bucket.strip()
-    ):
-        raise ValueError(
-            "vllm_s3_sparse requires "
-            "policy.generation.refit_cfg.sparse.storage.s3_bucket."
-        )
-    return _REMOTE_SPARSE_TRANSPORTS[transport]
 
 
 class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):

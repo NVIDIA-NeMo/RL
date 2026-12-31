@@ -12,6 +12,7 @@ NUM_MINUTES=90
 USES_SANDBOX=1
 USES_OPENSANDBOX=1
 USE_GYM_CONTAINER=true
+SETUP_COMMAND="bash tools/install_gym_vllm_deps.sh"
 JOB_REAPER_COMMENT='{"OccupiedIdleGPUsJobReaper":{"exemptIdleTimeMins":"120","reason":"disproportionate_resource_requirement","description":"6-node GRPO with vLLM has long GPU-idle phases during Ray init and model loading"}}'
 # ===== END CONFIG =====
 

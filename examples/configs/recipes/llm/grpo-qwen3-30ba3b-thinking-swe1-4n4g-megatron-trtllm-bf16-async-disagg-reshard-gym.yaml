@@ -6,8 +6,6 @@ policy:
   generation:
     refit_transport: nccl_reshard
     trtllm_cfg:
-      in_flight_weight_updates: ${grpo.async_grpo.in_flight_weight_updates}
-      recompute_kv_cache_after_weight_updates: ${grpo.async_grpo.recompute_kv_cache_after_weight_updates}
       disagg_server:
         ctx_router: conversation
         gen_router: load_balancing

@@ -80,21 +80,6 @@ def replays_sampler_support(sampling_params: Optional[TrainingSamplingParams]) -
     )
 
 
-def check_top_p_has_top_k(top_k: int | None, top_p: float | None) -> None:
-    """Reject top-p without top-k: top-p alone does not bound the kept set.
-
-    Replaying the sampler's support needs the bound, since the captured head must
-    hold the whole kept set.
-    """
-    if _need_top_p_filtering(top_p) and not _need_top_k_filtering(top_k):
-        raise ValueError(
-            "top-p replay requires top_k: top_p < 1 requires a positive top_k "
-            f"(got top_p={top_p}, top_k={top_k}), since top-p alone does not bound "
-            "the set of tokens the trainer replays. See "
-            "docs/guides/sampler-replay.md#head-size-and-top-p"
-        )
-
-
 @torch.no_grad()
 def _apply_top_k_only_fn(
     logits: torch.Tensor,

@@ -58,17 +58,14 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
     role_overrides,
-    validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.distributed.worker_groups import RayWorkerGroup
     from nemo_rl.models.policy.lm_policy import Policy
     from nemo_rl.weight_sync.membership import RefitMembership
@@ -409,11 +406,9 @@ class MegatronDynamoEngineHandle:
 class MegatronDynamoGeneration(GenerationInterface):
     """The generation object for ``policy.generation.dynamo=true`` on the Megatron backend.
 
-    A sibling of ``MegatronGeneration``, not a subclass: ``resolve_generation_class``
-    picks it over ``MegatronGeneration`` when the switch is set. Instead of one
-    dedicated inference policy it owns one ``MegatronGeneration`` per prefill or
-    decode engine, each over its own virtual cluster on the nodes it takes and
-    built with ``skip_weight_load=True`` so its inference engine comes up at the
+    With Dynamo enabled, megatron_generation_cls selects this class.
+    It owns one MegatronGeneration per prefill or decode engine. Each engine
+    runs on its own virtual cluster and uses skip_weight_load=True to start at the
     first weight refit. An engine wider than a node takes whole nodes inside one
     pinned NVLink segment. Every engine has
     the layout the policy config gives plus its role's
@@ -450,41 +445,9 @@ class MegatronDynamoGeneration(GenerationInterface):
     copy drives refits and starts the engines' endpoints without being able to
     shut an engine or a service down.
 
-    Rollouts are still not posted to the frontend, so :meth:`validate_settings`
+    Rollouts are still not posted to the frontend, so configuration validation
     refuses the switch and ``generate_async`` raises.
     """
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Refuse ``policy.generation.dynamo=true`` until rollouts are served.
-
-        The Megatron backend's checks run first, then the engines' config is checked
-        so a shape the engines could never serve is named as such. Router replay
-        is refused next: the KV handoff moves a prompt's cache from a prefill to
-        a decode engine but not its routing-replay buffers. ``policy.quant_cfg``
-        is refused too: quantized engines are not supported. Any config is then
-        refused, because the prefill/decode engines are built, refit and
-        registered with the frontend, but nothing posts rollouts to it yet, and
-        the run would otherwise fail at its first generation.
-        """
-        MegatronGeneration.validate_settings(master_config)
-        validate_megatron_dynamo_generation(master_config.policy["generation"])
-        if router_replay_enabled(master_config.policy):
-            raise ValueError(
-                "policy.router_replay.enabled must be false when "
-                "policy.generation.dynamo=true: the KV handoff does not transfer "
-                "the prompt's routing-replay buffers."
-            )
-        if master_config.policy.get("quant_cfg") is not None:
-            raise ValueError(
-                "policy.quant_cfg must be unset when policy.generation.dynamo=true: "
-                "quantized prefill/decode engines are not supported."
-            )
-        raise NotImplementedError(
-            "policy.generation.dynamo=true is not served by MegatronGeneration yet: "
-            "the Megatron prefill/decode engines register with the frontend, but "
-            "nothing posts rollouts to it. Remove policy.generation.dynamo."
-        )
 
     def __init__(
         self,
@@ -543,7 +506,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         assert cluster is not None, "Megatron engines behind Dynamo need a cluster."
         # The state the weight synchronizer and setup read off a generation object.
         self._policy_config = config
-        # validate_megatron_dynamo_generation below checks it is a Megatron one.
         self.cfg = cast(MCoreGenerationConfig, config["generation"])
         self._dynamo_cfg = dynamo_cfg(self.cfg)
         # The frontend URL once the engines serve; the engines expose no HTTP server.
@@ -576,7 +538,6 @@ class MegatronDynamoGeneration(GenerationInterface):
         self._dynamo_frontend_urls: tuple[str, ...] = ()
         self._dynamo_fleet_ready = False
 
-        validate_megatron_dynamo_generation(self.cfg)
         roles, widths = plan_megatron_engines(self._policy_config, cluster.world_size())
         try:
             self._start_engines(roles, widths)

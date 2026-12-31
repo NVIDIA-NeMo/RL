@@ -123,7 +123,7 @@ dependencies = [
   # libcudart.so.12), which breaks on cu13 containers. Upstream now also
   # publishes a cu13 variant as a separate distribution name
   # `mooncake-transfer-engine-cuda13` (same `mooncake/` import namespace,
-  # store.so linked against libcudart.so.13). Resolve from PyPI rather
+  # store extension linked against libcudart.so.13). Resolve from PyPI rather
   # than the GitHub release URL — the wheel is byte-identical (verified
   # sha256), and PyPI's CDN is far more reliable than github releases
   # from compute nodes.
@@ -131,12 +131,9 @@ dependencies = [
   # build-container runner is aarch64 (uv reports aarch64-unknown-linux-gnu),
   # so the marker must include aarch64 — otherwise mooncake is silently
   # excluded from the resolution during the Docker build.
-  # NOTE: 0.3.13.post1 is the latest release on PyPI as of this bump, but still
-  # vendors golang.org/x/net v0.55.0 (confirmed via strings on libetcd_wrapper.so) --
-  # one version behind the fix for a known dependency vulnerability. This bump
-  # narrows the gap (v0.48.0 -> v0.55.0) but does not fully close it; re-check
-  # when a newer release ships.
-  "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  # NOTE: the 0.3.14 wheel bundles its own OpenSSL 1.1.1k, zeromq, libsodium,
+  # openpgm and libunwind; docker/install_mooncake.sh does not rebuild them.
+  "mooncake-transfer-engine-cuda13==0.3.14 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 # NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
@@ -445,7 +442,7 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd545
 # AnyQuantizer containers when toggling DDP hooks. Also finds GroupedLinear expert
 # weights on Transformer Engine 2.21+, which passes no bias inputs when bias=False.
 nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
-nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.7.0" }
+nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", rev = "ebf0352a82ca5699148ea10bec2b8eedd121e382" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
 flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
@@ -493,6 +490,9 @@ explicit = true
 
 [tool.uv]
 managed = true
+# Same uv everywhere: uv.lock is written and checked by one version, the one the image installs
+# (UV_VERSION in docker/Dockerfile*). Bump them together and relock in the same PR.
+required-version = "==0.13.6"
 environments = [
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'",
   "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'aarch64'",
@@ -654,6 +654,7 @@ constraint-dependencies = [
   "soupsieve>=4.1.3",                         # Security fix floor (transitive)
   "dnspython>=2.9.2",                         # Security fix floor (transitive)
   "msgpack>=1.2.4",                           # Security fix floor (transitive)
+  "diskcache>=5.6.4",                         # Off the scanner-flagged 5.6.3; same code, no upstream fix yet
 ]
 
 # NOTE: do not exclude `nvidia-cutlass-dsl-libs-base` again. The 4.5.x workaround for

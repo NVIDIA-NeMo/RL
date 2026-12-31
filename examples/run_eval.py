@@ -16,13 +16,14 @@ import argparse
 import os
 import pprint
 import sys
+from typing import Any, cast
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.datasets import AllTaskProcessedDataset, load_eval_dataset
 from nemo_rl.data.datasets.eval_datasets import _is_multimodal_dataset
 from nemo_rl.data.datasets.response_datasets import load_response_dataset
@@ -102,9 +103,10 @@ def main():
         print(f"Overrides: {override_conf}")
         config = OmegaConf.merge(config, override_conf)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    config = MasterConfig.model_validate(config)
-    check_unsupported_feature(config, entrypoint=EntryPoint.EVAL)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(
+        config, entrypoint=EntryPoint.EVAL, config_type=MasterConfig
+    )
     print("Applied CLI overrides")
 
     # Print config

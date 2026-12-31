@@ -16,13 +16,13 @@ import datetime
 import gc
 import logging
 import os
-import re
 import time
 import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Iterator, Optional, TypeVar, cast
+from functools import cached_property
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar, cast
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
@@ -63,6 +64,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
+    GroupTokenMeanReduction,
     LossFunction,
     get_objective_reduction,
 )
@@ -74,6 +76,8 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -93,6 +97,11 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+)
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    convert_calibration_to_vllm_format,
+    get_hf_attention_prefixes,
+    get_vllm_qkv_scale_names,
 )
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
@@ -168,8 +177,6 @@ from nemo_rl.models.policy.trainer_warmup import (
 )
 from nemo_rl.models.policy.utils import (
     broadcast_hf_buckets_via_distributed_impl,
-    connect_rollout_engines_from_distributed,
-    disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
     is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
@@ -206,7 +213,6 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     _extract_layer_name,
     _extract_layer_prefix,
     build_nccl_reshard_refit_info,
-    is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
 )
 
@@ -2380,7 +2386,8 @@ class MegatronPolicyWorkerImpl(
             _raise_if_no_survivors(global_valid_toks)
 
         # Under in-loss filtering the token and sequence counts are survivors.
-        n_true = state["objective_reduction"].loss_divisor(
+        objective_reduction = state["objective_reduction"]
+        n_true = objective_reduction.loss_divisor(
             global_valid_toks=global_valid_toks,
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=to_reduce[2],
@@ -2406,6 +2413,17 @@ class MegatronPolicyWorkerImpl(
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
+            )
+        # The shared rescale divides the summed indexer gradient by prompt-group count.
+        # Use weighted response-token mass for the indexer, as in streaming global_token_mean.
+        if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid", "ssa"):
+            indexer_denominator = torch.where(
+                global_valid_toks > 0, global_valid_toks, 1.0
+            )
+            self._scale_dsa_indexer_param_grads(
+                float((n_safe / indexer_denominator).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3664,6 +3682,20 @@ class MegatronPolicyWorkerImpl(
             if main_grad is not None:
                 main_grad.mul_(factor)
 
+    def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
+        """Scale sparse attention indexer gradients to the response-token denominator."""
+        if factor == 1.0:
+            return
+        for name, param in self.model.named_parameters():
+            if "indexer" not in name.split(".") or not param.requires_grad:
+                continue
+            # MTP and draft groups handle their own gradient scaling.
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) is not None:
+                continue
+            main_grad = getattr(param, "main_grad", None)
+            if main_grad is not None:
+                main_grad.mul_(factor)
+
     def _get_model_config(self):
         """Get the underlying model config (handle Float16Module wrapper)."""
         model = self.model
@@ -3850,6 +3882,19 @@ class MegatronPolicyWorkerImpl(
             self.zmq_socket.setsockopt(zmq.SNDTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
             self.zmq_socket.setsockopt(zmq.RCVTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
 
+    @cached_property
+    def _fp8_kv_attention_prefixes(self) -> dict[str, str]:
+        tasks = self.refit_conversion_tasks
+        if tasks is None:
+            tasks = self._build_refit_conversion_tasks()
+        prefixes = get_hf_attention_prefixes(tasks)
+        if not prefixes:
+            raise ValueError(
+                "FP8 KV calibration found no language-model linear_qkv weights. "
+                "For MLA, use kv_cache_dtype='auto'."
+            )
+        return prefixes
+
     def _iter_params_with_optional_kv_scales(
         self,
         kv_scales: Optional[dict[str, float]] = None,
@@ -3869,10 +3914,6 @@ class MegatronPolicyWorkerImpl(
         sets it False: the engine keeps draft weights via
         ``enable_draft_weights_cpu_backup`` rather than receiving them.
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            get_vllm_qkv_scale_names,
-        )
-
         if conversion_tasks is None:
             # Default to the full conversion tasks
             conversion_tasks = self.refit_conversion_tasks
@@ -3918,18 +3959,17 @@ class MegatronPolicyWorkerImpl(
             use_fp8_kv_cache = (
                 "vllm_cfg" in generation_cfg
                 and "kv_cache_dtype" in generation_cfg["vllm_cfg"]
-                and generation_cfg["vllm_cfg"]["kv_cache_dtype"].startswith("fp8")
+                and generation_cfg["vllm_cfg"]["kv_cache_dtype"]
+                in REFITTABLE_FP8_KV_CACHE_DTYPES
             )
 
         if not use_fp8_kv_cache:
             return
 
         # Append KV (and potentially Q) scale entries to match metadata.
-        num_layers = self.megatron_bridge.transformer_config.num_layers
         keys: list[str] = []
-        for layer_idx in range(num_layers):
-            scale_names = get_vllm_qkv_scale_names(layer_idx)
-            keys.extend(scale_names.values())
+        for prefix in self._fp8_kv_attention_prefixes.values():
+            keys.extend(get_vllm_qkv_scale_names(prefix).values())
 
         for param_name in keys:
             if kv_scales and param_name in kv_scales:
@@ -4044,47 +4084,6 @@ class MegatronPolicyWorkerImpl(
             worker_state=state,
             weight_version=state["weight_version"],
         )
-
-    @torch.no_grad()
-    @wrap_with_nvtx_name(
-        "megatron_policy_worker/connect_sglang_rollout_engines_distributed"
-    )
-    def connect_sglang_rollout_engines_distributed(
-        self,
-        *,
-        rollout_engines: list,
-        engine_gpu_counts: list[int],
-        group_name: Optional[str] = None,
-    ) -> None:
-        """Bring up the trainer-rank-0 NCCL group for SGLang disaggregate refit.
-
-        Only trainer rank 0 broadcasts to SGLang, so only rank 0 owns the
-        torch process group. Other ranks return immediately. Calling this
-        again after engines recover destroys the stale group first.
-        """
-        if self.rank != 0:
-            return
-
-        state = self._refit_transport_state("sglang_dist")
-        if group_name is not None:
-            state["group_name"] = group_name
-        state.setdefault("group_name", "nemo_rl_sglang")
-
-        if state.get("group") is not None:
-            disconnect_rollout_engines_from_distributed(
-                group_name=state["group_name"],
-                model_update_group=state["group"],
-                rollout_engines=state.get("engines", []),
-            )
-            state["group"] = None
-            state["engines"] = []
-
-        state["group"] = connect_rollout_engines_from_distributed(
-            group_name=state["group_name"],
-            rollout_engines=list(rollout_engines),
-            engine_gpu_counts=list(engine_gpu_counts),
-        )
-        state["engines"] = list(rollout_engines)
 
     @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/update_weights_to_sglang_distributed")
@@ -4232,7 +4231,7 @@ class MegatronPolicyWorkerImpl(
           - ``virtual_pipeline_model_parallel_size`` (interleaved PP)
           - ``account_for_embedding_in_pipeline_split``
           - ``account_for_loss_in_pipeline_split``
-        These cases are checked in check_nccl_reshard_refit_support function.
+        Configuration validation rejects these layouts before worker setup.
         """
         # Read from the runtime model's config rather than the bridge's
         # default — the user's per-stage layout overrides
@@ -4916,6 +4915,8 @@ class MegatronPolicyWorkerImpl(
             and not self.optimizer_cpu_offload
             and self.offload_optimizer_for_logprob
         ):
+            if self._async_checkpoint_cuda_cache_active:
+                self.finalize_async_save(release_cuda_cache=True)
             self.move_optimizer("cpu")
 
         # No teacher projection happens during logprob inference, so the head can
@@ -4978,7 +4979,7 @@ class MegatronPolicyWorkerImpl(
                 "reuse_grad_buf_for_mxfp8_param_ag=False"
             )
 
-        self.finalize_async_save()
+        self.finalize_async_save(release_cuda_cache=True)
         # eval may materialize model-specific caches; do it before CPU offload.
         self.model.eval()
         state["offloaded"] = True
@@ -5025,6 +5026,8 @@ class MegatronPolicyWorkerImpl(
 
     def finish_inference(self) -> None:
         """Offload model params to CPU after inference. Only used in PPO."""
+        if self._async_checkpoint_cuda_cache_active:
+            self.finalize_async_save(release_cuda_cache=True)
         # MambaMixer.eval() recomputes and caches a state transition decay,
         # -torch.exp(self.A_log.float()). Set the model in inference mode
         # before offloading the model parameters (including self.A_log).
@@ -5104,15 +5107,24 @@ class MegatronPolicyWorkerImpl(
             and generation_cfg.get("refit_transport") == "nccl_reshard"
         )
 
+    def _should_offload_optimizer_for_refit(self) -> bool:
+        return bool(
+            hasattr(self, "optimizer")
+            and self.optimizer is not None
+            and not self.optimizer_cpu_offload
+            and self.offload_optimizer_for_refit
+        )
+
     @wrap_with_nvtx_name("megatron_policy_worker/offload_before_refit")
     def offload_before_refit(self):
         """Offload optimizer state and buffers that are safe to release."""
         self._release_opd_full_teacher_lm_head()
+        should_offload_optimizer = self._should_offload_optimizer_for_refit()
         # An in-flight async checkpoint keeps references to the CUDA tensors in
         # its sharded state dict until the write is finalized. Offloading swaps
         # those tensors for CPU storage, so the checkpoint references would keep
         # the old CUDA storage alive and defeat the offload.
-        self.finalize_async_save()
+        self.finalize_async_save(release_cuda_cache=should_offload_optimizer)
 
         no_grad = torch.no_grad()
         no_grad.__enter__()
@@ -5143,12 +5155,7 @@ class MegatronPolicyWorkerImpl(
             clear_transient_megatron_caches(self.model)
 
         torch.randn(1).cuda()  # wake up torch allocator
-        if (
-            hasattr(self, "optimizer")
-            and self.optimizer is not None
-            and not self.optimizer_cpu_offload
-            and self.offload_optimizer_for_refit
-        ):
+        if should_offload_optimizer:
             self.move_optimizer("cpu")
 
         gc.collect()
@@ -5165,13 +5172,6 @@ class MegatronPolicyWorkerImpl(
     @wrap_with_nvtx_name("megatron_policy_worker/offload_after_refit")
     def offload_after_refit(self):
         """Offload as much as possible on the CPU."""
-        # Finalize before replacing model-buffer storage. With cached NVRx async
-        # saves, the persistent writer otherwise retains CUDA IPC handles to the
-        # old storage after the model is moved to CPU.
-        self.finalize_async_save()
-
-        no_grad = torch.no_grad()
-        no_grad.__enter__()
         keep_shared_buffer = self._uses_mxfp8_overlap_shared_param_buffer()
         # Non-reshard colocated serves both models from the same param buffers.
         generation_cfg = self.cfg.get("generation")
@@ -5182,6 +5182,14 @@ class MegatronPolicyWorkerImpl(
             and self.inference_model is None
             and self._colocated_reshard_plan is None
         )
+        move_params = not (keep_shared_buffer or keep_params_for_generation)
+        # Finalize before replacing model-buffer storage. With cached NVRx async
+        # saves, the persistent writer otherwise retains CUDA IPC handles to the
+        # old storage after the model is moved to CPU.
+        self.finalize_async_save(release_cuda_cache=move_params)
+
+        no_grad = torch.no_grad()
+        no_grad.__enter__()
         # MambaMixer.eval() recomputes and caches a state transition decay,
         # -torch.exp(self.A_log.float()). Set the model in inference mode
         # before offloading the model parameters (including self.A_log).
@@ -5189,7 +5197,7 @@ class MegatronPolicyWorkerImpl(
         self.model = self.move_model(
             self.model,
             "cpu",
-            move_params=not (keep_shared_buffer or keep_params_for_generation),
+            move_params=move_params,
             move_grads=not keep_shared_buffer,
         )
         torch.randn(1).cuda()  # wake up torch allocator
@@ -5302,7 +5310,7 @@ class MegatronPolicyWorkerImpl(
 
         original_save_path = self.mcore_state.cfg.checkpoint.save
         is_async = self.mcore_state.cfg.checkpoint.async_save
-        if is_async and self._requires_nvrx_cuda_cache_release():
+        if is_async and self._uses_nvrx_cuda_ipc_cache():
             # Set this before saving so an exception path can still tear down a
             # writer that may already have received CUDA IPC handles.
             self._async_checkpoint_cuda_cache_active = True
@@ -5393,39 +5401,36 @@ class MegatronPolicyWorkerImpl(
         finally:
             self.mcore_state.cfg.checkpoint.save = original_save_path
 
-    def _requires_nvrx_cuda_cache_release(self) -> bool:
-        """Whether checkpoint finalization must also drop cached CUDA IPC handles."""
+    def _uses_nvrx_cuda_ipc_cache(self) -> bool:
+        """Whether async saves cache CUDA IPC handles in the persistent NVRx writer."""
         ckpt_cfg = self.mcore_state.cfg.checkpoint
-        generation_cfg = self.cfg.get("generation") or {}
-        colocated_cfg = generation_cfg.get("colocated") or {}
         return bool(
             ckpt_cfg.async_save
             and getattr(ckpt_cfg, "use_persistent_ckpt_worker", False)
             and getattr(ckpt_cfg, "ckpt_assume_constant_structure", False)
             and not getattr(ckpt_cfg, "async_ckpt_use_cpu_shm", False)
-            and colocated_cfg.get("enabled", False)
         )
 
-    def finalize_async_save(self):
-        """Finalize an async write and release unsafe colocated CUDA IPC caches.
+    def finalize_async_save(self, *, release_cuda_cache: bool = False):
+        """Finalize an async write and optionally release cached CUDA IPC handles.
 
         NVRx constant-structure saves cache CUDA tensor handles in the persistent
-        writer. That is safe while model/optimizer storage stays fixed, but a
-        colocated policy replaces that storage during CPU offload. In that case,
-        close the completed writer and invalidate its training-side cache; NVRx
-        starts a fresh persistent writer lazily for the next checkpoint.
+        writer. Callers about to replace model or optimizer GPU storage pass
+        ``release_cuda_cache=True`` to close the completed writer and clear its
+        training-side cache; NVRx starts a fresh writer lazily on the next save.
         """
-        release_cuda_cache = bool(
-            self._async_checkpoint_cuda_cache_active
-            and self._requires_nvrx_cuda_cache_release()
+        should_release_cuda_cache = bool(
+            release_cuda_cache
+            and self._async_checkpoint_cuda_cache_active
+            and self._uses_nvrx_cuda_ipc_cache()
         )
         maybe_finalize_async_save(
             self.mcore_state,
             ckpt_cfg=self.mcore_state.cfg.checkpoint,
             blocking=True,
-            terminate=release_cuda_cache,
+            terminate=should_release_cuda_cache,
         )
-        if release_cuda_cache:
+        if should_release_cuda_cache:
             FileSystemWriterAsync.cleanup_tensor_caches()
             gc.collect()
             torch.cuda.ipc_collect()
@@ -5446,14 +5451,6 @@ class MegatronPolicyWorkerImpl(
             )
         ckpt_cfg = self.mcore_state.cfg.checkpoint
         if not ckpt_cfg.async_save or is_empty_async_queue(self.mcore_state):
-            return True
-        if (
-            self._async_checkpoint_cuda_cache_active
-            and self._requires_nvrx_cuda_cache_release()
-        ):
-            # The colocated CUDA IPC cache must be released with the write; keep
-            # the blocking path for that case.
-            self.finalize_async_save()
             return True
         maybe_finalize_async_save(self.mcore_state, ckpt_cfg=ckpt_cfg, blocking=False)
         return is_empty_async_queue(self.mcore_state)
@@ -5526,8 +5523,8 @@ class MegatronPolicyWorkerImpl(
     ) -> dict[str, Any]:
         """One-shot calibration of Q/K/V activation scales (for FP8 KV cache).
 
-        - Captures each layer's `query_key_value` output through forward hooks, splits Q/K/V, and computes percentile amax.
-        - In parallel (DP/TP/PP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
+        - Captures Q/K/V inputs to each mapped `core_attention` and computes percentile amax.
+        - In parallel (DP/TP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
         - By default only returns and saves K/V scales, optionally returns Q.
 
         Args:
@@ -5540,11 +5537,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
             { "format": "fp8", "percentile": float, "margin": float,
-              "layers": { layer_name: {"k_scale": float, "v_scale": float[, "q_scale": float] } } }
+              "layers": { vllm_scale_param_name: float } }
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            convert_calibration_to_vllm_format,
-        )
 
         # Allow overriding FP8 max for Q, K, V via environment variables for ease of testing.
         # Defaults align with FP8 e4m3 max magnitude.
@@ -5568,18 +5562,18 @@ class MegatronPolicyWorkerImpl(
         layer_to_samples_v: dict[str, list[float]] = defaultdict(list)
         hook_handles = []
 
-        def _extract_layer_key(module_name: str) -> str:
-            # Expected format: "module.decoder.layers.<idx>.self_attention.query_key_value"
-            m = re.search(r"module\.decoder\.layers\.(\d+)", module_name)
-            if m is not None:
-                return f"layer_{m.group(1)}"
-            return module_name
+        attention_prefixes = {
+            f"{name}.core_attention": prefix
+            for name, prefix in self._fp8_kv_attention_prefixes.items()
+        }
 
         # Hook to capture q/k/v after q/k norm and RoPE
-        def _pre_hook_builder_core_attention(module_name: str):
-            layer_key = _extract_layer_key(module_name)
-
-            def _pre_hook(module, inputs):
+        def _pre_hook_builder_core_attention(
+            layer_key: str,
+        ) -> Callable[[torch.nn.Module, tuple[torch.Tensor, ...]], None]:
+            def _pre_hook(
+                _module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]
+            ) -> None:
                 args = inputs if isinstance(inputs, (tuple, list)) else (inputs,)
                 if len(args) == 1 and isinstance(args[0], (tuple, list)):
                     args = args[0]
@@ -5602,11 +5596,11 @@ class MegatronPolicyWorkerImpl(
 
         matched_modules = []
         # Try to register forward_pre_hook on core_attention first
-        for name, module in self.model.named_modules():
-            if "self_attention.core_attention" in name:
+        for name, module in unwrap_model(self.model).named_modules():
+            if name in attention_prefixes:
                 try:
                     handle = module.register_forward_pre_hook(
-                        _pre_hook_builder_core_attention(name)
+                        _pre_hook_builder_core_attention(attention_prefixes[name])
                     )
                     hook_handles.append(handle)
                     matched_modules.append((name, module.__class__.__name__, "pre"))
@@ -5684,6 +5678,9 @@ class MegatronPolicyWorkerImpl(
             layer_to_pamax = dict(merged)
         else:
             layer_to_pamax = local_layer_to_pamax
+
+        if missing := set(attention_prefixes.values()) - layer_to_pamax.keys():
+            raise RuntimeError(f"No FP8 KV calibration samples for {sorted(missing)}")
 
         # Compute scale (symmetric quantization): scale = pamax / fp8_max
         result_layers = {}

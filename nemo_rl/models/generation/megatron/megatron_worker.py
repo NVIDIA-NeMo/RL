@@ -99,6 +99,7 @@ from nemo_rl.models.generation.megatron.utils import (
     resolve_torch_dtype,
     sample_vision_tensors,
 )
+from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
 from nemo_rl.models.megatron.memory_saver import (
     HAVE_TORCH_MEMORY_SAVER,
     pause_inference_weights,
@@ -1439,7 +1440,8 @@ class MegatronGenerationMixin:
                 dp_client,
                 staging_partition=staging_partition,
                 capture_media=capture_media,
-            )
+            ),
+            thinking_markers=thinking_marker_ids(self.tokenizer),
         )
         engine.prompt_preparer = prompt_preparer
         self._request_prompt_preparer = prompt_preparer
@@ -2692,6 +2694,9 @@ class MegatronGenerationRefitMixin:
             dst_rank_offset=0,
             execution_batch_bytes=execution_batch_bytes,
         )
+        # The checkpoint writer may still hold handles to the buffers freed below.
+        if self._async_checkpoint_cuda_cache_active:
+            self.finalize_async_save(release_cuda_cache=True)
         # Offload training model.
         self.model = self.move_model(
             self.model, "cpu", move_params=True, move_grads=False

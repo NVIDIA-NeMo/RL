@@ -470,6 +470,139 @@ def test_real_quant_moe_rejects_unhandled_reload_backends() -> None:
 
 
 @pytest.mark.vllm
+@pytest.mark.parametrize("weight_only", [True, False])
+@pytest.mark.parametrize("kind", ["linear", "moe"])
+def test_real_quant_w4a16_layers_process_without_input_scales(
+    kind: str, weight_only: bool
+) -> None:
+    # Optional native dependencies are installed only in the vLLM test environment.
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+
+    from nemo_rl.modelopt.models.generation import (
+        vllm_quant_patch as patch_mod,
+    )
+
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+    if kind == "linear":
+        method = object.__new__(ModelOptLinearMethod)
+        method.spec = types.SimpleNamespace(activation=None if weight_only else "a4")
+        scale_names = ("input_scale",)
+    else:
+        method = object.__new__(ModelOptNvFp4FusedMoE)
+        method.use_a16 = weight_only
+        scale_names = ("w13_input_scale", "w2_input_scale")
+    # vLLM registers these for W4A16 too; weight-only exports never send them.
+    for name in scale_names:
+        layer.register_parameter(
+            name, torch.nn.Parameter(torch.ones(1), requires_grad=False)
+        )
+    processed = []
+    method.process_weights_after_loading = lambda target: processed.append(
+        target.weight.clone()
+    )
+    layer.quant_method = method
+    record_metadata_for_reloading(layer)
+    patch_mod._skip_unsent_w4a16_input_scales(layer)
+
+    for value in (2.0, 3.0):
+        initialize_layerwise_reload(layer)
+        layer.weight.weight_loader(layer.weight, torch.full((2,), value))
+        # W4A16 must process as soon as its weights arrive, releasing buffered
+        # inputs; W4A4 still waits for its input scales.
+        assert len(processed) == (1 if weight_only else 0)
+        if not weight_only:
+            for name in scale_names:
+                param = getattr(layer, name)
+                param.weight_loader(param, torch.ones(1))
+            assert len(processed) == 1
+        finalize_layerwise_reload(layer, None)
+        assert len(processed) == 1
+        torch.testing.assert_close(processed.pop(), torch.full((2,), value))
+        torch.testing.assert_close(layer.weight, torch.full((2,), value))
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("weight_only", [True, False])
+@pytest.mark.parametrize("kind", ["linear", "gated_moe", "moe"])
+def test_real_quant_reload_counts_match_exported_tensors(
+    kind: str, weight_only: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare vLLM's own reload count with the tensors the exporter sends."""
+    # Optional native dependencies are installed only in the vLLM test environment.
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        get_layerwise_info,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.reload.utils import get_layer_size
+
+    from nemo_rl.modelopt.models.generation import (
+        vllm_quant_patch as patch_mod,
+    )
+
+    # One tensor-parallel rank, without initializing vLLM's process groups.
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    algo = "W4A16_NVFP4" if weight_only else "NVFP4"
+    config = modelopt.ModelOptNvFp4Config(algo, is_checkpoint_nvfp4_serialized=True)
+    layer = torch.nn.Module()
+    if kind == "linear":
+        # Kernel selection needs a GPU and does not register tensors.
+        monkeypatch.setattr(modelopt, "select_linear_kernel", lambda *a, **k: None)
+        monkeypatch.setattr(modelopt, "expose_input_quant_key", lambda *a: None)
+        method = modelopt.build_linear_method(config, algo, "")
+        method.create_weights(
+            layer, 32, [16], 32, 16, torch.bfloat16, weight_loader=lambda *a: None
+        )
+        prefixes = ("",)
+    else:
+        # Bypass backend selection, which needs a GPU; create_weights is vLLM's own.
+        method = object.__new__(modelopt.ModelOptNvFp4FusedMoE)
+        method.quant_config = config
+        method.moe = types.SimpleNamespace(is_act_and_mul=kind == "gated_moe")
+        method.use_a16 = weight_only
+        method.use_global_sf = False
+        method.create_weights(
+            layer, 2, 32, 32, torch.bfloat16, weight_loader=lambda *a: None
+        )
+        prefixes = ("w13_", "w2_")
+    layer.quant_method = method
+
+    sent = ("weight", "weight_scale", "weight_scale_2")
+    if not weight_only:
+        sent += ("input_scale",)
+    expected = sum(getattr(layer, p + s).numel() for p in prefixes for s in sent)
+    if weight_only:
+        assert get_layer_size(layer) > expected, (
+            "vLLM no longer counts unsent W4A16 tensors; can "
+            "_skip_unsent_w4a16_input_scales be removed?"
+        )
+    else:
+        assert get_layer_size(layer) == expected
+
+    record_metadata_for_reloading(layer)
+    for _ in range(2):
+        patch_mod._skip_unsent_w4a16_input_scales(layer)
+    initialize_layerwise_reload(layer)
+    try:
+        assert get_layerwise_info(layer).load_numel_total == expected
+    finally:
+        finalize_layerwise_reload(layer, None)
+
+
+@pytest.mark.vllm
 @pytest.mark.parametrize("backend", ["FLASHINFER_CUTLASS", "HPC"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_real_quant_fp8_moe_scales_survive_native_reload(
@@ -604,16 +737,18 @@ def test_real_quant_worker_prepares_unwrapped_model_after_load(monkeypatch):
         self.model_runner.model = types.SimpleNamespace(unwrap=lambda: model)
 
     monkeypatch.setattr(NixlVllmWorker, "load_model", fake_load_model)
-    monkeypatch.setattr(
-        patch_mod,
-        "_preserve_moe_reload_scales",
-        lambda target: calls.append(("_preserve_moe_reload_scales", target)),
-    )
+    for name in ("_skip_unsent_w4a16_input_scales", "_preserve_moe_reload_scales"):
+        monkeypatch.setattr(
+            patch_mod,
+            name,
+            lambda target, name=name: calls.append((name, target)),
+        )
 
     worker.load_model(load_dummy_weights=True)
 
     assert calls == [
         ("load", True),
+        ("_skip_unsent_w4a16_input_scales", model),
         ("_preserve_moe_reload_scales", model),
     ]
 
