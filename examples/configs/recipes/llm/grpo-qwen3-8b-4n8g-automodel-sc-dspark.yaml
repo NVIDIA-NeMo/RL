@@ -1,0 +1,22 @@
+defaults: grpo-qwen3-8b-4n8g-automodel-sc.yaml
+policy:
+  draft:
+    enabled: true
+    model_name: deepseek-ai/dspark_qwen3_8b_block7
+    speculator_type: "dspark"
+    loss_weight: 1.0
+    num_anchors: 32
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    loss_decay_gamma: 4.0
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: "dspark"
+        model: ${policy.draft.model_name}
+        num_speculative_tokens: 7
+        attention_backend: "FLASH_ATTN"
+        draft_sample_method: "probabilistic"
+logger:
+  wandb:
+    name: grpo-qwen3-8b-4n8g-automodel-sc-dspark

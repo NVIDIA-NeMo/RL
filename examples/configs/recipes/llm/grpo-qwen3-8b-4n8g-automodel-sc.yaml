@@ -1,0 +1,50 @@
+defaults: grpo-qwen3-8b-4n8g-automodel.yaml
+# Full-batch LA0 control for online draft co-training with run_single_controller.py.
+grpo:
+  async_grpo: null
+  max_num_steps: 100
+  val_at_end: true
+
+policy:
+  # Bound the vocabulary-sized log-softmax workspace on long responses.
+  logprob_chunk_size: 2048
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
+  automodel_cfg:
+    tensor_parallel_size: 1
+  dynamic_batching:
+    enabled: false
+  generation:
+    vllm_cfg:
+      async_engine: true
+      tensor_parallel_size: 2
+      gpu_memory_utilization: 0.72
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 2
+        gpus_per_node: 8
+
+data_plane:
+  enabled: true
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_val_prompts: 256
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+
+checkpointing:
+  checkpoint_dir: results/${logger.wandb.name}
+  keep_top_k: 1
+  metric_name: null
+  save_data_plane: true
+
+logger:
+  log_dir: logs/${logger.wandb.name}
+  wandb:
+    project: nemo-rl-automodel-sc-speculative
+    name: grpo-qwen3-8b-4n8g-automodel-sc

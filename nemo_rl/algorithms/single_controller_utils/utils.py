@@ -24,6 +24,7 @@ import torch
 from tensordict import TensorDict
 
 from nemo_rl.algorithms.metric_utils import REWARD_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.algorithms.utils import finalize_draft_ratio_metrics
 from nemo_rl.data_plane import KVBatchMeta
 
 if TYPE_CHECKING:
@@ -46,6 +47,7 @@ _MB_METRIC_MAX: frozenset[str] = frozenset(
 _MB_METRIC_MEAN: frozenset[str] = frozenset(
     {
         "lr",
+        "draft_lr",
         "wd",
         "reward",
         "global_valid_seqs",
@@ -113,6 +115,7 @@ def aggregate_step_metrics(train_result: dict[str, Any]) -> dict[str, Any]:
     for reason, count in train_result.get("route_fallback_counts", {}).items():
         metrics[f"routed_experts_deferred_fallback/{reason}"] = float(count)
 
+    finalize_draft_ratio_metrics(metrics)
     return metrics
 
 

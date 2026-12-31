@@ -123,7 +123,6 @@ def test_rejects_unsupported_lora_refit(
         ("policy.automodel_cfg.sequence_parallel", True),
         ("policy.tokenizer.use_processor", True),
         ("grpo.deduplicate_multimodal_data", True),
-        ("policy.draft.enabled", True),
         ("policy.quant_cfg", "fp8"),
         ("policy.precision", "float16"),
     ],
@@ -570,3 +569,90 @@ def test_dapo_rejects_pipeline_parallelism(config: dict[str, Any]) -> None:
         ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
     ):
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "path,value",
+    [
+        ("async_rl.min_groups_for_streaming_train", 1),
+        ("async_rl.sampler.max_lookahead_versions", 1),
+        ("policy.is_vlm", True),
+        ("policy.automodel_cfg.context_parallel_size", 2),
+        ("policy.dynamic_batching.enabled", True),
+        ("policy.generation.backend", "sglang"),
+        ("grpo.use_dynamic_sampling", True),
+        ("policy.router_replay.enabled", True),
+    ],
+)
+def test_draft_requires_full_batch_la0(config, path, value):
+    raw = OmegaConf.create(config)
+    OmegaConf.update(raw, "policy.draft.enabled", True)
+    OmegaConf.update(raw, path, value)
+    if path == "policy.generation.backend":
+        raw.policy.generation.sglang_cfg = {}
+        OmegaConf.update(raw, "async_rl.generation_fleet_health.refit_timeout_s", None)
+    master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
+    with pytest.raises(ValueError) as exc:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    assert f"{path}={str(value).lower()}" in str(exc.value)
+
+
+def test_draft_rejects_windowed_sampler(config):
+    config["policy"]["draft"]["enabled"] = True
+    config["async_rl"]["sampler"] = {"name": "windowed"}
+    with pytest.raises(ValueError, match=r"async_rl\.sampler\.name"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_draft_rejects_pipeline_parallelism(config):
+    config["policy"]["draft"]["enabled"] = True
+    config["policy"]["automodel_cfg"].update(
+        pipeline_parallel_size=2,
+        defer_fsdp_grad_sync=False,
+        pipeline={"microbatches_per_step": 2},
+    )
+    with pytest.raises(
+        ValueError, match=r"policy\.draft\.enabled.*pipeline parallelism"
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"speculative_config": {"model": "test-draft", "num_speculative_tokens": 0}},
+        {"speculative_config": {"model": "test-draft", "method": "dflash"}},
+        {"spec_model": "test-draft", "spec_tokens": 0},
+    ],
+)
+def test_draft_requires_serving_drafter(config, kwargs):
+    config["policy"]["draft"].update(enabled=True, model_name="test-draft")
+    config["policy"]["generation"]["vllm_kwargs"] = kwargs
+    with pytest.raises(ValueError, match="speculative_config"):
+        check_single_controller(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {
+            "speculative_config": {
+                "model": "test-draft",
+                "method": "eagle3",
+                "num_speculative_tokens": 3,
+            }
+        },
+        {"spec_model": "test-draft", "spec_method": "eagle3", "spec_tokens": 3},
+    ],
+)
+def test_full_batch_la0_accepts_draft(config, kwargs):
+    config["policy"]["draft"].update(enabled=True, model_name="test-draft")
+    config["policy"]["generation"]["vllm_kwargs"] = kwargs
+    master = MasterConfig(**config)
+    check_single_controller(master)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)

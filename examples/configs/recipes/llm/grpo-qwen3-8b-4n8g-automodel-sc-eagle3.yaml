@@ -1,0 +1,19 @@
+defaults: grpo-qwen3-8b-4n8g-automodel-sc.yaml
+policy:
+  draft:
+    enabled: true
+    model_name: RedHatAI/Qwen3-8B-speculator.eagle3
+    loss_weight: 1.0
+    # speculator_type/learning_rate/ttt_steps/ttt_step_loss_decay/
+    # train_embed_and_head all match the exemplar's eagle3 defaults, so
+    # they're inherited rather than repeated here (config_cli.py minimize).
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: "eagle3"
+        model: ${policy.draft.model_name}
+        # One proposal per TTT step the drafter is trained to unroll.
+        num_speculative_tokens: 3
+logger:
+  wandb:
+    name: grpo-qwen3-8b-4n8g-automodel-sc-eagle3

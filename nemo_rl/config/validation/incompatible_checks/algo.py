@@ -23,6 +23,7 @@ from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
+    get_draft_config,
     get_env_config,
     get_policy_config,
     is_async_grpo_enabled,
@@ -941,6 +942,29 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "SC requires `ppo.async_ppo: null`; use `async_rl.*` instead. "
             "See docs/guides/single-controller.md#migrating-a-legacy-async-config."
         )
+
+    # AutoModel refits the entire draft, so vLLM must instantiate a drafter.
+    if automodel_enabled and generation["backend"] == "vllm":
+        draft = get_draft_config(policy)
+        if draft is not None and draft.enabled:
+            kwargs = generation.get("vllm_kwargs") or {}
+            spec = kwargs.get("speculative_config") or {}
+            if spec.get("num_speculative_tokens") == 0:
+                spec = {}
+            method = spec.get("method") or kwargs.get("spec_method")
+            model = spec.get("model") or kwargs.get("spec_model")
+            tokens = spec.get("num_speculative_tokens", kwargs.get("spec_tokens"))
+            if (
+                not model
+                or tokens == 0
+                or (method is not None and method != draft.speculator_type)
+            ):
+                raise ValueError(
+                    "AutoModel SingleController policy.draft.enabled requires "
+                    "policy.generation.vllm_kwargs.speculative_config with a draft "
+                    f"model, method={draft.speculator_type} and speculation enabled "
+                    "(num_speculative_tokens must not be zero)."
+                )
 
     # streaming chunk bounds
     if automodel_enabled and min_groups < 1:

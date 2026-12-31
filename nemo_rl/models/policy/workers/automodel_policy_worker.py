@@ -979,6 +979,25 @@ class AutomodelPolicyWorkerImpl(
             router_replay_gates=self._router_replay_gates,
         )
 
+    def _clip_draft_grad_norm(self) -> float:
+        """Clip the draft independently so its gradients never rescale policy updates."""
+        synchronize_tp_replica_gradients([self.draft_model], self.device_mesh)
+        return float(
+            scale_grads_and_clip_grad_norm(
+                self.max_grad_norm,
+                [self.draft_model],
+                norm_type=2.0,
+                pp_enabled=False,
+                device_mesh=self.device_mesh,
+                moe_mesh=None,
+                ep_axis_name=None,
+                pp_axis_name=None,
+                foreach=True,
+                num_label_tokens=1,
+                dp_group_size=self.dp_size * self.cp_size,
+            )
+        )
+
     def _clip_policy_grad_norm(self) -> torch.Tensor:
         """Sync TP-replicated gradients, clip, and return the pre-clip norm on CPU.
 
@@ -1165,24 +1184,7 @@ class AutomodelPolicyWorkerImpl(
                     # Independent draft clip with the same max norm; the
                     # returned pre-clip norm doubles as the reported metric.
                     if draft_runtime is not None:
-                        synchronize_tp_replica_gradients(
-                            [self.draft_model], self.device_mesh
-                        )
-                        draft_grad_norm = float(
-                            scale_grads_and_clip_grad_norm(
-                                self.max_grad_norm,
-                                [self.draft_model],
-                                norm_type=2.0,
-                                pp_enabled=False,
-                                device_mesh=self.device_mesh,
-                                moe_mesh=None,
-                                ep_axis_name=None,
-                                pp_axis_name=None,
-                                foreach=True,
-                                num_label_tokens=1,
-                                dp_group_size=self.dp_size * self.cp_size,
-                            )
-                        )
+                        draft_grad_norm = self._clip_draft_grad_norm()
 
                     # Update parameters and the non-gradient MoE routing bias.
                     self.optimizer.step()
@@ -1333,6 +1335,11 @@ class AutomodelPolicyWorkerImpl(
         if not state.dispatched:
             state.deferred_normalization = minimum < local_gbs
             if state.deferred_normalization:
+                if self.draft_runtime is not None:
+                    raise ValueError(
+                        "Draft co-training requires a full-batch dispatch. "
+                        f"Expected {local_gbs} rows per rank, received {minimum}."
+                    )
                 self._raise_if_pipeline_parallel("SingleController streaming training")
                 if not dynamic:
                     _validate_sc_moe_gates(
@@ -1342,8 +1349,10 @@ class AutomodelPolicyWorkerImpl(
         with self.timer.time("train"):
             sequence_dim, _ = check_sequence_dim(data)
             self.model.train()
+            if self.draft_runtime is not None:
+                self.draft_model.train()
             loss_post_processor = self._make_loss_post_processor(
-                state.loss_fn, draft_runtime=None
+                state.loss_fn, draft_runtime=self.draft_runtime
             )
             # The full-batch path runs only with AutoModel enabled, so the
             # disabled variant of the union cannot occur here.
@@ -1518,6 +1527,11 @@ class AutomodelPolicyWorkerImpl(
         try:
             self.model.train()
             grad_norm = self._clip_policy_grad_norm()
+            if self.draft_runtime is not None:
+                state.metrics["draft_grad_norm"] = self._clip_draft_grad_norm()
+                state.metrics["all_mb_metrics"]["draft_lr"] = [
+                    self.optimizer.param_groups[1]["lr"]
+                ]
             self.optimizer.step()
             self._update_moe_gate_bias_if_supported()
             self.scheduler.step()

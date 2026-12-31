@@ -407,3 +407,16 @@ class TestFieldsForPut:
         out = fields_for_put(meta, {"scalar": value})
         assert not out["scalar"].is_nested
         assert out["scalar"].shape == (2, 1)
+
+
+def test_aggregate_draft_metrics_after_summing_counts():
+    metrics = aggregate_step_metrics(
+        {
+            "all_mb_metrics": {
+                "draft_full_acc_num@0": [1, 2],
+                "draft_full_acc_den@0": [1, 5],
+                "draft_lr": [0.001, 0.001],
+            }
+        }
+    )
+    assert metrics == {"draft_full_acc@0": 0.5, "draft_lr": 0.001}

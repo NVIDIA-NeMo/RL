@@ -61,6 +61,7 @@ def worker(monkeypatch):
     worker.cp_size = 1
     worker.is_moe_model = False
     worker.enable_seq_packing = False
+    worker.draft_model = worker.draft_runtime = None
     worker.model = torch.nn.Linear(2, 1, bias=False)
     worker.optimizer = torch.optim.SGD(worker.model.parameters(), lr=0.1, momentum=0.9)
     worker.scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 1, gamma=0.5)
@@ -110,6 +111,7 @@ def worker(monkeypatch):
         "aggregate_training_statistics",
         lambda **kw: {
             "global_loss": torch.tensor(kw["losses"]),
+            "all_mb_metrics": {},
             "grad_norm": None,
         },
     )
@@ -1100,3 +1102,56 @@ def test_streaming_context_parallel_normalizes_and_cleans_up(
     assert cleanup.call_count == 3
     assert result["is_replica_leader"] is True
     assert worker.model.weight.grad is None
+
+
+@pytest.mark.parametrize("abort", [True, False])
+def test_full_batch_draft_update(worker, monkeypatch, abort):
+    draft = worker.draft_model = torch.nn.Linear(2, 1, bias=False).eval()
+    worker.draft_runtime = Mock()
+    worker.optimizer.add_param_group({"params": draft.parameters(), "lr": 0.01})
+    before = worker.model.weight.detach().clone()
+    draft_before = draft.weight.detach().clone()
+
+    def backward(**kwargs):
+        assert draft.training
+        assert (
+            kwargs["post_processing_fn"]
+            is implementation.LossPostProcessor.return_value
+        )
+        assert kwargs["num_valid_microbatches"] == 2
+        assert (
+            implementation.LossPostProcessor.call_args.kwargs["draft_runtime"]
+            is worker.draft_runtime
+        )
+        for _ in range(2):
+            x = torch.ones(1, 2)
+            loss = (worker.model(x) + 100 * draft(x)).sum() / 2
+            loss.backward()
+            yield loss, {"num_valid_samples": 1, "loss": loss.item()}
+
+    monkeypatch.setattr(implementation, "automodel_forward_backward", backward)
+    monkeypatch.setattr(implementation, "synchronize_tp_replica_gradients", Mock())
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    torch.testing.assert_close(draft.weight, draft_before)
+    if abort:
+        worker.abort_train_step()
+        torch.testing.assert_close(worker.model.weight, before)
+        torch.testing.assert_close(draft.weight, draft_before)
+    else:
+        result = worker.finish_train_step()
+        assert result["draft_grad_norm"] == pytest.approx(100 * 2**0.5)
+        assert result["all_mb_metrics"]["draft_lr"] == [0.01]
+        torch.testing.assert_close(worker.model.weight, before - 0.1 / 2**0.5)
+        torch.testing.assert_close(draft.weight, draft_before - 0.01 / 2**0.5)
+        assert worker.scheduler.last_epoch == 1
+    assert draft.weight.grad is None
+    assert worker.model.weight.grad is None
+
+
+def test_draft_rejects_partial_dispatch(worker):
+    worker.draft_runtime = Mock()
+    worker.begin_train_step(Mock())
+    with pytest.raises(ValueError, match="Expected 2 rows per rank, received 1"):
+        worker.train_microbatch(Mock(size=1))
+    worker.abort_train_step()

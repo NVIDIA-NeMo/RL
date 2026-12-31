@@ -523,6 +523,37 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
 
+        if draft is not None and draft.enabled:
+            conflicts = []
+            if is_vlm:
+                conflicts.append("policy.is_vlm=true")
+            if streaming:
+                conflicts.append(
+                    f"async_rl.min_groups_for_streaming_train={async_rl.min_groups_for_streaming_train}"
+                )
+            if sampler.name == "in_order" and sampler.max_lookahead_versions:
+                conflicts.append(
+                    f"async_rl.sampler.max_lookahead_versions={sampler.max_lookahead_versions}"
+                )
+            if automodel["context_parallel_size"] != 1:
+                conflicts.append(
+                    f"policy.automodel_cfg.context_parallel_size={automodel['context_parallel_size']}"
+                )
+            if policy["dynamic_batching"]["enabled"]:
+                conflicts.append("policy.dynamic_batching.enabled=true")
+            if backend != "vllm":
+                conflicts.append(f"policy.generation.backend={backend}")
+            if dapo:
+                conflicts.append("grpo.use_dynamic_sampling=true")
+            if router_replay and router_replay["enabled"]:
+                conflicts.append("policy.router_replay.enabled=true")
+            if conflicts:
+                raise_unsupported_feature(
+                    feature=", ".join(conflicts),
+                    condition="using AutoModel SingleController with policy.draft.enabled=true",
+                    suggestion="use text-only full-batch GRPO with zero lookahead, fixed microbatches, CP=1, vLLM and no router replay or dynamic sampling.",
+                )
+
         # streaming training
         if grpo is not None and streaming and is_vlm:
             raise_unsupported_feature(
@@ -569,7 +600,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "policy.tokenizer.use_processor": (
                 policy["tokenizer"].get("use_processor") and not is_vlm
             ),
-            "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
             "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
             # algorithm and rollouts

@@ -1,0 +1,24 @@
+defaults: grpo-qwen3-8b-4n8g-automodel-sc.yaml
+policy:
+  draft:
+    enabled: true
+    model_name: RedHatAI/Qwen3-8B-speculator.dflash
+    speculator_type: "dflash"
+    loss_weight: 1.0
+    num_anchors: 32
+    ce_loss_alpha: 0.1
+    l1_loss_alpha: 0.9
+    loss_decay_gamma: 4.0
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: "dflash"
+        model: ${policy.draft.model_name}
+        # The speculators dflash block is 8 slots: 1 unsupervised bonus anchor
+        # + 7 mask-token proposals.
+        num_speculative_tokens: 7
+        attention_backend: "FLASH_ATTN"
+        draft_sample_method: "probabilistic"
+logger:
+  wandb:
+    name: grpo-qwen3-8b-4n8g-automodel-sc-dflash

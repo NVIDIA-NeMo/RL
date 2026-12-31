@@ -100,6 +100,19 @@ def test_apply_overrides_sets_steps_and_drops_validation() -> None:
     assert "is_trajectory_collection" not in raw["env"]["nemo_gym"]
 
 
+def test_apply_overrides_disables_draft_training_but_preserves_speculation() -> None:
+    raw = _raw_config()
+    policy = raw["policy"]
+    policy["automodel_cfg"] = {"enabled": True}
+    policy["draft"] = {"enabled": True}
+    policy["generation"]["vllm_kwargs"] = {"speculative_config": {"model": "draft"}}
+    apply_simulator_overrides(raw, SimulatorConfig())
+    assert policy["draft"]["enabled"] is False
+    assert policy["generation"]["vllm_kwargs"]["speculative_config"] == {
+        "model": "draft"
+    }
+
+
 def test_apply_overrides_keeps_recipe_values_when_keys_are_unset() -> None:
     raw = _raw_config()
     apply_simulator_overrides(raw, SimulatorConfig())

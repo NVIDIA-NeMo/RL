@@ -358,6 +358,22 @@ def test_main_materializes_video_contract_before_worker_setup(
     )
 
 
+def test_main_automodel_draft_refit(main_context: SimpleNamespace) -> None:
+    main_context.config.policy.update(
+        automodel_cfg={"enabled": True},
+        megatron_cfg={"enabled": False},
+        draft=Eagle3DraftConfig(enabled=True, model_name="test-draft"),
+    )
+    run_single_controller.main()
+    main_context.configure_generation.assert_called_once_with(
+        main_context.generation_config,
+        "tokenizer",
+        has_refit_draft_weights=True,
+        trains_mtp=False,
+        draft_full_refit=True,
+    )
+
+
 def test_main_accepts_policy_without_draft_config(
     main_context: SimpleNamespace,
 ) -> None:
