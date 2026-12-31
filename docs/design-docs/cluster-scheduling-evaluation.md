@@ -1,5 +1,7 @@
 # NeMo-RL Cluster Scheduling Evaluation (W1 / A4)
 
+**POC Branch:** [`ruit/cluster_submit_poc`](https://github.com/NVIDIA-NeMo/RL/tree/ruit/cluster_submit_poc) (`https://github.com/NVIDIA-NeMo/RL/tree/ruit/cluster_submit_poc`)
+
 ## 1. Candidates & Evaluation Scope
 
 Following Milestone A4, we reviewed five candidate schedulers: **SkyPilot**, **dstack**, **Metaflow**, **Nextflow**, and **Submitit**.
@@ -79,22 +81,28 @@ To verify real training convergence, startup latency, and disaggregation overhea
 
 ### 3.3 Reproducible POC Commands
 
-All patches, config templates, and Slurm/K8s job YAMLs are packaged in `infra/cluster_submit_poc/` (`./infra/cluster_submit_poc/setup_poc.sh all`):
+All patches, config templates, and Slurm/K8s job YAMLs are packaged in `infra/cluster_submit_poc/` on branch [`ruit/cluster_submit_poc`](https://github.com/NVIDIA-NeMo/RL/tree/ruit/cluster_submit_poc):
 
 ```bash
-# Slurm — ray.sub baseline (run on login node from repo root)
+# 0. Clone repo, checkout POC branch, and install patched SkyPilot / dstack venvs
+git clone https://github.com/NVIDIA-NeMo/RL.git && cd RL && git checkout ruit/cluster_submit_poc
+./infra/cluster_submit_poc/setup_poc.sh all
+# Replace <SLURM_CLUSTER>, <K8S_CLUSTER>, <YOUR_USER>, <YOUR_SLURM_ACCOUNT>,
+# <NEMO_RL_SQUASHFS_IMAGE>, <NEMO_RL_K8S_IMAGE>, and <NEMO_RL_REPO_PATH> in infra/cluster_submit_poc/configs/.
+
+# 1. Slurm — ray.sub baseline (run on login node from repo root)
 CONTAINER=<NEMO_RL_SQUASHFS_IMAGE> MOUNTS="<SHARED_FS>:<SHARED_FS>,/home/<YOUR_USER>/script/export_env_vars.sh:/mnt/export_env_vars.sh:ro" \
   GPUS_PER_NODE=8 COMMAND=infra/cluster_submit_poc/configs/slurm_raysub_single_job.sh \
   sbatch --nodes=1 --gres=gpu:8 --account=<YOUR_SLURM_ACCOUNT> --partition=batch --time=02:30:00 ray.sub
 
-# Slurm — SkyPilot & dstack
+# 2. Slurm — SkyPilot & dstack
 sky jobs launch -y -n slurm-sky-single infra/cluster_submit_poc/configs/slurm_skypilot_single_job.yaml
 sky jobs launch -y -n slurm-sky-dual   infra/cluster_submit_poc/configs/slurm_skypilot_dual_job.yaml
 dstack apply -y -d --force -f infra/cluster_submit_poc/configs/slurm_dstack_single_job.dstack.yml
 dstack apply -y -d --force -f infra/cluster_submit_poc/configs/slurm_dstack_dual_trainer.dstack.yml
 sleep 12 && dstack apply -y -d --force -f infra/cluster_submit_poc/configs/slurm_dstack_dual_generator.dstack.yml
 
-# Kubernetes (<K8S_CLUSTER>) — nrl-k8s & SkyPilot (both with dedicated CPU head)
+# 3. Kubernetes (<K8S_CLUSTER>) — nrl-k8s & SkyPilot (both with dedicated CPU head)
 nrl-k8s run examples/configs/grpo_math_1B_automodel_single_controller.yaml --infra infra/cluster_submit_poc/configs/k8s_nrl_single_job.infra.yaml --raycluster
 nrl-k8s run examples/configs/grpo_math_1B_automodel_single_controller.yaml --infra infra/cluster_submit_poc/configs/k8s_nrl_dual_job.infra.yaml --raycluster
 sky jobs launch -y -n k8s-sky-single infra/cluster_submit_poc/configs/k8s_skypilot_single_job.yaml
