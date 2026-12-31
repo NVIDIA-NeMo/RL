@@ -3386,6 +3386,8 @@ def test_megatron_poll_async_save_preserves_active_cuda_cache_flag(
     monkeypatch,
 ):
     worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1, 0))
+    worker.mcore_state.cfg.checkpoint.async_ckpt_use_cpu_shm = False
+    assert worker._uses_nvrx_cuda_ipc_cache() is True
     worker._async_checkpoint_cuda_cache_active = True
 
     assert worker_module.MegatronPolicyWorkerImpl.poll_async_save(worker) is True
