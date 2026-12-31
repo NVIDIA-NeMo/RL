@@ -900,7 +900,7 @@ Assuming other tokens have near-zero divergence, this single token's metrics wit
 
 * `gen_kl_error`: exp(-15 + 5) - (-15 + 5) - 1 ≈ 9 (moderate mismatch)
 * `policy_kl_error`: exp(-5 + 15) - (-5 + 15) - 1 ≈ 22,015 (severe mismatch dominating the metric)
-* `js_divergence_error`: ≈ 9, close to `gen_kl_error` since the mixture distribution (~-5.69) is dominated by the higher-probability value (logp_gen in this example)
+* `js_divergence_error`: ≈ 0.35, bounded by ln 2, since the mixture distribution (~-5.69) is dominated by the higher-probability value (logp_gen in this example)
 
 Ideally, all KL divergence metrics should be close to 0, with values below 1e-3 considered acceptable. Investigate any metric that shows spikes above this threshold.
 

@@ -774,6 +774,37 @@ def test_clipped_pg_diagnostics_min_max_follow_the_mask() -> None:
     assert masked_out["probs_ratio_max"].item() == float("-inf")
 
 
+def test_clipped_pg_diagnostics_js_divergence_matches_exact_jsd() -> None:
+    """js_divergence_error is an unbiased JSD estimate for tokens drawn from P_gen."""
+    p_gen = torch.tensor([0.9, 0.1])
+    p_train = torch.tensor([0.05, 0.95])
+    mixture = 0.5 * (p_gen + p_train)
+    exact_jsd = 0.5 * (
+        (p_gen * (p_gen.log() - mixture.log())).sum()
+        + (p_train * (p_train.log() - mixture.log())).sum()
+    )
+    # Ten rollout tokens from P_gen: nine of token 0 and one of token 1.
+    token_ids = torch.tensor([[0, 0, 0, 0, 0, 0, 0, 0, 0, 1]])
+    log_gen = p_gen.log()[token_ids]
+    log_train = p_train.log()[token_ids]
+    mask = torch.ones_like(log_gen)
+
+    metrics = clipped_pg_diagnostic_metrics(
+        curr_logprobs=log_train,
+        prev_logprobs=log_train,
+        generation_logprobs=log_gen,
+        ratios=torch.ones_like(log_gen),
+        ratios_clamped=torch.ones_like(log_gen),
+        mask=mask,
+        global_valid_toks=torch.tensor(float(mask.numel())),
+        reference_policy_kl_type="k3",
+    )
+
+    jsd = metrics["js_divergence_error"].item()
+    assert jsd == pytest.approx(exact_jsd.item(), rel=1e-6, abs=1e-6)
+    assert jsd <= math.log(2)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_clipped_pg_loss_top_p_support_mismatch_backward():
     data, _, _, _ = _setup_clipped_pg_test_data(seq_len=3, vocab_size=4, device="cuda")

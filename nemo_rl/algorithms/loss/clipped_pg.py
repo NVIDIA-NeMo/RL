@@ -92,9 +92,14 @@ def clipped_pg_diagnostic_metrics(
     log_mixture = torch.log(
         0.5 * torch.exp(prev_logprobs) + 0.5 * torch.exp(generation_logprobs)
     )
-    prev_to_mixture = prev_logprobs - log_mixture
-    gen_to_mixture = generation_logprobs - log_mixture
-    kl_prev_to_mixture = torch.exp(prev_to_mixture) - prev_to_mixture - 1
+    # k3 is unbiased for KL(p || q) only when the token is sampled from p. The
+    # rollout samples from P_gen, so the P_train term carries a P_train / P_gen
+    # importance weight and both log ratios point from the sampling policy to M.
+    prev_to_mixture = log_mixture - prev_logprobs
+    gen_to_mixture = log_mixture - generation_logprobs
+    kl_prev_to_mixture = torch.exp(prev_logprobs - generation_logprobs) * (
+        torch.exp(prev_to_mixture) - prev_to_mixture - 1
+    )
     kl_gen_to_mixture = torch.exp(gen_to_mixture) - gen_to_mixture - 1
     js_divergence_error = masked_mean(
         0.5 * kl_prev_to_mixture + 0.5 * kl_gen_to_mixture,
