@@ -777,6 +777,15 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             if content != original_content:
                 write_back(content)
             return
+        if "_has_vision_final_layernorm" in content:
+            # vLLM main reworked this layer upstream, so the 0.35 anchors cannot
+            # match; only Super Omni's fp32 final norm is affected.
+            logger.warning(
+                "Skipping final vision LayerNorm patch: vLLM source already "
+                "has the reworked upstream layout (%s).",
+                file_to_patch,
+            )
+            return
         if any(content.count(old) != 1 for old, _ in replacements):
             raise RuntimeError(
                 "Final vision LayerNorm patch requires the vLLM 0.35 model source "
@@ -806,6 +815,14 @@ def _patch_vllm_nano_vl_projector_loader(logger) -> None:
 """
     with _locked_file_patch(file_to_patch) as (content, write_back):
         if new_snippet in content:
+            return
+        if (
+            'weight_loader = getattr(param, "weight_loader", default_weight_loader)'
+            in content
+            and "default_weight_loader(param, w)" not in content
+        ):
+            # vLLM main already loads the adapter through the parameter's hook.
+            logger.info("Nano Nemotron VL projector loader is already hook-aware.")
             return
         if content.count(old_snippet) != 1:
             raise RuntimeError(
