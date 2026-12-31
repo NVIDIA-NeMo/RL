@@ -6,7 +6,9 @@
 [submodule "3rdparty/Automodel-workspace/Automodel"]
 	path = 3rdparty/Automodel-workspace/Automodel
 	url = https://github.com/NVIDIA-NeMo/Automodel.git
-	branch = nemo-rl-bump-41f926247376
+	# Nemotron Shortcut support: Shortcut R3 (moe_overrides) needs NVIDIA-NeMo/Automodel#5494 (9a459a5);
+	# pinned to main 9c5ed96d, newer than the release NeMo RL pins.
+	branch = main
 	shallow = true
 [submodule "3rdparty/Gym-workspace/Gym"]
 	path = 3rdparty/Gym-workspace/Gym
