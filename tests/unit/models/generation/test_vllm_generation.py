@@ -32,7 +32,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -4310,6 +4310,26 @@ def test_solospec_requires_a_frozen_adapter_and_supported_refit() -> None:
         )
     config["refit_transport"] = "nixl"
     with pytest.raises(ValueError, match="refit_transport=null"):
+        check_generation(config)
+
+
+@pytest.mark.parametrize(
+    "key", ["tensor_parallel_size", "pipeline_parallel_size", "expert_parallel_size"]
+)
+def test_solospec_requires_one_gpu_per_engine(
+    key: Literal[
+        "tensor_parallel_size", "pipeline_parallel_size", "expert_parallel_size"
+    ],
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "solospec",
+        "num_speculative_tokens": 7,
+    }
+    config["vllm_cfg"]["enable_prefix_caching"] = False
+    config["vllm_cfg"]["async_engine"] = True
+    config["vllm_cfg"][key] = 2
+    with pytest.raises(ValueError, match="splitting a generation engine"):
         check_generation(config)
 
 

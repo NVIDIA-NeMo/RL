@@ -126,6 +126,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 condition="co-training a separate drafter",
                 suggestion="set policy.draft.enabled=false.",
             )
+        if any(
+            size is not None and size > 1
+            for size in (tp_size, ep_size, vllm.get("pipeline_parallel_size"))
+        ):
+            raise_unsupported_feature(
+                feature="SoloSpec",
+                condition="splitting a generation engine across GPUs",
+                suggestion=f"set tensor_parallel_size, pipeline_parallel_size and expert_parallel_size to 1 under {path}.vllm_cfg.",
+            )
         if vllm.get("enable_prefix_caching") is not False:
             raise_unsupported_feature(
                 feature="SoloSpec",
