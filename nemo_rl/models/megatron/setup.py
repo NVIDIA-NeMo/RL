@@ -1010,8 +1010,8 @@ def _warn_on_builder_checkpoint_mismatch(
     if mismatches:
         warnings.warn(
             f"Builder checkpoint config at {run_config_path} differs from the provider "
-            f"rebuilt from policy.model_name ({'; '.join(mismatches)}). Checkpoint "
-            "weights still load, while model numerics use the policy config; set "
+            f"rebuilt from policy.model_name ({'; '.join(mismatches)}). "
+            "The model uses the policy settings; set "
             "policy.hf_config_overrides or policy.megatron_cfg.model_overrides to "
             "match the checkpoint.",
             UserWarning,
@@ -1109,9 +1109,8 @@ def setup_model_config(
             if fmt == "megatron_bridge" and (config.get("hf_config_overrides") or {}):
                 warnings.warn(
                     "hf_config_overrides is set but will be ignored because this "
-                    "megatron_bridge checkpoint contains a model provider. The model "
-                    "architecture is read directly from run_config.yaml and cannot be "
-                    "overridden at load time.",
+                    "megatron_bridge checkpoint contains a model provider. To override "
+                    "its configurable fields, use policy.megatron_cfg.model_overrides.",
                     UserWarning,
                     stacklevel=2,
                 )

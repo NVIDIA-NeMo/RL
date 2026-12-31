@@ -4795,7 +4795,9 @@ class TestSetupModelConfig:
         from nemo_rl.models.megatron.setup import setup_model_config
 
         self._apply_patches(request)
-        self._write_builder_run_config(tmp_path, layernorm_epsilon=1e-6)
+        self._write_builder_run_config(
+            tmp_path, layernorm_epsilon=1e-6, rotary_base=500_000, rotary_percent=0.5
+        )
 
         mock_bridge = MagicMock()
         mock_bridge.to_megatron_provider.return_value = (
@@ -4828,6 +4830,8 @@ class TestSetupModelConfig:
 
         msg = str(caught[0].message)
         assert str(tmp_path / "run_config.yaml") in msg
+        assert "rotary_base: checkpoint=500000, policy=10000" in msg
+        assert "rotary_percent: checkpoint=0.5, policy=1.0" in msg
         assert "policy.hf_config_overrides" in msg
         assert "policy.megatron_cfg.model_overrides" in msg
 
