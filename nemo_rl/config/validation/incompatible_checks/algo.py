@@ -769,6 +769,14 @@ def check_ppo(config: PPOMasterConfig) -> None:
         if loss_fn.force_on_policy_ratio:
             raise ValueError("Async PPO requires loss_fn.force_on_policy_ratio=false.")
 
+        # epoch limit
+        max_num_epochs = config.ppo.max_num_epochs
+        if max_num_epochs < 1 and max_num_epochs != -1:
+            raise ValueError(
+                "Async PPO requires ppo.max_num_epochs to be positive, or -1 for no "
+                f"epoch limit (got {max_num_epochs})."
+            )
+
 
 def check_rm(config: RMMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for RM."""
