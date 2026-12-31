@@ -608,6 +608,108 @@ def test_get_formatted_message_log_qwen3_enable_thinking(
     assert actual_text == expected_text
 
 
+@pytest.mark.parametrize("reasoning", [False, True])
+@pytest.mark.parametrize("add_generation_prompt", [False, True])
+def test_get_formatted_message_log_qwen3_multi_turn_does_not_repeat_history(
+    add_generation_prompt: bool, reasoning: bool
+) -> None:
+    """Qwen3 rewrites earlier answers, which must not leak into later turns."""
+    tokenizer = get_tokenizer({"name": "Qwen/Qwen3-8B"})
+    message_log = []
+    expected = []
+    for i in range(3):
+        thought = f"thought {i}" if reasoning else ""
+        message_log += [
+            {"role": "user", "content": f"question {i}"},
+            {
+                "role": "assistant",
+                "content": f"answer {i}",
+                "reasoning_content": thought,
+            },
+        ]
+        header = "<|im_start|>assistant\n"
+        user_turn = f"<|im_start|>user\nquestion {i}<|im_end|>\n"
+        answer = f"<think>\n{thought}\n</think>\n\nanswer {i}<|im_end|>\n"
+        expected += (
+            [user_turn + header, answer]
+            if add_generation_prompt
+            else [user_turn, header + answer]
+        )
+
+    result = get_formatted_message_log(
+        message_log,
+        tokenizer,
+        TaskDataSpec(task_name="test"),
+        add_generation_prompt=add_generation_prompt,
+    )
+
+    assert [message["content"] for message in result] == expected
+    assert [tokenizer.decode(message["token_ids"]) for message in result] == expected
+
+
+def test_get_formatted_message_log_qwen3_tool_calls_do_not_repeat_history() -> None:
+    """A new question rewrites every step of the previous tool-calling exchange."""
+    tokenizer = get_tokenizer({"name": "Qwen/Qwen3-8B"})
+    message_log = [
+        {"role": "user", "content": "question 0"},
+        {
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "thought 0",
+            "tool_calls": [
+                {
+                    "type": "function",
+                    "function": {"name": "search", "arguments": {"q": "x"}},
+                }
+            ],
+        },
+        {"role": "tool", "content": "tool result"},
+        {
+            "role": "assistant",
+            "content": "answer 0",
+            "reasoning_content": "thought 1",
+        },
+        {"role": "user", "content": "question 1"},
+    ]
+
+    result = get_formatted_message_log(
+        message_log, tokenizer, TaskDataSpec(task_name="test")
+    )
+
+    assert result[-1]["content"] == "<|im_start|>user\nquestion 1<|im_end|>\n"
+    text = "".join(message["content"] for message in result)
+    for part in ("thought 0", "search", "tool result", "thought 1", "answer 0"):
+        assert text.count(part) == 1
+
+
+def test_get_formatted_message_log_text_parts_do_not_repeat_history() -> None:
+    """Vision templates also rewrite earlier answers, given as lists of parts."""
+    chat_template = (
+        "{% for m in messages %}[{{ m['role'] }}]"
+        "{% if m['role'] == 'assistant' and loop.last %}<think></think>{% endif %}"
+        "{{ m['content'][0]['text'] }}{% endfor %}"
+    )
+    tokenizer = get_tokenizer({"name": "Qwen/Qwen3-8B", "chat_template": chat_template})
+    turns = [("user", "question 0"), ("assistant", "answer 0"), ("user", "question 1")]
+
+    result = get_formatted_message_log(
+        [
+            {"role": role, "content": [{"type": "text", "text": text}]}
+            for role, text in turns
+        ],
+        tokenizer,
+        TaskDataSpec(task_name="test"),
+        add_bos_token=False,
+        add_eos_token=False,
+    )
+
+    assert [tokenizer.decode(message["token_ids"]) for message in result] == [
+        "[user]question 0",
+        "[assistant]<think></think>answer 0",
+        "[user]question 1",
+    ]
+
+
 @pytest.mark.hf_gated
 def test_formatted_message_log_empty_message():
     message_logs = [
