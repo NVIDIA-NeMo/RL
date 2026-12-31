@@ -3030,6 +3030,34 @@ def test_mxfp8_native_linear_refit_aborts_each_root_after_finalize_failure(
 
 
 @pytest.mark.vllm
+def test_solospec_refreshes_shared_target_after_each_manual_refit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    ext, _ = _make_collective_update_extension(vllm_backend)
+    runner = ext.model_runner
+    runner.vllm_config.speculative_config = SimpleNamespace(method="solospec")
+    calls = MagicMock()
+    runner.on_target_weights_replaced = calls.refresh
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.process_weights_after_loading",
+        calls.process,
+    )
+    for _ in range(2):
+        with ext._weight_update_lifecycle("collective") as finalize:
+            finalize()
+    assert (
+        calls.mock_calls
+        == [
+            call.process(runner.model, ext.model_config, ext.device),
+            call.refresh(),
+        ]
+        * 2
+    )
+
+
+@pytest.mark.vllm
 def test_checkpoint_engine_lifecycle_processes_weights_once(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
 

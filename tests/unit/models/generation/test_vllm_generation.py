@@ -4292,6 +4292,37 @@ def test_vllm_generation_rejects_unsupported_reload_refit_config(
         VllmGeneration(DummyCluster(), vllm_config)
 
 
+def test_solospec_requires_a_frozen_adapter_and_supported_refit() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    spec = {
+        "method": "solospec",
+        "num_speculative_tokens": 7,
+        "speculator_options": {"adapter_path": "/adapter"},
+    }
+    config["vllm_kwargs"]["speculative_config"] = spec
+    with pytest.raises(ValueError, match="enable_prefix_caching=false"):
+        check_generation(config)
+    config["vllm_cfg"]["enable_prefix_caching"] = False
+    check_generation(config)
+    with pytest.raises(ValueError, match="policy.draft.enabled=false"):
+        check_generation(
+            config, draft=Eagle3DraftConfig(enabled=True, model_name="draft")
+        )
+    config["refit_transport"] = "nixl"
+    with pytest.raises(ValueError, match="refit_transport=null"):
+        check_generation(config)
+
+
+def test_disabled_solospec_preserves_prefix_caching() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "solospec",
+        "num_speculative_tokens": 0,
+    }
+    config["vllm_cfg"]["enable_prefix_caching"] = True
+    check_generation(config)
+
+
 def test_vllm_accepts_default_non_colocated_reload_refit():
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["colocated"]["enabled"] = False

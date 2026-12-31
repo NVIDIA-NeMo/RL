@@ -1986,6 +1986,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def _maybe_process_draft_after_loading(
         self, process_weights_after_loading: Callable[[Any, Any, Any], None]
     ) -> None:
+        if self._speculative_method() == "solospec":
+            # Manual refits bypass reload_weights. Refresh the shared target's
+            # derived weights in place so captured draft graphs see the update.
+            self.model_runner.on_target_weights_replaced()
+            return
+
         manifest = self._model_update_manifest
         adapter = self._draft_runtime_adapter
         if manifest is None or manifest.draft is None or adapter is None:
