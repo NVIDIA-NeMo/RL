@@ -675,7 +675,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 
 ### Training-time validation
 
-Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows use the environment reward and response text, skipping token capture and training postprocessing. Validation pauses training rollout dispatch and waits for in-flight rollouts, adding wall-clock time on validation steps. For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
+Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows use the environment reward and response text, skipping token capture and training postprocessing. Validation pauses training rollout dispatch and waits for in-flight rollouts; for colocated, startup, and final validation this adds full validation wall-clock time on the validation step. For non-colocated periodic validation, the trainer overlaps the next training step using eligible buffered rollouts and waits only before the next step commit or weight refit if validation is still running (logged under `timing/train/validation_wait`). For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
 
 | Setting | Behavior |
 | --- | --- |

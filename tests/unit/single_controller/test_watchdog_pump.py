@@ -163,7 +163,7 @@ class TestStallDetection:
                 max_num_steps=1,
             )
             pending = asyncio.Event()
-            ctrl._run_validation = pending.wait
+            ctrl._run_validation = lambda **_: pending.wait()
             validation = asyncio.create_task(ctrl._validate_current_step())
             try:
                 with pytest.raises(RolloutStall):

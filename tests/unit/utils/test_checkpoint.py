@@ -1506,3 +1506,73 @@ def test_publish_hooks_skip_failed_checkpoint(hooked_manager, failing):
     with pytest.raises(RuntimeError, match="finalization failed"):
         hooked_manager.finalize_pending()
     assert published_by_hook == []
+
+
+def test_update_checkpoint_and_published_training_info(checkpoint_manager):
+    tmp_dir = Path(checkpoint_manager.init_tmp_checkpoint(1, {"loss": 0.4, "keep": 1}))
+
+    assert not checkpoint_manager.update_published_training_info(
+        step=1, updates={"val:accuracy": 0.5}
+    )
+
+    checkpoint_manager.update_checkpoint_training_info(
+        tmp_dir, updates={"val:accuracy": 0.5}
+    )
+    assert checkpoint_manager.load_training_info(tmp_dir) == {
+        "loss": 0.4,
+        "keep": 1,
+        "val:accuracy": 0.5,
+    }
+    assert not list(tmp_dir.glob("*.tmp"))
+
+    checkpoint_manager.finalize_checkpoint(tmp_dir)
+    assert checkpoint_manager.update_published_training_info(
+        step=1, updates={"val:accuracy": 0.8}
+    )
+    published_dir = checkpoint_manager.checkpoint_dir / "step_1"
+    assert checkpoint_manager.load_training_info(published_dir) == {
+        "loss": 0.4,
+        "keep": 1,
+        "val:accuracy": 0.8,
+    }
+    assert not checkpoint_manager.update_published_training_info(
+        step=999, updates={"val:accuracy": 0.1}
+    )
+
+
+def test_prune_old_checkpoints_serializes_with_delete_executor(checkpoint_manager):
+    started = threading.Event()
+    release = threading.Event()
+    order: list[str] = []
+
+    def blocking_delete():
+        started.set()
+        release.wait(timeout=5.0)
+        order.append("queued_delete")
+
+    orig_remove = checkpoint_manager.remove_old_checkpoints
+
+    def tracked_remove():
+        order.append("prune")
+        orig_remove()
+
+    checkpoint_manager.remove_old_checkpoints = tracked_remove  # type: ignore[method-assign]
+    future = checkpoint_manager._delete_executor.submit(blocking_delete)
+    assert started.wait(timeout=5.0)
+
+    prune_done = threading.Event()
+
+    def call_prune():
+        checkpoint_manager.prune_old_checkpoints()
+        prune_done.set()
+
+    caller = threading.Thread(target=call_prune)
+    caller.start()
+    time.sleep(0.05)
+    assert not prune_done.is_set()
+
+    release.set()
+    future.result(timeout=5.0)
+    caller.join(timeout=5.0)
+    assert prune_done.is_set()
+    assert order == ["queued_delete", "prune"]

@@ -5742,11 +5742,26 @@ def test_ppo_awaits_pending_validation_before_early_refit(
 ) -> None:
     from nemo_rl.algorithms.single_controller import _PendingValidation
 
-    ctrl, _, calls = _streaming_ppo_controller(monkeypatch)
+    ctrl, metas, calls = _streaming_ppo_controller(monkeypatch)
 
     async def run() -> None:
+        loop = asyncio.get_running_loop()
+        microbatches_done = asyncio.Event()
+        train_mb_calls = 0
+        orig_train_mb = ctrl._trainer.train_microbatches_from_meta
+
+        def tracked_train_mb(*args, **kwargs):
+            nonlocal train_mb_calls
+            result = orig_train_mb(*args, **kwargs)
+            train_mb_calls += 1
+            if train_mb_calls == len(metas):
+                loop.call_soon_threadsafe(microbatches_done.set)
+            return result
+
+        ctrl._trainer.train_microbatches_from_meta = tracked_train_mb
+
         async def pending_val() -> dict[str, float]:
-            await asyncio.sleep(0.01)
+            await microbatches_done.wait()
             calls.append("val_done")
             return {"accuracy": 0.5}
 

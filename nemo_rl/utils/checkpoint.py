@@ -541,6 +541,10 @@ class CheckpointManager:
             self._finalize_error = None
             raise RuntimeError("Background checkpoint finalization failed") from err
 
+    def prune_old_checkpoints(self) -> None:
+        """Run ``remove_old_checkpoints`` serialized on the delete executor."""
+        self._delete_executor.submit(self.remove_old_checkpoints).result()
+
     def shutdown(self) -> None:
         """Block until rename + all queued deletions complete. Call at training exit.
 
