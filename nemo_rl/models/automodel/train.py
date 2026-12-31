@@ -70,6 +70,7 @@ from nemo_rl.models.automodel.data import (
     ProcessedInputs,
     ProcessedMicrobatch,
     drop_explicit_only_kwargs_not_in_forward,
+    drop_use_cache_if_not_in_forward,
     filter_multimodal_kwargs_for_model,
 )
 from nemo_rl.models.automodel.router_replay import (
@@ -141,6 +142,7 @@ def _build_model_batch(
         model_batch.pop("flash_attn_kwargs", None)
 
     drop_explicit_only_kwargs_not_in_forward(model, model_batch)
+    drop_use_cache_if_not_in_forward(model, model_batch)
 
     if clone_model_tensors:
         # Automodel may pad or shard these tensors in place. Keep the loss-side

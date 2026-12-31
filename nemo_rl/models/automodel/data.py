@@ -66,6 +66,16 @@ def drop_explicit_only_kwargs_not_in_forward(
             kwargs.pop(key, None)
 
 
+def drop_use_cache_if_not_in_forward(model: nn.Module, kwargs: dict[str, Any]) -> None:
+    """Drop ``use_cache`` for a fixed-signature ``forward`` that does not name it.
+
+    ``**kwargs`` forwards keep it, so HF models still get ``use_cache=False``.
+    """
+    accepted_kwargs = _accepted_forward_kwargs(type(model))
+    if accepted_kwargs is not None and "use_cache" not in accepted_kwargs:
+        kwargs.pop("use_cache", None)
+
+
 def _all_image_sizes_equal(imgs_sizes: torch.Tensor) -> bool:
     """Return True if every image in the batch has the same (height, width)."""
     if imgs_sizes.ndim != 2 or imgs_sizes.shape[0] <= 1:
