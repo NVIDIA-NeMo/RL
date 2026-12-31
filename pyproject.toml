@@ -123,7 +123,7 @@ dependencies = [
   # libcudart.so.12), which breaks on cu13 containers. Upstream now also
   # publishes a cu13 variant as a separate distribution name
   # `mooncake-transfer-engine-cuda13` (same `mooncake/` import namespace,
-  # store.so linked against libcudart.so.13). Resolve from PyPI rather
+  # store extension linked against libcudart.so.13). Resolve from PyPI rather
   # than the GitHub release URL — the wheel is byte-identical (verified
   # sha256), and PyPI's CDN is far more reliable than github releases
   # from compute nodes.
@@ -131,12 +131,9 @@ dependencies = [
   # build-container runner is aarch64 (uv reports aarch64-unknown-linux-gnu),
   # so the marker must include aarch64 — otherwise mooncake is silently
   # excluded from the resolution during the Docker build.
-  # NOTE: 0.3.13.post1 is the latest release on PyPI as of this bump, but still
-  # vendors golang.org/x/net v0.55.0 (confirmed via strings on libetcd_wrapper.so) --
-  # one version behind the fix for a known dependency vulnerability. This bump
-  # narrows the gap (v0.48.0 -> v0.55.0) but does not fully close it; re-check
-  # when a newer release ships.
-  "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  # NOTE: the 0.3.14 wheel bundles its own OpenSSL 1.1.1k, zeromq, libsodium,
+  # openpgm and libunwind; docker/install_mooncake.sh does not rebuild them.
+  "mooncake-transfer-engine-cuda13==0.3.14 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 # NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the

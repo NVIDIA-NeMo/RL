@@ -23,7 +23,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from unittest.mock import MagicMock, call
 
 import numpy as np
@@ -45,6 +45,9 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.megatron import MegatronGeneration
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    get_hf_attention_prefixes,
+)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -52,6 +55,14 @@ from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.weight_sync.nccl_reshard_utils import HFToLocalParamMap
 from tests.check_checkpoint_freshness import hash_checkpoint_tensors
 from tests.unit.test_utils import SimpleLossFn
+
+if TYPE_CHECKING:
+    from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
+
+    # Worker imports require the optional Megatron stack.
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
 
 pytestmark = pytest.mark.mcore
 
@@ -285,6 +296,221 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     ]
     # Megatron generation gets the materializing generator instead.
     assert not isinstance(megatron_forwarded, list)
+
+
+def _nemotron_h_bridge_with_mtp() -> "NemotronHBridge":
+    from megatron.bridge.models.nemotronh.nemotron_h_bridge import NemotronHBridge
+
+    bridge = NemotronHBridge()
+    # One MTP block of an attention layer and an MoE layer.
+    bridge.hf_config = SimpleNamespace(
+        num_nextn_predict_layers=1, mtp_hybrid_override_pattern="*E"
+    )
+    return bridge
+
+
+def _fp8_kv_worker() -> "MegatronPolicyWorkerImpl":
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    registry = _nemotron_h_bridge_with_mtp().mapping_registry()
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.model = MagicMock(spec=torch.nn.Module)
+    worker.draft_model = None
+    worker.refit_conversion_tasks = [
+        WeightConversionTask(
+            param_name=name,
+            global_param_name=name,
+            mapping=registry.megatron_to_hf_lookup(name),
+        )
+        for name in (
+            "decoder.layers.0.mixer.in_proj.weight",
+            "decoder.layers.4.self_attention.linear_qkv.weight",
+            "mtp.layers.0.mtp_model_layer.layers.0.self_attention.linear_qkv.weight",
+        )
+    ]
+    worker.megatron_bridge = SimpleNamespace(
+        export_hf_weights=MagicMock(return_value=iter(()))
+    )
+    worker.cfg = {
+        "generation": {"backend": "vllm", "vllm_cfg": {"kv_cache_dtype": "fp8_e4m3"}},
+    }
+    return worker
+
+
+@pytest.mark.parametrize("include_q", [True, False])
+def test_hybrid_fp8_kv_calibration_and_refit(include_q: bool) -> None:
+    worker = _fp8_kv_worker()
+    decoder, mtp = torch.nn.Identity(), torch.nn.Identity()
+    worker.model.named_modules.return_value = [
+        ("decoder.layers.4.self_attention.core_attention", decoder),
+        ("mtp.layers.0.mtp_model_layer.layers.0.self_attention.core_attention", mtp),
+    ]
+
+    def get_logprobs(**_: object) -> None:
+        decoder((torch.full((2,), 4.48), torch.full((2,), 8.96), torch.ones(2)))
+        mtp((torch.ones(2), torch.ones(2), torch.full((2,), 44.8)))
+
+    worker.get_logprobs = get_logprobs
+    result = worker.calibrate_qkv_fp8_scales(
+        data=BatchedDataDict(), margin=1.0, include_q=include_q
+    )
+
+    expected = {
+        "backbone.layers.4.mixer.attn.k_scale": 0.02,
+        "backbone.layers.4.mixer.attn.v_scale": 1 / 448,
+        "mtp.layers.0.mixer.attn.k_scale": 1 / 448,
+        "mtp.layers.0.mixer.attn.v_scale": 0.1,
+    }
+    if include_q:
+        expected["backbone.layers.4.mixer.attn.q_scale"] = 0.01
+        expected["mtp.layers.0.mixer.attn.q_scale"] = 1 / 448
+    assert result["layers"] == pytest.approx(expected)
+
+    emitted = {
+        name: tensor.item()
+        for name, tensor in worker._iter_params_with_optional_kv_scales(
+            result["layers"]
+        )
+    }
+    expected.setdefault("backbone.layers.4.mixer.attn.q_scale", 1.0)
+    expected.setdefault("mtp.layers.0.mixer.attn.q_scale", 1.0)
+    assert emitted == pytest.approx(expected)
+
+
+def test_fp8_kv_attention_prefixes_match_bridge_registries() -> None:
+    from megatron.bridge.models.conversion.model_bridge import (
+        MegatronModelBridge,
+        WeightConversionTask,
+    )
+    from megatron.bridge.models.deepseek.deepseek_v3_bridge import DeepSeekV3Bridge
+    from megatron.bridge.models.llama.llama_bridge import LlamaBridge
+    from megatron.bridge.models.qwen.qwen3_next_bridge import Qwen3NextBridge
+    from megatron.bridge.models.qwen_vl.qwen3_vl_bridge import Qwen3VLBridge
+
+    def check(
+        bridge: MegatronModelBridge,
+        qkv_modules: dict[str, str | None],
+        *other_weights: str,
+    ) -> None:
+        registry = bridge.mapping_registry()
+        suffix = ".linear_qkv.weight"
+        patterns = {
+            mapping.megatron_param
+            for mapping in registry.mappings
+            if mapping.megatron_param.endswith(suffix)
+        }
+        assert patterns == {module + suffix for module in qkv_modules}, type(bridge)
+
+        # Resolve every registered QKV pattern, including vision and both MTP aliases.
+        names = [pattern.replace("*", "0") for pattern in patterns]
+        tasks = []
+        for name in [*names, *other_weights]:
+            mapping = registry.megatron_to_hf_lookup(name)
+            assert mapping is not None, name
+            tasks.append(WeightConversionTask(name, name, mapping))
+        assert get_hf_attention_prefixes(tasks) == {
+            module.replace("*", "0"): prefix
+            for module, prefix in qkv_modules.items()
+            if prefix is not None
+        }, type(bridge)
+
+    decoder = "decoder.layers.*.self_attention"
+    check(LlamaBridge(), {decoder: "model.layers.0.self_attn"})
+    check(
+        _nemotron_h_bridge_with_mtp(),
+        {
+            decoder: "backbone.layers.0.mixer",
+            "mtp.layers.*.mtp_model_layer.layers.*.self_attention": "mtp.layers.0.mixer",
+        },
+        "decoder.layers.1.mixer.in_proj.weight",
+    )
+    check(
+        Qwen3NextBridge(),
+        {
+            decoder: "model.layers.0.self_attn",
+            "mtp.layers.*.mtp_model_layer.self_attention": "mtp.layers.0.self_attn",
+            "mtp.layers.*.transformer_layer.self_attention": "mtp.layers.0.self_attn",
+        },
+        "decoder.layers.1.self_attention.in_proj.weight",
+    )
+    check(
+        Qwen3VLBridge(),
+        {
+            f"language_model.{decoder}": "model.language_model.layers.0.self_attn",
+            f"vision_model.{decoder}": None,
+        },
+    )
+    check(
+        DeepSeekV3Bridge(),
+        {},
+        "decoder.layers.0.self_attention.linear_q_down_proj.weight",
+        "decoder.layers.0.self_attention.linear_kv_down_proj.weight",
+    )
+
+
+def test_fp8_kv_attention_prefixes_use_unwrapped_weights_and_skip_scales() -> None:
+    name = "language_model.decoder.layers.1.self_attention"
+    tasks = [
+        SimpleNamespace(
+            global_param_name=f"{name}.linear_qkv.to_wrap.weight",
+            mapping=SimpleNamespace(
+                megatron_param=f"{name}.linear_qkv.weight",
+                hf_param={"q": "model.language_model.layers.1.self_attn.q_proj.weight"},
+            ),
+        ),
+        SimpleNamespace(global_param_name=f"{name}.linear_qkv.weight_scale_inv"),
+        None,
+    ]
+    assert get_hf_attention_prefixes(tasks) == {
+        name: "model.language_model.layers.1.self_attn"
+    }
+
+
+@pytest.mark.parametrize("kv_cache_dtype", ["auto", "fp8_ds_mla", "fp8_per_token_head"])
+def test_fp8_kv_scales_are_not_emitted_without_refittable_scales(
+    kv_cache_dtype: str,
+) -> None:
+    worker = _fp8_kv_worker()
+    worker.cfg["generation"]["vllm_cfg"]["kv_cache_dtype"] = kv_cache_dtype
+    worker.refit_conversion_tasks = []
+
+    assert list(worker._iter_params_with_optional_kv_scales()) == []
+
+
+def test_fp8_kv_scales_reject_mla_attention() -> None:
+    worker = _fp8_kv_worker()
+    # MLA has no linear_qkv, so it has no per-tensor K/V scales to refit.
+    name = "decoder.layers.0.self_attention.linear_q_proj.weight"
+    worker.refit_conversion_tasks = [
+        SimpleNamespace(
+            global_param_name=name, mapping=SimpleNamespace(megatron_param=name)
+        )
+    ]
+
+    with pytest.raises(ValueError, match="kv_cache_dtype='auto'"):
+        list(worker._iter_params_with_optional_kv_scales())
+
+
+def test_calibration_rejects_skipped_attention() -> None:
+    worker = _fp8_kv_worker()
+    core = torch.nn.Identity()
+    worker.model.named_modules.return_value = [
+        ("decoder.layers.4.self_attention.core_attention", core)
+    ]
+
+    def get_logprobs(**_: object) -> None:
+        core((torch.ones(2), torch.ones(2), torch.ones(2)))
+
+    worker.get_logprobs = get_logprobs
+    with pytest.raises(RuntimeError, match="No FP8 KV calibration samples") as exc:
+        worker.calibrate_qkv_fp8_scales(data=BatchedDataDict())
+    assert "mtp.layers.0.mixer" in str(exc.value)
+    assert "backbone.layers.4.mixer" not in str(exc.value)
+    assert not core._forward_pre_hooks
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
@@ -2250,7 +2476,9 @@ def test_megatron_offload_before_refit_finalizes_async_save_first(monkeypatch):
     worker.optimizer_cpu_offload = False
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": False}}
-    worker.finalize_async_save = lambda: events.append("finalize_async_save")
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: (
         events.append(("move_model", move_grads)) or model
@@ -2275,8 +2503,10 @@ def test_megatron_offload_before_refit_finalizes_async_save_first(monkeypatch):
 
     MegatronPolicyWorkerImpl.offload_before_refit(worker)
 
-    assert events[0] == "finalize_async_save"
-    assert events.index("finalize_async_save") < events.index(("move_model", True))
+    assert events[0] == ("finalize_async_save", False)
+    assert events.index(("finalize_async_save", False)) < events.index(
+        ("move_model", True)
+    )
 
 
 @pytest.mark.parametrize("hooks_enabled", [True, False])
@@ -2356,7 +2586,7 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
         MegatronPolicyWorkerImpl,
     )
 
-    moved = []
+    events = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
     _disable_opd_full(worker)
     worker.model = object()
@@ -2365,10 +2595,12 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
     worker.offload_optimizer_for_refit = offload_optimizer
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": False}}
-    worker.finalize_async_save = lambda: None
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: model
-    worker.move_optimizer = lambda device: moved.append(device)
+    worker.move_optimizer = lambda device: events.append(("move_optimizer", device))
 
     class _AllocatorWakeup:
         def cuda(self):
@@ -2381,7 +2613,9 @@ def test_megatron_offload_before_refit_honors_offload_optimizer_for_refit(
 
     MegatronPolicyWorkerImpl.offload_before_refit(worker)
 
-    assert moved == (["cpu"] if offload_optimizer else [])
+    assert events == [("finalize_async_save", offload_optimizer)] + (
+        [("move_optimizer", "cpu")] if offload_optimizer else []
+    )
 
 
 @pytest.mark.parametrize("clear_caches", [True, False])
@@ -2403,7 +2637,7 @@ def test_megatron_offload_before_refit_clears_transient_caches_when_configured(
     worker.optimizer_cpu_offload = False
     worker.fp8_cfg = None
     worker.cfg = {"megatron_cfg": {"clear_memory_caches_before_refit": clear_caches}}
-    worker.finalize_async_save = lambda: None
+    worker.finalize_async_save = lambda **_kwargs: None
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
     worker.move_model = lambda model, device, move_params, move_grads: model
 
@@ -2469,7 +2703,9 @@ def test_megatron_offload_after_refit_finalizes_before_model_move(
     worker.is_generation_colocated = colocated
     worker.inference_model = object() if has_inference_model else None
     worker._colocated_reshard_plan = None
-    worker.finalize_async_save = lambda: events.append("finalize_async_save")
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker._uses_mxfp8_overlap_shared_param_buffer = lambda: shared_buffer
     worker.move_model = lambda model, device, **kwargs: (
         events.append("move_model") or move_kwargs.append(kwargs) or model
@@ -2494,15 +2730,21 @@ def test_megatron_offload_after_refit_finalizes_before_model_move(
 
     MegatronPolicyWorkerImpl.offload_after_refit(worker)
 
-    assert events[0] == "finalize_async_save"
-    assert events.index("finalize_async_save") < events.index("move_model")
+    assert events[0] == ("finalize_async_save", expect_move_params)
+    assert events.index(("finalize_async_save", expect_move_params)) < events.index(
+        "move_model"
+    )
     assert events.index("eval") < events.index("move_model")
     assert move_kwargs[0]["move_params"] is expect_move_params
     assert move_kwargs[0]["move_grads"] is expect_move_grads
 
 
-def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
-    """Mamba decode caches must refresh before CUDA parameter storage is released."""
+@pytest.mark.parametrize("cache_active", [False, True])
+def test_megatron_finish_inference_evals_before_model_offload(
+    monkeypatch, cache_active
+):
+    """Mamba decode caches must refresh before CUDA parameter storage is released,
+    and an active NVRx CUDA IPC cache must be dropped before moving params."""
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
     )
@@ -2511,6 +2753,10 @@ def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
     move_kwargs = []
     worker = object.__new__(MegatronPolicyWorkerImpl)
     _disable_opd_full(worker)
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
     worker.model = _FakeTrainableModel()
     worker.model.eval = lambda: events.append("eval")
     worker.move_model = lambda model, device, **kwargs: (
@@ -2521,7 +2767,12 @@ def test_megatron_finish_inference_evals_before_model_offload(monkeypatch):
 
     MegatronPolicyWorkerImpl.finish_inference(worker)
 
-    assert events == ["eval", "move_model"]
+    expected_events = (
+        [("finalize_async_save", True), "eval", "move_model"]
+        if cache_active
+        else ["eval", "move_model"]
+    )
+    assert events == expected_events
     assert move_kwargs == [{"move_params": True, "move_grads": False}]
 
 
@@ -2630,22 +2881,26 @@ def test_megatron_save_checkpoint_records_scheduler_position(monkeypatch):
     assert saved_consumed_samples == [96]
 
 
-@pytest.mark.parametrize("cache_active", [True, False])
-def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
-    monkeypatch, cache_active
+def _make_nvrx_finalize_worker(
+    monkeypatch,
+    *,
+    cache_active: bool = True,
+    async_save: bool = True,
+    use_persistent_ckpt_worker: bool = True,
+    ckpt_assume_constant_structure: bool = True,
+    async_ckpt_use_cpu_shm: bool = False,
 ):
-    """Only an active unsafe NVRx cache should terminate the persistent writer."""
     import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
 
     worker = object.__new__(worker_module.MegatronPolicyWorkerImpl)
-    worker.cfg = {"generation": {"colocated": {"enabled": True}}}
+    worker.cfg = {}
     worker.mcore_state = SimpleNamespace(
         cfg=SimpleNamespace(
             checkpoint=SimpleNamespace(
-                async_save=True,
-                use_persistent_ckpt_worker=True,
-                ckpt_assume_constant_structure=True,
-                async_ckpt_use_cpu_shm=False,
+                async_save=async_save,
+                use_persistent_ckpt_worker=use_persistent_ckpt_worker,
+                ckpt_assume_constant_structure=ckpt_assume_constant_structure,
+                async_ckpt_use_cpu_shm=async_ckpt_use_cpu_shm,
             )
         )
     )
@@ -2677,11 +2932,32 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         "empty_cache",
         lambda: events.append(("empty_cache", None)),
     )
+    return worker_module, worker, events
 
-    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
 
-    assert events[0] == ("finalize", cache_active)
-    if cache_active:
+@pytest.mark.parametrize(
+    "release_cuda_cache, cache_active, expect_release",
+    [
+        (True, True, True),
+        (True, False, False),
+        (False, True, False),
+        (False, False, False),
+    ],
+)
+def test_megatron_finalize_async_save_releases_nvrx_cuda_cache_on_request(
+    monkeypatch, release_cuda_cache, cache_active, expect_release
+):
+    """Only an active NVRx CUDA IPC cache released on offload closes the writer."""
+    worker_module, worker, events = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=cache_active
+    )
+
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=release_cuda_cache
+    )
+
+    assert events[0] == ("finalize", expect_release)
+    if expect_release:
         assert events[1:] == [
             ("cleanup_tensor_caches", None),
             ("gc_collect", None),
@@ -2691,6 +2967,163 @@ def test_megatron_finalize_async_save_releases_colocated_nvrx_cache(
         assert worker._async_checkpoint_cuda_cache_active is False
     else:
         assert events == [("finalize", False)]
+        assert worker._async_checkpoint_cuda_cache_active is cache_active
+
+
+def test_megatron_finalize_async_save_defers_cache_release_until_offload(monkeypatch):
+    """A plain finalize keeps the cache flag active until an offload releases it."""
+    worker_module, worker, events = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=True
+    )
+
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(worker)
+    assert events == [("finalize", False)]
+    assert worker._async_checkpoint_cuda_cache_active is True
+
+    events.clear()
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=True
+    )
+    assert events == [
+        ("finalize", True),
+        ("cleanup_tensor_caches", None),
+        ("gc_collect", None),
+        ("ipc_collect", None),
+        ("empty_cache", None),
+    ]
+    assert worker._async_checkpoint_cuda_cache_active is False
+
+    events.clear()
+    worker_module.MegatronPolicyWorkerImpl.finalize_async_save(
+        worker, release_cuda_cache=True
+    )
+    assert events == [("finalize", False)]
+
+
+@pytest.mark.parametrize(
+    "ckpt_overrides, expect_ipc_cache",
+    [
+        ({}, True),
+        ({"async_save": False}, False),
+        ({"use_persistent_ckpt_worker": False}, False),
+        ({"ckpt_assume_constant_structure": False}, False),
+        ({"async_ckpt_use_cpu_shm": True}, False),
+    ],
+)
+def test_megatron_uses_nvrx_cuda_ipc_cache_depends_only_on_ckpt_flags(
+    monkeypatch, ckpt_overrides, expect_ipc_cache
+):
+    """CUDA IPC cache detection must not depend on colocated or refit config."""
+    worker_module, worker, _ = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=False, **ckpt_overrides
+    )
+
+    assert (
+        worker_module.MegatronPolicyWorkerImpl._uses_nvrx_cuda_ipc_cache(worker)
+        is expect_ipc_cache
+    )
+
+
+@pytest.mark.parametrize("use_cpu_shm", [False, True])
+def test_megatron_save_checkpoint_marks_nvrx_cache_active_before_save(
+    monkeypatch, use_cpu_shm
+):
+    """A failed save may still have shared CUDA handles, so it must mark the cache active."""
+    worker_module, worker, _ = _make_nvrx_finalize_worker(
+        monkeypatch, cache_active=False, async_ckpt_use_cpu_shm=use_cpu_shm
+    )
+    worker.mcore_state.cfg.checkpoint.save = "original_path"
+    worker.mcore_state.train_state = SimpleNamespace(floating_point_operations_so_far=0)
+    worker.model = _FakeTrainableModel()
+    worker.model.training = False
+    worker.optimizer = None
+    worker.scheduler = None
+    worker.should_disable_forward_pre_hook = False
+    worker.checkpointing_context = None
+    worker.move_model = lambda model, device, **kwargs: model
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(
+        worker_module, "maybe_finalize_async_save", lambda *args, **kwargs: None
+    )
+
+    active_during_save = []
+
+    def _failing_save(**kwargs):
+        active_during_save.append(worker._async_checkpoint_cuda_cache_active)
+        raise RuntimeError("save failed")
+
+    monkeypatch.setattr(worker_module, "save_checkpoint", _failing_save)
+
+    with pytest.raises(RuntimeError, match="save failed"):
+        worker.save_checkpoint(weights_path="ckpt/weights")
+
+    assert active_during_save == [not use_cpu_shm]
+    assert worker._async_checkpoint_cuda_cache_active is not use_cpu_shm
+
+
+@pytest.mark.parametrize(
+    "keep_train_buffers, optimizer_cpu_offload, offload_for_logprob, cache_active, expect_release",
+    [
+        (False, False, True, True, True),
+        (False, False, True, False, False),
+        (False, False, False, True, False),
+        (True, False, True, True, False),
+        (False, True, True, True, False),
+    ],
+)
+def test_megatron_prepare_for_lp_inference_releases_nvrx_cache_before_optimizer_offload(
+    monkeypatch,
+    keep_train_buffers,
+    optimizer_cpu_offload,
+    offload_for_logprob,
+    cache_active,
+    expect_release,
+):
+    """Logprob optimizer offload must release an active NVRx CUDA IPC cache first."""
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    events = []
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    _disable_opd_full(worker)
+    worker.rank = 0
+    worker._log_gpu_mem = lambda *_args, **_kwargs: None
+    worker._uses_mxfp8_overlap_shared_param_buffer = lambda: False
+    worker.model = _FakeTrainableModel()
+    worker.optimizer = object()
+    worker.optimizer_cpu_offload = optimizer_cpu_offload
+    worker.offload_optimizer_for_logprob = offload_for_logprob
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
+    worker.move_model = lambda model, device, **kwargs: (
+        events.append(("move_model", device, kwargs)) or model
+    )
+    worker.move_optimizer = lambda device: events.append(("move_optimizer", device))
+
+    class _AllocatorWakeup:
+        def cuda(self):
+            pass
+
+    monkeypatch.setattr(torch, "randn", lambda *args, **kwargs: _AllocatorWakeup())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    MegatronPolicyWorkerImpl.prepare_for_lp_inference(
+        worker, keep_train_buffers=keep_train_buffers
+    )
+
+    if expect_release:
+        assert ("finalize_async_save", True) in events
+        assert events.index(("finalize_async_save", True)) < events.index(
+            ("move_optimizer", "cpu")
+        )
+    else:
+        assert not any(
+            isinstance(e, tuple) and e[0] == "finalize_async_save" for e in events
+        )
 
 
 # Both Megatron workers that train across data-parallel ranks take manual_gc.
@@ -2987,17 +3420,17 @@ def test_megatron_poll_async_save_finalizes_without_blocking(monkeypatch, finish
     assert done is finished
 
 
-def test_megatron_poll_async_save_keeps_blocking_finalize_for_unsafe_ipc_cache(
+def test_megatron_poll_async_save_preserves_active_cuda_cache_flag(
     monkeypatch,
 ):
-    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1,))
+    worker_module, worker, events = _poll_worker(monkeypatch, queue_sizes=(1, 0))
+    worker.mcore_state.cfg.checkpoint.async_ckpt_use_cpu_shm = False
+    assert worker._uses_nvrx_cuda_ipc_cache() is True
     worker._async_checkpoint_cuda_cache_active = True
-    worker._requires_nvrx_cuda_cache_release = lambda: True
-    worker.finalize_async_save = MagicMock()
 
     assert worker_module.MegatronPolicyWorkerImpl.poll_async_save(worker) is True
-    worker.finalize_async_save.assert_called_once_with()
-    assert events == []
+    assert events == [("finalize", False)]
+    assert worker._async_checkpoint_cuda_cache_active is True
 
 
 def test_megatron_poll_async_save_rejects_an_open_train_step(monkeypatch):
@@ -3370,7 +3803,7 @@ def test_offload_after_refit_uses_standard_cleanup(monkeypatch):
 
     worker.offload_after_refit()
 
-    worker.finalize_async_save.assert_called_once_with()
+    worker.finalize_async_save.assert_called_once_with(release_cuda_cache=True)
     worker.move_model.assert_called_once_with(
         model, "cpu", move_params=True, move_grads=True
     )

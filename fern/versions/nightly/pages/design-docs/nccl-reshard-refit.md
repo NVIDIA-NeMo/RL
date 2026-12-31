@@ -16,8 +16,9 @@ uv run ./examples/run_grpo.py \
   policy.generation.refit_transport=nccl_reshard
 ```
 
-At setup, `check_nccl_reshard_refit_support()` validates the configuration and raises a single `ValueError` listing every violation. The current requirements are:
+At startup, validation raises `ValueError` on the first violation of the following NCCL reshard refit requirements.
 
+* **Entrypoints** — GRPO and SingleController support NCCL reshard refit. Distillation requires vLLM with `policy.offload_policy_before_refit=true`.
 * **Non-colocated only** — `policy.generation.colocated.enabled=false`. The colocated path uses IPC and is unaffected by this feature.
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).
 * **vLLM, Megatron or TensorRT-LLM generation backend** — `policy.generation.backend` must be `vllm`, `megatron` or `trtllm` (SGLang is not supported yet). TensorRT-LLM moves only routed MoE experts shard-to-shard, needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, `pipeline_parallel_size: 1`) on every engine role, and rejects models with dense MLP layers. Generation-side expert TP is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131).
@@ -48,7 +49,7 @@ The table describes supported storage combinations, subject to the backend and s
 
 * **TensorRT-LLM:** BF16 training can refit BF16, blockwise FP8 and MXFP8 engines.
   Routed MoE experts use shard-to-shard transfer; other parameters use the misc broadcast. Every engine role requires pure expert parallelism and generation PP 1, with no expert load balancer.
-* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so `check_nccl_reshard_refit_support` rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
+* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so startup validation rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
 * Blockwise FP8 training storage with vLLM requires `precision='fp8'`, `is_mx=false` because the unchanged misc path exports physical FP8 weights and inverse scales.
 * vLLM blockwise FP8 destinations use the runtime square scale grid. For MoE layers, `quant_method.moe_block_shape` can refine the checkpoint's 128×128 grid to 64×64 or 32×32 to fit the local expert shard. Receiver hooks use that refined grid for quantization and fused gate/up scale slicing; rectangular blocks are unsupported.
 * Megatron blockwise FP8 destinations require Transformer Engine layers.
@@ -151,7 +152,7 @@ To facilitate backend extension, the implementation cleanly separates backend-ag
 
 **Backend-agnostic** (no knowledge of Megatron or vLLM):
 
-* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, the config validator, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
+* `nemo_rl/weight_sync/nccl_reshard_utils.py` — the metadata builder (`build_nccl_reshard_refit_info`), mesh/placement derivation (`build_mesh_info`, `get_placements`, `MeshInfo`), the bulk-path whitelist (`is_nccl_reshard_param`), per-expert grouping into HF-convention grouped entries, and the `LocalParamSpec`, `RefitCtx`, and `HFToLocalParamMap` contracts. All parameter sharding required by the different types of parallelism is handled by this utility.
 * `nemo_rl/weight_sync/xferdtensor.py` — the transfer entry point and its transport dispatch (see below).
 * `nemo_rl/weight_sync/nccl_reshard_weight_synchronizer.py` and the factory routing — the lifecycle orchestration.
 

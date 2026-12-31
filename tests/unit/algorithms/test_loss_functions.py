@@ -19,6 +19,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
@@ -43,6 +44,8 @@ from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
 )
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 from nemo_rl.algorithms.utils import calculate_kl
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
     cp_shift_next,
@@ -933,7 +936,7 @@ def test_clipped_pg_loss_config_rejects_unknown_types(setting):
         {"sequence_level_importance_ratios": True, "normalization": "sequence_mean"},
     ],
 )
-def test_clipped_pg_loss_cispo_incompatibility_asserts(incompatible_config):
+def test_clipped_pg_loss_rejects_incompatible_cispo(incompatible_config):
     """CISPO must reject configs that conflict with its semantics.
 
     - disable_ppo_ratio removes the pi_theta / pi_theta_old ratio that CISPO
@@ -949,8 +952,11 @@ def test_clipped_pg_loss_cispo_incompatibility_asserts(incompatible_config):
         use_cispo=True,
         **incompatible_config,
     )
-    with pytest.raises(AssertionError):
-        ClippedPGLossFn(cfg)
+    with pytest.raises(ValueError, match="cispo"):
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1838,13 +1844,16 @@ def test_clipped_pg_loss_rejects_tis_min_above_max(tis_type):
     )
 
     with pytest.raises(
-        AssertionError,
+        ValueError,
         match=(
             "truncated_importance_sampling_ratio_min must be <= "
             "truncated_importance_sampling_ratio"
         ),
     ):
-        ClippedPGLossFn(cfg)
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.parametrize(
@@ -2924,14 +2933,6 @@ def test_cross_tokenizer_mismatched_per_teacher_lists_raises(tmp_path):
         )
 
 
-def test_normalize_teacher_by_vocab_rejected_outside_sum_mode():
-    """normalize_teacher_by_vocab is a no-op outside sum mode, so reject it there."""
-    with pytest.raises(ValueError, match="normalize_teacher_by_vocab"):
-        CrossTokenizerDistillationLossConfig(
-            kd_loss_mode="averaged_logits", normalize_teacher_by_vocab=True
-        )
-
-
 def test_cross_tokenizer_ce_uniform_logits_equals_log_vocab(tmp_path):
     """_compute_ce on uniform logits equals log(V_student) per valid token."""
     loss_fn = _ct_loss_fn(_write_ct_projection(tmp_path), gold_loss=False)
@@ -3790,9 +3791,11 @@ def test_score_centering_cancels_the_adaptive_ppo_clip_drift(advantage, tail_rat
     ],
 )
 def test_score_centering_rejects_unsupported_importance_sampling(overrides):
-    with pytest.raises(AssertionError, match="score_centering composes only"):
-        ClippedPGLossFn(
-            ClippedPGLossConfig(
-                reference_policy_kl_penalty=0.0, score_centering=True, **overrides
-            )
+    cfg = ClippedPGLossConfig(
+        reference_policy_kl_penalty=0.0, score_centering=True, **overrides
+    )
+    with pytest.raises(ValueError, match="score_centering"):
+        check_common(
+            MasterConfig.model_construct(grpo=GRPOConfig(), loss_fn=cfg),
+            entrypoint=EntryPoint.GRPO,
         )

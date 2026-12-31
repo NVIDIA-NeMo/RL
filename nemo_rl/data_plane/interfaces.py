@@ -121,14 +121,6 @@ class SimpleStorageConfig(BaseModel, extra="allow"):
     # RPC wait budget for each retained-view persist/release operation.
     checkpoint_io_timeout_s: Annotated[PositiveFloat, AllowInfNan(False)] = 600.0
 
-    @model_validator(mode="after")
-    def _validate_async_checkpoint(self) -> "SimpleStorageConfig":
-        if self.async_checkpoint and self.ssd_offload.enabled:
-            raise ValueError(
-                "SimpleStorage async_checkpoint does not support SSD offload"
-            )
-        return self
-
 
 class MooncakeSsdOffloadConfig(BaseModel, extra="allow"):
     """Mooncake SSD offload: segment owners spill DRAM to node-local SSD.
