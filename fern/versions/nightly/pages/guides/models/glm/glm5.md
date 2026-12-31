@@ -20,6 +20,7 @@ The key architecture difference is GLM-5.2's [IndexShare](https://huggingface.co
 - **Algorithm**: GRPO with the DAPO Math training and validation datasets.
 - **Models**: `zai-org/GLM-5.1` and `zai-org/GLM-5.2`.
 - **Training backend**: Megatron with tensor parallelism (TP), pipeline parallelism (PP), context parallelism (CP), and expert parallelism (EP).
+- **Pipeline layout**: Megatron Bridge builds GLM-5 as a Hybrid model and starts every pipeline stage on a layer that computes its own DSA top-k. Leave `policy.megatron_cfg.num_layers_in_first_pipeline_stage` and `num_layers_in_last_pipeline_stage` unset: Megatron Core rejects them for this model.
 - **Context-parallel layout**: The Megatron CP path uses sequence-packed THD input and supports the fused cuDNN DSA kernels.
 - **Generation backend**: vLLM in colocated or non-colocated mode, depending on the recipe. Training and generation parallelism are configured independently.
 - **DSA kernel backends**: cuDNN and TileLang for the Megatron Core backend.

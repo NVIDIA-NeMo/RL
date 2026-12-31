@@ -442,6 +442,7 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
         template_kwargs,
         eos_token_ids,
         chat_template=None,
+        required_prefix_ids=None,
         *,
         thinking_markers,
     ):
@@ -457,3 +458,115 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
     assert rendered["thinking_markers"] == ThinkTagIds(open=12, close=13, turn_end=11)
     [tool_calls] = _dumped_tool_calls({"messages": rendered["messages"]})
     assert [c["function"]["name"] for c in tool_calls] == ["execute_bash"]
+
+
+def test_disagg_actor_setup_token_capture_guards_and_delegates() -> None:
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+        DisaggServerActorImpl,
+    )
+
+    actor = DisaggServerActorImpl.__new__(DisaggServerActorImpl)
+    actor._capture = None
+    with pytest.raises(RuntimeError, match="frontend_tokenize=true"):
+        actor.setup_token_capture({"backend": "simple"}, "staging")
+
+    capture = MagicMock()
+    actor._capture = capture
+    actor.setup_token_capture({"backend": "simple"}, "staging")
+    capture.setup.assert_called_once_with({"backend": "simple"}, "staging")
+
+
+def test_disagg_actor_set_rollout_weight_version_guards_and_delegates() -> None:
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+        DisaggServerActorImpl,
+    )
+
+    actor = DisaggServerActorImpl.__new__(DisaggServerActorImpl)
+    actor._capture = None
+    with pytest.raises(RuntimeError, match="not set up"):
+        actor.set_rollout_weight_version(3)
+
+    capture = MagicMock()
+    capture.installed = False
+    actor._capture = capture
+    with pytest.raises(RuntimeError, match="not set up"):
+        actor.set_rollout_weight_version(3)
+    capture.set_rollout_weight_version.assert_not_called()
+
+    capture.installed = True
+    actor.set_rollout_weight_version(3)
+    capture.set_rollout_weight_version.assert_called_once_with(3)
+
+
+def test_disagg_actor_restart_restores_token_capture_and_weight_version(
+    monkeypatch,
+) -> None:
+    from nemo_rl.models.generation.trtllm import trtllm_disagg_server as mod
+
+    events: list[str] = []
+
+    class _FakeCaptureHost:
+        def __init__(self) -> None:
+            self.installed = False
+            self.setup_args = None
+            self.weight_version = 0
+
+        def setup(self, dp_cfg, staging_partition: str) -> None:
+            events.append("capture_setup")
+            self.installed = True
+            self.setup_args = (dp_cfg, staging_partition)
+
+        def set_rollout_weight_version(self, version: int) -> None:
+            events.append(f"weight_version:{version}")
+            self.weight_version = version
+
+    def _fake_start_server(config, *, port, tokenize_fn, capture_host):
+        events.append("start_server")
+        return MagicMock(), f"http://127.0.0.1:{port}/v1", MagicMock()
+
+    monkeypatch.setattr(mod, "build_config", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(mod, "_build_frontend_tokenizer", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(mod, "TrtllmCaptureHost", _FakeCaptureHost)
+    monkeypatch.setattr(mod, "start_server", _fake_start_server)
+
+    serve_args = {
+        "ctx_addrs": [("127.0.0.1", 8100)],
+        "gen_addrs": [("127.0.0.1", 8200)],
+        "ctx_router": "kv_cache_aware",
+        "gen_router": "load_balancing",
+        "frontend_tokenize": True,
+        "model_name": "qwen",
+    }
+    state = mod._DisaggCaptureState()
+
+    actor1 = mod.DisaggServerActorImpl(
+        0, port=8300, serve_args=serve_args, capture_state=state
+    )
+    actor1.setup_token_capture({"backend": "simple"}, "staging")
+    actor1.set_rollout_weight_version(4)
+
+    events.clear()
+    actor2 = mod.DisaggServerActorImpl(
+        0, port=8300, serve_args=serve_args, capture_state=state
+    )
+
+    assert actor2._capture is not None
+    assert actor2._capture.installed is True
+    assert actor2._capture.setup_args == ({"backend": "simple"}, "staging")
+    assert actor2._capture.weight_version == 4
+    assert events == ["capture_setup", "weight_version:4", "start_server"]
+    actor2.set_rollout_weight_version(5)
+    assert actor2._capture.weight_version == 5
+
+
+def test_start_server_rejects_capture_host_without_tokenize_fn() -> None:
+    from nemo_rl.models.generation.trtllm.token_capture import TrtllmCaptureHost
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import start_server
+
+    with pytest.raises(ValueError, match="requires tokenize_fn"):
+        start_server(
+            MagicMock(),
+            port=0,
+            tokenize_fn=None,
+            capture_host=TrtllmCaptureHost(),
+        )

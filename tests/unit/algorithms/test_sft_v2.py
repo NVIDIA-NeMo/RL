@@ -21,6 +21,7 @@ from typing import Any
 from unittest.mock import MagicMock, call, create_autospec, patch
 
 import pytest
+from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.sft_v2 import (
     SFT_V2_TEED_METRICS,
@@ -30,6 +31,7 @@ from nemo_rl.algorithms.sft_v2 import (
     _max_train_steps,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
@@ -97,11 +99,11 @@ def _valid_setup_config(
     sft.update(sft_overrides or {})
     data = {
         "backend": "energon",
+        "train": {"path": "/data", "split": "train", "virtual_epoch_length": 1},
         "validation": None,
         "max_input_seq_length": 128,
-        "energon": SimpleNamespace(
-            task_encoder=SimpleNamespace(packing=None), topology_mapper="default"
-        ),
+        "shuffle": True,
+        "energon": EnergonLoaderConfig(model_family="qwen"),
     }
     data.update(data_overrides or {})
     policy = {
@@ -121,8 +123,6 @@ def _valid_setup_config(
     }
     for section, values in (policy_overrides or {}).items():
         policy[section].update(values)
-    # Most callers raise during validation and never read the rest. The fields below are
-    # what `setup_sft_v2` needs once it gets past that, so one config serves both.
     return SimpleNamespace(
         sft=SimpleNamespace(**sft),
         data=data,
@@ -498,7 +498,7 @@ def test_sft_v2_requires_one_policy_backend(enabled: bool) -> None:
     policy["automodel_cfg"] = {"enabled": enabled}
     config = MasterConfig.model_construct(policy=policy)
     with pytest.raises(ValueError, match="Exactly one of policy.megatron_cfg.enabled"):
-        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT_V2)
 
 
 @pytest.mark.parametrize(
@@ -562,6 +562,33 @@ def test_sft_v2_rejects_policy_quantization() -> None:
 @pytest.mark.parametrize(
     ("config_overrides", "message"),
     [
+        (
+            {"data_overrides": {"train": {"path": "/data", "split": "train"}}},
+            "virtual_epoch_length",
+        ),
+        (
+            {
+                "data_overrides": {
+                    "energon": EnergonLoaderConfig.model_validate(
+                        {
+                            "model_family": "qwen",
+                            "task_encoder": {
+                                "packing": {
+                                    "name": "greedy_knapsack",
+                                    "buffer_size": 10,
+                                    "options": {"balanced_knapsack_delta": 5},
+                                }
+                            },
+                        }
+                    )
+                },
+                "policy_overrides": {
+                    "sequence_packing": {"enabled": True, "fuse_loss": True}
+                },
+            },
+            "balanced_knapsack_delta",
+        ),
+        ({"data_overrides": {"shuffle": False}}, "requires shuffle=true"),
         ({"data_overrides": {"backend": "hf"}}, "requires data.backend=energon"),
         (
             {"policy_overrides": {"sequence_packing": {"enabled": True}}},
@@ -590,33 +617,28 @@ def test_sft_v2_rejects_policy_quantization() -> None:
         ),
     ],
 )
-def test_setup_rejects_configs_sft_v2_cannot_run(
+def test_sft_v2_rejects_incompatible_settings(
     config_overrides: dict[str, Any], message: str
 ) -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
     config = _valid_setup_config(**config_overrides)
 
     with pytest.raises(ValueError, match=message):
-        setup_sft_v2(config, MagicMock())
+        check_incompatible_config(
+            MasterConfig.model_construct(**vars(config)), entrypoint=EntryPoint.SFT_V2
+        )
 
 
-def test_setup_rejects_a_different_policy_worker_before_allocation() -> None:
-    from nemo_rl.algorithms import sft_v2
-
+def test_sft_v2_rejects_a_different_policy_worker() -> None:
     config = _valid_setup_config()
     config.policy["worker_extension_cls_fqn"] = (
         "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
     )
-
-    with (
-        patch.object(sft_v2, "RayVirtualCluster") as cluster_cls,
-        pytest.raises(
-            ValueError, match=r"SFTv2 requires policy\.worker_extension_cls_fqn="
-        ),
+    with pytest.raises(
+        ValueError, match=r"SFTv2 requires policy\.worker_extension_cls_fqn="
     ):
-        sft_v2.setup_sft_v2(config, MagicMock())
-    cluster_cls.assert_not_called()
+        check_incompatible_config(
+            MasterConfig.model_construct(**vars(config)), entrypoint=EntryPoint.SFT_V2
+        )
 
 
 @pytest.mark.parametrize(
@@ -663,7 +685,7 @@ def test_setup_rejects_a_different_policy_worker_before_allocation() -> None:
         ),
     ],
 )
-def test_setup_rejects_invalid_energon_packing_config(
+def test_sft_v2_rejects_invalid_energon_packing_config(
     sequence_overrides: dict[str, Any],
     dynamic_enabled: bool,
     megatron_overrides: dict[str, Any],
@@ -671,8 +693,6 @@ def test_setup_rejects_invalid_energon_packing_config(
     max_sequence_length: int,
     message: str,
 ) -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
     sequence_packing = {
         "enabled": True,
         "fuse_loss": True,
@@ -682,13 +702,17 @@ def test_setup_rejects_invalid_energon_packing_config(
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": max_sequence_length,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name=sequence_packing.get("algorithm", "greedy_knapsack"),
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig.model_validate(
+                {
+                    "model_family": "qwen",
+                    "task_encoder": {
+                        "packing": {
+                            "name": sequence_packing["algorithm"],
+                            "buffer_size": 64,
+                            "options": {},
+                        }
+                    },
+                }
             ),
         },
         policy_overrides={
@@ -700,7 +724,9 @@ def test_setup_rejects_invalid_energon_packing_config(
     config.policy["make_sequence_length_divisible_by"] = pad_multiple
 
     with pytest.raises(ValueError, match=re.escape(message)):
-        setup_sft_v2(config, MagicMock())
+        check_incompatible_config(
+            MasterConfig.model_construct(**vars(config)), entrypoint=EntryPoint.SFT_V2
+        )
 
 
 @pytest.mark.parametrize(
@@ -796,21 +822,23 @@ def test_setup_loaders_passes_canonical_geometry_and_nested_packing(
         ),
     ],
 )
-def test_setup_rejects_unsupported_energon_packing_layouts(
+def test_sft_v2_rejects_unsupported_energon_packing_layouts(
     megatron_overrides: dict[str, Any], policy_multiple: int, message: str
 ) -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
     config = _valid_setup_config(
         data_overrides={
             "max_input_seq_length": 130,
-            "energon": SimpleNamespace(
-                task_encoder=SimpleNamespace(
-                    packing=SimpleNamespace(
-                        name="greedy_knapsack",
-                        options=SimpleNamespace(),
-                    )
-                )
+            "energon": EnergonLoaderConfig.model_validate(
+                {
+                    "model_family": "qwen",
+                    "task_encoder": {
+                        "packing": {
+                            "name": "greedy_knapsack",
+                            "buffer_size": 64,
+                            "options": {},
+                        }
+                    },
+                }
             ),
         },
         policy_overrides={
@@ -825,7 +853,9 @@ def test_setup_rejects_unsupported_energon_packing_layouts(
     config.policy["make_sequence_length_divisible_by"] = policy_multiple
 
     with pytest.raises(ValueError, match=message):
-        setup_sft_v2(config, MagicMock())
+        check_incompatible_config(
+            MasterConfig.model_construct(**vars(config)), entrypoint=EntryPoint.SFT_V2
+        )
 
 
 def test_restore_rejects_changed_placement() -> None:
@@ -853,11 +883,9 @@ def test_max_steps_is_bounded_by_virtual_epochs() -> None:
 
 
 @pytest.mark.parametrize("pad_multiple", [0, -1])
-def test_setup_rejects_nonpositive_canonical_packing_alignment(
+def test_sft_v2_rejects_nonpositive_canonical_packing_alignment(
     pad_multiple: int,
 ) -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
-
     config = _valid_setup_config(
         data_overrides={
             "energon": EnergonLoaderConfig(
@@ -875,19 +903,21 @@ def test_setup_rejects_nonpositive_canonical_packing_alignment(
     )
     config.policy["make_sequence_length_divisible_by"] = pad_multiple
     with pytest.raises(ValueError, match="to be positive"):
-        setup_sft_v2(config, MagicMock())
+        check_incompatible_config(
+            MasterConfig.model_construct(**vars(config)), entrypoint=EntryPoint.SFT_V2
+        )
 
 
 @pytest.mark.parametrize(
     "pretrained", [None, {"format": "megatron_bridge", "path": "/checkpoint"}]
 )
-def test_setup_propagates_pretrained_checkpoint_before_validation(pretrained):
+def test_setup_propagates_pretrained_checkpoint(pretrained):
     from nemo_rl.algorithms.sft_v2 import setup_sft_v2
 
-    config = _valid_setup_config(data_overrides={"backend": "invalid"})
+    config = _valid_setup_config()
     config.checkpointing.pretrained_checkpoint = pretrained
-    with pytest.raises(ValueError, match="data.backend=energon"):
-        setup_sft_v2(config, MagicMock())
+    with pytest.raises(ValueError, match="requires a multimodal processor"):
+        setup_sft_v2(config, MagicMock(spec=PreTrainedTokenizerBase))
     assert config.policy.get("pretrained_checkpoint") == pretrained
 
 
@@ -895,11 +925,11 @@ def test_setup_keeps_policy_pretrained_checkpoint_when_checkpointing_is_null():
     from nemo_rl.algorithms.sft_v2 import setup_sft_v2
 
     existing = {"format": "megatron_bridge", "path": "/policy-level"}
-    config = _valid_setup_config(data_overrides={"backend": "invalid"})
+    config = _valid_setup_config()
     config.policy["pretrained_checkpoint"] = existing
     config.checkpointing.pretrained_checkpoint = None
-    with pytest.raises(ValueError, match="data.backend=energon"):
-        setup_sft_v2(config, MagicMock())
+    with pytest.raises(ValueError, match="requires a multimodal processor"):
+        setup_sft_v2(config, MagicMock(spec=PreTrainedTokenizerBase))
     assert config.policy["pretrained_checkpoint"] == existing
 
 

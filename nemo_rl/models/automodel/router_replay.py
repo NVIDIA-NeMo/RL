@@ -26,7 +26,7 @@ computed from the live router, so gradients keep flowing into it.
 import types
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional, cast
+from typing import Any, Iterator, Optional
 
 import torch
 from nemo_automodel._transformers.registry import ModelRegistry
@@ -39,8 +39,6 @@ from torch import nn
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import ProcessedMicrobatch
 from nemo_rl.models.generation.interfaces import ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 
 
 @dataclass
@@ -51,43 +49,6 @@ class ReplayGate:
     layer: Optional[int]  # index i of the ``layers.<i>`` decoder block owning the gate
     num_experts: Optional[int]
     handle: RouterReplay
-
-
-def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
-    """Reject setups where R3 cannot get routes or gate tokens would not align with them.
-
-    Raises:
-        ValueError: If generation is not vLLM (the only backend that returns routes),
-            or policy.automodel_cfg is disabled.
-        NotImplementedError: If sequence packing or sequence
-            parallelism is on; the gate would then see tokens that do not line up with
-            the ``[batch, seq]`` routes.
-    """
-    if not router_replay_enabled(config):
-        return
-    generation = config.get("generation")
-    if generation is None or generation["backend"] != "vllm":
-        raise ValueError(
-            "policy.router_replay.enabled requires vLLM generation, which returns the "
-            "rollout routed_experts."
-        )
-    automodel_cfg = config["automodel_cfg"]
-    if not automodel_cfg["enabled"]:
-        raise ValueError(
-            "validate_automodel_router_replay_config needs policy.automodel_cfg.enabled."
-        )
-    automodel_cfg = cast(AutomodelConfig, automodel_cfg)
-    packing = config.get("sequence_packing")
-    unsupported = {
-        "sequence_packing": bool(packing and packing["enabled"]),
-        "sequence_parallel": automodel_cfg["sequence_parallel"],
-    }
-    enabled = [name for name, on in unsupported.items() if on]
-    if enabled:
-        raise NotImplementedError(
-            "policy.router_replay.enabled with the automodel backend does not "
-            f"support {enabled} yet."
-        )
 
 
 def require_automodel_moe_model(

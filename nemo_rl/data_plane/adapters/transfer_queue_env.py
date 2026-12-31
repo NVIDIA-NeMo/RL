@@ -29,12 +29,20 @@ the ordering violation into an error rather than a silent misconfiguration.
 
 from __future__ import annotations
 
-import glob
 import logging
 import os
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
+
+from nemo_rl.utils.nixl import (
+    NIXL_UCX_TLS as NIXL_UCX_TLS,
+)
+from nemo_rl.utils.nixl import (
+    fabric_is_roce_only as fabric_is_roce_only,
+)
+from nemo_rl.utils.nixl import (
+    rdma_rails as rdma_rails,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
@@ -52,81 +60,6 @@ _ENGINE_MODULES = ("transfer_queue", "mooncake")
 def _engine_already_imported() -> str | None:
     """Return the first engine module already in ``sys.modules``, else None."""
     return next((m for m in _ENGINE_MODULES if m in sys.modules), None)
-
-
-def rail_link_layers() -> dict[str, str]:
-    """Map each usable RDMA device to its port-1 link layer, read from sysfs.
-
-    Any device name, not just ``mlx5_*``: vendors name rails differently. Port 1
-    must be ACTIVE: it is the port mooncake's RDMA transport uses by default
-    (``MC_IB_PORT`` overrides it). Mooncake's own discovery also accepts a
-    device active only on a higher port, which this skips.
-    """
-    layers: dict[str, str] = {}
-    for state_path in sorted(glob.glob("/sys/class/infiniband/*/ports/1/state")):
-        state = Path(state_path)
-        port_dir = state.parent
-        try:
-            if "ACTIVE" not in state.read_text():
-                continue
-            layers[port_dir.parents[1].name] = (
-                (port_dir / "link_layer").read_text().strip()
-            )
-        except OSError:
-            continue
-    return layers
-
-
-def _netdevs_of(device: str) -> set[str]:
-    """Network interfaces that share an RDMA device (sysfs ``device/net``)."""
-    try:
-        return set(os.listdir(f"/sys/class/infiniband/{device}/device/net"))
-    except OSError:
-        return set()
-
-
-def _default_route_netdev() -> str:
-    """The interface that carries the IPv4 default route, or ``""``."""
-    try:
-        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
-            fields = line.split()
-            if len(fields) > 1 and fields[1] == "00000000":
-                return fields[0]
-    except OSError:
-        pass
-    return ""
-
-
-def rdma_rails() -> list[str]:
-    """This host's RDMA rails for the data plane, in sysfs order.
-
-    The one device finder for every backend. InfiniBand is preferred and never
-    mixed with RoCE. The RDMA function of the management interface (the one
-    with the default route; ``eth0`` on GB300, where it is ``mlx5_8``) is left
-    out: it is the cluster's TCP network, not a fabric rail. If it is the only
-    RDMA device it is kept, since RDMA over it still beats no RDMA.
-    """
-    layers = rail_link_layers()
-    ib = [n for n, layer in layers.items() if layer == "InfiniBand"]
-    roce = [n for n, layer in layers.items() if layer == "Ethernet"]
-    rails = ib or roce
-    mgmt = _default_route_netdev()
-    fabric = [n for n in rails if mgmt not in _netdevs_of(n)]
-    return fabric or rails
-
-
-def fabric_is_roce_only() -> bool:
-    """True when the host has RoCE rails and no InfiniBand.
-
-    Deliberately requires *seeing* InfiniBand to answer False, so an empty or
-    unreadable sysfs cannot silently opt a RoCE host out of the pairing hint.
-    """
-    layers = set(rail_link_layers().values())
-    return "Ethernet" in layers and "InfiniBand" not in layers
-
-
-# The UCX transports every NIXL user here needs: rc for RDMA, cuda_copy/cuda_ipc for GPU memory.
-NIXL_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
 
 
 def _wanted_engine_env() -> dict[str, str]:

@@ -28,6 +28,10 @@ from typing import Any, Optional
 import ray
 
 from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
+from nemo_rl.models.generation.trtllm.token_capture import (
+    TokenCaptureMiddleware,
+    TrtllmCaptureHost,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +314,7 @@ def _build_adaptor_class() -> type:
 
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self._tokenize_fn = kwargs.pop("tokenize_fn", None)
+            self._capture_host = kwargs.pop("capture_host", None)
             super().__init__(*args, **kwargs)
             self._uvicorn: Any = None
             self._install_request_adaptor()
@@ -346,6 +351,14 @@ def _build_adaptor_class() -> type:
             self.app.add_middleware(
                 _DropGymOnlyRequestFields, tokenize_fn=self._tokenize_fn
             )
+            # Added last, so outermost: capture pins the prompt ids before the
+            # middleware above would render them.
+            if self._capture_host is not None:
+                self.app.add_middleware(
+                    TokenCaptureMiddleware,
+                    host=self._capture_host,
+                    tokenize_fn=self._tokenize_fn,
+                )
 
         # -------------------------------------------------------------- #
         #  Errors
@@ -438,7 +451,9 @@ def _build_frontend_tokenizer(
     eos_token_ids = resolve_eos_token_ids(tokenizer, None, generation_eos)
     thinking_markers = thinking_marker_ids(tokenizer)
 
-    async def _tokenize(payload: dict[str, Any]) -> str:
+    async def _tokenize(
+        payload: dict[str, Any], *, required_prefix_ids: Optional[list[int]] = None
+    ) -> str:
         # The ctx adapter renders these ids verbatim, so normalize exactly as
         # it would have before rendering: tools reach the template as
         # {"type": "function", "function": ...}, not in Gym's key order.
@@ -455,6 +470,7 @@ def _build_frontend_tokenizer(
             effective,
             eos_token_ids,
             chat_template=chat_template,
+            required_prefix_ids=required_prefix_ids,
             thinking_markers=thinking_markers,
         )
         return base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode()
@@ -468,8 +484,15 @@ def start_server(
     port: int = 0,
     req_timeout_secs: int = 1800,
     tokenize_fn: Any = None,
+    capture_host: Optional[TrtllmCaptureHost] = None,
 ) -> "tuple[threading.Thread, str, Any]":
-    """Start the disagg server in a daemon thread and return (thread, base_url, server)."""
+    """Start the disagg server in a daemon thread and return (thread, base_url, server).
+
+    ``capture_host`` installs token capture around the chat route; it needs
+    ``tokenize_fn``, which renders the exact prompt the capture admits.
+    """
+    if capture_host is not None and tokenize_fn is None:
+        raise ValueError("token capture on the disagg frontend requires tokenize_fn")
     import asyncio
 
     from nemo_rl.distributed.virtual_cluster import (
@@ -501,6 +524,7 @@ def start_server(
         req_timeout_secs=req_timeout_secs,
         coordinator_url=None,
         tokenize_fn=tokenize_fn,
+        capture_host=capture_host,
     )
 
     def _run() -> None:
@@ -532,6 +556,30 @@ def start_server(
     return thread, base_url, server
 
 
+class _DisaggCaptureState:
+    """Persists token-capture setup and weight version across frontend restarts."""
+
+    def __init__(self) -> None:
+        self._capture_setup: Optional[tuple[Any, str]] = None
+        self._weight_version: Optional[int] = None
+
+    def set_capture(self, dp_cfg: Any, staging_partition: str) -> None:
+        self._capture_setup = (dp_cfg, staging_partition)
+
+    def set_weight_version(self, version: int) -> None:
+        self._weight_version = version
+
+    def snapshot(self) -> tuple[Optional[tuple[Any, str]], Optional[int]]:
+        return self._capture_setup, self._weight_version
+
+
+@ray.remote(num_cpus=0, num_gpus=0)  # pragma: no cover
+class DisaggCaptureStateActor(_DisaggCaptureState):
+    """Ray actor holding frontend token-capture state across actor restarts."""
+
+    pass
+
+
 class DisaggServerActorImpl:
     """Hosts one replica's disagg server.
 
@@ -552,6 +600,7 @@ class DisaggServerActorImpl:
         num_frontends: int = 1,
         port: int = 0,
         serve_args: Optional[dict[str, Any]] = None,
+        capture_state: Any = None,
     ) -> None:
         self._replica_idx = replica_idx
         self._frontend_idx = frontend_idx
@@ -560,6 +609,9 @@ class DisaggServerActorImpl:
         self._thread: Optional[threading.Thread] = None
         self._server = None
         self._base_url: Optional[str] = None
+        # Present only with frontend_tokenize, which renders the prompts it admits.
+        self._capture: Optional[TrtllmCaptureHost] = None
+        self._capture_state = capture_state
         # Serving from the constructor is what makes crash recovery work: Ray
         # re-runs __init__ on actor restart but never replays method calls, so
         # with a hard node pin and a deterministic port the restarted frontend
@@ -567,6 +619,32 @@ class DisaggServerActorImpl:
         # their 5xx retries. The empty router trie is a one-time cache-miss.
         if serve_args is not None:
             self._start_serving(**serve_args)
+
+    def _read_capture_state(self) -> tuple[Optional[tuple[Any, str]], Optional[int]]:
+        state = getattr(self, "_capture_state", None)
+        if state is None:
+            return None, None
+        if hasattr(state.snapshot, "remote"):
+            return ray.get(state.snapshot.remote())
+        return state.snapshot()
+
+    def _write_capture_setup(self, dp_cfg: Any, staging_partition: str) -> None:
+        state = getattr(self, "_capture_state", None)
+        if state is None:
+            return
+        if hasattr(state.set_capture, "remote"):
+            ray.get(state.set_capture.remote(dp_cfg, staging_partition))
+        else:
+            state.set_capture(dp_cfg, staging_partition)
+
+    def _write_weight_version(self, version: int) -> None:
+        state = getattr(self, "_capture_state", None)
+        if state is None:
+            return
+        if hasattr(state.set_weight_version, "remote"):
+            ray.get(state.set_weight_version.remote(version))
+        else:
+            state.set_weight_version(version)
 
     def _start_serving(
         self,
@@ -602,9 +680,38 @@ class DisaggServerActorImpl:
             tokenize_fn = _build_frontend_tokenizer(
                 model_name, default_chat_template_kwargs or {}, chat_template
             )
+            self._capture = TrtllmCaptureHost()
+            capture_setup, weight_version = self._read_capture_state()
+            if capture_setup is not None:
+                dp_cfg, staging_partition = capture_setup
+                self._capture.setup(dp_cfg, staging_partition)
+                if weight_version is not None:
+                    self._capture.set_rollout_weight_version(weight_version)
         self._thread, self._base_url, self._server = start_server(
-            config, port=self._port, tokenize_fn=tokenize_fn
+            config, port=self._port, tokenize_fn=tokenize_fn, capture_host=self._capture
         )
+
+    def setup_token_capture(self, dp_cfg: Any, staging_partition: str) -> None:
+        """Install token capture on this frontend's chat route.
+
+        Args:
+            dp_cfg: Data-plane config for the frontend's TransferQueue client.
+            staging_partition: Partition that captured calls are staged in.
+        """
+        if self._capture is None:
+            raise RuntimeError(
+                "TRT-LLM token capture requires "
+                "policy.generation.disaggregation.frontend_tokenize=true"
+            )
+        self._capture.setup(dp_cfg, staging_partition)
+        self._write_capture_setup(dp_cfg, staging_partition)
+
+    def set_rollout_weight_version(self, version: int) -> None:
+        """Stamp calls this frontend admits from now on with ``version``."""
+        if self._capture is None or not self._capture.installed:
+            raise RuntimeError("token capture is not set up on this frontend")
+        self._capture.set_rollout_weight_version(version)
+        self._write_weight_version(version)
 
     def start(self) -> str:
         """Wait for the server to answer and return the URL NeMo-Gym will talk to.

@@ -13,56 +13,78 @@
 # limitations under the License.
 
 from copy import deepcopy
-from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     aged_turn_priority,
     enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
-    resolve_vllm_kv_cache_dtype,
-    validate_vllm_async_actor_settings,
-    validate_vllm_quantization_config,
+)
+from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+    check_vllm,
 )
 
 
 @pytest.mark.parametrize(
     "cache_dtype", ["auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
 )
-def test_kv_cache_dtype_is_preserved(cache_dtype: str) -> None:
-    cfg = {"precision": "fp8", "kv_cache_dtype": cache_dtype}
-    assert resolve_vllm_kv_cache_dtype(cfg) == cache_dtype
-    validate_vllm_quantization_config({"vllm_cfg": cfg})
+def test_supported_kv_cache_dtype_is_accepted(cache_dtype: str) -> None:
+    check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
 
 
-def test_fp8_per_token_head_requires_fp8_precision() -> None:
-    with pytest.raises(ValueError, match="requires precision"):
-        validate_vllm_quantization_config(
-            {
-                "vllm_cfg": {
-                    "precision": "bfloat16",
-                    "kv_cache_dtype": "fp8_per_token_head",
-                }
-            }
-        )
+@pytest.mark.parametrize(
+    "cache_dtype", ["fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
+)
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.DISTILLATION,
+        EntryPoint.EVAL,
+    ],
+)
+def test_fp8_kv_cache_requires_fp8_precision(cache_dtype, entrypoint):
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {"precision": "bfloat16", "kv_cache_dtype": cache_dtype},
+    }
+    if entrypoint == EntryPoint.EVAL:
+        config = GenerationTestConfig(generation=generation)
+    else:
+        config = GenerationTestConfig(policy={"generation": generation})
+    with pytest.raises(ValueError, match="requires precision='fp8'"):
+        check_generation(config, entrypoint=entrypoint)
 
 
 def test_fp8_per_token_head_rejects_real_quant() -> None:
-    with pytest.raises(ValueError, match="does not support real_quant"):
-        validate_vllm_quantization_config(
-            {
-                "real_quant": True,
-                "vllm_cfg": {
-                    "precision": "fp8",
-                    "kv_cache_dtype": "fp8_per_token_head",
-                },
-            }
-        )
+    generation = {
+        "backend": "vllm",
+        "real_quant": True,
+        "real_quant_export_cpu_offload": True,
+        "vllm_cfg": {
+            "precision": "fp8",
+            "kv_cache_dtype": "fp8_per_token_head",
+        },
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
+
+    with pytest.raises(
+        ValueError, match="fp8_per_token_head is not supported.*real_quant"
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.parametrize(
@@ -82,7 +104,7 @@ def test_fp8_per_token_head_rejects_real_quant() -> None:
 )
 def test_fp8_per_token_head_rejects_incompatible_backend(kwargs: dict) -> None:
     with pytest.raises(ValueError, match="requires TRITON_ATTN"):
-        validate_vllm_quantization_config(
+        check_vllm(
             {
                 "vllm_cfg": {
                     "precision": "fp8",
@@ -107,7 +129,7 @@ def test_fp8_per_token_head_preserves_backend(kwargs: dict) -> None:
         "vllm_kwargs": kwargs,
     }
     original = deepcopy(config)
-    validate_vllm_quantization_config(config)
+    check_vllm(config)
     assert config == original
 
 
@@ -142,7 +164,7 @@ def test_refit_prequantize_requires_mxfp8(generation_config: dict) -> None:
         ValueError,
         match="refit_prequantize requires precision='fp8' and is_mx=true",
     ):
-        validate_vllm_quantization_config(cast(VllmConfig, generation_config))
+        check_vllm(cast(VllmConfig, generation_config))
 
 
 def test_refit_prequantize_must_be_boolean() -> None:
@@ -158,7 +180,7 @@ def test_refit_prequantize_must_be_boolean() -> None:
     )
 
     with pytest.raises(ValueError, match="refit_prequantize must be a boolean"):
-        validate_vllm_quantization_config(generation_config)
+        check_vllm(generation_config)
 
 
 def test_refit_prequantize_accepts_mxfp8() -> None:
@@ -173,50 +195,55 @@ def test_refit_prequantize_accepts_mxfp8() -> None:
         },
     )
 
-    validate_vllm_quantization_config(generation_config)
+    check_vllm(generation_config)
 
 
 def test_refit_prequantize_rejects_nccl_reshard() -> None:
-    generation_config = cast(
-        VllmConfig,
-        {
-            "refit_transport": "nccl_reshard",
-            "vllm_cfg": {
-                "precision": "fp8",
-                "is_mx": True,
-                "refit_prequantize": True,
-            },
+    generation = {
+        "backend": "vllm",
+        "refit_transport": "nccl_reshard",
+        "vllm_cfg": {
+            "precision": "fp8",
+            "is_mx": True,
+            "refit_prequantize": True,
         },
-    )
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
 
-    with pytest.raises(ValueError, match="not supported with nccl_reshard"):
-        validate_vllm_quantization_config(generation_config)
+    with pytest.raises(
+        ValueError,
+        match="refit_prequantize is not supported.*refit_transport=nccl_reshard",
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
 def test_refit_prequantize_rejects_native_reload() -> None:
-    generation_config = cast(
-        VllmConfig,
-        {
-            "vllm_cfg": {
-                "precision": "fp8",
-                "is_mx": True,
-                "refit_prequantize": True,
-                "refit_with_reload_api": True,
-            },
+    generation = {
+        "backend": "vllm",
+        "vllm_cfg": {
+            "precision": "fp8",
+            "is_mx": True,
+            "refit_prequantize": True,
+            "refit_with_reload_api": True,
         },
-    )
+    }
+    config = GenerationTestConfig(policy={"generation": generation})
+    check_generation(config, entrypoint=EntryPoint.NONE)
 
-    with pytest.raises(ValueError, match="not supported with refit_with_reload_api"):
-        validate_vllm_quantization_config(generation_config)
+    with pytest.raises(
+        ValueError,
+        match="refit_prequantize is not supported.*refit_with_reload_api=true",
+    ):
+        check_generation_support(config, entrypoint=EntryPoint.NONE)
 
 
-def test_refit_prequantize_validation_allows_omitted_vllm_cfg() -> None:
-    generation_config = cast(VllmConfig, {"quant_cfg": None})
+def test_vllm_requires_backend_settings() -> None:
+    with pytest.raises(ValueError, match="requires generation.vllm_cfg"):
+        check_vllm({})
 
-    validate_vllm_quantization_config(generation_config)
 
-
-def test_configure_generation_config_validates_refit_prequantize() -> None:
+def test_generation_validates_refit_prequantize() -> None:
     generation_config = cast(
         GenerationConfig,
         {
@@ -229,10 +256,9 @@ def test_configure_generation_config_validates_refit_prequantize() -> None:
             },
         },
     )
-    tokenizer = SimpleNamespace(pad_token_id=0, eos_token_id=1)
 
     with pytest.raises(ValueError, match="requires precision='fp8' and is_mx=true"):
-        configure_generation_config(generation_config, tokenizer)
+        check_vllm(generation_config)
 
 
 @pytest.mark.parametrize(
@@ -284,7 +310,7 @@ def test_async_actor_settings_reject_ignored_options(
     vllm_cfg: dict, match: str
 ) -> None:
     with pytest.raises(ValueError, match=match):
-        validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": vllm_cfg}))
+        check_vllm(cast(VllmConfig, {"vllm_cfg": vllm_cfg}))
 
 
 @pytest.mark.parametrize("count", [0, -1])
@@ -292,9 +318,7 @@ def test_async_actor_settings_reject_invalid_api_server_count(count: int) -> Non
     with pytest.raises(
         ValueError, match="http_api_server_count must be a positive integer"
     ):
-        validate_vllm_async_actor_settings(
-            cast(VllmConfig, {"vllm_cfg": {"http_api_server_count": count}})
-        )
+        check_vllm(cast(VllmConfig, {"vllm_cfg": {"http_api_server_count": count}}))
 
 
 @pytest.mark.parametrize(
@@ -309,7 +333,7 @@ def test_async_actor_settings_require_async_http_for_multiple_frontends(
     settings: dict,
 ) -> None:
     with pytest.raises(ValueError, match="Multiple API servers require"):
-        validate_vllm_async_actor_settings(
+        check_vllm(
             cast(VllmConfig, {"vllm_cfg": {"http_api_server_count": 8, **settings}})
         )
 
@@ -345,11 +369,7 @@ def test_async_actor_settings_require_async_http_for_multiple_frontends(
     ],
 )
 def test_async_actor_settings_accept_supported_options(vllm_cfg: dict) -> None:
-    validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": vllm_cfg}))
-
-
-def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
-    validate_vllm_async_actor_settings(cast(VllmConfig, {}))
+    check_vllm(cast(VllmConfig, {"vllm_cfg": vllm_cfg}))
 
 
 def test_packed_capture_requires_flat_logprobs() -> None:
@@ -360,12 +380,12 @@ def test_packed_capture_requires_flat_logprobs() -> None:
         "expose_http_server": True,
     }
     with pytest.raises(ValueError, match="packed_capture_logprobs requires"):
-        validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": settings}))
+        check_vllm(cast(VllmConfig, {"vllm_cfg": settings}))
 
 
 @pytest.mark.parametrize("api_server_count", [1, 2])
 def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> None:
-    validate_vllm_async_actor_settings(
+    check_vllm(
         cast(
             VllmConfig,
             {
@@ -398,7 +418,7 @@ def test_turn_priority_serves_the_priority_scheduling_policy(vllm_kwargs: dict) 
     enable_vllm_turn_priority(config)
 
     assert config["vllm_kwargs"] == {**vllm_kwargs, "scheduling_policy": "priority"}
-    validate_vllm_async_actor_settings(config)
+    check_vllm(config)
 
 
 def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
@@ -407,6 +427,22 @@ def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
     enable_vllm_turn_priority(config)
 
     assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
+
+
+def test_gym_enables_async_http_and_turn_priority_without_mutating_settings():
+    vllm = {
+        "async_engine": False,
+        "expose_http_server": False,
+        "flat_logprobs": True,
+        "prioritize_later_turns": True,
+    }
+    generation = {"backend": "vllm", "vllm_cfg": vllm}
+    config = GenerationTestConfig(
+        policy={"generation": generation}, env={"should_use_nemo_gym": True}
+    )
+    original = deepcopy(config)
+    check_generation(config, entrypoint=EntryPoint.NONE)
+    assert config == original
 
 
 def test_turn_priority_rejects_another_scheduling_policy() -> None:
@@ -418,8 +454,8 @@ def test_turn_priority_rejects_another_scheduling_policy() -> None:
         },
     )
 
-    with pytest.raises(ValueError, match="scheduling_policy is 'fcfs'"):
-        enable_vllm_turn_priority(config)
+    with pytest.raises(ValueError, match="scheduling_policy=.*got 'fcfs'"):
+        check_vllm(config)
     assert config["vllm_kwargs"] == {"scheduling_policy": "fcfs"}
 
 
@@ -431,7 +467,7 @@ def test_turn_priority_serves_dynamos_engines_the_priority_scheduling_policy() -
     enable_vllm_turn_priority(config)
 
     assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
-    validate_vllm_async_actor_settings(config)
+    check_vllm(config)
 
 
 @pytest.mark.parametrize(
@@ -446,11 +482,11 @@ def test_turn_priority_without_the_priority_policy_is_rejected(
         config["vllm_kwargs"] = vllm_kwargs
 
     with pytest.raises(ValueError, match=f"scheduling_policy='priority'.*got {found}"):
-        validate_vllm_async_actor_settings(cast(VllmConfig, config))
+        check_vllm(cast(VllmConfig, config))
 
 
 def test_turn_priority_off_leaves_the_scheduling_policy_alone() -> None:
-    validate_vllm_async_actor_settings(
+    check_vllm(
         cast(
             VllmConfig,
             {
@@ -519,14 +555,14 @@ def test_turn_priority_aging_is_validated_with_turn_priority() -> None:
         },
     )
 
-    validate_vllm_async_actor_settings(config)
+    check_vllm(config)
 
 
 def test_turn_priority_aging_without_turn_priority_is_rejected() -> None:
     config = cast(VllmConfig, {"vllm_cfg": {"turn_priority_aging_s": 2.0}})
 
     with pytest.raises(ValueError, match="prioritize_later_turns, which is not set"):
-        validate_vllm_async_actor_settings(config)
+        check_vllm(config)
 
 
 @pytest.mark.parametrize("aging_s", [0, -1.0])
@@ -543,7 +579,7 @@ def test_turn_priority_aging_must_be_positive(aging_s: float) -> None:
     )
 
     with pytest.raises(ValueError, match="must be positive"):
-        validate_vllm_async_actor_settings(config)
+        check_vllm(config)
 
 
 def test_aged_turn_priority_orders_by_turns_then_time_waited() -> None:
@@ -608,3 +644,23 @@ def test_hf_overrides_policy_nested_mapping_is_not_aliased() -> None:
 def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
     with pytest.raises(ValueError, match="must be a mapping"):
         merge_vllm_hf_overrides({"hf_overrides": "oops"}, {})
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"refit_transport": "vllm_zmq_sparse"}, "sparse refit"),
+        ({"vllm_kwargs": {"data_parallel_size": 2}}, "local vLLM DP=1"),
+        ({"vllm_kwargs": {"data_parallel_backend": "ray"}}, "local vLLM DP=1"),
+    ],
+)
+def test_multiple_api_servers_reject_unsupported_refit_and_parallelism(
+    settings, message
+):
+    vllm = {
+        "http_api_server_count": 2,
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    with pytest.raises(ValueError, match=message):
+        check_vllm({"vllm_cfg": vllm, **settings})

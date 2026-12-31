@@ -37,6 +37,7 @@ from nemo_rl.algorithms.metric_utils import (
 )
 from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.data import DataConfig
 from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
@@ -44,17 +45,12 @@ from nemo_rl.data.energon.topology import (
     DataLoaderPlacementPlan,
     resolve_topology_mapper,
 )
-from nemo_rl.data.packing import PackingAlgorithm
 from nemo_rl.data_plane.interfaces import LocalDataPlaneConfig
 from nemo_rl.distributed.named_sharding import REPLICATED_AXES
 from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
     RayVirtualCluster,
     prepare_segment_topology,
-)
-from nemo_rl.models.megatron.alignment import (
-    get_fp8_token_alignment,
-    get_parallel_token_alignment,
 )
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
@@ -90,9 +86,6 @@ VALID_TOKENS_PER_SECOND_KEY = "valid_tokens_per_second"
 # :func:`_energon_fanout_attributes`.
 ENERGON_WORKERS_PER_RANK_ATTR = "rl.energon.workers_per_rank"
 ENERGON_IN_FLIGHT_ATTR = "rl.energon.batches_in_flight_per_rank"
-
-# SFTv2 drives the Energon loader this worker hosts on each DP owner.
-SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
 
 SFT_V2_TEED_METRICS = (
     TeedMetric(
@@ -197,15 +190,6 @@ def _energon_fanout_attributes(data_config: Mapping[str, Any]) -> dict[str, int]
 
 def _max_train_steps(master_config: MasterConfig) -> int:
     source = EnergonSourceConfig.model_validate(master_config.data["train"])
-    # The loader rejects a non-positive value too, but only once the actor builds
-    # it -- by then the cluster is up and megatron_cfg.train_iters has already
-    # been set from this result. Fail on the driver, before any allocation.
-    if source.virtual_epoch_length <= 0:
-        raise ValueError(
-            "Energon training requires data.train.virtual_epoch_length in batches "
-            "(optimizer steps per virtual epoch); it drives both the epoch budget "
-            "and megatron_cfg.train_iters."
-        )
     return min(
         master_config.sft.max_num_steps,
         master_config.sft.max_num_epochs * source.virtual_epoch_length,
@@ -572,68 +556,7 @@ def setup_sft_v2(
     pretrained_checkpoint = master_config.checkpointing.pretrained_checkpoint
     if pretrained_checkpoint is not None:
         master_config.policy["pretrained_checkpoint"] = pretrained_checkpoint
-    if master_config.data.get("backend") != "energon":
-        raise ValueError("SFTv2 requires data.backend=energon.")
-    configured_worker = master_config.policy.get("worker_extension_cls_fqn")
-    if configured_worker not in (None, SFT_V2_WORKER):
-        raise ValueError(
-            f"SFTv2 requires policy.worker_extension_cls_fqn={SFT_V2_WORKER!r}, "
-            f"got {configured_worker!r}."
-        )
     master_config.policy["worker_extension_cls_fqn"] = SFT_V2_WORKER
-    if master_config.sft.defer_async_checkpoint_finalize:
-        megatron_checkpoint_cfg = master_config.policy["megatron_cfg"].get("checkpoint")
-        if not (
-            megatron_checkpoint_cfg is not None
-            and megatron_checkpoint_cfg.get("async_save")
-        ):
-            raise ValueError(
-                "sft.defer_async_checkpoint_finalize requires "
-                "policy.megatron_cfg.checkpoint.async_save=true."
-            )
-    sequence_packing = master_config.policy["sequence_packing"]
-    dynamic_batching = master_config.policy["dynamic_batching"]
-    packing = master_config.data["energon"].task_encoder.packing
-    if packing is None:
-        if sequence_packing["enabled"] or dynamic_batching["enabled"]:
-            raise ValueError("SFTv2 without Energon packing requires fixed batching.")
-    else:
-        if not sequence_packing["enabled"] or not sequence_packing.get(
-            "fuse_loss", False
-        ):
-            raise ValueError(
-                "Energon packing requires sequence_packing enabled with fuse_loss."
-            )
-        if packing.name not in {algorithm.value for algorithm in PackingAlgorithm}:
-            raise ValueError("Energon SFT requires a supported packing algorithm.")
-    max_sequence_length = master_config.data["max_input_seq_length"]
-    if max_sequence_length is None:
-        raise ValueError("SFTv2 requires data.max_input_seq_length.")
-    if packing is not None:
-        megatron_cfg = master_config.policy["megatron_cfg"]
-        pad_multiple = master_config.policy["make_sequence_length_divisible_by"]
-        if pad_multiple <= 0:
-            raise ValueError(
-                "Energon packing requires make_sequence_length_divisible_by to be positive."
-            )
-        parallel_multiple = get_parallel_token_alignment(megatron_cfg)
-        if pad_multiple % parallel_multiple != 0:
-            raise ValueError(
-                "Energon packing requires make_sequence_length_divisible_by to "
-                f"be a multiple of {parallel_multiple}."
-            )
-        if max_sequence_length % pad_multiple != 0:
-            raise ValueError(
-                "Energon packing requires max_input_seq_length to be divisible by "
-                "make_sequence_length_divisible_by."
-            )
-        fp8_multiple = get_fp8_token_alignment(megatron_cfg) * parallel_multiple
-        if fp8_multiple > parallel_multiple:
-            if max_sequence_length % fp8_multiple != 0:
-                raise ValueError(
-                    "Energon packing requires max_input_seq_length to be divisible "
-                    f"by the FP8 packed-token alignment ({fp8_multiple})."
-                )
 
     processor = None
     tokenizer = tokenizer_or_processor

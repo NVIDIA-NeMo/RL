@@ -203,6 +203,9 @@ navigation:
         - page: Muse Glimmer
           path: ./nightly/pages/guides/models/muse/muse-glimmer.md
           slug: muse-glimmer
+        - page: Muse Spark
+          path: ./nightly/pages/guides/models/muse/muse-spark.md
+          slug: muse-spark
         slug: muse
       - section: Nemotron
         path: ./nightly/pages/guides/models/nemotron/index.md

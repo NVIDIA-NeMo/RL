@@ -17,10 +17,17 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.utils import get_data_config, get_env_config, is_async_grpo_enabled
+from nemo_rl.config.utils import (
+    get_data_config,
+    get_env_config,
+    is_async_grpo_enabled,
+    is_async_ppo_enabled,
+    rollout_snapshots_enabled,
+)
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.data_plane.interfaces import data_plane_supports_checkpointing
 from nemo_rl.utils.path_utils import is_msc_path
 
 if TYPE_CHECKING:
@@ -31,11 +38,12 @@ if TYPE_CHECKING:
 
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     checkpointing = getattr(config, "checkpointing", None)
-    if checkpointing is None:
+    sft = getattr(config, "sft", None)
+    if checkpointing is None and sft is None:
         return
 
     # resolve config
-    is_msc = is_msc_path(checkpointing.checkpoint_dir)
+    is_msc = checkpointing is not None and is_msc_path(checkpointing.checkpoint_dir)
     snapshot_cause = None
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         config = cast("SingleControllerMasterConfig", config)
@@ -46,6 +54,18 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
         elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
             snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
+
+    # defer_async_checkpoint_finalize
+    if (
+        entrypoint == EntryPoint.SFT
+        and sft is not None
+        and sft.defer_async_checkpoint_finalize
+    ):
+        raise_unsupported_feature(
+            feature="sft.defer_async_checkpoint_finalize",
+            condition="using SFT v1",
+            suggestion="disable it or use SFT v2.",
+        )
 
     # rollout snapshots
     if is_msc and snapshot_cause:
@@ -72,13 +92,18 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     data_backend = data.get("backend")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     use_multiple_dataloader = data.get("use_multiple_dataloader")
 
     # use_multiple_dataloader
-    if use_multiple_dataloader and async_grpo_enabled:
+    if use_multiple_dataloader and (async_grpo_enabled or async_ppo_enabled):
+        if async_grpo_enabled:
+            condition = "using async GRPO"
+        else:
+            condition = "using async PPO"
         raise_unsupported_feature(
             feature="data.use_multiple_dataloader",
-            condition="using async GRPO",
+            condition=condition,
             suggestion="set data.use_multiple_dataloader=false.",
         )
     if use_multiple_dataloader and entrypoint == EntryPoint.SINGLE_CONTROLLER:
@@ -157,19 +182,97 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 
 def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    if entrypoint != EntryPoint.GRPO:
+    if entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        return
+
+    data_plane = getattr(config, "data_plane", None)
+    if not (data_plane and data_plane.get("enabled")):
         return
 
     # resolve config
-    data_plane = getattr(config, "data_plane", None)
+    simple = data_plane.get("simple")
 
-    # data_plane
-    if data_plane and data_plane.get("enabled"):
+    # legacy grpo
+    if entrypoint == EntryPoint.GRPO:
         raise_unsupported_feature(
             feature="data_plane.enabled=true",
             condition="using legacy GRPO",
             suggestion="use SingleController or set data_plane.enabled=false.",
         )
+
+    # single controller
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # async checkpointing
+        if simple and simple.async_checkpoint and simple.ssd_offload.enabled:
+            raise_unsupported_feature(
+                feature="SimpleStorage async checkpointing",
+                condition="using SSD offload",
+                suggestion="set data_plane.simple.async_checkpoint=false or data_plane.simple.ssd_offload.enabled=false.",
+            )
+
+        # data plane snapshots
+        if (
+            config.checkpointing.save_data_plane or rollout_snapshots_enabled(config)
+        ) and not data_plane_supports_checkpointing(data_plane):
+            raise_unsupported_feature(
+                feature="SingleController data-plane checkpointing",
+                condition=f"using data_plane.backend={data_plane['backend']!r}",
+                suggestion="use data_plane.backend='simple', 'mooncake_cpu' or 'nixl'.",
+            )
+
+
+def _check_nemogym(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    env = get_env_config(config)
+    if not (env and env.get("should_use_nemo_gym")):
+        return
+
+    # resolve config
+    mask_sample_rules = env.get("mask_sample_rules")
+
+    # sample masking
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION)
+        and mask_sample_rules
+    ):
+        raise_unsupported_feature(
+            feature="env.mask_sample_rules",
+            condition=f"using legacy {entrypoint.value}",
+            suggestion="use SingleController.",
+        )
+
+
+def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+        return
+
+    # resolve config
+    config = cast("SingleControllerMasterConfig", config)
+    recovery = config.rollout_recovery
+
+    # environment checkpoints
+    if recovery.turn_checkpointing_enabled:
+        backend = config.policy["generation"]["backend"]
+        if backend != "vllm":
+            raise_unsupported_feature(
+                feature=f"rollout_recovery.target_level='{recovery.target_level.value}'",
+                condition=f"using {backend} generation",
+                suggestion="use policy.generation.backend=vllm.",
+            )
+
+        # recovery overrides
+        for name, overrides in (
+            (
+                "task_source_target_level_overrides",
+                recovery.task_source_target_level_overrides,
+            ),
+            ("agent_target_level_overrides", recovery.agent_target_level_overrides),
+        ):
+            if overrides:
+                raise_unsupported_feature(
+                    feature=f"rollout_recovery.{name}",
+                    condition=f"rollout_recovery.target_level='{recovery.target_level.value}'",
+                    suggestion=f"remove rollout_recovery.{name}.",
+                )
 
 
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -181,3 +284,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
+    _check_nemogym(config, entrypoint=entrypoint)
+    _check_fault_tolerance(config, entrypoint=entrypoint)
