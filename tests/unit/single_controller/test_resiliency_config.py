@@ -80,7 +80,7 @@ from nemo_rl.config.validation.unsupported_checks.other import (
 )
 from nemo_rl.data_plane.interfaces import SimpleStorageConfig, SsdOffloadConfig
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
-from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointSaveConfig
 from nemo_rl.utils.logger import LoggerConfig
 
 
@@ -126,7 +126,8 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
         ),
         env={"should_use_nemo_gym": True},
         checkpointing=CheckpointingConfig.model_construct(
-            enabled=False, metric_name=None, checkpoint_dir="results/checkpoints"
+            checkpoint_dir="results/checkpoints",
+            save=CheckpointSaveConfig.model_construct(enabled=False, metric_name=None),
         ),
     )
 
@@ -569,8 +570,8 @@ def test_restart_only_gym_servers_opt_in_accepts_gym_checkpoint_levels(
     )
 
     config.token_capture.enabled = True
-    config.checkpointing.enabled = True
-    config.checkpointing.save_data_plane = True
+    config.checkpointing.save.enabled = True
+    config.checkpointing.save.save_data_plane = True
     check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

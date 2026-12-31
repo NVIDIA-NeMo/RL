@@ -33,7 +33,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointSaveConfig
 
 GRADED = "rubric_judge_agent"
 OTHER = "other_agent"
@@ -73,7 +73,7 @@ def _check_agent_overrides(**kwargs):
         async_rl=AsyncRLConfig(),
         env={"should_use_nemo_gym": True},
         checkpointing=CheckpointingConfig.model_construct(
-            enabled=False, metric_name=None
+            save=CheckpointSaveConfig.model_construct(enabled=False, metric_name=None)
         ),
         data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
         grpo=grpo,

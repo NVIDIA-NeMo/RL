@@ -108,12 +108,14 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # checkpoint ranking
         checkpointing = config.checkpointing
-        rank_metric = checkpointing.metric_name if checkpointing.enabled else None
+        rank_metric = (
+            checkpointing.save.metric_name if checkpointing.save.enabled else None
+        )
         if rank_metric is not None and not (
             rank_metric.startswith(("train:", "val:")) and rank_metric.split(":", 1)[1]
         ):
             raise ValueError(
-                "checkpointing.metric_name requires train:<name> or val:<name>"
+                "checkpointing.save.metric_name requires train:<name> or val:<name>"
             )
 
         # validation checkpoint ranking
@@ -297,13 +299,13 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # rollout snapshots
     if rollout_snapshots_enabled(config):
-        if not config.checkpointing.enabled:
+        if not config.checkpointing.save.enabled:
             raise ValueError(
-                "rollout checkpointing requires checkpointing.enabled=true"
+                "rollout checkpointing requires checkpointing.save.enabled=true"
             )
-        if not config.checkpointing.save_data_plane:
+        if not config.checkpointing.save.save_data_plane:
             raise ValueError(
-                "rollout checkpointing requires checkpointing.save_data_plane=true"
+                "rollout checkpointing requires checkpointing.save.save_data_plane=true"
             )
         if not recovery.turn_checkpointing_enabled and not config.token_capture.enabled:
             raise ValueError(
@@ -486,12 +488,12 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
         if (
             rollout.snapshot_attempt_interval_s is None
             and not rollout.snapshot_on_trainer_checkpoint
-            and config.checkpointing.checkpoint_must_save_by is None
+            and config.checkpointing.save.checkpoint_must_save_by is None
         ):
             raise ValueError(
                 f"rollout_recovery.target_level={target!r} would never save environment state: "
                 "set rollout_checkpointing.snapshot_on_trainer_checkpoint=true, "
-                "rollout_checkpointing.snapshot_attempt_interval_s, or checkpointing.checkpoint_must_save_by"
+                "rollout_checkpointing.snapshot_attempt_interval_s, or checkpointing.save.checkpoint_must_save_by"
             )
         if rollout.restore_mode != "latest":
             raise ValueError(

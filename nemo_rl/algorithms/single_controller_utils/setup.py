@@ -1688,7 +1688,7 @@ def setup_single_controller(
     data_plane_checkpointing_supported = data_plane_supports_checkpointing(dp_config)
     rollout_checkpoint_cfg = master_config.rollout_checkpointing
     snapshots_enabled = rollout_snapshots_enabled(master_config)
-    if master_config.checkpointing.enabled:
+    if master_config.checkpointing.save.enabled:
         sampler_supports_replay_recovery = sampler_supports_buffer_checkpoint(
             master_config.async_rl.sampler
         )
@@ -1697,12 +1697,12 @@ def setup_single_controller(
         checkpoint_dir_is_msc = is_msc_path(master_config.checkpointing.checkpoint_dir)
         if (
             sampler_supports_replay_recovery
-            and not master_config.checkpointing.save_data_plane
+            and not master_config.checkpointing.save.save_data_plane
             and not checkpoint_dir_is_msc
         ):
             error_message = (
                 "SingleController checkpointing with a replay-checkpoint-capable "
-                "sampler requires checkpointing.save_data_plane=true so "
+                "sampler requires checkpointing.save.save_data_plane=true so "
                 "completed, unconsumed rollouts are recoverable."
             )
             if not data_plane_checkpointing_supported:
@@ -1710,7 +1710,7 @@ def setup_single_controller(
                     f" The configured data_plane.backend={dp_config['backend']!r} "
                     "does not support data-plane checkpointing; use "
                     "data_plane.backend='simple' or set "
-                    "checkpointing.enabled=false."
+                    "checkpointing.save.enabled=false."
                 )
             raise ValueError(error_message)
         if not sampler_supports_replay_recovery or checkpoint_dir_is_msc:
@@ -1765,7 +1765,7 @@ def setup_single_controller(
             "to reuse the rollout's captured media for teacher scoring."
         )
 
-    checkpointing_pretrained = master_config.checkpointing.pretrained_checkpoint
+    checkpointing_pretrained = master_config.checkpointing.load.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
@@ -1806,13 +1806,13 @@ def setup_single_controller(
             )
         if (
             rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None
-            and master_config.checkpointing.save_period != 1
+            and master_config.checkpointing.save.save_period != 1
         ):
             warnings.warn(
                 "rollout checkpointing is enabled with "
-                f"checkpointing.save_period={master_config.checkpointing.save_period}; "
+                f"checkpointing.save.save_period={master_config.checkpointing.save.save_period}; "
                 "periodic rollout snapshots can only be saved while a matching "
-                "trainer checkpoint exists. Set checkpointing.save_period=1 for "
+                "trainer checkpoint exists. Set checkpointing.save.save_period=1 for "
                 "continuous post-step coverage.",
                 UserWarning,
                 stacklevel=2,
@@ -1999,10 +1999,10 @@ def setup_single_controller(
                 "Multiple dataloader resume requires a POSIX checkpoint; "
                 f"msc:// is unsupported: {recovery_checkpoint_path!r}."
             )
-        if not master_config.checkpointing.load_replay_buffer:
+        if not master_config.checkpointing.load.load_replay_buffer:
             raise RuntimeError(
                 "Multiple dataloader resume requires "
-                "checkpointing.load_replay_buffer=true."
+                "checkpointing.load.load_replay_buffer=true."
             )
 
     recovery_path = (
@@ -2297,8 +2297,8 @@ def setup_single_controller(
             checkpointing=bool(
                 recovery_checkpoint_path is not None
                 or (
-                    master_config.checkpointing.enabled
-                    and master_config.checkpointing.save_data_plane
+                    master_config.checkpointing.save.enabled
+                    and master_config.checkpointing.save.save_data_plane
                 )
             ),
             storage_unit_node_ids=storage_unit_node_ids,
