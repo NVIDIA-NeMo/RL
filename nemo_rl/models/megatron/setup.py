@@ -3198,11 +3198,11 @@ def finalize_megatron_setup(
     )
 
     # A base model may rely on an instruct tokenizer for its chat template.
-    policy_tokenizer = config.get("tokenizer") or {}
+    policy_tokenizer = config["tokenizer"]
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
         use_gigatoken=bool(policy_tokenizer.get("use_gigatoken")),
-        tokenizer_model=policy_tokenizer.get("name") or hf_model_name,
+        tokenizer_model=policy_tokenizer["name"],
         hf_tokenizer_kwargs={
             "trust_remote_code": True,
             "use_fast": True,

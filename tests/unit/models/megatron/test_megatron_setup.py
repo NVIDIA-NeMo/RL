@@ -5172,9 +5172,9 @@ class TestFinalizeMegatronSetup:
     @pytest.mark.parametrize(
         ("tokenizer", "expected_name", "use_gigatoken"),
         [
-            (None, "test-model", False),
-            ({"use_gigatoken": False}, "test-model", False),
-            ({"use_gigatoken": True}, "test-model", True),
+            ({"name": "test-model"}, "test-model", False),
+            ({"name": "test-model", "use_gigatoken": False}, "test-model", False),
+            ({"name": "test-model", "use_gigatoken": True}, "test-model", True),
             ({"name": "test-instruct"}, "test-instruct", False),
         ],
     )
@@ -5224,10 +5224,9 @@ class TestFinalizeMegatronSetup:
                 "distributed_data_parallel_config": {
                     "overlap_param_gather": False,
                 },
-            }
+            },
+            "tokenizer": tokenizer,
         }
-        if tokenizer is not None:
-            config["tokenizer"] = tokenizer
 
         result = finalize_megatron_setup(
             config=config,
