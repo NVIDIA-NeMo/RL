@@ -1641,12 +1641,10 @@ def test_real_quant_ipc_payload_loads_weights_and_releases_transport_views(
         }
     )
     extension.maybe_init_zmq = lambda: None
-    extension._model_update_manifest = (
-        base_backend.ModelUpdateManifest.from_state_dict_info(
-            extension.state_dict_info,
-            target_owner_ranks=(0,),
-            draft_owner_ranks=(),
-        )
+    extension._model_update_manifest = base_backend.ModelUpdateManifest.from_names(
+        extension.state_dict_info,
+        target_owner_ranks=(0,),
+        draft_owner_ranks=(),
     )
     coverage = extension._new_model_update_coverage()
     extension._new_model_update_coverage = lambda: coverage

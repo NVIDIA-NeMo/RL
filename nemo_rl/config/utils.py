@@ -347,3 +347,24 @@ def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
 def is_ppo_run(config: BaseModel) -> bool:
     """Return whether the run has a PPO block."""
     return getattr(config, "ppo", None) is not None
+
+
+def is_vllm_checkpoint_engine_transport(transport: object) -> bool:
+    """Recognize NIXL and custom module:class checkpoint engines."""
+    return isinstance(transport, str) and (transport == "nixl" or ":" in transport)
+
+
+# Mirror the pinned EngineArgs defaults without importing vLLM on the driver.
+VLLM_RESHARD_CP_KEYS = ("decode_context_parallel_size", "prefill_context_parallel_size")
+
+
+def unsupported_vllm_reshard_cp_sizes(
+    generation: GenerationConfig,
+) -> Iterator[tuple[str, int]]:
+    """Yield non-unit vLLM context parallel sizes unsupported by nccl_reshard."""
+    for section in ("vllm_cfg", "vllm_kwargs"):
+        options = generation.get(section) or {}
+        for key in VLLM_RESHARD_CP_KEYS:
+            size = options.get(key)
+            if size is not None and size != 1:
+                yield f"policy.generation.{section}.{key}", size

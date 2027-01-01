@@ -14,6 +14,7 @@
 """vLLM-side draft co-training helpers; vllm imports stay function-local."""
 
 import os
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from nemo_rl.config.constants import SPECULATOR_TYPES
@@ -30,55 +31,41 @@ COTRAINED_SPECULATIVE_METHODS = SPECULATOR_TYPES
 DRAFT_DISABLE_MODULE_SHARING_ENV = "NRL_DRAFT_DISABLE_MODULE_SHARING"
 
 
-def draft_module_sharing_disable_required(config: dict[str, Any]) -> bool:
-    """Whether this worker's engine needs the draft module-sharing disable.
+def draft_module_sharing_disable_mode(config: Mapping[str, Any]) -> str | None:
+    """Select modules to keep private before vLLM captures CUDA graphs.
 
-    Full-stream draft co-training refits the drafter's trained
-    embed_tokens/lm_head. Under load_format="dummy" the pinned vLLM would
-    alias those drafter modules to the target model's (no checkpoint load
-    ever marks them as owned), and the draft refit would then overwrite the
-    policy's serving weights through the alias. The method name alone
-    doesn't imply a full stream -- Megatron block-drafter paths can use the
-    same dspark/dflash method names with a headless exporter that relies on
-    module sharing, just like the megatron eagle3 path does -- so gate on
-    _draft_full_refit (true only for Automodel co-training, which always
-    streams the drafter's entire state_dict) for all three methods.
+    Dummy-loaded full drafts receive both modules. Megatron EAGLE3 shares
+    embeddings but refits its own output head, even when its vocabulary
+    matches the policy. Block drafts can share both modules.
     """
-    load_format = config["vllm_cfg"]["load_format"]
     spec_cfg = config.get("vllm_kwargs", {}).get("speculative_config")
-    if load_format != "dummy" or spec_cfg is None:
-        return False
+    if not spec_cfg:
+        return None
     method = spec_cfg.get("method")
-    return method in COTRAINED_SPECULATIVE_METHODS and bool(
-        config.get("_draft_full_refit")
-    )
+    if method not in COTRAINED_SPECULATIVE_METHODS:
+        return None
+    if config.get("_draft_full_refit"):
+        return "1" if config["vllm_cfg"]["load_format"] == "dummy" else None
+    if method == "eagle3" and config.get("_draft_weights_from_refit"):
+        return "lm_head"
+    return None
 
 
-def disable_draft_module_sharing() -> None:
-    """Keep the drafter's embed_tokens/lm_head separate from the target's.
-
-    The pinned vLLM's ``load_dspark_model`` / ``load_dflash_model`` /
-    ``load_eagle_model`` alias the drafter's embed_tokens and lm_head modules
-    to the target model's whenever the drafter's ``load_weights`` has not
-    marked them as owned -- which is always the case under
-    ``load_format="dummy"``, where no checkpoint weights are read at startup.
-    With draft co-training the refit stream carries trained
-    ``draft.embed_tokens`` / ``draft.lm_head`` weights, and loading them through
-    the aliased modules silently replaces the POLICY model's serving embed and
-    lm_head with the draft's. Forcing ``_should_share`` to False makes the
-    drafter keep the modules it built in ``__init__``; refit fills them before
-    the first generation, and CUDA graphs capture drafter-owned storage.
-
-    ``_should_share`` is defined in the eagle utils module and imported by
-    value into the dflash utils module, so both module globals must be
-    rebound. The dspark loader and the eagle3 proposer call eagle's sharing
-    helpers, which read ``eagle_utils._should_share``.
-
-    Must run before engine creation (drafter load and CUDA-graph capture).
-    """
+def disable_draft_module_sharing(*, head_only: bool = False) -> None:
+    """Keep refitted modules private before loading the model and capturing graphs."""
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
+    if head_only:
+        original = eagle_utils._should_share
+
+        def _share_embedding(eagle: Any, flag: str, draft: Any, target: Any) -> bool:
+            return flag != "has_own_lm_head" and original(eagle, flag, draft, target)
+
+        eagle_utils._should_share = _share_embedding
+        return
+
+    # DFlash imports this function by value. DSpark calls the EAGLE helpers.
     def _never_share(*args: Any, **kwargs: Any) -> bool:
         return False
 
@@ -192,8 +179,11 @@ def _validate_draft_refit_info(
     if not _draft_owns_speculator(model_runner, method):
         return
     provided = {k for k in state_dict_info if k.startswith("draft.")}
+    mode = os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV)
+    if mode == "lm_head" and "draft.lm_head.weight" not in provided:
+        raise RuntimeError("[draft] EAGLE3 refit requires draft.lm_head.weight")
     if not provided:
-        if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
+        if mode == "1":
             # The generation worker sets this env exactly when full-draft
             # co-training refit is enabled (dummy-loaded drafter waiting
             # for streamed weights). An empty draft manifest here means the
@@ -261,14 +251,16 @@ def _assert_drafter_owns_modules(
     that reintroduces the sharing fails loudly instead of silently
     corrupting generation.
     """
+    refits_embed = any("embed_tokens" in name for name, _ in draft_weights)
+    refits_lm_head = any("lm_head" in name for name, _ in draft_weights)
+    if not (refits_embed or refits_lm_head):
+        return
     target_model = model_runner.model
     target_lm = (
         target_model.get_language_model()
         if hasattr(target_model, "get_language_model")
         else target_model
     )
-    refits_embed = any("embed_tokens" in name for name, _ in draft_weights)
-    refits_lm_head = any("lm_head" in name for name, _ in draft_weights)
 
     def _shares_weight(draft_module: Any, target_module: Any) -> bool:
         return (
@@ -295,6 +287,5 @@ def _assert_drafter_owns_modules(
             + " share storage with the target model; loading refit draft "
             "weights through the alias would overwrite the policy's serving "
             "weights. Ensure disable_draft_module_sharing() ran "
-            "before engine creation "
-            f"({DRAFT_DISABLE_MODULE_SHARING_ENV}=1)."
+            "before engine creation."
         )

@@ -16,7 +16,7 @@ import logging
 import os
 import re
 import socket
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import Any, Literal, Optional, Protocol
@@ -99,6 +99,8 @@ WeightUpdateFinalizer = Callable[[], None]
 
 if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
     disable_draft_module_sharing()
+elif os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "lm_head":
+    disable_draft_module_sharing(head_only=True)
 
 
 class IPCWeightManifestError(RuntimeError):
@@ -1083,36 +1085,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         # Reject before storing any refit state. The draft check needs this
         # refit's manifest, so it runs again once the manifest exists.
         self._validate_native_layerwise_refit()
-        pp_group = get_pp_group()
-        pp_rank = int(getattr(pp_group, "rank_in_group", 0))
-        pp_size = int(getattr(pp_group, "world_size", 1))
-        spec_config = getattr(self.model_runner.vllm_config, "speculative_config", None)
-        speculator_type = getattr(spec_config, "method", None)
-        self._draft_runtime_adapter = None
-        if is_speculator_type(speculator_type):
-            self._draft_runtime_adapter = DraftRuntimeAdapter.resolve(
-                self.model_runner,
-                speculator_type=speculator_type,
-                vllm_version=vllm.__version__,
-                pp_rank=pp_rank,
-                pp_size=pp_size,
-            )
-        elif any(name.startswith("draft.") for name in state_dict_info):
-            raise SpeculatorRuntimeError(
-                f"draft weights require a supported speculator_type, got "
-                f"{speculator_type!r} with vLLM={vllm.__version__}"
-            )
-
-        draft_owner_ranks = (
-            self._draft_runtime_adapter.owner_ranks
-            if self._draft_runtime_adapter is not None
-            else ()
-        )
-        self._model_update_manifest = ModelUpdateManifest.from_state_dict_info(
-            state_dict_info,
-            target_owner_ranks=tuple(range(pp_size)),
-            draft_owner_ranks=draft_owner_ranks,
-        )
+        self._prepare_model_update_manifest(state_dict_info.keys())
         self._reject_native_refit_of_trtllm_moe_draft()
         if uses_identity_radio(self.model_runner.model):
             prefetch_radio_checkpoint_index(self.model_config)
@@ -1146,6 +1119,39 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             for name in state_dict_info
             if fp8._is_fp8_weight(name, self.model_runner.model)
         ]
+
+    def _prepare_model_update_manifest(self, names: Collection[str]) -> None:
+        """Bind target and draft metadata to the live speculative runtime."""
+        pp_group = get_pp_group()
+        pp_rank = int(getattr(pp_group, "rank_in_group", 0))
+        pp_size = int(getattr(pp_group, "world_size", 1))
+        spec_config = getattr(self.model_runner.vllm_config, "speculative_config", None)
+        speculator_type = getattr(spec_config, "method", None)
+        self._draft_runtime_adapter = None
+        if is_speculator_type(speculator_type):
+            self._draft_runtime_adapter = DraftRuntimeAdapter.resolve(
+                self.model_runner,
+                speculator_type=speculator_type,
+                vllm_version=vllm.__version__,
+                pp_rank=pp_rank,
+                pp_size=pp_size,
+            )
+        elif any(name.startswith("draft.") for name in names):
+            raise SpeculatorRuntimeError(
+                f"draft weights require a supported speculator_type, got "
+                f"{speculator_type!r} with vLLM={vllm.__version__}"
+            )
+
+        draft_owner_ranks = (
+            self._draft_runtime_adapter.owner_ranks
+            if self._draft_runtime_adapter is not None
+            else ()
+        )
+        self._model_update_manifest = ModelUpdateManifest.from_names(
+            names,
+            target_owner_ranks=tuple(range(pp_size)),
+            draft_owner_ranks=draft_owner_ranks,
+        )
 
     def prepare_sparse_delta_refit_info(
         self, state_dict_info: dict[str, tuple[tuple[int, ...], torch.dtype]]
@@ -1254,8 +1260,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if not draft_weights:
             return False
 
-        # A megatron partial stream (no embed_tokens) skips the alias guard.
-        strict_cotraining = _is_full_draft_stream([name for name, _ in draft_weights])
         if runtime_adapter is not None:
             if not runtime_adapter.is_owner:
                 return False
@@ -1272,7 +1276,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             # disappears between prepare and load.
             draft_model = self._get_drafter_model()
             if draft_model is None:
-                if strict_cotraining:
+                if _is_full_draft_stream([name for name, _ in draft_weights]):
                     if _draft_owns_speculator(self.model_runner, method):
                         # Draft co-training streams every draft weight on each
                         # refit; an owning rank without a speculator would
@@ -1290,8 +1294,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     "[draft] Received draft weights but vLLM drafter is unavailable; skipping draft update."
                 )
                 return False
-        if strict_cotraining:
-            _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
+        # A partial EAGLE3 refit can contain just the trained output head.
+        _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
         draft_model.load_weights(weights=draft_weights)
         return True
@@ -2637,9 +2641,20 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         from nemo_rl.weight_sync.xferdtensor import follow_source_reshard_path
 
         follow_source_reshard_path(refit_info["source_uses_real_reshard_op"])
+        refit_info = restore_refit_info_placements(refit_info)
+        names = [
+            param["name"]
+            for layer_name in refit_info["layer_names"]
+            for param in refit_info["per_layer_params"][layer_name]
+        ]
+        names.extend(refit_info.get("misc_meta", {}))
+        self._prepare_model_update_manifest(names)
+        # The draft check needs this refit's manifest, so it runs before storing.
+        self._reject_native_refit_of_trtllm_moe_draft()
         self.nccl_reshard_refit_info = (  # pyrefly: ignore[implicitly-defined-attribute]
-            restore_refit_info_placements(refit_info)
+            refit_info
         )
+
         if self._uses_unquantized_flashinfer_trtllm() and not self.pp_comm_groups:
             # The TRTLLM expert map needs the per-PP-stage communicator ranks,
             # which init_nccl_reshard_comm_group establishes after prepare.
@@ -3115,6 +3130,18 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         # rejects FP8 KV cache above because its static scales are outside this
         # targeted MoE lifecycle.
         finalize()
+        # A static drafter can keep a quantized copy of the target head.
+        adapter = self._draft_runtime_adapter
+        manifest = self._model_update_manifest
+        if (
+            adapter is not None
+            and adapter.is_owner
+            and manifest is not None
+            and manifest.draft is None
+        ):
+            refresh = getattr(self.model_runner, "on_target_weights_replaced", None)
+            if refresh is not None:
+                refresh()
 
         torch.cuda.empty_cache()
         return True
@@ -3130,12 +3157,19 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             for name, meta in misc_meta.items()
         }
 
+        # Bulk names never pass through _load_weights on this transport, so the
+        # coverage check is scoped to the misc stream, which carries the draft.
+        coverage = self._new_model_update_coverage()
         packed_broadcast_consumer(
             iterator=iter(misc_state_dict_info.items()),
             group=self.model_update_group,
             src=0,
-            post_unpack_func=self._load_weights,
+            post_unpack_func=lambda weights: self._load_weights(
+                weights, coverage=coverage
+            ),
         )
+        if coverage is not None:
+            coverage.require_covered(misc_state_dict_info)
 
     def cleanup(self) -> None:
         """Shutdown and cleanup resources."""
