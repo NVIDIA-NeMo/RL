@@ -257,3 +257,34 @@ def test_bbox_giou_reward_combined():
     reward, is_correct = combined_reward(ground_truth_bbox, no_think_no_answer_response)
     assert_allclose(reward, 0.0, atol=1e-6)
     assert is_correct is False
+
+
+def test_combine_reward_functions_is_correct_when_all_none():
+    """Regression: all([]) is True; format-only rewards must not mark responses correct."""
+    response = "<think>thinking</think> <answer>anything</answer>"
+
+    format_only = combine_reward_functions([(format_reward, 1.0)])
+    _, is_correct = format_only("ignored", response)
+    assert is_correct is False
+
+    format_only_twice = combine_reward_functions(
+        [(format_reward, 0.4), (format_reward, 0.6)]
+    )
+    _, is_correct = format_only_twice("ignored", response)
+    assert is_correct is False
+
+
+def test_combine_reward_functions_is_correct_mixed_none_and_bool():
+    ground_truth = "test123"
+    good_response = "<think>thinking</think> <answer>test123</answer>"
+    bad_response = "<think>thinking</think> <answer>wrong</answer>"
+
+    combined = combine_reward_functions(
+        [(format_reward, 0.3), (exact_answer_alphanumeric_reward, 0.7)]
+    )
+
+    _, is_correct = combined(ground_truth, good_response)
+    assert is_correct is True
+
+    _, is_correct = combined(ground_truth, bad_response)
+    assert is_correct is False
