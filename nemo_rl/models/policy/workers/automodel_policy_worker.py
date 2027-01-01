@@ -1499,6 +1499,18 @@ class AutomodelPolicyWorkerImpl(
             dtype=self.dtype,
         )
 
+    def _record_optimizer_grad_stream(self) -> None:
+        """Keep FSDP gradient shards alive until the optimizer finishes reading them."""
+        # FSDP may allocate gradients on its reduce-scatter stream. zero_grad()
+        # drops the last reference before the optimizer's CUDA kernels finish.
+        for group in self.optimizer.param_groups:
+            for param in group["params"]:
+                grad = param.grad
+                if grad is None or not grad.is_cuda:
+                    continue
+                local = grad.to_local() if isinstance(grad, DTensor) else grad
+                local.record_stream(torch.cuda.current_stream(local.device))
+
     def finish_train_step(self) -> dict[str, Any]:
         """Commit one update; a failed commit requires checkpoint recovery."""
         state = self._train_step_state
@@ -1518,6 +1530,7 @@ class AutomodelPolicyWorkerImpl(
         self._train_step_commit_failed = True
         try:
             self.model.train()
+            self._record_optimizer_grad_stream()
             grad_norm = self._clip_policy_grad_norm()
             self.optimizer.step()
             self._update_moe_gate_bias_if_supported()

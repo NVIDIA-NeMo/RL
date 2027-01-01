@@ -248,6 +248,31 @@ def test_pipeline_parallel_full_batch_commit_abort_and_guards(worker, monkeypatc
     assert worker.scheduler.last_epoch == 1
 
 
+def test_finish_records_cuda_gradients_before_optimizer_step(worker, monkeypatch):
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    stream = Mock()
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+    shard = Mock(spec=implementation.DTensor, is_cuda=True)
+    dense = Mock(is_cuda=True)
+    cpu = Mock(is_cuda=False)
+    worker.optimizer = Mock(
+        param_groups=[
+            {"params": [SimpleNamespace(grad=g) for g in (None, cpu, shard)]},
+            {"params": [SimpleNamespace(grad=dense)]},
+        ]
+    )
+
+    def check_grad_streams():
+        shard.to_local.return_value.record_stream.assert_called_once_with(stream)
+        dense.record_stream.assert_called_once_with(stream)
+        cpu.record_stream.assert_not_called()
+
+    worker.optimizer.step.side_effect = check_grad_streams
+    worker.finish_train_step()
+    worker.optimizer.step.assert_called_once()
+
+
 def test_single_commit_and_retained_gradients(worker):
     before = worker.model.weight.detach().clone()
     worker.begin_train_step(Mock())
