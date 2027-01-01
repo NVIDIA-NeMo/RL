@@ -48,6 +48,7 @@ from nemo_rl.distributed.model_utils import (
     allgather_cp_sharded_tensor,
     check_sampler_support,
     distributed_vocab_topk,
+    from_parallel_hidden_states_to_logprobs,
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_logprobs_packed_sequences,
     gather_logits_at_global_indices,
@@ -2578,6 +2579,42 @@ def single_rank_gloo_group(tmp_path):
     )
     yield torch.distributed.group.WORLD
     torch.distributed.destroy_process_group()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_fused_linear_logprobs_weight_gradient(
+    single_rank_gloo_group: torch.distributed.ProcessGroup, dtype: torch.dtype
+) -> None:
+    """A small middle chunk must survive cancellation of the surrounding chunks."""
+    hidden = torch.tensor([[[1, 0], [2, 0]]] * 6, dtype=dtype, requires_grad=True)
+    weight = torch.tensor(
+        [[0, -1], [0, 0], [0, 1], [0, 2]], dtype=dtype, requires_grad=True
+    )
+    targets = torch.tensor([[0] * 6, [3] * 6])
+    upstream = torch.tensor([[1.0, 0.0, 2**-13, 0.0, -1.0]] * 2)
+
+    # Uniform logits make the projection exact in both dtypes.
+    logits = hidden.float().transpose(0, 1) @ weight.float().T
+    expected = (
+        logits[:, :-1].log_softmax(-1).gather(-1, targets[:, 1:, None]).squeeze(-1)
+    )
+    actual = from_parallel_hidden_states_to_logprobs(
+        hidden,
+        weight,
+        runtime_gather_output=False,
+        target=targets,
+        vocab_start_index=0,
+        vocab_end_index=weight.size(0),
+        tp_group=single_rank_gloo_group,
+        chunk_size=2,
+    )
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, (hidden, weight), upstream),
+        torch.autograd.grad(expected, (hidden, weight), upstream),
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.parametrize(
