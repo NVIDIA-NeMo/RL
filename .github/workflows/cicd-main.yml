@@ -659,10 +659,8 @@ jobs:
         TRTLLM_BUILD_JOBS=8
         NEMO_RL_COMMIT=${{ needs.pre-flight.outputs.test_sha }}
 
-  # CPU-only config and test-suite checks (recipe configs resolve, nightly GPU-hour
-  # budget, schema validation). They are the most frequent cause of red unit runs and
-  # need no GPU, so they run on a GitHub-hosted runner in parallel with the container
-  # build. No GPU job waits for them; on a PR run, a failure cancels the rest of the run.
+  # CPU checks run on a GitHub-hosted runner in parallel with the container build.
+  # Only config and test-suite failures cancel the rest of a PR run.
   cpu-config-tests:
     name: CPU config checks
     needs: [pre-flight, cicd-wait-in-queue]
@@ -733,6 +731,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh run cancel "${{ github.run_id }}" --repo "${{ github.repository }}"
+      # The scripted policy needs no GPU. The shared Gym actor needs Docker for
+      # offline math and code verification, unavailable inside the GPU container.
+      - name: Run Gym rollout acceptance with isolated verifiers
+        id: gym-rollout
+        if: >-
+          ${{
+            needs.pre-flight.outputs.test_platform != 'gb200' &&
+            contains(fromJSON(needs.pre-flight.outputs.unit_test_scripts), 'L0_Unit_Tests_Nemo_Gym')
+          }}
+        working-directory: tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          CODE_GEN_SANDBOX_IMAGE: nemo-rl-code-gen:${{ github.run_id }}
+        run: |
+          docker build -t "$CODE_GEN_SANDBOX_IMAGE" ../3rdparty/Gym-workspace/Gym/resources_servers/code_gen/sandbox
+          uv run --locked --group test --extra nemo_gym pytest --nemo-gym-only \
+            --cov=nemo_rl --cov-report=term-missing unit/environments/test_nemo_gym_rollout.py
+      - name: Upload Gym rollout coverage
+        if: ${{ steps.gym-rollout.outcome == 'success' }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: coverage-unit-test-${{ github.run_id }}-gym-rollout-${{ github.run_attempt }}
+          path: tests/.coverage
+          include-hidden-files: true
+          if-no-files-found: error
 
   cicd-unit-tests:
     permissions:

@@ -14,6 +14,7 @@
 
 import json
 import math
+import os
 from copy import deepcopy
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -524,23 +525,22 @@ def scripted_openai_base_url():
 
 @pytest.fixture(scope="module")
 def l0_nemo_gym(scripted_openai_base_url):
-    """Start all acceptance environments in one real Gym actor."""
-    config_paths = [_POLICY_MODEL_CONFIG] + [case["config_path"] for case in _L0_CASES]
+    """Start all seven environments with a real, network-isolated verifier.
+
+    Set CODE_GEN_SANDBOX_IMAGE to the image built from Gym's resources_servers/code_gen/sandbox.
+    Use a local Docker daemon or set OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    """
+    provider = "opensandbox" if os.environ.get("OPENSANDBOX_DOMAIN") else "docker"
+    config_paths = [
+        _POLICY_MODEL_CONFIG,
+        f"nemo_gym/sandbox/providers/{provider}/configs/{provider}.yaml",
+        *[case["config_path"] for case in _L0_CASES],
+    ]
     tokenizer = ByT5Tokenizer()
     env = spinup_nemo_gym_actor(
         {
             "nemo_gym": {
                 "config_paths": config_paths,
-                "code_gen": {
-                    "resources_servers": {
-                        "code_gen": {
-                            # GitHub CI has no sandbox service. Gym's local provider runs the
-                            # checker as a host subprocess and ignores the image.
-                            "sandbox_provider": {"local": {}},
-                            "sandbox_config": {"image": "local"},
-                        }
-                    }
-                },
                 "skip_venv_if_present": True,
             }
         },
@@ -604,6 +604,9 @@ def test_l0_gym_environments_roll_out_through_nemo_rl(l0_nemo_gym, case, accepte
     reward = final_batch["total_reward"].item()
     assert math.isfinite(reward)
     assert reward == pytest.approx(expected_reward)
+    if case["name"] in ("math_with_judge", "code_gen"):
+        # A masked verifier failure also scores zero, just like a wrong answer.
+        assert not final_batch["mask_sample"].item()
     assert final_batch["length"].item() > 0
 
     assistant_messages = [

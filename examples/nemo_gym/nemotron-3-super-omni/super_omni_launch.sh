@@ -9,6 +9,12 @@ set -euo pipefail
 # Megatron sources on PYTHONPATH, so rather than add a mode to a launcher with
 # several other consumers, the Slurm plumbing is duplicated here.
 #
+# The default GRPO recipe and its MTP variants use OpenSandbox for Math-Verify.
+# Before launching, set the key and, if the in-cluster endpoint is unreachable, the domain:
+#   export OPENSANDBOX_API_KEY=...
+#   export OPENSANDBOX_DOMAIN=https://opensandbox.example.com
+# Circle-count MOPD does not use this verifier or require these variables.
+#
 # Every path below is a placeholder; export the real values:
 #   MODEL_PATH=... TRAIN_PATH=... CONTAINER=... ./super_omni_launch.sh
 

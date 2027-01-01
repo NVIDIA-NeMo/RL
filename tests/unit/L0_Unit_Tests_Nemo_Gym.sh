@@ -17,4 +17,9 @@
 
 source "$(dirname "${BASH_SOURCE[0]}")/run_unit_shard_common.sh"
 
+# In CI the cpu-config-tests job runs this module with Docker on the hosted VM.
+if [[ -n "${GHA_RUNNER:-}" ]]; then
+    EXCLUDED_UNIT_TESTS+=(--ignore=unit/environments/test_nemo_gym_rollout.py)
+fi
+
 uv run --extra nemo_gym bash -x ./tests/run_unit.sh "unit/" "${EXCLUDED_UNIT_TESTS[@]}" --cov=nemo_rl --cov-report=term-missing --cov-report=json --nemo-gym-only -vv

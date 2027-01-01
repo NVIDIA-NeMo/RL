@@ -6,10 +6,9 @@
 # shard hosting their agent, per-shard log directories, and teardown of both
 # actors plus their placement group.
 #
-# The split is by environment, since an agent may live in exactly one shard:
-# workplace_assistant on one, math_with_judge on the other. Both were already
-# a supported multi-environment combination -- see the commented config_paths
-# in the base recipe -- so this only changes where they run, not what they do.
+# Each agent belongs to one shard. Both shards start even when the dataset
+# contains only workplace_assistant rows, so use mcqa for the second shard:
+# it needs no external sandbox service at startup or during grading.
 #
 # Run `gym dataset collate` with BOTH resources-server config paths.
 # Point data.train/validation at the combined JSONL before running.
@@ -49,21 +48,12 @@ env:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
           - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
 
-      - name: math
+      - name: mcqa
         port_range_low: 5500
         port_range_high: 5999
         config_paths:
           - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
-          - resources_servers/math_with_judge/configs/math_with_judge.yaml
-        overrides:
-          math_with_judge_environment_server:
-            environment_servers:
-              _delete_key: single_agent_turn_legacy
-              legacy_agent:
-                entrypoint: app.py
-                agent_server:
-                  type: responses_api_agents
-                  name: math_with_judge_simple_agent
+          - resources_servers/mcqa/configs/mcqa.yaml
 
         # `replicas: N` makes N identical instances of a shard.
         # Each instance runs on one node.

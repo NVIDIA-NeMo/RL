@@ -5670,13 +5670,15 @@ class TestSetupResumeWiring:
         assert actor_args.last_checkpoint_path == str(step_3)
         assert not actor_args.restored_from_rollout_snapshot
 
-    @pytest.mark.parametrize("bootstrap", [False, True])
+    @pytest.mark.parametrize(
+        "anchor_kind", ["trainer", "bootstrap", "legacy_bootstrap"]
+    )
     @pytest.mark.parametrize("snapshot_counter", [None, 0, 123])
     def test_periodic_snapshot_restores_dispatch_cursor_and_task_counter(
         self,
         patched_factories,  # noqa: F811
         tmp_path,
-        bootstrap: bool,
+        anchor_kind: str,
         snapshot_counter: Optional[int],
     ):
         ckpt_dir = tmp_path / "ckpts"
@@ -5696,9 +5698,19 @@ class TestSetupResumeWiring:
             }
         )
         mc.logger.log_dir = str(tmp_path / "logs")
-        bootstrap_identity = bootstrap_compatibility_identity(mc)
-        if bootstrap:
-            anchor = ensure_bootstrap_anchor(ckpt_dir, identity=bootstrap_identity)
+        if anchor_kind == "legacy_bootstrap":
+            # The previous failure list is compatible only when the policy ignores it.
+            mc.grpo.masked_reward_policy = "include"
+        current_identity = bootstrap_compatibility_identity(mc)
+        saved_identity = None if anchor_kind == "trainer" else current_identity
+        if anchor_kind == "legacy_bootstrap":
+            previous = mc.model_copy(deep=True)
+            previous.grpo.policy_failure_kinds.remove("model_output_limit")
+            saved_identity = bootstrap_compatibility_identity(previous)
+            assert saved_identity.fingerprint() != current_identity.fingerprint()
+
+        if saved_identity is not None:
+            anchor = ensure_bootstrap_anchor(ckpt_dir, identity=saved_identity)
             train_step = 0
             trainer_counter = 0
         else:
@@ -5717,7 +5729,7 @@ class TestSetupResumeWiring:
             anchor,
             train_step=train_step,
             bootstrap_fingerprint=(
-                bootstrap_identity.fingerprint() if bootstrap else None
+                saved_identity.fingerprint() if saved_identity is not None else None
             ),
             next_nemo_gym_task_index=snapshot_counter,
         )
@@ -5736,7 +5748,7 @@ class TestSetupResumeWiring:
         with (
             patch(
                 "nemo_rl.algorithms.single_controller_utils.setup.bootstrap_compatibility_identity",
-                return_value=bootstrap_identity,
+                return_value=current_identity,
             ),
             patch(
                 "nemo_rl.algorithms.single_controller_utils.setup.should_use_nemo_gym",
@@ -5765,6 +5777,7 @@ class TestSetupResumeWiring:
         )
         assert actor_args.last_checkpoint_path == str(final_snapshot)
         assert actor_args.restored_from_rollout_snapshot
+        assert actor_args.bootstrap_identity == saved_identity
         assert actor_args.rollout_checkpoint_load_metrics is not None
         assert {
             "snapshot_resolution_seconds",

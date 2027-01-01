@@ -30,6 +30,7 @@ _FRAMEWORK_OWNED_FIELDS = frozenset(
         "_ng_attempt_index",
         "_ng_group_attempt",
         "_ng_group_id",
+        "_ng_group_rollout_indices",
         "_ng_rollout_id",
         "_ng_rollout_index",
         "_ng_task_index",

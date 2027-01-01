@@ -44,8 +44,9 @@ env:
     config_paths:
       - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
       - resources_servers/math_with_judge/configs/math_with_judge.yaml
-    # Changing config_paths does not clear overrides inherited from the Workplace
-    # Assistant recipe. Disable its wrapper and code-generation server override.
+      # Set OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY for the verifier.
+      - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
+    # Changing config_paths does not remove the inherited Workplace Assistant wrapper.
     workplace_assistant_environment_server: null
     code_gen: null
     policy_model:
@@ -61,6 +62,8 @@ env:
       environment_servers:
         _delete_key: single_agent_turn_legacy
         single_agent_turn:
+          # Copy the bundled adapter so the typed server inherits Gym's verifier settings.
+          _copy: math_with_judge_environment_server.environment_servers.single_agent_turn_legacy
           entrypoint: app.py
           cleanup_timeout_seconds: 180
           resources_server:
@@ -69,7 +72,7 @@ env:
           agent_server:
             type: responses_api_agents
             name: math_with_judge_simple_agent
-    # Grade locally with math-verify; no judge-model calls.
+    # Run Math-Verify in a network-disabled sandbox without a judge model.
     math_with_judge:
       resources_servers:
         math_with_judge:

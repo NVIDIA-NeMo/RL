@@ -156,31 +156,28 @@ def _container_repo_paths(value):
 @pytest.mark.parametrize(
     "config_path", PREFETCH_CONFIGS, ids=[os.path.basename(p) for p in PREFETCH_CONFIGS]
 )
-def test_prefetch_config_composes_with_gym_parser(config_path):
-    """Every prefetch config must compose through Gym's own config parser.
+def test_prefetch_config_composes_with_gym_parser(config_path, monkeypatch):
+    """Check the image dry run's merged Gym config without opening ports.
 
-    This is the static half of the image build's dry run: every ``config_paths``
-    entry resolves (nested includes and moved-path aliases too), every server
-    reference and ``_inherit_from`` source exists, no mandatory ``???`` value is
-    left unset, and every agent has a declared environment server. ``offline``
-    keeps the parse from probing ports or exporting environment variables.
-
-    The parser does not resolve a server's ``sandbox_provider`` name; Gym does
-    that only when the server starts. So this also resolves each one against
-    the merged config, the same way server startup does.
+    Gym checks sandbox names and capabilities at startup, not during parsing.
+    The prefetch config must supply its own CCC image without help from the shell.
     """
     pytest.importorskip("nemo_gym")
+    monkeypatch.delenv("CCC_SANDBOX_IMAGE", raising=False)
+    # The parser and supervisor are only available with the Gym extra.
     from nemo_gym.global_config import (
         GlobalConfigDictParser,
         GlobalConfigDictParserConfig,
     )
     from nemo_gym.sandbox.config import resolve_provider_config
+    from nemo_gym.server_runtime.supervisor.server_supervisor import _configured_servers
 
     nemo_gym_config = OmegaConf.to_container(load_config(config_path), resolve=True)[
         "env"
     ]["nemo_gym"]
     nemo_gym_config["error_on_agent_without_environment_server"] = True
-    merged = GlobalConfigDictParser().parse(
+    parser = GlobalConfigDictParser()
+    merged = parser.parse(
         GlobalConfigDictParserConfig(
             initial_global_config_dict=OmegaConf.create(nemo_gym_config),
             skip_load_from_cli=True,
@@ -188,18 +185,145 @@ def test_prefetch_config_composes_with_gym_parser(config_path):
             offline=True,
         )
     )
+    # Gym builds one venv per implementation directory. The dry run must still
+    # cover the training adapters when it omits their verifier sandboxes.
+    prefetched = {server.dir_path for server in _configured_servers(merged)}
+    _, bundled = parser.load_extra_config_paths(
+        [
+            path
+            for path in nemo_gym_config["config_paths"]
+            if path.startswith(
+                ("resources_servers/math_with_judge/", "resources_servers/code_gen/")
+            )
+        ]
+    )
+    for config in bundled:
+        for server in _configured_servers(config):
+            if "verifier_sandbox" in server.config:
+                assert server.dir_path in prefetched, f"Missing venv for {server.name}"
+
     # Server blocks sit at <instance>.<server type>.<server name>.
-    for instance in merged.values():
+    for instance_name, instance in merged.items():
         if not isinstance(instance, Mapping):
             continue
-        for servers in instance.values():
+        for server_kind, servers in instance.items():
             if not isinstance(servers, Mapping):
                 continue
-            for block in servers.values():
-                if isinstance(block, Mapping) and isinstance(
-                    block.get("sandbox_provider"), str
-                ):
+            for server_name, block in servers.items():
+                if not isinstance(block, Mapping):
+                    continue
+                if isinstance(block.get("sandbox_provider"), str):
                     resolve_provider_config(block["sandbox_provider"], merged)
+                server_config = OmegaConf.to_container(block, resolve=True) | {
+                    "name": instance_name
+                }
+                if (
+                    server_kind == "resources_servers"
+                    and server_name == "competitive_coding_challenges"
+                ):
+                    from resources_servers.competitive_coding_challenges.app import (
+                        CompetitiveCodingChallengesResourcesServerConfig,
+                    )
+
+                    CompetitiveCodingChallengesResourcesServerConfig.model_validate(
+                        server_config
+                    )
+                elif server_kind == "environment_servers":
+                    _check_environment_server_sandbox_provider(
+                        server_name, server_config, merged
+                    )
+
+
+def _check_environment_server_sandbox_provider(server_type, server_config, merged):
+    """Build one environment server from the merged config and run its startup provider check."""
+    from nemo_gym.client.server_client import ServerClient
+    from nemo_gym.server_runtime.base_environment_server import BaseEnvironmentServer
+
+    module = importlib.import_module(f"environment_servers.{server_type}.app")
+    server_class = next(
+        value
+        for value in vars(module).values()
+        if isinstance(value, type)
+        and issubclass(value, BaseEnvironmentServer)
+        and value.__module__ == module.__name__
+    )
+    config_class = server_class.model_fields["config"].annotation
+    server = server_class(
+        config=config_class.model_validate(server_config),
+        server_client=ServerClient(
+            head_server_config={"host": "127.0.0.1", "port": 8000},
+            global_config_dict=merged,
+        ),
+    )
+    server.check_sandbox_provider()
+    return server
+
+
+@pytest.mark.asyncio
+async def test_openmathreasoning_typed_server_plans_separate_verifier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check the training recipe's seed-time isolation requirements without starting a guest."""
+    pytest.importorskip("nemo_gym")
+    # The parser and resource server are only available with the Gym extra.
+    from nemo_gym.config import GlobalConfigDictParser, GlobalConfigDictParserConfig
+    from nemo_gym.core import EpisodeId, TaskId
+    from nemo_gym.server_runtime import ResourcesSeedSessionRequest
+    from resources_servers.math_with_judge.app import (
+        LibraryJudgeMathResourcesServer,
+        LibraryJudgeMathResourcesServerConfig,
+    )
+
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "offline-test")
+    monkeypatch.delenv("OPENSANDBOX_DOMAIN", raising=False)
+    recipe = load_config(
+        os.path.join(
+            REPO_ROOT,
+            "examples/nemo_gym/grpo_openmathreasoning_nemotron_nano_v2_9b_single_agent_turn.yaml",
+        )
+    )
+    gym = OmegaConf.to_container(recipe.env.nemo_gym, resolve=True)
+    gym.update(
+        policy_model_name="test",
+        policy_base_url="http://127.0.0.1:8000/v1",
+        policy_api_key="test",
+    )
+    merged = GlobalConfigDictParser().parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(gym),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    name = merged.environment_server_routes.openmathreasoning
+    block = merged[name].environment_servers.single_agent_turn
+    server = _check_environment_server_sandbox_provider(
+        "single_agent_turn",
+        OmegaConf.to_container(block, resolve=True) | {"name": name},
+        merged,
+    )
+    resource_name = server.config.resources_server.name
+    resource_block = merged[resource_name].resources_servers.math_with_judge
+    resources = LibraryJudgeMathResourcesServer(
+        config=LibraryJudgeMathResourcesServerConfig.model_validate(
+            OmegaConf.to_container(resource_block, resolve=True)
+            | {"name": resource_name}
+        ),
+        server_client=server.server_client,
+    )
+    seed = await resources.seed_session(
+        ResourcesSeedSessionRequest(
+            resources_session_id="test",
+            episode_id=EpisodeId(rollout_id="0-0"),
+            task_id=TaskId(taskset="openmathreasoning", task_id="0"),
+            task_data={"question": "What is 2 + 2?", "expected_answer": "4"},
+        )
+    )
+    plan = server.plan_attempt_sandbox(
+        key="test", verifier_mode=seed.verifier_mode, verifier_group=seed.verifier_group
+    )
+    assert plan is not None and plan.verifier_mode == "separate"
 
 
 @pytest.mark.parametrize(

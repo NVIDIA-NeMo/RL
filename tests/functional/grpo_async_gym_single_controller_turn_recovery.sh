@@ -112,18 +112,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A sharded config names its servers per shard, rejects a top-level list, and
-# already drops the base config's code_gen server.
-if [[ "$EXPECTED_GYM_INSTANCES" -eq 1 ]]; then
-    GYM_CONFIG_OVERRIDES=(
-        # The base config overrides a code_gen server it never launches; Gym
-        # checkpoint discovery would probe it as a participant.
-        '~env.nemo_gym.code_gen'
-    )
-else
-    GYM_CONFIG_OVERRIDES=()
-fi
-
 COMMON_OVERRIDES=(
     checkpointing.enabled=true
     checkpointing.checkpoint_dir="$CHECKPOINT_DIR"
@@ -156,7 +144,6 @@ COMMON_OVERRIDES=(
     policy.generation.temperature=0.1
     # The prompt names two tools, and an episode makes three calls.
     policy.max_total_sequence_length=1024
-    "${GYM_CONFIG_OVERRIDES[@]}"
 )
 
 echo "=== Phase 1: publish a Workplace turn checkpoint, then crash ==="

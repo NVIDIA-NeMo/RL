@@ -22,7 +22,8 @@ set -euo pipefail
 #   TRAIN_PATH=/path/to/train.jsonl \
 #   VAL_PATH=/path/to/val.jsonl \
 #   CONTAINER=nvcr.io/nvidia/nemo-rl:<tag> \
-#   SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
+#   CODE_GEN_SANDBOX_IMAGE=your-registry/code-gen-verifier:tag \
+#   OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 #   PERSISTENT_CACHE=/path/to/persistent/cache \
 #   SLURM_PARTITION=batch \
 #   SLURM_ACCOUNT=your_account \
@@ -89,7 +90,6 @@ set -euo pipefail
 : "${TRAIN_PATH:?TRAIN_PATH is required (training data jsonl path)}"
 : "${VAL_PATH:?VAL_PATH is required (validation data jsonl path)}"
 : "${CONTAINER:?CONTAINER is required (NGC image URI or .sqsh path)}"
-: "${SANDBOX_CONTAINER:?SANDBOX_CONTAINER is required (nemo-skills sandbox image)}"
 : "${PERSISTENT_CACHE:?PERSISTENT_CACHE is required (Lustre dir for vLLM/Triton/Inductor caches)}"
 : "${SLURM_PARTITION:?SLURM_PARTITION is required}"
 : "${SLURM_ACCOUNT:?SLURM_ACCOUNT is required}"
@@ -584,11 +584,13 @@ if (( NUM_EXTERNAL_SERVICE_NODES > 0 )); then
 fi
 
 # =============================================================================
-# NeMo Skills sandbox (for math_formal_lean, ns_tools, etc.)
+# Optional NeMo-Skills sidecar for custom recipes. Gym's verifiers use their own provider.
 # =============================================================================
-export SANDBOX_CONTAINER
-export SANDBOX_COMMAND="${SANDBOX_COMMAND:-/start-with-nginx.sh}"
-export NEMO_SKILLS_SANDBOX_PORT="${NEMO_SKILLS_SANDBOX_PORT:-6000}"
+if [[ -n "${SANDBOX_CONTAINER:-}" ]]; then
+  export SANDBOX_CONTAINER
+  export SANDBOX_COMMAND="${SANDBOX_COMMAND:-/start-with-nginx.sh}"
+  export NEMO_SKILLS_SANDBOX_PORT="${NEMO_SKILLS_SANDBOX_PORT:-6000}"
+fi
 
 # =============================================================================
 # Ray log sync
@@ -951,7 +953,7 @@ echo "  Model:       ${MODEL_PATH}"
 echo "  Train data:  ${TRAIN_PATH}"
 echo "  Val data:    ${VAL_PATH}"
 echo "  Container:   ${CONTAINER}"
-echo "  Sandbox:     ${SANDBOX_CONTAINER}"
+echo "  NeMo-Skills sandbox: ${SANDBOX_CONTAINER:-disabled}"
 if [[ "${USE_SNAPSHOT}" == "1" ]]; then
 echo "  Snapshot:    ${SNAPSHOT_DIR}"
 fi

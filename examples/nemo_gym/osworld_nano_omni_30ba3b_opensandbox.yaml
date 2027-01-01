@@ -1,15 +1,15 @@
-# OSWorld v2 Molt B8/K8 on SingleController + TransferQueue.
+# OSWorld v1 B8/N8/K8 on NeMo RL v2 (SingleController + TransferQueue).
 #
 # B=8 is the optimizer batch in prompt groups, N=8 is the number of logical
 # generations per prompt (logical GBS 64), and K=8 is the independently bounded
 # number of prompt groups in flight. K is not Gym's actions_per_chunk setting.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_cc.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox_smoke.yaml
 
 grpo:
   num_prompts_per_step: 8
   num_generations_per_prompt: 8
-  # v1 trains for 300 optimizer steps over 361 x 5 prompts, so the dataloader
+  # Training spans 300 optimizer steps over 361 x 5 prompts, so the dataloader
   # must be allowed to wrap after its first 225 complete B=8 batches.
   max_num_epochs: 100000
   max_num_steps: 300
@@ -81,7 +81,7 @@ policy:
       lr_warmup_iters: 9
       lr_warmup_init: 0.0
       # Keep scheduler state invariant across Slurm continuation segments.
-      # v1 targets 300 optimizer updates even when an individual job exits
+      # Target 300 optimizer updates even when an individual job exits
       # earlier and resumes from a step-boundary checkpoint.
       lr_decay_iters: 300
   generation:
@@ -115,7 +115,7 @@ env:
     model_endpoint_readiness_timeout_seconds: ${oc.decode:${oc.env:OSWORLD_MODEL_ENDPOINT_READINESS_TIMEOUT_SECONDS,2700}}
     # The agent settings this recipe trains with. Gym's
     # osworld_nemo_rl_opensandbox.yaml defaults differ; the OSWORLD_* variables
-    # still override each value. See osworld_v2/README.md, "Agent settings".
+    # still override each value. See osworld_v1/README.md, "Agent settings".
     osworld_nano_omni_agent:
       responses_api_agents:
         osworld_agent:
@@ -156,9 +156,9 @@ rollout_checkpointing:
   snapshot_attempt_interval_s: null
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v2-cc-molt-b8k8}
+  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc-b8k8}
   wandb:
-    name: osworld-v2-cc-molt-b8k8
+    name: osworld-v1-cc-b8k8
 
 cluster:
   gpus_per_node: 8

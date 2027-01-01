@@ -12,6 +12,7 @@ NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
 # conversion dominate the first steps, so the budget is well above the
 # steady-state step time.
 NUM_MINUTES=840
+USES_OPENSANDBOX=1
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached

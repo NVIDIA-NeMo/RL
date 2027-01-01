@@ -27,6 +27,7 @@ NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
 # and a checkpoint save through the finalizer. Calibrated against job 21912385
 # (six steps in ~115 min including startup).
 NUM_MINUTES=130  # Initial 4-node budget; calibrate against a completed run.
+USES_OPENSANDBOX=1
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached

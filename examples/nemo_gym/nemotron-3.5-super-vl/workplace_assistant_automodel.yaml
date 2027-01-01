@@ -229,7 +229,7 @@ env:
             enable_thinking: true
             truncate_history_thinking: false
   # Replace (not merge) the base env block: it carries extra_body.chat_template_kwargs
-  # with enable_thinking: false and a code_gen section this recipe does not use.
+  # with enable_thinking: false.
   _override_: true
 
 logger:
