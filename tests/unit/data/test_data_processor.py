@@ -565,6 +565,37 @@ def test_math_hf_data_processor_without_prompt():
     assert "Solve 1+1." in result["message_log"][0]["content"]
 
 
+def test_math_hf_data_processor_keeps_unrendered_prompt_for_env():
+    datum_dict = {
+        "messages": [
+            {"role": "user", "content": "Solve 1+1."},
+            {"role": "assistant", "content": "2"},
+        ],
+        "task_name": "math",
+    }
+    tokenizer = DummyTokenizer()
+
+    math_task_spec = TaskDataSpec(
+        task_name="math",
+        prompt_file=None,
+        system_prompt_file=None,
+    )
+
+    result = math_hf_data_processor(
+        datum_dict=datum_dict,
+        task_data_spec=math_task_spec,
+        tokenizer=tokenizer,
+        max_seq_length=128,
+        idx=0,
+    )
+
+    # `content` is chat-template-rendered; the raw turns are kept for environments
+    # (e.g. reward_model) that apply their own chat template.
+    assert result["extra_env_info"]["prompt_messages"] == [
+        {"role": "user", "content": "Solve 1+1."}
+    ]
+
+
 def test_math_hf_data_processor_with_system_prompt():
     datum_dict = {
         "messages": [

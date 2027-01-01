@@ -13,11 +13,16 @@
 # limitations under the License.
 
 import os
+from types import SimpleNamespace
 
 import pytest
 import ray
 import torch
 
+from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.data.interfaces import TaskDataSpec
+from nemo_rl.data.llm_message_utils import get_keys_from_message_log
+from nemo_rl.data.processors import math_hf_data_processor
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.environments.reward_model_environment import (
     RewardModelEnvironment,
@@ -240,3 +245,52 @@ class TestRewardModelEnvironment:
         assert output.rewards.shape == (1,)
         assert output.rewards.dtype == torch.float32
         assert torch.allclose(output.rewards, torch.tensor([2.6719]), atol=1e-1)
+
+
+def test_preprocess_data_does_not_retemplate_policy_rendered_prompt():
+    """The reward model sees its own single chat rendering of the GRPO prompt.
+
+    ``math_hf_data_processor`` stores the prompt in ``content`` already rendered with
+    the policy's chat template; the reward model must not wrap that text in its own
+    template a second time. CPU only: ``preprocess_data`` needs just the tokenizer.
+    """
+    policy_tokenizer = get_tokenizer({"name": "Qwen/Qwen2.5-1.5B"})
+    rm_tokenizer = get_tokenizer({"name": REWARD_MODEL_NAME})
+    datum = math_hf_data_processor(
+        {
+            "messages": [
+                {"role": "user", "content": "What is 2 + 2?"},
+                {"role": "assistant", "content": "4"},
+            ],
+            "task_name": "math",
+        },
+        TaskDataSpec(task_name="math"),
+        policy_tokenizer,
+        MAX_MODEL_LEN,
+        0,
+    )
+    response = "2 + 2 = 4. The answer is 4."
+    # What calculate_rewards hands the environment after generation.
+    message_log = get_keys_from_message_log(
+        datum["message_log"], ["role", "content"]
+    ) + [{"role": "assistant", "content": response}]
+
+    env = SimpleNamespace(
+        tokenizer=rm_tokenizer,
+        task_data_spec=TaskDataSpec(task_name="reward_model_env"),
+    )
+    preprocess_data = (
+        RewardModelEnvironment.__ray_metadata__.modified_class.preprocess_data
+    )
+    output = preprocess_data(env, [message_log], [datum["extra_env_info"]])
+    rm_input = rm_tokenizer.decode(output["input_ids"][0, : output["input_lengths"][0]])
+
+    expected = rm_tokenizer.apply_chat_template(
+        [
+            {"role": "user", "content": "What is 2 + 2?"},
+            {"role": "assistant", "content": response},
+        ],
+        tokenize=False,
+    )
+    assert rm_input.count("<|im_start|>") == 2, rm_input
+    assert rm_input.rstrip() == expected.rstrip()

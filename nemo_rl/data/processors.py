@@ -575,6 +575,9 @@ def math_hf_data_processor(
         task_data_spec.prompt.format(problem) if task_data_spec.prompt else problem
     )
     message_list.append({"role": "user", "content": formatted_content})
+    # `content` below is rendered with the policy's chat template; keep the raw turns
+    # for environments that apply their own chat template (e.g. reward_model).
+    extra_env_info["prompt_messages"] = message_list
 
     message: str = tokenizer.apply_chat_template(  # type: ignore
         message_list,
