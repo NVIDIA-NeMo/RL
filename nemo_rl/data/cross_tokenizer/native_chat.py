@@ -186,6 +186,13 @@ def _tokenize_chat_text(
 
     Reject documents that exceed the context limit instead of truncating them.
     """
+    if native_semantic_messages is None and messages[-1].get("tool_calls"):
+        raise ValueError(
+            f"turn {len(messages) - 1}: supervising tool calls requires "
+            "collator.native_thinking_alignment=true and "
+            "collator.include_thinking_in_loss=true "
+            "with a compatible ChatML template."
+        )
     if (
         include_thinking_in_loss
         and native_semantic_messages is None

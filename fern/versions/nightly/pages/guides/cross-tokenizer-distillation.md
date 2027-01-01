@@ -207,6 +207,8 @@ collator:
 
 Each row can supply `tools`. Set `use_preserving_dataset: true` for JSONL tool data to retain heterogeneous argument objects without Arrow adding null fields.
 
+If the final assistant message contains a nonempty `tool_calls` list, ordinary chat mode raises an error. To supervise those calls, set `collator.native_thinking_alignment=true` and `collator.include_thinking_in_loss=true` with a supported ChatML template. Earlier tool calls can still serve as context in ordinary chat mode.
+
 The final assistant turn supervises reasoning text (when `include_thinking_in_loss` is true), the closing `</think>`, answers, tool payloads, and EOT. Opening thinking scaffolds, formatting-only tokens, schemas, user/system/tool-result text, earlier turns, and padding are excluded. `kd_alignment_regions` further restricts cross-tokenizer KD without changing CE or same-tokenizer KD masks. Prose and each tool call align separately; permitted Boolean/null spelling differences retain CE but omit the unequal piece from exact-text KD. Missing or transformed required content fails explicitly.
 An empty or whitespace-only final assistant turn is rejected; tool-only final turns are supported. Supervising a separate `reasoning_content` field requires native alignment. Ordinary chat supports reasoning embedded in `content` only when the chat template renders that content verbatim. For Qwen-style templates that extract inline `<think>...</think>` into a separate reasoning block, including the stock Qwen3 template and `qwen3_history.jinja`, set `collator.native_thinking_alignment=true`. Ordinary chat rejects requests to supervise a separate reasoning field without native alignment.
 

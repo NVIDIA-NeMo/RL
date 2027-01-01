@@ -1355,6 +1355,56 @@ def test_ordinary_separate_historical_reasoning_remains_context_only(
     assert supervised == "final<|im_end|>"
 
 
+@pytest.mark.parametrize("content", ["Let me check.", ""])
+def test_ordinary_final_tool_calls_require_native_alignment(content: str) -> None:
+    tokenizer = _NativeThinkingTokenizer("qwen", ("<tool_call>", "<|im_end|>"))
+    with pytest.raises(
+        ValueError,
+        match=r"turn 1:.*tool calls.*native_thinking_alignment=true.*include_thinking_in_loss=true",
+    ):
+        _render_and_tokenize_chat(
+            tokenizer,
+            [
+                {"role": "user", "content": "question"},
+                {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": [{"function": {"name": "search", "arguments": {}}}],
+                },
+            ],
+            512,
+            message_loss_mask=[0, 1],
+            include_thinking_in_loss=False,
+            native_thinking_alignment=False,
+        )
+
+
+def test_ordinary_historical_tool_calls_remain_context_only() -> None:
+    tokenizer = _NativeThinkingTokenizer("qwen", ("<|im_end|>",))
+    doc = _render_and_tokenize_chat(
+        tokenizer,
+        [
+            {"role": "user", "content": "question"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"function": {"name": "search", "arguments": {}}}],
+            },
+            {"role": "tool", "content": "result"},
+            {"role": "assistant", "content": "final", "tool_calls": []},
+        ],
+        512,
+        message_loss_mask=[0, 1, 0, 1],
+        include_thinking_in_loss=False,
+        native_thinking_alignment=False,
+    )
+    supervised = tokenizer.decode(
+        [token for token, keep in zip(doc.input_ids, doc.assistant_mask) if keep]
+    )
+    assert "<tool_call>" in doc.rendered_text
+    assert supervised == "final<|im_end|>"
+
+
 def test_ordinary_separate_final_reasoning_loss_requires_native_alignment() -> None:
     tokenizer = _NativeThinkingTokenizer("qwen")
     with pytest.raises(ValueError, match="turn 1:.*native_thinking_alignment=true"):
