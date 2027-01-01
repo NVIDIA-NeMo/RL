@@ -14,7 +14,6 @@
 
 
 import atexit
-import glob
 import json
 import logging
 import os
@@ -1985,32 +1984,23 @@ def get_next_experiment_dir(base_log_dir: str) -> str:
     Returns:
         str: Path to the new experiment directory with incremented ID
     """
-    # Check if the log directory already contains an experiment ID pattern (e.g., /exp_001/)
-    pattern = re.compile(r"exp_(\d+)")
+    os.makedirs(base_log_dir, exist_ok=True)
     next_exp_id = 1
+    with os.scandir(base_log_dir) as entries:
+        for entry in entries:
+            match = re.fullmatch(r"exp_(\d+)", entry.name)
+            if match and entry.is_dir():
+                next_exp_id = max(next_exp_id, int(match[1]) + 1)
 
-    # Check for existing experiment directories
-    existing_dirs = glob.glob(os.path.join(base_log_dir, "exp_*"))
-
-    if existing_dirs:
-        # Extract experiment IDs and find the maximum
-        exp_ids = []
-        for dir_path in existing_dirs:
-            match = pattern.search(dir_path)
-            if match:
-                exp_ids.append(int(match.group(1)))
-
-        if exp_ids:
-            # Increment the highest experiment ID
-            next_exp_id = max(exp_ids) + 1
-
-    # Format the new log directory with the incremented experiment ID
-    new_log_dir = os.path.join(base_log_dir, f"exp_{next_exp_id:03d}")
-
-    # Create the new log directory
-    os.makedirs(new_log_dir, exist_ok=True)
-
-    return new_log_dir
+    # Another run may claim the same ID between the scan and mkdir.
+    while True:
+        new_log_dir = os.path.join(base_log_dir, f"exp_{next_exp_id:03d}")
+        try:
+            os.mkdir(new_log_dir)
+        except FileExistsError:
+            next_exp_id += 1
+        else:
+            return new_log_dir
 
 
 def log_container_init_timing() -> None:

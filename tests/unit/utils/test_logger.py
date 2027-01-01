@@ -42,10 +42,32 @@ from nemo_rl.utils.logger import (
     WandbConfig,
     WandbLogger,
     flatten_dict,
+    get_next_experiment_dir,
     log_container_init_timing,
     print_message_log_samples,
     should_log_nemo_gym_full_result_tables,
 )
+
+
+@pytest.mark.parametrize("parent", ["exp_5", "run[1]"])
+def test_next_experiment_dir_uses_only_child_ids(tmp_path, parent):
+    base = tmp_path / parent / "logs"
+    assert Path(get_next_experiment_dir(str(base))) == base / "exp_001"
+    (base / "exp_009").mkdir()
+    (base / "exp_010_backup").mkdir()
+    (base / "exp_100").touch()
+
+    for name in ("exp_010", "exp_011"):
+        path = Path(get_next_experiment_dir(str(base)))
+        assert path == base / name
+        assert path.is_dir()
+
+
+def test_next_experiment_dir_skips_occupied_path(tmp_path):
+    occupied = tmp_path / "exp_001"
+    occupied.write_text("existing")
+    assert Path(get_next_experiment_dir(str(tmp_path))) == tmp_path / "exp_002"
+    assert occupied.read_text() == "existing"
 
 
 class TestFlattenDict:
