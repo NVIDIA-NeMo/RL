@@ -32,7 +32,7 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -4290,6 +4290,62 @@ def test_vllm_generation_rejects_unsupported_reload_refit_config(
 
     with pytest.raises(AssertionError, match=error_match):
         VllmGeneration(DummyCluster(), vllm_config)
+
+
+def test_solospec_requires_a_frozen_adapter_and_supported_refit() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    spec = {
+        "method": "solospec",
+        "num_speculative_tokens": 7,
+        "speculator_options": {"adapter_path": "/adapter"},
+    }
+    config["vllm_kwargs"]["speculative_config"] = spec
+    with pytest.raises(ValueError, match="enable_prefix_caching=false"):
+        check_generation(config)
+    config["vllm_cfg"]["enable_prefix_caching"] = False
+    check_generation(config)
+    with pytest.raises(ValueError, match="policy.draft.enabled=false"):
+        check_generation(
+            config, draft=Eagle3DraftConfig(enabled=True, model_name="draft")
+        )
+    config["refit_transport"] = "nixl"
+    with pytest.raises(ValueError, match="refit_transport=null"):
+        check_generation(config)
+
+
+@pytest.mark.parametrize(
+    "key", ["tensor_parallel_size", "pipeline_parallel_size", "expert_parallel_size"]
+)
+def test_solospec_requires_one_gpu_per_engine(
+    key: Literal[
+        "tensor_parallel_size", "pipeline_parallel_size", "expert_parallel_size"
+    ],
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "solospec",
+        "num_speculative_tokens": 7,
+    }
+    config["vllm_cfg"]["enable_prefix_caching"] = False
+    config["vllm_cfg"]["async_engine"] = True
+    config["vllm_cfg"][key] = 2
+    with pytest.raises(ValueError, match="splitting a generation engine"):
+        check_generation(config)
+
+
+def test_disabled_solospec_preserves_prefix_caching_and_startup_weights() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "solospec",
+        "num_speculative_tokens": 0,
+    }
+    config["vllm_cfg"]["enable_prefix_caching"] = True
+    config["vllm_cfg"]["load_format"] = "dummy"
+    check_generation(config)
+    configured = configure_generation_config(
+        config, MagicMock(pad_token_id=0, eos_token_id=1)
+    )
+    assert configured["vllm_cfg"]["load_format"] == "dummy"
 
 
 def test_vllm_accepts_default_non_colocated_reload_refit():

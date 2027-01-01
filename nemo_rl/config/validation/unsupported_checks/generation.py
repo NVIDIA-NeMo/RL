@@ -26,6 +26,7 @@ from nemo_rl.config.constants import (
 )
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_draft_config,
     get_env_config,
     get_generation_config,
     get_policy_config,
@@ -69,6 +70,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     automodel_enabled = is_automodel_enabled(automodel)
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     rollout = parse_nvfp4_pertoken_rollout(generation)
+    speculative = vllm_kwargs.get("speculative_config")
     api_server_count = vllm.get("http_api_server_count", 1)
     tp_size = vllm.get("tensor_parallel_size")
     ep_size = vllm.get("expert_parallel_size")
@@ -101,7 +103,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # speculative decoding
-        speculative = vllm_kwargs.get("speculative_config")
         if speculative and not (
             isinstance(speculative, dict)
             and speculative.get("num_speculative_tokens") == 0
@@ -110,6 +111,41 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 feature=f"{path}.nvfp4_pertoken_rollout",
                 condition="using speculative decoding",
                 suggestion=f"remove {path}.vllm_kwargs.speculative_config.",
+            )
+
+    # SoloSpec shares the policy weights and loads a frozen adapter.
+    if (
+        isinstance(speculative, Mapping)
+        and speculative.get("method") == "solospec"
+        and speculative.get("num_speculative_tokens") != 0
+    ):
+        draft = get_draft_config(policy) if policy is not None else None
+        if draft and draft.enabled:
+            raise_unsupported_feature(
+                feature="SoloSpec",
+                condition="co-training a separate drafter",
+                suggestion="set policy.draft.enabled=false.",
+            )
+        if any(
+            size is not None and size > 1
+            for size in (tp_size, ep_size, vllm.get("pipeline_parallel_size"))
+        ):
+            raise_unsupported_feature(
+                feature="SoloSpec",
+                condition="splitting a generation engine across GPUs",
+                suggestion=f"set tensor_parallel_size, pipeline_parallel_size and expert_parallel_size to 1 under {path}.vllm_cfg.",
+            )
+        if vllm.get("enable_prefix_caching") is not False:
+            raise_unsupported_feature(
+                feature="SoloSpec",
+                condition="using default or enabled prefix caching",
+                suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=false.",
+            )
+        if refit_transport is not None:
+            raise_unsupported_feature(
+                feature="SoloSpec",
+                condition=f"using {path}.refit_transport={refit_transport!r}",
+                suggestion=f"use default IPC or collective refit with {path}.refit_transport=null.",
             )
 
     # multiple http api servers

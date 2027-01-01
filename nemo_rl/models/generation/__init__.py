@@ -136,7 +136,12 @@ def configure_generation_config(
         if config.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS:
             config["vllm_cfg"]["load_format"] = "auto"
         speculative_config = config.get("vllm_kwargs", {}).get("speculative_config")
-        if speculative_config and not is_eval and not has_refit_draft_weights:
+        if (
+            speculative_config
+            and speculative_config.get("num_speculative_tokens") != 0
+            and not is_eval
+            and not has_refit_draft_weights
+        ):
             # Speculative decoding needs real draft weights at startup, since the
             # draft is not covered by the initial refit.
             if speculative_config.get("method") not in ("deepseek_mtp", "mtp"):

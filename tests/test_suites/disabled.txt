@@ -1,4 +1,7 @@
 # Tests that are temporarily disabled
+# Requires a SoloSpec-enabled vLLM build and a prepared Lightning chain adapter.
+tests/test_suites/llm/performance/grpo-nemotron35-lightning-30ba3b-4n4g-automodel-ep8-noncolocated-solospec.sh
+
 # The full 8-node per-token NVFP4 recipe is too expensive for nightly. Its
 # 4-node quick variant provides nightly coverage; run these drivers manually when
 # validating the production topology.
