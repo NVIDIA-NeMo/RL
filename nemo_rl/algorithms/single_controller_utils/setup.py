@@ -1085,6 +1085,11 @@ def _spinup_gym(
     )
     shard_set = build_nemo_gym_actors(
         master_config.env,
+        megatron_top_k=(
+            generation_config.get("top_k") or 0
+            if generation_config["backend"] == "megatron"
+            else None
+        ),
         base_urls=base_urls,
         model_name=generation_config["model_name"],
         tokenizer=tokenizer,

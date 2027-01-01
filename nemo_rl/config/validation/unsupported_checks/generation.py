@@ -757,12 +757,19 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="use vLLM, Megatron or TRT-LLM generation.",
             )
 
-        # gym omits top_k from requests, so the server must apply it
-        if generation.get("top_k") and backend not in ("vllm", "trtllm"):
+        # The Megatron HTTP server uses one top-k default for all Gym calls.
+        if (
+            backend == "megatron"
+            and "val_top_k" in generation
+            and generation["val_top_k"] != generation.get("top_k")
+        ):
             raise_unsupported_feature(
-                feature="policy.generation.top_k",
-                condition=f"using SingleController with NeMo-Gym and {backend} generation",
-                suggestion="set policy.generation.top_k=null or use vLLM or TRT-LLM generation.",
+                feature="generation.val_top_k overrides",
+                condition=(
+                    "using Megatron generation with NeMo Gym and "
+                    f"val_top_k={generation['val_top_k']!r}, top_k={generation.get('top_k')!r}"
+                ),
+                suggestion="set val_top_k to match top_k.",
             )
 
     # single controller generation backends

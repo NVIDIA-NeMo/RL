@@ -96,6 +96,11 @@ from nemo_rl.environments.nemo_gym_multimodal import (
     _without_initial_media_sources,
     normalize_media_in_examples,
 )
+from nemo_rl.environments.nemo_gym_request import (
+    MEGATRON_CAPTURE_EXTRA_BODY,
+    _metadata_extra_body,
+    validate_megatron_extra_body,
+)
 from nemo_rl.environments.nemo_gym_shards import (
     DEFAULT_PLACEMENT_STRATEGY,
     GYM_LOG_DIR_KEY,
@@ -723,6 +728,8 @@ def get_nemo_gym_venv_dir() -> str | None:
 
 
 class NemoGymConfig(TypedDict):
+    # None for other backends, 0 or -1 for unrestricted Megatron sampling.
+    megatron_top_k: NotRequired[int | None]
     model_name: str
     base_urls: List[str]
     # The bearer token the generation server requires on its OpenAI routes, handed
@@ -1505,11 +1512,13 @@ Depending on your data shape, you may want to change these values."""
                 .setdefault("vllm_model", {})
             )
             policy_overrides["return_token_id_information"] = False
-            if (
-                _external_staging_backend(token_capture)
-                in ("vllm_worker", "dynamo_worker")
-                and token_capture.get("top_logprobs", 0) > 0
-            ):
+            staging_backend = _external_staging_backend(token_capture)
+            if staging_backend == "megatron_worker":
+                policy_overrides["extra_body"] = {
+                    **(policy_overrides.get("extra_body") or {}),
+                    **MEGATRON_CAPTURE_EXTRA_BODY,
+                }
+            elif token_capture.get("top_logprobs", 0) > 0:
                 policy_overrides.setdefault("sampling_overrides", {}).update(
                     build_score_centering_request_overrides(
                         num_candidates=token_capture["top_logprobs"]
@@ -1528,7 +1537,7 @@ Depending on your data shape, you may want to change these values."""
                 "lineage_store": ("nemo_gym.token_id_capture.lineage:FileLineageStore"),
                 "lineage_store_kwargs": {"root": os.path.join(capture_dir, "lineage")},
                 "external_staging": True,
-                "external_staging_backend": _external_staging_backend(token_capture),
+                "external_staging_backend": staging_backend,
                 "parent_resolution": "source_history"
                 if self._forest_training
                 else "fingerprint",
@@ -1563,10 +1572,27 @@ Depending on your data shape, you may want to change these values."""
         )
 
         try:
+            # Gym loads config_paths and resolves policy copies during start().
+            top_k = self.cfg.get("megatron_top_k")
+            if top_k is not None:
+                resolved = get_global_config_dict()
+                sampling = resolved.get(MODEL_CALL_SAMPLING_BLOCK) or {}
+                trained_servers = sampling.get("required_model_servers") or []
+                for name in dict.fromkeys([*required, *trained_servers]):
+                    server = resolved.get(name) or {}
+                    model = (server.get("responses_api_models") or {}).get(
+                        "vllm_model"
+                    ) or {}
+                    validate_megatron_extra_body(
+                        model.get("extra_body") or {},
+                        top_k=top_k,
+                        disable_echo=self._token_capture_enabled,
+                        source=f"NeMo Gym server {name!r}",
+                    )
             _wait_for_external_services(self.cfg.get("external_service_readiness"))
-        except TimeoutError:
+        except (TimeoutError, ValueError):
             # RunHelper.start() has already spawned local Gym services. Do not
-            # leave them behind when an external dependency misses its deadline.
+            # leave them behind if startup checks fail.
             # Clear the handle first, as shutdown() does: the caller's teardown
             # calls shutdown() next, and RunHelper.shutdown() is not idempotent.
             rh, self.rh = self.rh, None
@@ -2042,6 +2068,18 @@ Depending on your data shape, you may want to change these values."""
         from nemo_rl.utils.fastokens import maybe_patch_fastokens
 
         maybe_patch_fastokens(bool(self.cfg.get("use_fastokens")))
+
+        # Per-row metadata takes precedence over the Gym model defaults.
+        top_k = self.cfg.get("megatron_top_k")
+        if top_k is not None:
+            for row in nemo_gym_examples:
+                validate_megatron_extra_body(
+                    _metadata_extra_body(row),
+                    top_k=top_k,
+                    disable_echo=self._token_capture_enabled
+                    and row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True,
+                    source="responses_create_params.metadata",
+                )
 
         # Normalize local media before shipping requests to vLLM. Helper is a no-op
         # for text-only rows and already-qualified URLs.
@@ -3445,6 +3483,7 @@ def _build_gym_actor_config(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    megatron_top_k: int | None = None,
     checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymConfig:
     """Turn one already-resolved Gym config mapping into a ``NemoGymConfig``.
@@ -3572,6 +3611,7 @@ def _build_gym_actor_config(
             policy_overrides["checkpoint"]["generation_cuts"] = True
 
     return NemoGymConfig(
+        megatron_top_k=megatron_top_k,
         model_name=model_name,
         base_urls=base_urls,
         policy_api_key=policy_api_key,
@@ -3942,6 +3982,7 @@ def build_nemo_gym_actors(
     generation_prefix_cuts_enabled: bool = False,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    megatron_top_k: int | None = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
     spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
     checkpoint_state_root: Optional[str] = None,
@@ -3957,6 +3998,7 @@ def build_nemo_gym_actors(
     Args:
         tokenizer: Installed on every actor once it is up, rather than passed
             per rollout call. See ``NemoGym.set_tokenizer`` for why.
+        megatron_top_k: Megatron's HTTP sampling default, or None for other backends.
         turn_checkpointing_enabled: Install and discover one Gym v2 checkpoint
             coordinator per actor without triggering checkpoint saves.
         generation_prefix_cuts_enabled: Let Gym cut active model calls at a
@@ -3995,6 +4037,7 @@ def build_nemo_gym_actors(
             mask_sample_rule_fields=mask_sample_rule_fields,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
+            megatron_top_k=megatron_top_k,
             multi_harness=multi_harness,
             checkpoint_state_root=checkpoint_state_root,
         )
@@ -4012,6 +4055,7 @@ def build_nemo_gym_actors(
         mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        megatron_top_k=megatron_top_k,
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
         multi_harness=multi_harness,
@@ -4032,6 +4076,7 @@ def _build_single_gym_actor(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    megatron_top_k: int | None = None,
     multi_harness: MultiHarnessConfig | None = None,
     checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
@@ -4051,6 +4096,7 @@ def _build_single_gym_actor(
         mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        megatron_top_k=megatron_top_k,
         checkpoint_state_root=checkpoint_state_root,
     )
 
@@ -4110,6 +4156,7 @@ def _build_sharded_gym_actors(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    megatron_top_k: int | None = None,
     pg_ready_timeout: float,
     spinup_timeout: float,
     multi_harness: MultiHarnessConfig | None = None,
@@ -4221,6 +4268,7 @@ def _build_sharded_gym_actors(
                     mask_sample_rule_fields=mask_sample_rule_fields,
                     token_capture=token_capture,
                     policy_api_key=policy_api_key,
+                    megatron_top_k=megatron_top_k,
                     checkpoint_state_root=checkpoint_state_root,
                 )
             )

@@ -2154,13 +2154,71 @@ def test_nemo_gym_dedup_keeps_authoritative_changed_seed_media(
         )
 
 
+@pytest.mark.parametrize(
+    ("flag", "capture", "validation", "nested"),
+    [
+        ("return_tokenized_data", True, True, False),
+        ("prevent_retokenization", True, True, True),
+        ("top_k", True, False, False),
+        ("top_k", False, False, True),
+        ("top_k", True, True, True),
+        ("top_k", False, True, False),
+    ],
+)
+def test_megatron_gym_rejects_conflicting_row_options(
+    flag, capture, validation, nested
+):
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
+    async def check():
+        gym_class = NemoGym.__ray_metadata__.modified_class
+        env = SimpleNamespace(
+            cfg={"megatron_top_k": 20},
+            _token_capture_enabled=capture,
+            _require_spinup=lambda: None,
+            _tokenizer=object(),
+        )
+        task = {
+            "responses_create_params": {
+                "metadata": {
+                    "extra_body": json.dumps({flag: 1 if flag == "top_k" else True})
+                }
+            },
+        }
+        row = {"task_id": {"taskset": "math"}, "task_input": task} if nested else task
+        if validation:
+            row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
+        with pytest.raises(ValueError, match=flag):
+            await anext(
+                gym_class._stream_rollouts(
+                    env,
+                    [row],
+                    "validation" if validation else "train",
+                    skip_postprocess=validation,
+                )
+            )
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize("capture", [False, True])
-def test_validation_skips_training_postprocess_without_trainable_tokens(capture):
+@pytest.mark.parametrize(
+    "metadata", [None, {"extra_body": ""}, {"extra_body": {"seed": 42, "top_k": 20}}]
+)
+def test_validation_skips_training_postprocess_without_trainable_tokens(
+    capture, metadata
+):
+    from nemo_rl.experience.interfaces import NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY
+
     async def check():
         row = {
             "_rowidx": 0,
+            NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY: True,
             "agent_ref": {"name": "test_agent"},
-            "responses_create_params": {"input": []},
+            "responses_create_params": {
+                "input": [],
+                "metadata": metadata,
+            },
         }
         scored = {
             "reward": 1.0,
@@ -2174,7 +2232,10 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
 
         gym_class = NemoGym.__ray_metadata__.modified_class
         env = SimpleNamespace(
-            cfg={},
+            cfg={
+                "megatron_top_k": 20,
+                "token_capture": {"enabled": capture, "generation_backend": "megatron"},
+            },
             _require_spinup=lambda: None,
             _tokenizer=object(),
             _forest_training=False,
@@ -2879,11 +2940,18 @@ def test_sampling_names_match_gym():
 
 
 @pytest.mark.nemo_gym
-def test_spinup_keeps_score_centering_on_the_required_policy_model(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(
+    ("backend", "top_logprobs", "extra_body"),
+    [
+        ("vllm", 4, {}),
+        ("megatron", 0, None),
+        ("megatron", 0, {"seed": 123, "return_tokenized_data": True}),
+    ],
+)
+def test_spinup_configures_policy_model_for_capture(
+    monkeypatch, tmp_path, backend, top_logprobs, extra_body
 ):
-    """Score centering pins logprobs and top_logprobs on policy_model, which the run
-    also lists as required: Gym must still start that model server."""
+    """Gym requests score centering on vLLM and skips inline token echo on Megatron."""
     from unittest.mock import MagicMock
 
     import nemo_gym.cli as gym_cli
@@ -2897,6 +2965,9 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
     started = []
 
     class _FakeRunHelper:
+        def shutdown(self):
+            pass
+
         def start(self, *, global_config_dict_parser_config):
             started.append(
                 OmegaConf.to_container(
@@ -2920,24 +2991,39 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
     monkeypatch.setattr(nemo_gym_mod, "_get_node_ip_local", lambda: "127.0.0.1")
     monkeypatch.setenv(nemo_gym_mod._TOKEN_CAPTURE_CONTROL_ENV, "unused")
     cfg = {
-        "initial_global_config_dict": {},
+        "initial_global_config_dict": {
+            "policy_model": {
+                "responses_api_models": {"vllm_model": {"extra_body": extra_body}}
+            }
+        },
         "model_name": "policy",
         "base_urls": ["http://127.0.0.1:1/v1"],
         "token_capture": {
             "enabled": True,
-            "generation_backend": "vllm",
-            "top_logprobs": 4,
+            "generation_backend": backend,
+            "top_logprobs": top_logprobs,
             "capture_dir": str(tmp_path),
             "control_auth_token": "test-token",
             "forest": {"enabled": False},
         },
     }
+    if backend == "megatron":
+        cfg["megatron_top_k"] = 20
     NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
     config = started[-1]
-    pins = config["policy_model"]["responses_api_models"]["vllm_model"][
-        "sampling_overrides"
-    ]
-    assert pins and set(pins) <= {"logprobs", "top_logprobs"}
+    model = config["policy_model"]["responses_api_models"]["vllm_model"]
+    assert model["return_token_id_information"] is False
+    if backend == "megatron":
+        assert "sampling_overrides" not in model
+        assert model["extra_body"]["return_tokenized_data"] is False
+        assert model["extra_body"]["prevent_retokenization"] is False
+        if extra_body:
+            assert model["extra_body"]["seed"] == 123
+    else:
+        assert model["sampling_overrides"] == {
+            "logprobs": True,
+            "top_logprobs": top_logprobs,
+        }
     VLLMModel(
         config=VLLMModelConfig(
             host="127.0.0.1",
@@ -2947,14 +3033,25 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
             base_url="http://unused/v1",
             api_key="gym",  # pragma: allowlist secret
             model="policy",
-            return_token_id_information=False,
+            return_token_id_information=model["return_token_id_information"],
             uses_reasoning_parser=False,
-            sampling_overrides=pins,
+            sampling_overrides=model.get("sampling_overrides", {}),
+            extra_body=model.get("extra_body", {}),
         ),
         server_client=MagicMock(
             spec=gym_server_utils.ServerClient, global_config_dict=config
         ),
     )
+
+    if backend == "megatron":
+        cfg["initial_global_config_dict"]["alias"] = {
+            "_copy": "policy_model",
+            "responses_api_models": {
+                "vllm_model": {"extra_body": {"prevent_retokenization": True}}
+            },
+        }
+        with pytest.raises(ValueError, match="alias.*prevent_retokenization"):
+            NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
 
 
 @pytest.mark.nemo_gym
@@ -2974,8 +3071,12 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
     import nemo_rl.environments.nemo_gym as nemo_gym_mod
 
     started = []
+    shutdown = MagicMock()
 
     class _FakeRunHelper:
+        def shutdown(self):
+            shutdown()
+
         def start(self, *, global_config_dict_parser_config):
             started.append(
                 OmegaConf.to_container(
@@ -2998,8 +3099,9 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
     )
     monkeypatch.setattr(nemo_gym_mod, "_get_node_ip_local", lambda: "127.0.0.1")
 
-    def spin_up(initial_global_config_dict):
+    def spin_up(initial_global_config_dict, *, megatron_top_k=None):
         cfg = {
+            "megatron_top_k": megatron_top_k,
             "initial_global_config_dict": initial_global_config_dict,
             "model_name": "policy",
             "base_urls": ["http://127.0.0.1:1/v1"],
@@ -3034,6 +3136,20 @@ def test_spinup_has_gym_apply_policy_sampling_to_the_trained_agents_calls(
             "judge_model",
         ]
     }
+
+    # The policy override is only visible after Gym has loaded config_paths.
+    def resolved():
+        return {
+            **started[-1],
+            "policy_model": {
+                "responses_api_models": {"vllm_model": {"extra_body": {"top_k": 1}}}
+            },
+        }
+
+    monkeypatch.setattr(gym_global_config, "get_global_config_dict", resolved)
+    with pytest.raises(ValueError, match="policy_model.*top_k=1 conflicts"):
+        spin_up({"config_paths": ["policy.yaml"]}, megatron_top_k=20)
+    shutdown.assert_called_once()
 
 
 @pytest.mark.nemo_gym

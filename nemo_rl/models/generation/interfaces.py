@@ -269,8 +269,9 @@ class GenerationConfig(TypedDict):
     # Number of sampler candidates per token. Zero disables collection.
     top_logprobs: NotRequired[Annotated[int, Field(strict=True, ge=0)]]
     # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM and SGLang pass overrides per request. Gym vLLM/TRT-LLM servers use
-    # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
+    # vLLM, SGLang and Megatron pass overrides per request. Gym vLLM/TRT-LLM
+    # servers distinguish profiles by temperature and top_p, so top_k alone cannot differ.
+    # The Megatron Gym server uses the same top_k for both profiles.
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
@@ -363,7 +364,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
-    - sampling_params: Optional per-sample override for native vLLM async or SGLang generation
+    - sampling_params: Optional per-sample sampling override for native generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:

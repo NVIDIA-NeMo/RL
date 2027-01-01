@@ -151,6 +151,33 @@ async def _run_probe_ticks(ctrl, ticks: int):
 
 
 class TestStallDetection:
+    def test_stalled_final_gpu_handoff(self):
+        import threading
+
+        async def run():
+            ctrl = _make_controller(
+                stats=RolloutStats(),
+                inflight=0,
+                stall_timeout_s=0.0,
+                stall_action="abort",
+                train_steps=1,
+                max_num_steps=1,
+            )
+            release = threading.Event()
+            ctrl._rollout_permitted = asyncio.Event()
+            ctrl._rollout_manager.suspend_request_deadlines = lambda: None
+            ctrl._gen = SimpleNamespace(finish_generation=lambda: release.wait(2))
+            handoff = asyncio.create_task(ctrl._yield_generation_gpus())
+            try:
+                with pytest.raises(RolloutStall):
+                    await asyncio.wait_for(ctrl._stall_watchdog_pump(), timeout=1)
+            finally:
+                release.set()
+                await handoff
+            assert not ctrl._yielding_generation_gpus
+
+        asyncio.run(run())
+
     @pytest.mark.parametrize("step", [0, 1])
     def test_stalled_startup_or_final_validation_can_abort(self, step):
         async def run():

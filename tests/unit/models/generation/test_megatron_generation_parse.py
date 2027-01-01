@@ -58,6 +58,24 @@ PAD = 0
 
 
 @pytest.mark.mcore
+def test_megatron_capture_options():
+    from megatron.core.inference.text_generation_server.dynamic_text_gen_server.endpoints.chat_completions import (
+        _ChatRequestOptions,
+    )
+
+    from nemo_rl.environments.nemo_gym_request import MEGATRON_CAPTURE_EXTRA_BODY
+
+    request = dict(MEGATRON_CAPTURE_EXTRA_BODY)
+    parsed = _ChatRequestOptions.from_request(request, {})
+    assert parsed.prevent_retokenization is False
+    assert parsed.return_tokenized_data is False
+    # False is the default when prevent_retokenization is off. Check the
+    # parser still recognizes the explicit echo option in that case.
+    request["return_tokenized_data"] = True
+    assert _ChatRequestOptions.from_request(request, {}).return_tokenized_data is True
+
+
+@pytest.mark.mcore
 def test_inference_cuda_graph_scope_is_applied_when_configured():
     engine_model = SimpleNamespace(config=SimpleNamespace())
 

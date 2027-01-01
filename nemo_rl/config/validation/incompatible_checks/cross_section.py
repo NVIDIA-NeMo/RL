@@ -103,6 +103,31 @@ def _check_validation_sampling(
         ):
             raise ValueError("SGLang val_top_k must be null, -1 or positive")
 
+    # megatron validation sampling
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and validation_sampling_enabled
+        and generation["backend"] == "megatron"
+    ):
+        env = getattr(config, "env", None)
+        gym = bool(env and env.get("should_use_nemo_gym"))
+        temperature = generation["val_temperature"]
+        top_p = generation["val_top_p"]
+        # Mirror Gym's ModelCallSampling bounds here so the training driver can
+        # validate requests without installing the separate Gym dependency.
+        if (
+            not math.isfinite(temperature)
+            or temperature < 0
+            or (gym and temperature > 2)
+        ):
+            bounds = "in [0, 2] for NeMo Gym" if gym else "finite and nonnegative"
+            raise ValueError(
+                f"Megatron val_temperature must be {bounds}, got {temperature}."
+            )
+        if not 0 <= top_p <= 1 or (gym and top_p == 0):
+            bounds = "in (0, 1] for NeMo Gym" if gym else "in [0, 1]"
+            raise ValueError(f"Megatron val_top_p must be {bounds}, got {top_p}.")
+
 
 def _check_resources(
     config: BaseModel, generation: GenerationConfig | None, *, entrypoint: EntryPoint

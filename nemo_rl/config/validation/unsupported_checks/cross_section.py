@@ -63,6 +63,11 @@ def _check_validation_sampling(
     backend = generation["backend"]
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
+    # Megatron accepts per-request overrides. check_generation enforces the
+    # shared top-k setting for its Gym server.
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend == "megatron":
+        return
+
     # native singlecontroller validation supports validation sampling
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER

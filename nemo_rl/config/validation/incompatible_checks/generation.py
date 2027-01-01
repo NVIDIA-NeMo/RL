@@ -32,6 +32,8 @@ from nemo_rl.config.utils import (
     is_megatron_enabled,
     uses_async_rollouts,
 )
+from nemo_rl.environments.nemo_gym_request import validate_megatron_extra_body
+from nemo_rl.environments.nemo_gym_shards import apply_shard_overlay, parse_shard_plan
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
@@ -455,6 +457,8 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     # resolve config
     policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
+    env = get_env_config(config)
+    top_k = generation.get("top_k")
     megatron = policy.get("megatron_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
     layout: dict[str, Any] = {**(megatron or {}), **mcore}
@@ -470,6 +474,58 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             "policy.generation.backend='megatron' requires the Megatron trainer "
             "(policy.megatron_cfg.enabled=true)."
         )
+
+    # gym training uses the server's top-k default and replays that same distribution
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and env
+        and env.get("should_use_nemo_gym")
+    ):
+        top_k_enabled = top_k is not None and top_k > 0
+        if top_k_enabled:
+            loss = config.loss_fn
+            weighted_kl = (
+                loss.reference_policy_kl_penalty != 0
+                and not loss.use_kl_in_reward
+                and loss.use_on_policy_kl_approximation
+            )
+            # Full-vocabulary OPD reports sequence errors without masking rows.
+            opd = getattr(config, "on_policy_distillation", None)
+            threshold = get_algo_config(config).seq_logprob_error_threshold
+            filters_sequences = threshold is not None and not (
+                opd and opd.enabled and opd.full and opd.full.enabled
+            )
+            mode = mcore["logprobs_mode"]
+            if mode != "processed_logprobs" and (
+                loss.use_importance_sampling_correction
+                or weighted_kl
+                or filters_sequences
+            ):
+                raise ValueError(
+                    f"Megatron NeMo Gym with policy.generation.top_k={top_k} and "
+                    "importance sampling correction, on-policy KL weighting in the loss "
+                    "or sequence error filtering requires "
+                    "policy.generation.mcore_generation_config.logprobs_mode="
+                    f"processed_logprobs, got {mode!r}."
+                )
+
+        gym = env.get("nemo_gym") or {}
+        plan = parse_shard_plan(gym)
+        policies = (
+            {shard.name: apply_shard_overlay(gym, plan, shard) for shard in plan.shards}
+            if plan is not None
+            else {"default": gym}
+        )
+        for name, resolved in policies.items():
+            policy_model = resolved.get("policy_model") or {}
+            models = policy_model.get("responses_api_models") or {}
+            model = models.get("vllm_model") or {}
+            validate_megatron_extra_body(
+                model.get("extra_body") or {},
+                top_k=top_k,
+                disable_echo=False,
+                source=f"NeMo Gym shard {name!r} policy_model.responses_api_models.vllm_model",
+            )
 
     # engine role
     if "_disaggregation_role" in generation:
