@@ -344,6 +344,9 @@ class VllmRefitConfig(BaseModel, extra="allow"):
 class VllmConfig(GenerationConfig):
     vllm_cfg: VllmSpecificArgs
     vllm_kwargs: NotRequired[dict[str, Any]]
+    # Most rollouts one synchronous engine runs at once; populated by
+    # VllmGeneration from _rollouts_per_generate_call, not by the user.
+    _rollouts_per_engine: NotRequired[int]
     # Per-token NVFP4 W4A4 rollout (TE-training flow; no ModelOpt training).
     # Mutually exclusive with quant_cfg/real_quant below. Defaults and validation
     # live in NvFp4PerTokenRolloutConfig.

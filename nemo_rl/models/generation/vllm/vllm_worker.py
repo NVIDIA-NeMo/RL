@@ -56,6 +56,9 @@ from nemo_rl.models.generation.vllm.output_limits import (
     per_request_output_limits,
 )
 from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
+from nemo_rl.models.generation.vllm.spec_decode_max_num_seqs import (
+    spec_decode_max_num_seqs,
+)
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
@@ -792,6 +795,11 @@ class BaseVllmGenerationWorker:
             # Set disable_log_stats=False so that self.llm.get_metrics() works.
             disable_log_stats=False,
             **_engine_defaults_kept_from_vllm_033(vllm_kwargs),
+            **spec_decode_max_num_seqs(
+                vllm_kwargs,
+                rollouts_per_engine=self.cfg.get("_rollouts_per_engine"),
+                hf_config=hf_config,
+            ),
             **vllm_kwargs,
         )
 

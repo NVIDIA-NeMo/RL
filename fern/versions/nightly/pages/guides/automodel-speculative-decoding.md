@@ -139,6 +139,16 @@ Shared across all three:
 
 Architecture fields (block size, target layer ids, mask token id, aux capture layers, `draft_vocab_size`, d2t/t2d vocab maps, markov/confidence head layout, `norm_before_residual`) are always read from the draft checkpoint's `config.json` -- only training options are set in the recipe.
 
+### Rollout Concurrency and `max_num_seqs`
+
+With `draft_sample_method: "probabilistic"`, vLLM keeps a `[max_num_seqs, num_speculative_tokens, vocab]` draft-logits cache in the head dtype, and memory taken by that cache is not available to the KV cache. vLLM's default `max_num_seqs` is `1024` for the synchronous engine on GPUs with at least 70 GiB, such as H100, H200 and B200 (`256` on A100, on GB10 and on smaller GPUs), and `128` for the async engine; `1024` is far more than an RL engine runs at once. When `speculative_config` is set and `vllm_kwargs.max_num_seqs` is not, GRPO with the synchronous engine sets `max_num_seqs` to the most rollouts one engine runs in a single training or validation generate call, rounded up to a multiple of 8, and logs the value.
+
+| Recipe | Rollouts per engine | `max_num_seqs` | Draft-logits cache |
+| --- | --- | --- | --- |
+| `grpo-qwen3-8b-4n8g-automodel-dflash.yaml`: `num_speculative_tokens: 7`, 32 colocated engines at TP 1; train 32 x 16, validation 960 x 1 | 30 | `32` (was `1024`) | 0.06 GiB (was 2.03 GiB) |
+
+An explicit `policy.generation.vllm_kwargs.max_num_seqs` always wins, including `null` for vLLM's default. NeMo RL warns when an explicit value is more than twice the derived one, and when it cannot derive a value (the async engine, or an entrypoint other than GRPO's), with the cache size at 1,024 slots (the synchronous engine's default on GPUs with at least 70 GiB other than A100 and GB10).
+
 ### Limitations
 
 - Not compatible with `policy.automodel_cfg.sequence_parallel`, `policy.automodel_cfg.lora_cfg.enabled`, or `policy.sequence_packing.enabled`.
