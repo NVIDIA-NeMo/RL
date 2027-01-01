@@ -158,7 +158,11 @@ def test_http_client_retry_budget_without_gpu_config(monkeypatch, args, expected
         "ok": True
     }
     post_local.assert_awaited_once_with(
-        "http://router/generate", {"input_ids": [1]}, expected, action="post"
+        "http://router/generate",
+        {"input_ids": [1]},
+        expected,
+        action="post",
+        headers=None,
     )
 
 
@@ -170,10 +174,14 @@ def test_http_client_explicit_override_preserves_configured_budget(monkeypatch):
     monkeypatch.setattr(client, "_post_local", post_local)
 
     asyncio.run(client.post("http://router/generate", {}, max_retries=1))
-    post_local.assert_awaited_once_with("http://router/generate", {}, 1, action="post")
+    post_local.assert_awaited_once_with(
+        "http://router/generate", {}, 1, action="post", headers=None
+    )
     post_local.reset_mock()
     asyncio.run(client.post("http://router/generate", {}))
-    post_local.assert_awaited_once_with("http://router/generate", {}, 4, action="post")
+    post_local.assert_awaited_once_with(
+        "http://router/generate", {}, 4, action="post", headers=None
+    )
 
 
 def test_http_client_config_applies_with_gpu_and_distributed_setup(monkeypatch):
@@ -242,17 +250,32 @@ def test_http_client_distributed_budget_and_local_fallback(
     )
     monkeypatch.setattr(http_utils.ray, "get", get)
 
+    headers = {"X-SMG-Routing-Key": "traj-0"}
+
     result = asyncio.run(
-        client.post("http://router/generate", {"input_ids": [1]}, max_retries=override)
+        client.post(
+            "http://router/generate",
+            {"input_ids": [1]},
+            max_retries=override,
+            headers=headers,
+        )
     )
     actor.do_post.remote.assert_called_once_with(
-        "http://router/generate", {"input_ids": [1]}, expected, action="post"
+        "http://router/generate",
+        {"input_ids": [1]},
+        expected,
+        action="post",
+        headers=headers,
     )
     get.assert_called_once_with("ref")
     if distributed_fails:
         assert result == {"local": True}
         post_local.assert_awaited_once_with(
-            "http://router/generate", {"input_ids": [1]}, expected, action="post"
+            "http://router/generate",
+            {"input_ids": [1]},
+            expected,
+            action="post",
+            headers=headers,
         )
     else:
         assert result == {"remote": True}
@@ -292,6 +315,146 @@ def test_http_retry_loops_obey_total_attempt_budget(
             asyncio.run(pending)
     assert post.await_count == budget
     assert sleep.await_count == budget - 1
+
+
+@pytest.mark.parametrize("execution", ["local", "actor"])
+@pytest.mark.parametrize("action", ["post", "get"])
+@pytest.mark.parametrize("headers", [None, {"X-SMG-Routing-Key": "traj-0"}])
+def test_http_retry_loops_forward_headers_only_when_given(
+    monkeypatch, execution, action, headers
+):
+    request = httpx.Request(action.upper(), "http://router/generate")
+    send = AsyncMock(
+        return_value=httpx.Response(200, json={"ok": True}, request=request)
+    )
+    transport = SimpleNamespace(**{action: send})
+    payload = {"input_ids": [1]} if action == "post" else None
+
+    if execution == "local":
+        client = HttpClient()
+        monkeypatch.setattr(client, "_get_client", lambda: transport)
+        pending = client._post_local(
+            str(request.url), payload, 1, action=action, headers=headers
+        )
+    else:
+        pending = http_utils._HttpPosterActor.__ray_metadata__.modified_class.do_post(
+            SimpleNamespace(_client=transport),
+            str(request.url),
+            payload,
+            1,
+            action=action,
+            headers=headers,
+        )
+
+    assert asyncio.run(pending) == {"ok": True}
+    expected_kwargs = {"json": payload} if action == "post" else {}
+    if headers is not None:
+        expected_kwargs["headers"] = headers
+    send.assert_awaited_once_with(str(request.url), **expected_kwargs)
+
+
+@pytest.mark.parametrize(
+    "routing_key, expected_headers",
+    [
+        (None, None),
+        ("", None),
+        ("traj-0", {"X-SMG-Routing-Key": "traj-0"}),
+    ],
+)
+def test_generate_one_sample_forwards_routing_key_header(routing_key, expected_headers):
+    from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+
+    gen = SGLangGeneration.__new__(SGLangGeneration)
+    gen.shutdown = lambda: None
+    gen.router_ip = "127.0.0.1"
+    gen.router_port = 19000
+    post = AsyncMock(
+        return_value={
+            "meta_info": {
+                "output_token_logprobs": [(-0.1, 42, None)],
+                "finish_reason": {"type": "stop"},
+            }
+        }
+    )
+    gen._http_client = SimpleNamespace(post=post)
+
+    idx, tokens, logprobs, truncated = asyncio.run(
+        gen.generate_one_sample(
+            {"max_new_tokens": 4},
+            [1, 2, 3],
+            index=0,
+            routing_key=routing_key,
+        )
+    )
+    assert (idx, tokens, logprobs, truncated) == (0, [42], [-0.1], False)
+    post.assert_awaited_once_with(
+        "http://127.0.0.1:19000/generate",
+        {
+            "sampling_params": {"max_new_tokens": 4},
+            "return_logprob": True,
+            "input_ids": [1, 2, 3],
+        },
+        headers=expected_headers,
+    )
+
+
+def test_generate_and_generate_async_forward_routing_keys():
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+    from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+
+    gen = SGLangGeneration.__new__(SGLangGeneration)
+    gen.shutdown = lambda: None
+    gen.sglang_cfg = {
+        "max_new_tokens": 4,
+        "_pad_token_id": 0,
+        "stop_strings": None,
+        "stop_token_ids": None,
+        "temperature": 1.0,
+        "top_p": 1.0,
+        "top_k": -1,
+        "sglang_cfg": {
+            "context_length": 64,
+            "skip_tokenizer_init": True,
+            "sglang_server_config": {
+                "sglang_server_concurrency": 4,
+                "num_gpus": 1,
+                "num_gpus_per_engine": 1,
+            },
+        },
+    }
+    gen._async_loop = SimpleNamespace(run=asyncio.run)
+    calls = []
+
+    async def fake_generate_one_sample(sp, ids, idx, routing_key=None):
+        calls.append((idx, routing_key))
+        return (idx, [9], [-0.2], False)
+
+    gen.generate_one_sample = fake_generate_one_sample
+
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.tensor([[1, 2, 0], [3, 4, 5]]),
+            "input_lengths": torch.tensor([2, 3]),
+            "routing_keys": ["traj-a", "traj-b"],
+        }
+    )
+    gen.generate(data)
+    assert calls == [(0, "traj-a"), (1, "traj-b")]
+
+    calls.clear()
+    async_data = BatchedDataDict(
+        {
+            "input_ids": torch.tensor([[1, 2]]),
+            "input_lengths": torch.tensor([2]),
+            "routing_keys": ["traj-async"],
+        }
+    )
+
+    async def _collect():
+        return [item async for item in gen.generate_async(async_data)]
+
+    asyncio.run(_collect())
+    assert calls == [(0, "traj-async")]
 
 
 # ---------------------------------------------------------------------------

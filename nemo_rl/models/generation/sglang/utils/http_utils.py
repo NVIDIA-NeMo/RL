@@ -38,16 +38,24 @@ class _HttpPosterActor:
             timeout=httpx.Timeout(None),
         )
 
-    async def do_post(self, url, payload, max_retries: int, action="post"):
+    async def do_post(
+        self,
+        url,
+        payload,
+        max_retries: int,
+        action="post",
+        headers: dict[str, str] | None = None,
+    ):
         retry_count = 0
+        req_kwargs = {"headers": headers} if headers else {}
         while retry_count < max_retries:
             try:
                 if action in ("delete", "get"):
                     assert not payload
-                    response = await getattr(self._client, action)(url)
+                    response = await getattr(self._client, action)(url, **req_kwargs)
                 else:
                     response = await getattr(self._client, action)(
-                        url, json=payload or {}
+                        url, json=payload or {}, **req_kwargs
                     )
                 response.raise_for_status()
                 try:
@@ -166,7 +174,14 @@ class HttpClient:
 
         self._post_actors = created
 
-    async def post(self, url, payload, max_retries: int | None = None, action="post"):
+    async def post(
+        self,
+        url,
+        payload,
+        max_retries: int | None = None,
+        action="post",
+        headers: dict[str, str] | None = None,
+    ):
         """Send with a bounded total attempt count per dispatch path.
 
         An explicit ``max_retries`` overrides the configured client budget.
@@ -183,7 +198,7 @@ class HttpClient:
                 if actor is not None:
                     # Use a thread to avoid blocking the event loop on ray.get
                     obj_ref = actor.do_post.remote(
-                        url, payload, max_retries, action=action
+                        url, payload, max_retries, action=action, headers=headers
                     )
                     return await asyncio.to_thread(ray.get, obj_ref)
             except Exception as e:
@@ -192,18 +207,30 @@ class HttpClient:
                 )
                 # fall through to local
 
-        return await self._post_local(url, payload, max_retries, action=action)
+        return await self._post_local(
+            url, payload, max_retries, action=action, headers=headers
+        )
 
-    async def _post_local(self, url, payload, max_retries: int, action="post"):
+    async def _post_local(
+        self,
+        url,
+        payload,
+        max_retries: int,
+        action="post",
+        headers: dict[str, str] | None = None,
+    ):
         client = self._get_client()
         retry_count = 0
+        req_kwargs = {"headers": headers} if headers else {}
         while retry_count < max_retries:
             try:
                 if action in ("delete", "get"):
                     assert not payload
-                    response = await getattr(client, action)(url)
+                    response = await getattr(client, action)(url, **req_kwargs)
                 else:
-                    response = await getattr(client, action)(url, json=payload or {})
+                    response = await getattr(client, action)(
+                        url, json=payload or {}, **req_kwargs
+                    )
                 response.raise_for_status()
                 try:
                     output = response.json()
