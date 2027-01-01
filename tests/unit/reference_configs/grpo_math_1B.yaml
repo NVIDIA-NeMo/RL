@@ -46,10 +46,9 @@ grpo:
     clamp_overlong_penalty: false
     combine_stop_properly_and_overlong: false
 
-  # Advantage Estimator Configuration
-  # Options: "grpo" (default) or "reinforce_plus_plus"
+  # See AdvEstimatorConfig in nemo_rl/algorithms/advantage_estimator.py for all estimators.
   adv_estimator:
-    name: "grpo"  # Use "reinforce_plus_plus" for Reinforce++ estimator
+    name: "grpo"  # Use "flash_reinforce" to center rewards across the rollout batch.
     full_group_std: null
     normalize_rewards: ${grpo.normalize_rewards}
     use_leave_one_out_baseline: ${grpo.use_leave_one_out_baseline}
@@ -120,11 +119,15 @@ loss_fn:
   # "tis"          – clamp IS weights to [min, max], where min defaults to 0
   # "icepop"       – zero out tokens with IS weight outside [min, max]
   # "adaptive-ppo-clip" – advantage-aware token filtering with an entropy-adaptive upper bound
-  # "seq-mask-tis" – zero out sequences by geometric-mean IS ratio, non-truncated token IS correction
+  # "seq-mask-tis" – gate whole rows by geometric-mean ratio, binary KL, or TV before actor bounds.
   truncated_importance_sampling_type: null
   truncated_importance_sampling_ratio: null
-  # TIS lower bound; null means 0 for TIS. Set explicitly for ICE-POP / adaptive-ppo-clip / seq-mask-tis.
+  # Set a minimum for ICE-POP, adaptive-ppo-clip and ratio gating. Plain TIS defaults to zero.
+  # For binary KL and TV, use null or a nonpositive value.
   truncated_importance_sampling_ratio_min: null
+  is_correction_gating: ratio  # seq-mask-tis only: ratio, binary_kl, or tv
+  actor_importance_sampling_ratio_min: 0.0
+  actor_importance_sampling_ratio_max: null
   # adaptive-ppo-clip only; ignored otherwise. The A > 0 upper bound is truncated_importance_sampling_ratio + k.
   # After each step, k rises by k_step if approx_entropy is below the target and falls by k_step if above,
   # clamped to [0, k_max]. Tokens with IS weight above outer_bound are dropped.

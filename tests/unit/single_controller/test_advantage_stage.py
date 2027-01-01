@@ -1519,15 +1519,69 @@ class TestRewardShaping:
         assert metrics_pool == pytest.approx(metrics_local)
 
 
-def test_unshardable_estimator_sends_the_whole_batch_to_one_actor() -> None:
+@pytest.mark.parametrize("estimator_name", ["reinforce_plus_plus", "flash_reinforce"])
+def test_unshardable_estimator_sends_the_whole_batch_to_one_actor(
+    estimator_name: str,
+) -> None:
     """A pool buys concurrency across calls, never a split, when shardable is False."""
     store = _RowStore(_rows())
-    ctrl = _controller("reinforce_plus_plus", 3, store)
+    ctrl = _controller(estimator_name, 3, store)
     asyncio.run(ctrl._advantage_stage(_pool_meta()))
     assert sorted(len(actor.calls) for actor in ctrl._advantage_actors) == [0, 0, 1]
     assert [call for actor in ctrl._advantage_actors for call in actor.calls] == [
         NUM_GROUPS * GROUP_SIZE
     ]
+
+
+@pytest.mark.parametrize("num_actors", [0, 3])
+@pytest.mark.parametrize(
+    "clip_low,override,expected",
+    [(None, None, 0.0), (0.0, None, 1 / 3), (0.0, -1.0, 2 / 3)],
+)
+def test_flash_reinforce_zero_advantage_counts_trained_response_targets(
+    num_actors: int, clip_low: float | None, override: float | None, expected: float
+) -> None:
+    """Singleton groups can carry signal; count rows after message overrides and clipping."""
+    meta = _grouped_meta(4, 1)
+    rewards = [0.0, 1.0, 1.0, 0.0]
+    weights = [0.25, 0.75, 1.0, 1.0]
+    rows = {
+        sid: {
+            "total_reward": torch.tensor(rewards[i]),
+            "token_mask": torch.tensor([1, 1, 0, 1, 0]),
+            "sample_mask": torch.tensor(weights[i]),
+            "mask_sample": torch.tensor(i == 3),
+            "truncated": torch.tensor(False),
+            "input_lengths": torch.tensor(5),
+            "invalid_tool_call_mask": torch.tensor([0, 1, 0, i == 1, 0]),
+            "malformed_thinking_mask": torch.zeros(5),
+        }
+        for i, sid in enumerate(meta.sample_ids)
+    }
+    algo = GRPOConfig(
+        num_generations_per_prompt=1,
+        adv_estimator=AdvEstimatorConfig(name="flash_reinforce"),
+        advantage_clip_low=clip_low,
+        invalid_tool_call_advantage=override,
+        masked_reward_policy="include",
+    )
+    ctrl = _controller(
+        "flash_reinforce",
+        num_actors,
+        _RowStore(rows),
+        stage_config=_config(
+            algo=algo,
+            shardable=False,
+            message_level_advantage_penalties_enabled=override is not None,
+        ),
+    )
+    asyncio.run(ctrl._advantage_stage(meta))
+
+    # Clipping zeros row 0 and any overridden targets (both on row 1, only
+    # one on row 2). Row 3 votes in the batch mean without training.
+    stats = reduce_rollout_stats(ctrl._rollout_stats_acc)
+    assert stats["groups/count"] == 0
+    assert stats["groups/zero_advantage_sample_frac"] == pytest.approx(expected)
 
 
 def _run_with_scaling(

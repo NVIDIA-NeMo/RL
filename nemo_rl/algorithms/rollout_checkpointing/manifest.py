@@ -394,6 +394,16 @@ def bootstrap_compatibility_identity(
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)
     async_rl.pop("max_inflight_val_prompts", None)
+    # Older anchors imply ratio gating and unbounded finite actor weights.
+    loss = dumped.get("loss_fn")
+    if loss is not None:
+        for key, legacy_value in (
+            ("is_correction_gating", "ratio"),
+            ("actor_importance_sampling_ratio_min", 0.0),
+            ("actor_importance_sampling_ratio_max", None),
+        ):
+            if loss.get(key) == legacy_value:
+                loss.pop(key, None)
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

@@ -51,9 +51,11 @@ from nemo_rl.algorithms.metric_utils import (
     PERFORMANCE_PREFIX,
     REWARD_KEY,
     SETUP_TIMING_PREFIX,
+    UNIFORM_REWARD_GROUP_PCT_KEY,
     VALIDATION_ACCURACY_KEY,
     VALIDATION_AVG_LENGTH_KEY,
     VALIDATION_PASS_K_KEY,
+    ZERO_ADVANTAGE_GROUP_PCT_KEY,
     SetupTimingMetrics,
     print_setup_timing_summary,
 )
@@ -444,7 +446,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Advantage value to assign to tokens with malformed <think>/</think> tags. When set (e.g. -5.0),
     # overwrites the computed advantage for those tokens; absent/None disables the penalty.
     malformed_thinking_advantage: float | None = None
-    # Advantage estimator configuration (grpo or reinforce_plus_plus)
+    # Advantage estimator configuration (grpo, gdpo, opd, reinforce_plus_plus, or flash_reinforce)
     adv_estimator: AdvEstimatorConfig = Field(default_factory=AdvEstimatorConfig)
     # Share and compact immutable image/video/audio payload segments across
     # logical GRPO rows. Prompt identity is never used as proof of equality.
@@ -2434,7 +2436,7 @@ def _apply_async_sample_masks(
 
     Returns:
         Tuple of the per-reason metrics (including ``num_masked_seqs_total``,
-        which excludes logprob-error masking applied later) and the legacy
+        before empty-response and logprob-error masking) and the legacy
         ``num_mask_sample_filtered`` count: all rows flagged by ``mask_sample``,
         including those already masked for another reason.
     """
@@ -2737,7 +2739,7 @@ def _create_advantage_estimator(master_config: MasterConfig):
         master_config: The master configuration dictionary.
 
     Returns:
-        An advantage estimator instance (GRPO, GDPO, OPD, or ReinforcePlusPlus).
+        The configured advantage estimator.
 
     Raises:
         ValueError: If the advantage estimator name is not recognized.
@@ -2951,6 +2953,20 @@ def _log_mixed_rewards_and_advantages_information(
     metrics["advantages/mean"] = advantages.float().mean().item()
 
 
+def _relabel_flash_group_metric(
+    metrics: dict[str, Any], grpo: GRPOConfig | None
+) -> None:
+    """Equal rewards within a Gym group need not yield zero batch-centered advantages."""
+    if (
+        ZERO_ADVANTAGE_GROUP_PCT_KEY in metrics
+        and grpo is not None
+        and grpo.adv_estimator.name == "flash_reinforce"
+    ):
+        metrics[UNIFORM_REWARD_GROUP_PCT_KEY] = metrics.pop(
+            ZERO_ADVANTAGE_GROUP_PCT_KEY
+        )
+
+
 def _placeholder_seq_logprob_error_metrics() -> dict[str, float]:
     """Zero-valued seq-level metrics used when the prev_logprobs forward is skipped."""
     return {
@@ -2985,6 +3001,21 @@ def _resolve_logprob_skip_flags(
     )
 
 
+def _mask_empty_responses(
+    train_data: BatchedDataDict, *, sample_mask_metrics: dict[str, int] | None = None
+) -> None:
+    """Mask rows without next-token targets and count only newly cleared weights."""
+    has_response_tokens = train_data["token_mask"][:, 1:].bool().any(dim=-1)
+    sample_mask = train_data["sample_mask"]
+    if sample_mask_metrics is not None:
+        dropped = sample_mask.bool() & ~has_response_tokens
+        count = int(dropped.sum().item())
+        sample_mask_metrics["num_masked_seqs_by_no_response_tokens"] = count
+        sample_mask_metrics["num_masked_seqs_total"] += count
+    # The dataset weights may share this tensor and still decide who votes.
+    train_data["sample_mask"] = sample_mask * has_response_tokens
+
+
 def compute_and_apply_seq_logprob_error_masking(
     train_data: BatchedDataDict,
     rewards: torch.Tensor,
@@ -2992,6 +3023,7 @@ def compute_and_apply_seq_logprob_error_masking(
     *,
     filtering_on: bool = False,
     row_owner: Optional[torch.Tensor] = None,
+    sample_mask_metrics: dict[str, int] | None = None,
 ) -> dict:
     """Compute sequence-level logprob error metrics and optionally mask high-error sequences.
 
@@ -3011,17 +3043,15 @@ def compute_and_apply_seq_logprob_error_masking(
         row_owner: Optional logical owner index per row (-1 for padding). When
             supplied, threshold the token-weighted error across each owner's
             rows and mask them together. Diagnostics remain per physical row.
+        sample_mask_metrics: Optional async counters to update in place for
+            empty responses, before attributing separate logprob rejections.
 
     Returns:
         Dict with keys: max_seq_mult_prob_error, mean_seq_mult_prob_error,
         min_seq_mult_prob_error, max/mean/min_seq_mult_prob_error_after_mask,
         num_masked_seqs, masked_correct_pct
     """
-    # Rows without response loss tokens must not contribute to
-    # sequence-normalized losses or valid-sample counts.
-    train_data["sample_mask"] = train_data["sample_mask"] * train_data["token_mask"][
-        :, 1:
-    ].bool().any(dim=-1)
+    _mask_empty_responses(train_data, sample_mask_metrics=sample_mask_metrics)
 
     # Compute sequence-level logprob error metrics (always)
     token_mask = train_data["token_mask"][:, 1:]
@@ -3570,6 +3600,7 @@ def _grpo_train_impl(
                     metrics_logging_data[MEAN_GEN_TOKENS_PER_SAMPLE_KEY] = (
                         rollout_metrics[MEAN_GEN_TOKENS_PER_SAMPLE_KEY]
                     )
+                    _relabel_flash_group_metric(rollout_metrics, master_config.grpo)
                     logger.log_metrics(rollout_metrics, total_steps + 1, prefix="train")
 
                 repeated_batch = scale_rewards(
@@ -3888,6 +3919,7 @@ def _grpo_train_impl(
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
+                    _mask_empty_responses(train_data)
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.
@@ -5522,6 +5554,7 @@ def async_grpo_train(
                         for k, v in t["rollout_metrics"].items():
                             per_group_metrics.setdefault(k, []).append(v)
                     rollout_metrics = aggregate_rollout_metrics(per_group_metrics)
+                    _relabel_flash_group_metric(rollout_metrics, master_config.grpo)
 
                 # Enforce fixed training batch: num_prompts_per_step * num_generations_per_prompt
                 expected_batch_size = (
@@ -5698,6 +5731,9 @@ def async_grpo_train(
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
                 if skip_prev_logprobs:
+                    _mask_empty_responses(
+                        train_data, sample_mask_metrics=sample_mask_metrics
+                    )
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.
@@ -5713,6 +5749,7 @@ def async_grpo_train(
                         train_data=train_data,
                         rewards=rewards,
                         seq_logprob_error_threshold=seq_logprob_error_threshold,
+                        sample_mask_metrics=sample_mask_metrics,
                         filtering_on=need_top_k_or_top_p_filtering(
                             TrainingSamplingParams(
                                 top_k=master_config.policy["generation"]["top_k"],

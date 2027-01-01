@@ -851,6 +851,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
         # reinforce++ objective
         if grpo is not None and reinforce_pp:
+            if loss_fn.is_correction_gating != "ratio":
+                raise_unsupported_feature(
+                    feature=f"loss_fn.is_correction_gating={loss_fn.is_correction_gating}",
+                    condition="using Forest training with Reinforce++",
+                    suggestion=(
+                        "set loss_fn.is_correction_gating=ratio with a positive ratio range, "
+                        "e.g. truncated_importance_sampling_ratio_min=0.999 and "
+                        "truncated_importance_sampling_ratio=1.002."
+                    ),
+                )
             ratio_min = loss_fn.truncated_importance_sampling_ratio_min
             ratio_max = loss_fn.truncated_importance_sampling_ratio
             unsupported |= {

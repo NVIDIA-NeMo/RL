@@ -4048,9 +4048,11 @@ def test_train_pump_logs_group_staleness_before_the_weight_update(
     )
 
 
+@pytest.mark.parametrize("estimator_name", ["grpo", "flash_reinforce"])
 def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
     monkeypatch,
     capsys,
+    estimator_name: str,
 ) -> None:
     metas = [
         KVBatchMeta(
@@ -4069,6 +4071,7 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
                     "gen_tokens/max": 10,
                     "total_turns": 2,
                     "accuracy": 0.25,
+                    "zero_advantage_group_pct": 100.0,
                     "trajectory_duration_s": 1.0,
                     "histogram/gen_tokens_length": [7, 10],
                 },
@@ -4077,6 +4080,7 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
                     "gen_tokens/max": 20,
                     "total_turns": 5,
                     "accuracy": 0.75,
+                    "zero_advantage_group_pct": 0.0,
                     "trajectory_duration_s": 3.0,
                     "histogram/gen_tokens_length": [3, 20],
                 },
@@ -4084,6 +4088,7 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
         )
     ]
     ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._algo_cfg.adv_estimator = AdvEstimatorConfig(name=estimator_name)
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
@@ -4096,6 +4101,12 @@ def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
     assert train_metrics["gen_tokens/max"] == 20
     assert train_metrics["total_turns"] == 7
     assert train_metrics["accuracy"] == pytest.approx(0.5)
+    if estimator_name == "flash_reinforce":
+        assert train_metrics["uniform_reward_group_pct"] == 50.0
+        assert "zero_advantage_group_pct" not in train_metrics
+    else:
+        assert train_metrics["zero_advantage_group_pct"] == 50.0
+        assert "uniform_reward_group_pct" not in train_metrics
     assert train_metrics["trajectory_duration_s"] == pytest.approx(2.0)
     assert train_metrics["trajectory_duration_s/max"] == 3.0
     assert train_metrics["trajectory_duration_s/p95"] == 3.0

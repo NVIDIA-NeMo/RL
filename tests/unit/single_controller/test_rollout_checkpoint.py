@@ -23,6 +23,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.rollout_checkpointing import manifest as snapshot_manifest
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
@@ -223,6 +224,43 @@ def test_old_bootstrap_anchor_accepts_validation_limit(
     validate_bootstrap_anchor(
         anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
     )
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("is_correction_gating", "binary_kl"),
+        ("actor_importance_sampling_ratio_min", 0.5),
+        ("actor_importance_sampling_ratio_max", 2.0),
+    ],
+)
+def test_old_bootstrap_anchor_requires_legacy_actor_settings(
+    tmp_path: Path, key: str, value: str | float
+) -> None:
+    config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            truncated_importance_sampling_ratio_min=0.0,
+            truncated_importance_sampling_ratio=1.002,
+        )
+    )
+    old = config.model_dump(mode="json")
+    for field in (
+        "is_correction_gating",
+        "actor_importance_sampling_ratio_min",
+        "actor_importance_sampling_ratio_max",
+    ):
+        old["loss_fn"].pop(field)
+    legacy = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(old)))
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=legacy)
+    validate_bootstrap_anchor(anchor, identity=bootstrap_compatibility_identity(config))
+
+    config.loss_fn = config.loss_fn.model_copy(update={key: value})
+    with pytest.raises(ValueError, match=f"loss_fn.{key}"):
+        validate_bootstrap_anchor(
+            anchor, identity=bootstrap_compatibility_identity(config)
+        )
 
 
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:

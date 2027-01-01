@@ -29,10 +29,9 @@ grpo:
     overlong_buffer_length: 128
     overlong_buffer_penalty: 1
     max_response_length: ${policy.max_total_sequence_length}
-  # Advantage Estimator Configuration
-  # Options: "grpo" (default) or "reinforce_plus_plus"
+  # See AdvEstimatorConfig in nemo_rl/algorithms/advantage_estimator.py for all estimators.
   adv_estimator:
-    name: "grpo"  # Use "reinforce_plus_plus" for Reinforce++ estimator
+    name: "grpo"  # Use "flash_reinforce" to center rewards across the rollout batch.
     normalize_rewards: ${grpo.normalize_rewards}
     use_leave_one_out_baseline: ${grpo.use_leave_one_out_baseline}
     minus_baseline: true  # Reinforce++-baseline specific: subtract per-prompt mean baseline

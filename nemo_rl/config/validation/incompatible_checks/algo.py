@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nemo_rl.algorithms.metric_utils import (
+    UNIFORM_REWARD_GROUP_PCT_KEY,
+    ZERO_ADVANTAGE_GROUP_PCT_KEY,
+)
 from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
@@ -97,6 +101,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         tis_type = loss_fn.truncated_importance_sampling_type
         tis_max = loss_fn.truncated_importance_sampling_ratio
         tis_min = loss_fn.truncated_importance_sampling_ratio_min
+        gating = loss_fn.is_correction_gating
+        actor_min = loss_fn.actor_importance_sampling_ratio_min
+        actor_max = loss_fn.actor_importance_sampling_ratio_max
 
         # group token mean
         if normalization == "group_token_mean":
@@ -144,6 +151,31 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "Dual clipping overwrites CISPO. Set loss_fn.ratio_clip_c=null when loss_fn.use_cispo=true."
                 )
 
+        # actor importance sampling bounds
+        if actor_max is not None and actor_min > actor_max:
+            raise ValueError(
+                "loss_fn.actor_importance_sampling_ratio_min cannot exceed "
+                f"loss_fn.actor_importance_sampling_ratio_max, got {actor_min} and {actor_max}."
+            )
+
+        # sequence divergence gates use only an upper bound
+        if gating != "ratio":
+            if tis_type != "seq-mask-tis":
+                raise ValueError(
+                    f"loss_fn.is_correction_gating={gating!r} requires "
+                    f"loss_fn.truncated_importance_sampling_type='seq-mask-tis', got {tis_type!r}."
+                )
+
+            if tis_min is not None and tis_min > 0:
+                raise ValueError(
+                    f"loss_fn.is_correction_gating={gating!r} requires "
+                    f"loss_fn.truncated_importance_sampling_ratio_min <= 0 or null, got {tis_min}. "
+                    "For Forest with Reinforce++, set loss_fn.is_correction_gating=ratio "
+                    "and restore both ratio bounds, for example "
+                    "loss_fn.truncated_importance_sampling_ratio_min=0.999 and "
+                    "loss_fn.truncated_importance_sampling_ratio=1.002."
+                )
+
         # truncated importance sampling
         if tis_type is not None:
             # importance sampling correction
@@ -161,9 +193,25 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise ValueError(
                     f"loss_fn.truncated_importance_sampling_ratio_min must be <= truncated_importance_sampling_ratio, got {tis_min} and {tis_max}."
                 )
-            if tis_type != "tis" and tis_min is None:
+            if tis_type != "tis" and gating == "ratio" and tis_min is None:
                 raise ValueError(
                     f"{tis_type} requires loss_fn.truncated_importance_sampling_ratio_min."
+                )
+
+            # plain tis clamps actor weights a second time
+            if tis_type == "tis" and (
+                actor_min > tis_max
+                or (
+                    actor_max is not None
+                    and tis_min is not None
+                    and actor_max < tis_min
+                )
+            ):
+                raise ValueError(
+                    "With loss_fn.truncated_importance_sampling_type='tis', "
+                    f"loss_fn.actor_importance_sampling_ratio_min/max [{actor_min}, {actor_max}] "
+                    f"and loss_fn.truncated_importance_sampling_ratio_min/ratio [{tis_min}, {tis_max}] "
+                    "must overlap. Adjust the bounds or leave the actor bounds at 0 and null."
                 )
 
             # sequence-level ratios
@@ -190,6 +238,19 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         if loss_fn.score_centering and (sequence_ratios or tis_type == "seq-mask-tis"):
             raise ValueError(
                 "loss_fn.score_centering requires token-level ratios without seq-mask-tis."
+            )
+
+        # the centering term models the IS mode, not an extra clamp on actor weights
+        if (
+            loss_fn.score_centering
+            and correction
+            and (actor_min != 0.0 or actor_max is not None)
+        ):
+            raise ValueError(
+                "loss_fn.score_centering does not support actor importance-sampling bounds. "
+                f"Got actor bounds min={actor_min!r}, max={actor_max!r}. "
+                "Set loss_fn.actor_importance_sampling_ratio_min=0 and "
+                "loss_fn.actor_importance_sampling_ratio_max=null."
             )
 
         # reward scaling
@@ -379,6 +440,36 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "the filtered batch; include retains real loss-masked response tokens."
                 )
 
+        # flashreinforce
+        if grpo is not None and grpo.adv_estimator.name == "flash_reinforce":
+            # reward kl is incompatible even with a separate logprob pass
+            grpo.adv_estimator.check_flash_reinforce_loss(loss_fn)
+
+            # training checkpoint ranking
+            checkpointing = config.checkpointing
+            rank_metric = checkpointing.metric_name if checkpointing.enabled else None
+            if rank_metric == f"train:{ZERO_ADVANTAGE_GROUP_PCT_KEY}":
+                raise ValueError(
+                    f"checkpointing.metric_name={rank_metric!r} is incompatible with "
+                    "grpo.adv_estimator.name='flash_reinforce'. For NeMo-Gym without "
+                    f"token capture, set checkpointing.metric_name='train:{UNIFORM_REWARD_GROUP_PCT_KEY}' "
+                    "to rank by groups with equal rewards. Otherwise use 'train:reward'."
+                )
+
+            # receipt-based rollouts do not emit the Gym group diagnostic
+            if rank_metric == f"train:{UNIFORM_REWARD_GROUP_PCT_KEY}" and (
+                not enable_nemo_gym
+                or (
+                    entrypoint == EntryPoint.SINGLE_CONTROLLER
+                    and config.token_capture.enabled
+                )
+            ):
+                raise ValueError(
+                    f"checkpointing.metric_name={rank_metric!r} requires "
+                    "env.should_use_nemo_gym=true without token capture. "
+                    "Set checkpointing.metric_name='train:reward' instead."
+                )
+
         # reward kl requires policy logprobs
         if (
             loss_fn.use_kl_in_reward
@@ -489,6 +580,15 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
                 "without it the std already covers the whole group."
+            )
+
+        # dynamic sampling discards zero-variance groups before batch centering
+        if grpo.use_dynamic_sampling and estimator.name == "flash_reinforce":
+            raise ValueError(
+                "grpo.use_dynamic_sampling=true is incompatible with "
+                "grpo.adv_estimator.name='flash_reinforce'. Set grpo.use_dynamic_sampling=false "
+                "and grpo.batch_multiplier=1 to keep the full batch, including single-rollout "
+                "and homogeneous groups."
             )
 
         # dynamic sampling

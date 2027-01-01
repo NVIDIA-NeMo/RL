@@ -987,6 +987,13 @@ class AdvantageComputer:
         if not cfg.is_ppo and owner_batch is None:
             assert isinstance(cfg.algo, GRPOConfig)
             advantages = _clip_grpo_advantages(advantages, cfg.algo)
+            if (
+                rollout_stats is not None
+                and cfg.algo.adv_estimator.name == "flash_reinforce"
+            ):
+                # Batch centering can give singleton groups a nonzero advantage.
+                nonzero = ((advantages[:, 1:] != 0) & mask[:, 1:].bool()).any(dim=-1)
+                rollout_stats["zero_advantage"].append((~nonzero).cpu())
         response_advantages = torch.masked_select(advantages, mask.bool())
         advantage_partial = AdvantagePartial.from_values(response_advantages)
 

@@ -90,6 +90,7 @@ from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
+    _relabel_flash_group_metric,
     _save_adaptive_loss_state,
     _update_adaptive_loss_state,
     _validation_early_stop_message,
@@ -4250,9 +4251,9 @@ class SingleControllerActor:
                     # Token-weighted policy updates between generating a token
                     # and training on it.
                     step_metrics["batch_age"] = batch_age
-                step_metrics.update(
-                    aggregate_rollout_metrics(per_group_rollout_metrics)
-                )
+                rollout_metrics = aggregate_rollout_metrics(per_group_rollout_metrics)
+                _relabel_flash_group_metric(rollout_metrics, self._master_config.grpo)
+                step_metrics.update(rollout_metrics)
                 step_metrics.update(
                     aggregate_capture_reward_metrics(
                         step_finalizer_metrics, step_finalizer_rewards

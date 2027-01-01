@@ -1440,6 +1440,14 @@ def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
             },
             "loss_fn.truncated_importance_sampling_ratio_min/ratio",
         ),
+        (
+            {},
+            {
+                "is_correction_gating": "binary_kl",
+                "truncated_importance_sampling_ratio_min": None,
+            },
+            r"loss_fn.is_correction_gating.*is_correction_gating=ratio.*0\.999.*1\.002",
+        ),
         ({}, {"force_on_policy_ratio": False}, "loss_fn.force_on_policy_ratio"),
         ({}, {"disable_ppo_ratio": True}, "loss_fn.disable_ppo_ratio"),
         ({}, {"use_cispo": True}, "loss_fn.use_cispo"),

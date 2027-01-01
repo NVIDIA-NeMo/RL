@@ -40,9 +40,9 @@ placeholder rows are reported but do not dilute the fractions.
   each population, omitted when the population is empty, so the effect of
   masking on the reward signal is visible.
 * ``masking/groups``, ``masking/groups_lt2_trained_frac``: GRPO groups in the
-  step and the fraction left with fewer than two trained rows. Under
-  ``grpo.masked_reward_policy: exclude`` those groups get no gradient; under
-  ``include`` a lone trained row can still be scored against masked siblings.
+  step and the fraction left with fewer than two trained rows. For group-relative
+  estimators, ``grpo.masked_reward_policy: exclude`` leaves a lone trained row
+  without siblings to compare against; ``include`` lets masked siblings vote.
 
 Counts are per physical row, so these metrics are not emitted under Forest
 training (``token_capture.forest.enabled``), where a row is one segment of a
