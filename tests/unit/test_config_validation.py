@@ -403,6 +403,119 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_policy_failure_kinds(deepcopy(config))
 
 
+@pytest.mark.parametrize(
+    ("override", "error"),
+    [
+        (None, None),
+        ("async_rl.min_groups_for_streaming_train=1", "min_groups_for_streaming_train"),
+        ("async_rl.sampler.name=weight_fifo", "weight_fifo.*ready_first"),
+        ("loss_fn.ratio_clip_c=3", r"loss_fn\.ratio_clip_c=null"),
+    ],
+)
+def test_reinforce_k_forest_dispatch(override: str | None, error: str | None) -> None:
+    raw = load_config_with_inheritance(
+        configs_dir / "grpo_math_1B_megatron_single_controller.yaml"
+    )
+    raw.async_rl.sampler = {"name": "ready_first", "max_staleness_versions": 1}
+    raw.merge_with_dotlist(
+        [
+            "token_capture.enabled=true",
+            "token_capture.forest.enabled=true",
+            "env.should_use_nemo_gym=true",
+            "grpo.calculate_advantages_on_gpu=false",
+            "loss_fn.reinforce_k_beta=0.001",
+            "loss_fn.force_on_policy_ratio=true",
+            "loss_fn.reference_policy_kl_penalty=0",
+            "loss_fn.use_importance_sampling_correction=true",
+        ]
+    )
+    if override is not None:
+        raw.merge_with_dotlist([override])
+    config = SingleControllerMasterConfig.model_validate(
+        OmegaConf.to_container(raw, resolve=True)
+    )
+    if error is not None:
+        with pytest.raises(ValueError, match=rf"REINFORCE-K.*{error}"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_unsupported_feature(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    ("recipe", "overrides", "error"),
+    [
+        (
+            "trtllm",
+            ["top_k=1", "trtllm_cfg.logprobs_mode=processed_logprobs"],
+            "top_k=1",
+        ),
+        ("trtllm", ["top_k=20", "trtllm_cfg.logprobs_mode=processed_logprobs"], None),
+        ("sglang", ["temperature=1e-7"], "temperature >= 1e-6"),
+        ("sglang", ["temperature=1e-6"], None),
+    ],
+)
+def test_reinforce_k_greedy_sampling(
+    recipe: str, overrides: list[str], error: str | None
+) -> None:
+    """Greedy requests on these backends return scores for a different distribution."""
+    raw = load_config_with_inheritance(configs_dir / f"grpo_math_1B_{recipe}.yaml")
+    raw.merge_with_dotlist([f"policy.generation.{item}" for item in overrides])
+    raw.policy.train_global_batch_size = (
+        raw.grpo.num_prompts_per_step * raw.grpo.num_generations_per_prompt
+    )
+    config = GRPOMasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.loss_fn.reinforce_k_beta = 0.001
+    config.loss_fn.force_on_policy_ratio = True
+    config.loss_fn.use_importance_sampling_correction = True
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    if error:
+        with pytest.raises(ValueError, match=f"REINFORCE-K.*{error}"):
+            check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize(
+    ("mode", "temperature", "top_k", "valid"),
+    [
+        ("raw_logprobs", 1.0, None, True),
+        ("raw_logprobs", 0.5, None, False),
+        ("raw_logprobs", 1.0, 20, False),
+        ("processed_logprobs", 1.0, None, False),
+    ],
+)
+def test_reinforce_k_megatron_speculation(
+    mode: str, temperature: float, top_k: int | None, valid: bool
+) -> None:
+    raw = load_config_with_inheritance(
+        configs_dir
+        / "grpo_math_1B_megatron_generation_colocated_single_controller.yaml"
+    )
+    raw.policy.generation.temperature = temperature
+    raw.policy.generation.top_k = top_k
+    raw.policy.generation.mcore_generation_config.logprobs_mode = mode
+    raw.policy.generation.mcore_generation_config.num_speculative_tokens = 1
+    raw.policy.train_global_batch_size = (
+        raw.grpo.num_prompts_per_step * raw.grpo.num_generations_per_prompt
+    )
+    config = SingleControllerMasterConfig.model_validate(
+        OmegaConf.to_container(raw, resolve=True)
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    config.loss_fn.reinforce_k_beta = 0.001
+    config.loss_fn.force_on_policy_ratio = True
+    config.loss_fn.use_importance_sampling_correction = True
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    if valid:
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        with pytest.raises(ValueError, match="REINFORCE-K.*num_speculative_tokens=0"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 def test_single_controller_check_accepts_in_loss_filter():
     """The check passes the threshold to the loss, as training does.
 

@@ -527,7 +527,7 @@ $$
 
 Both denominators — $\sum_i |o_i|$ and $N$ — are counts over the whole global batch, not over a single microbatch. Each microbatch divides by the global count and contributes a partial sum, so the microbatch losses can simply be summed to recover the global-batch loss. See [Loss Functions](/design-docs/loss-functions) for how that normalization factor is computed and passed in.
 
-The same choice also normalizes the KL penalty term, so `reference_policy_kl_penalty` is applied on whichever scale you select.
+The reference KL penalty (`reference_policy_kl_penalty`) uses the same reduction as the actor. The [REINFORCE-K](#reinforce-k) rollout KL always uses the global token mean.
 
 #### Equal prompt-group token means
 
@@ -617,12 +617,13 @@ The table below covers the metrics reported by `ClippedPGLossFn` (the GRPO/PPO f
 
 | Behavior | Metrics |
 | --- | --- |
-| **Follows `normalization`** — global token mean, sequence mean, or group token mean | `loss`, `kl_penalty` |
-| **Always token-normalized**, regardless of the setting | `probs_ratio`, `probs_ratio_clamped`, `token_mult_prob_error`, `token_abs_logprob_error`, `gen_kl_error`, `policy_kl_error`, `js_divergence_error`, `approx_entropy` |
+| **Total loss** | `loss` sums separately reduced terms. With REINFORCE-K and `sequence_mean`, it adds a token-mean rollout KL penalty to a response-mean actor loss. |
+| **Follows `normalization`** — global token mean, sequence mean, or group token mean | `kl_penalty` (reference KL before scaling) |
+| **Always token-normalized**, regardless of the setting | `reinforce_k_kl` (rollout KL before scaling), `probs_ratio`, `probs_ratio_clamped`, `token_mult_prob_error`, `token_abs_logprob_error`, `gen_kl_error`, `policy_kl_error`, `js_divergence_error`, `approx_entropy` |
 | **Keyed on a different parameter** | `sampling_importance_ratio` follows `sequence_level_importance_ratios`; `is_oob_ratio` is sequence-normalized only for `truncated_importance_sampling_type: seq-mask-tis` |
 | **Not normalized** — raw counts, per-microbatch means, or extrema combined with min/max | `num_valid_samples`, `positive_nll_loss`, `probs_ratio_min`, `probs_ratio_max`, `probs_ratio_clamped_min`, `probs_ratio_clamped_max`, `num_masked_seqs_by_logprob_error`, `seq_logprob_error_valid_tokens`, `seq_logprob_error_valid_seqs` |
 
-The authoritative list is the [`metric_normalizations` table in `ClippedPGLossFn`](https://github.com/NVIDIA-NeMo/RL/blob/1343b2f6fb92b4cced5e515e404595dcac627d98/nemo_rl/algorithms/loss/loss_functions.py#L372-L394), which is kept in sync with the metrics the loss returns.
+For the denominators used by split-API trainers, see `metric_normalizations` in [`ClippedPGLossFn`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/loss/loss_functions.py).
 
 #### Choosing a setting
 
@@ -671,6 +672,36 @@ $$
 By multiplying the first term of the loss function by the importance weights $\frac{\pi_\text{training}(x)}{\pi_\text{inference}(x)}$, we can correct for the distribution mismatch between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$ while still sampling from $\pi_{\text{inference}}$.
 
 To enable the importance sampling correction, set the config `use_importance_sampling_correction=True` in the `ClippedPGLossConfig`. By default, we set this config to False to align with standard GRPO.
+
+##### REINFORCE-K
+
+[REINFORCE-K](https://doi.org/10.83249/qmm1-w919) uses the unclipped learner-to-rollout probability ratio for each action token. It penalizes divergence from the **rollout policy**, not a frozen reference model. For a token with log ratio $d = \log \pi_\theta - \log \pi_\text{rollout}$, the actor uses weight $\exp(d)$ and the penalty is $\beta d^2/2$ without another importance weight.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `loss_fn.reinforce_k_beta` | `0.0` (off) | A positive finite coefficient enables REINFORCE-K. `reinforce_k_kl` reports the token mean of $d^2/2$ before scaling. |
+
+Apply these overrides to `grpo_math_1B.yaml` for a response-mean actor and token-mean penalty:
+
+```yaml
+loss_fn:
+  reinforce_k_beta: 0.001
+  force_on_policy_ratio: true
+  use_importance_sampling_correction: true
+  reference_policy_kl_penalty: 0.0
+  normalization: sequence_mean
+```
+
+Set `policy.train_global_batch_size` to `grpo.num_prompts_per_step * grpo.num_generations_per_prompt`. Leave importance-weight truncation, sequence-level ratios, dual clipping, and sequence-logprob filtering disabled. PPO and on-policy distillation are not supported.
+
+Use a finite, positive sampling temperature. The rollout must report log probabilities from the distribution that sampled the tokens, not logits. With temperature other than `1.0` or with top-k/top-p filtering, set `logprobs_mode: processed_logprobs` in the backend block under `policy.generation` (`vllm_cfg`, `trtllm_cfg` or `mcore_generation_config`).
+
+- **vLLM:** Also use `processed_logprobs` with `bad_words` or NeMo Gym. Gym can restrict the vocabulary per request even when the configured ban list is empty.
+- **TRT-LLM:** Use `top_k: null` or a value greater than one. With `top_k: 1`, the engine returns raw scores regardless of the configured mode.
+- **Megatron:** Set `mcore_generation_config.num_speculative_tokens: 0` when using processed log probabilities. Speculative decoding requires raw log probabilities, unit temperature and no filtering.
+- **SGLang:** Disable filtering (`top_k: null`, `top_p: 1.0`) and use a temperature of at least `1e-6` to avoid greedy decoding. For non-unit temperatures, the generation workers set `SGLANG_RETURN_ORIGINAL_LOGPROB=0` so that scores include temperature scaling.
+
+For **SingleController GRPO**, use `loss_fn.normalization: global_token_mean`. This averages both terms over tokens unless Forest is enabled. With [Forest](/guides/single-controller), set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step` and use `ready_first` for multi-group steps with lookahead. The actor then weights each logical rollout equally across its segments, while the penalty still averages over tokens.
 
 ##### Adaptive PPO clip
 
@@ -816,6 +847,7 @@ grpo:
 ```
 
 Set explicit bounds (for example, `-5.0` and `5.0`) when small reward variance produces extreme normalized advantages that destabilize training.
+With REINFORCE-K and Forest, the advantages in [training-data dumps](/guides/single-controller#full-training-data-dumps) can exceed these bounds because rollout length weights apply after clipping.
 
 #### Top-p and top-k filtering
 
@@ -826,8 +858,8 @@ Because the trainer replays the filters, the logprobs vLLM reports must also be 
 When top-p or top-k filtering is enabled, the following conventions apply:
 
 - **`curr_logprobs` and `prev_logprobs`** are computed *with* filtering applied, for compatibility with the actor loss.
-- **`reference_policy_logprobs`** is computed *without* filtering (see the `use_reference_model` in the policy worker).
-- **KL divergence** uses `curr_logprobs_unfiltered`(`curr_logprobs` *without* filtering) so that it is consistent with the reference policy logprobs.
+- **Reference KL** compares the unfiltered learner and reference logprobs (`curr_logprobs_unfiltered` and `reference_policy_logprobs`).
+- **REINFORCE-K rollout KL** compares the filtered learner and rollout logprobs (`curr_logprobs` and `generation_logprobs`). Tokens outside the actor's support contribute zero to the sum but still count toward the global token denominator.
 - **Invalid policy support** caused by disagreement on the top-k/top-p filtered set is excluded from actor ratios, actor-loss reduction, KL-in-reward, OPD advantages, and sequence-error checks. Excluded positions still count toward global token/sequence normalization. The shared `token_mask` stays unchanged so the unfiltered reference KL still uses valid response tokens. Diagnostic JSONL dumps represent nonfinite log probabilities as `null`; the training tensors retain their original values.
 
 Alternatively, [Sampler Replay](/guides/sampler-replay) (`policy.generation.sampler_replay.enabled: true`, SingleController with NeMo Gym and vLLM) renormalizes over the set of tokens the sampler actually drew from, read from its captured top-K head, instead of recomputing the filters. The sampled token is then always inside the support. Score centering under top-k/top-p requires it.

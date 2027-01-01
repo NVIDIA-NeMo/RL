@@ -744,6 +744,20 @@ class SingleControllerActor:
             self._async_cfg.sampler,
             min_groups_for_streaming_train=self._async_cfg.min_groups_for_streaming_train,
         )
+        if (
+            isinstance(self._async_cfg.sampler, CustomSamplerConfig)
+            and self._advantage_stage_config.reinforce_k_forest
+            and self._algo_cfg.num_prompts_per_step > 1
+            and isinstance(self._sampler, BaseSampler)
+            and self._sampler.requires_single_weight_batch
+            and not self._sampler.is_on_policy
+        ):
+            raise ValueError(
+                f"REINFORCE-K Forest can stall with async_rl.sampler.target={self._async_cfg.sampler.target} "
+                f"and num_prompts_per_step={self._algo_cfg.num_prompts_per_step}: "
+                "lookahead can leave too few groups at the oldest weight version "
+                "to fill a step. Set async_rl.sampler.name=ready_first or disable lookahead."
+            )
         if isinstance(self._async_cfg.sampler, CustomSamplerConfig) and isinstance(
             self._sampler, QueueRecycleSampler
         ):
@@ -3597,6 +3611,17 @@ class SingleControllerActor:
                             )
                         if forest_training:
                             if (
+                                chunks_dispatched
+                                and not no_op_trainer
+                                and self._advantage_stage_config.reinforce_k_forest
+                            ):
+                                raise ValueError(
+                                    "REINFORCE-K Forest requires one chunk per step. "
+                                    f"Already dispatched {groups_dispatched} group(s), "
+                                    f"got {num_groups} more. Have the sampler return "
+                                    "all remaining eligible groups together."
+                                )
+                            if (
                                 not has_logical_owners(train_meta)
                                 or len(train_meta.tags or []) != train_meta.size
                                 or any(
@@ -6180,6 +6205,8 @@ class SingleControllerActor:
         # default pool of 0 would otherwise report a layout it never examined.
         if shards is not None:
             decline = ""
+        elif stage_cfg.reinforce_k_forest:
+            decline = " (REINFORCE-K Forest needs all rollout lengths in one batch)"
         elif not stage_cfg.shardable:
             decline = (
                 f" (estimator {stage_cfg.algo.adv_estimator.name!r} is not "

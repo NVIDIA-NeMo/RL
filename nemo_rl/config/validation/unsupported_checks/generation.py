@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.algorithms.logits_sampling_utils import (
+    TrainingSamplingParams,
+    need_top_k_or_top_p_filtering,
+)
 from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
@@ -459,6 +463,22 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    loss_fn = getattr(config, "loss_fn", None)
+
+    # sglang can report log probabilities before top-k/top-p filtering
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and loss_fn is not None
+        and loss_fn.reinforce_k_beta > 0
+        and need_top_k_or_top_p_filtering(
+            TrainingSamplingParams(top_k=generation["top_k"], top_p=generation["top_p"])
+        )
+    ):
+        raise_unsupported_feature(
+            feature="REINFORCE-K",
+            condition="using SGLang with top-k/top-p filtering",
+            suggestion="set policy.generation.top_k=null and policy.generation.top_p=1.0.",
+        )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor

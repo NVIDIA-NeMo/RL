@@ -12,15 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Every ClippedPGLossFn term must follow the configured objective reduction.
+"""Check ClippedPGLossFn terms that share the actor's denominator.
 
-Each case builds the per-token values of the active terms independently, sums
-them, and reduces that sum with a hand-written oracle for the normalization.
-A term that picks its own denominator (for example from ``loss_type``) breaks
-the equality as soon as response lengths differ, which the batch below
-guarantees. Add new loss terms here: give them an entry in ``TERMS``, a
-constructor override in ``_loss_config`` and their per-token value in
-``_per_token_terms``.
+Unequal response lengths expose a term using the wrong reduction. Only add
+terms with the actor's reduction to ``TERMS``. REINFORCE-K rollout KL always
+uses a global token mean and is tested separately in ``test_loss_functions``.
 """
 
 from __future__ import annotations
@@ -259,6 +255,7 @@ def _assert_same_value_and_grads(actual, expected, outputs) -> None:
 def test_every_loss_term_follows_the_configured_reduction(
     normalization: str, term: str, sample_mask: str
 ) -> None:
+    """Check that terms sharing the actor's denominator can be summed before reduction."""
     data, outputs = _batch(SAMPLE_MASKS[sample_mask])
     loss = _run_loss(normalization, term, data, outputs)
     values = _per_token_terms(term, data, outputs)

@@ -56,6 +56,7 @@ def _setup(
     padding=True,
     batches: list[tuple[KVBatchMeta, TensorDict]] | None = None,
     plane: NoOpDataPlaneClient | None = None,
+    loss: dict | None = None,
 ):
     if batches is None:
         batches = [
@@ -87,7 +88,7 @@ def _setup(
         else _SequenceSampler(metas)
     )
     ctrl = _train_pump_controller(sampler=sampler)
-    stage = _controller(*batches[0])
+    stage = _controller(*batches[0], loss=loss)
     ctrl._algo_cfg = stage._algo_cfg
     ctrl._algo_cfg.num_prompts_per_step = num_prompts
     ctrl._algo_cfg.max_num_steps = 1
@@ -145,6 +146,41 @@ def test_train_pump_reuses_setup_router_validation(monkeypatch, padding, logprob
     assert ctrl._trainer.train_microbatches_from_meta.call_count == 2
     assert ctrl._trainer.get_logprobs_from_meta.call_count == (2 if logprobs else 0)
     ctrl._trainer.finish_train_step.assert_called_once()
+
+
+@pytest.mark.parametrize("tail", ["full", "short", "split"])
+def test_reinforce_k_forest_requires_one_chunk_at_exhaustion(
+    monkeypatch: pytest.MonkeyPatch, tail: str
+) -> None:
+    ctrl, metas = _setup(
+        monkeypatch,
+        failure="short" if tail == "short" else None,
+        loss={
+            "reinforce_k_beta": 0.001,
+            "force_on_policy_ratio": True,
+            "use_importance_sampling_correction": True,
+            "reference_policy_kl_penalty": 0.0,
+        },
+    )
+    ctrl._async_cfg.min_groups_for_streaming_train = 2
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+    if tail == "full":
+        ctrl._sampler = _FullStepSampler(metas[0].concat(metas[1]))
+    # At EOF a custom sampler can legally return just one group per select.
+    ctrl._sampler.closes_short_at_exhaustion = True
+    ctrl._advantage_stage = AsyncMock(wraps=ctrl._advantage_stage)
+
+    if tail == "split":
+        with pytest.raises(ValueError, match="REINFORCE-K Forest requires one chunk"):
+            asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+        ctrl._trainer.finish_train_step.assert_not_called()
+        ctrl._sync_weights.assert_not_awaited()
+    else:
+        asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+        ctrl._trainer.finish_train_step.assert_called_once()
+        assert ctrl._consumed_samples == len(metas)
+    ctrl._advantage_stage.assert_awaited_once()
+    ctrl._trainer.train_microbatches_from_meta.assert_called_once()
 
 
 def test_data_exhausted_forest_step_below_floor_aborts_optimizer(monkeypatch):

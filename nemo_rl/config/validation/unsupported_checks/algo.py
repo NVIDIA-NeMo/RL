@@ -65,6 +65,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         loss_fn = config.loss_fn
 
+        # reinforce-k
+        if loss_fn.reinforce_k_beta > 0 and (ppo is not None or opd_enabled):
+            raise_unsupported_feature(
+                feature="REINFORCE-K",
+                condition="using PPO or on-policy distillation",
+                suggestion="use GRPO without distillation or set loss_fn.reinforce_k_beta=0.",
+            )
+
         # group token mean
         if loss_fn.resolved_normalization == "group_token_mean":
             if (

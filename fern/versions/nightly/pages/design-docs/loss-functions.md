@@ -17,12 +17,12 @@ $$
 
 which is, in general, not equivalent to the full-batch loss. To fix this, we need each microbatch to have information about how many tokens are in the other microbatches in the global batch.
 
-In NeMo RL, this information is passed to the loss function directly. Each loss function is expected to fall into one of two categories, token-level or sequence-level, which is an attribute of the loss function itself (see [loss_functions.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/loss/loss_functions.py) for some examples). The policy then uses this information to compute the global normalization factor using the full batch (for token-level losses, this is the total number of tokens in the batch. For sequence-level losses, this is the number of valid sequences in the batch). The normalization factor is then passed to the loss function, which uses it to normalize the microbatch loss. To get the loss for the global batch, the policy simply sums across all microbatch losses.
+For full-batch training, the policy passes the global valid token and sequence counts to the [loss function](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/loss/loss_functions.py).
+When a loss combines token and sequence means, normalize each term by its corresponding global count before adding them. Summing the microbatch contributions then recovers the full-batch loss.
 
-For policy-gradient losses, `loss_fn.normalization` selects a named internal
-reducer: `GlobalTokenMeanReduction` sums valid token losses, while
-`SequenceMeanReduction` first averages tokens within each response. Each reducer
-owns both that formula (shared by actor loss and KL) and its denominator rule.
+For policy-gradient losses, `loss_fn.normalization` selects the reduction formula and denominator for the actor loss and reference KL.
+`GlobalTokenMeanReduction` averages valid tokens across the batch, while `SequenceMeanReduction` first averages tokens within each response.
+[REINFORCE-K](/guides/grpo#reinforce-k) computes rollout KL separately as a global token mean, even when the actor uses a sequence mean.
 The public loss-call arguments and the `LossType` contract remain available to
 existing trainers and losses.
 
@@ -32,76 +32,63 @@ one, sums the counts across data-parallel workers at update completion, and then
 normalizes gradients once. Token and sequence counts remain available separately
 for diagnostics and auxiliary objectives.
 
-For our simple example above, this would look like:
+In the example above, both microbatches receive the same global counts: 2 valid sequences and 16 valid tokens.
+The loss is the mean negative log-probability per token, so each microbatch divides its sum by 16, even though one contributes 10 tokens and the other contributes 6.
+The first input token has no prediction, so we skip it when aligning the mask with the next-token log-probabilities.
 
 ```python
 import torch
-from nemo_rl.algorithms.loss.interfaces import LossFunction, LossType
+
+from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType, LossType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
+
 class SimpleAverageLoss(LossFunction):
-    """Simple average loss function that demonstrates proper microbatch handling.
-    
-    NOTE: We assume for simplicity that the losses per token are passed directly into this loss function.
-          This is not the case in practice!
-    """
+    """Compute this microbatch's contribution to the global token mean."""
 
     loss_type = LossType.TOKEN_LEVEL
+    input_type = LossInputType.LOGPROB
 
     def __call__(
         self,
-        next_token_losses: torch.Tensor,
+        next_token_logprobs: torch.Tensor,
         data: BatchedDataDict,
-        total_valid_tokens_or_seqs: torch.Tensor,
+        *,
+        global_valid_seqs: torch.Tensor,
+        global_valid_toks: torch.Tensor,
     ) -> tuple[torch.Tensor, dict]:
-        """Compute the simple average loss with proper microbatch handling."""
-        token_mask = data["token_mask"] ## token mask for this microbatch
-        sample_mask = data["sample_mask"] ## sample mask for this microbatch
+        mask = data["token_mask"][:, 1:] * data["sample_mask"].unsqueeze(-1)
+        loss = -(next_token_logprobs * mask).sum() / global_valid_toks.clamp_min(1)
+        return loss, {}
 
-        # mask.sum() will be 10 for microbatch 1, 6 for microbatch 2
-        mask = token_mask * sample_mask.unsqueeze(-1)
 
-        # total_valid_tokens_or_seqs will be 16 in our example since there are 16 tokens in the global batch
-        # since we specified that this is a token-level loss, the policy
-        # will give us the right normalization factor automatically.
-        loss = (next_token_losses * mask).sum() / (total_valid_tokens_or_seqs + 1e-8)
-        return loss
-
-## test out the loss function
-import torch
-
-## in this example, we have a batch of size 2 with a sequence length of 16
-batch_size = 2
-seq_len = 16
-next_token_losses = torch.randn((batch_size, seq_len))
-sample_data = {
-    "token_mask": torch.tensor(
+next_token_logprobs = torch.tensor([[-1.0] * 16, [-2.0] * 16])
+sample_data = BatchedDataDict(
+    token_mask=torch.tensor(
         [
-            [1] * 10 + [0] * 6,
-            [1] * 6 + [0] * 10,
+            [0] + [1] * 10 + [0] * 6,
+            [0] + [1] * 6 + [0] * 10,
         ]
     ),
-    "sample_mask": torch.ones(2)
+    sample_mask=torch.ones(2),
+)
+counts = {
+    "global_valid_seqs": sample_data["sample_mask"].sum(),
+    "global_valid_toks": (
+        sample_data["token_mask"][:, 1:] * sample_data["sample_mask"].unsqueeze(-1)
+    ).sum(),
 }
-total_valid_tokens_or_seqs = torch.sum(sample_data["token_mask"] * sample_data["sample_mask"].unsqueeze(-1))
 
 loss_fn = SimpleAverageLoss()
-loss_no_microbatching = loss_fn(next_token_losses, sample_data, total_valid_tokens_or_seqs)
-
-microbatch_1_data = {
-    "token_mask": sample_data["token_mask"][:1],
-    "sample_mask": sample_data["sample_mask"][:1],
-}
-microbatch_2_data = {
-    "token_mask": sample_data["token_mask"][1:],
-    "sample_mask": sample_data["sample_mask"][1:],
-}
-loss_with_microbatching = (
-    loss_fn(next_token_losses[:1], microbatch_1_data, total_valid_tokens_or_seqs)
-    + loss_fn(next_token_losses[1:], microbatch_2_data, total_valid_tokens_or_seqs)
+full, _ = loss_fn(data=sample_data, next_token_logprobs=next_token_logprobs, **counts)
+left, _ = loss_fn(
+    data=sample_data.slice(0, 1), next_token_logprobs=next_token_logprobs[:1], **counts
+)
+right, _ = loss_fn(
+    data=sample_data.slice(1, 2), next_token_logprobs=next_token_logprobs[1:], **counts
 )
 
-torch.testing.assert_close(loss_no_microbatching, loss_with_microbatching)
+torch.testing.assert_close(left + right, full)
 ```
 
 {/* This testoutput is intentionally empty */}

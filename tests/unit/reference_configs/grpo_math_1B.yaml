@@ -117,6 +117,7 @@ loss_fn:
   # Async GRPO requires importance sampling correction enabled
   # Set to true when async_grpo.enabled is true
   use_importance_sampling_correction: false
+  reinforce_k_beta: 0.0  # REINFORCE-K rollout KL coefficient (0 disables; paper: 0.001).
   # "tis"          – clamp IS weights to [min, max], where min defaults to 0
   # "icepop"       – zero out tokens with IS weight outside [min, max]
   # "adaptive-ppo-clip" – advantage-aware token filtering with an entropy-adaptive upper bound

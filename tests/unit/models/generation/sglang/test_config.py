@@ -15,6 +15,7 @@
 """CPU-only validation of driver-owned SGLang runtime settings."""
 
 import gc
+import os
 import sys
 import weakref
 from copy import deepcopy
@@ -22,15 +23,78 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from omegaconf import OmegaConf
 from pydantic import ValidationError
 
-from nemo_rl.models.generation.sglang import sglang_worker
+from nemo_rl.models.generation.sglang import sglang_generation, sglang_worker
 from nemo_rl.models.generation.sglang.config import (
     SGLangFaultToleranceConfig,
     SglangSpecificArgs,
 )
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.utils.config import load_config
+
+
+@pytest.mark.parametrize(
+    ("enabled", "temperature", "inherited", "expected"),
+    [
+        (True, 0.5, "1", "0"),
+        (True, 0.5, "TrUe", "0"),
+        (True, 0.5, "0", "0"),
+        (True, 0.5, None, "0"),
+        (True, 1.0, "1", "1"),
+        (False, 0.5, "true", "true"),
+        (False, 0.5, None, None),
+    ],
+)
+def test_reinforce_k_sglang_worker_logprobs(
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    temperature: float,
+    inherited: str | None,
+    expected: str | None,
+) -> None:
+    key = "SGLANG_RETURN_ORIGINAL_LOGPROB"
+    if inherited is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, inherited)
+    monkeypatch.delenv("NRL_WORKER_ENV_EXCLUDE", raising=False)
+    monkeypatch.setattr(
+        "nemo_rl.distributed.ray_actor_environment_registry.get_actor_python_env",
+        lambda _: sys.executable,
+    )
+    config = load_config(
+        Path(__file__).resolve().parents[5]
+        / "examples/configs/grpo_math_1B_sglang.yaml"
+    ).policy.generation
+    config.temperature = temperature
+    config.sglang_cfg.sglang_server_config.num_gpus = 1
+
+    # Capture the final Ray actor options without launching a router or engine.
+    cluster = MagicMock(num_gpus_per_node=1, max_colocated_worker_groups=1)
+    monkeypatch.setattr(
+        sglang_generation, "get_reordered_bundle", lambda _: ([0], [0], None)
+    )
+    monkeypatch.setattr(
+        sglang_generation, "_start_router", lambda _: ("localhost", 3000, None)
+    )
+
+    class StopBeforeActorLaunch(Exception):
+        pass
+
+    worker = MagicMock()
+    worker.options.side_effect = StopBeforeActorLaunch
+    monkeypatch.setattr(sglang_generation, "SGLangGenerationWorker", worker)
+    with pytest.raises(StopBeforeActorLaunch):
+        SGLangGeneration(
+            cluster,
+            OmegaConf.to_container(config, resolve=True),
+            reinforce_k_enabled=enabled,
+        )
+    runtime_env = worker.options.call_args.kwargs["runtime_env"]
+    assert runtime_env["env_vars"].get(key) == expected
+    assert os.environ.get(key) == inherited
 
 
 @pytest.mark.parametrize(
