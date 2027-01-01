@@ -93,6 +93,8 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     data_backend = data.get("backend")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     use_multiple_dataloader = data.get("use_multiple_dataloader")
 
     # use_multiple_dataloader
@@ -109,16 +111,12 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if use_multiple_dataloader and entrypoint == EntryPoint.SINGLE_CONTROLLER:
         single_controller = cast("SingleControllerMasterConfig", config)
         grpo = single_controller.grpo
-        env = get_env_config(config)
         opd = single_controller.on_policy_distillation
         unsupported = [
             name
             for name, active in (
                 ("PPO", single_controller.ppo is not None),
-                (
-                    "env.should_use_nemo_gym=true",
-                    env and env.get("should_use_nemo_gym"),
-                ),
+                ("env.should_use_nemo_gym=true", enable_nemo_gym),
                 (
                     "on_policy_distillation.enabled=true",
                     opd is not None and opd.enabled,
@@ -170,6 +168,39 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 feature="data.use_multiple_dataloader",
                 condition="saving SingleController checkpoints without replay restoration",
                 suggestion="set checkpointing.save_data_plane=true and checkpointing.load_replay_buffer=true to restore prompt ownership with the dataloader cursors.",
+            )
+
+    # custom_training_data_builder
+    if data.get("custom_training_data_builder"):
+        if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition=f"using the {entrypoint.value} entrypoint",
+                suggestion=(
+                    "run examples/run_single_controller.py or unset "
+                    "data.custom_training_data_builder."
+                ),
+            )
+        if enable_nemo_gym:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition="using NeMo-Gym, which brings up its own environments",
+                suggestion=(
+                    "set env.should_use_nemo_gym=false or unset "
+                    "data.custom_training_data_builder."
+                ),
+            )
+        if use_multiple_dataloader:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition=(
+                    "data.use_multiple_dataloader=true, which builds one "
+                    "dataloader per data.train task"
+                ),
+                suggestion=(
+                    "set data.use_multiple_dataloader=false or unset "
+                    "data.custom_training_data_builder."
+                ),
             )
 
     # energon
