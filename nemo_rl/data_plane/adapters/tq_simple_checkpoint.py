@@ -19,28 +19,32 @@ stored value in place or exposes it to another in-process caller. Strong
 references therefore preserve the cut across subsequent PUT/CLEAR operations.
 The shared lock excludes the actor's ZMQ mutation thread while copying indexes.
 
-Persistence runs on the Ray actor thread, concurrently with the ZMQ worker,
-and writes TQ's ordinary checkpoint layout. No tensor payload travels via Ray.
-SSD/hybrid storage is deliberately unsupported. Re-audit this contract when
-updating TQ; this module must not silently run against another implementation.
+Async persistence runs on the Ray actor thread, concurrently with the ZMQ worker.
+Both save paths bound contiguous CPU tensor storage views and write TQ's ordinary
+checkpoint layout. No tensor payload travels via Ray. Async SSD/hybrid snapshots
+are unsupported; ordinary SSD/hybrid saves delegate to TQ unchanged. Re-audit
+this contract when updating TQ; do not silently use another implementation.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 import pickle
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import ray
+import torch
 import transfer_queue.interface as interface
 from transfer_queue.storage.bootstrap import simple_storage_bootstrap as bootstrap
 from transfer_queue.storage.simple_storage import StorageUnitData
+from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType
 
 from nemo_rl.data_plane.adapters.tq_checkpoint_base import (
     RayCheckpointCapture,
@@ -59,7 +63,71 @@ from nemo_rl.data_plane.adapters.tq_controller_patch import assert_stock_tq_vers
 LOGGER = logging.getLogger(__name__)
 
 
-class SnapshotStorageMixin:
+def _compact_checkpoint_value(value: Any) -> Any:
+    """Bound a contiguous CPU row's storage without copying its tensor data.
+
+    Pickling a tensor includes its whole storage. Independent row-sized storage
+    views avoid serializing the other rows of a dense batch for every row.
+    """
+    if (
+        type(value) is not torch.Tensor
+        or value.layout != torch.strided
+        or value.device.type != "cpu"
+        or value.is_nested
+        or value.is_quantized
+        or not value.is_contiguous()
+    ):
+        return value
+    storage = value.untyped_storage()
+    size = value.numel() * value.element_size()
+    if storage.nbytes() == size:
+        return value
+    offset = value.storage_offset() * value.element_size()
+    compact = copy.copy(value)
+    with torch.no_grad():
+        compact.set_(storage[offset : offset + size], 0, value.size(), value.stride())
+    return compact
+
+
+def _compact_checkpoint_fields(
+    fields: Mapping[str, Mapping[int, Any]],
+) -> dict[str, dict[int, Any]]:
+    return {
+        name: {key: _compact_checkpoint_value(value) for key, value in values.items()}
+        for name, values in fields.items()
+    }
+
+
+class CompactStorageCheckpointMixin:
+    """Compact ordinary in-memory SAVE payloads; preserve the native protocol."""
+
+    def _handle_save_checkpoint(self, data_parts: Any) -> ZMQMessage:
+        if type(self.storage_data) is not StorageUnitData:
+            return super()._handle_save_checkpoint(data_parts)
+        path = data_parts.body["path"]
+        try:
+            storage = self.storage_data
+            state = {
+                "storage_unit_id": self.storage_unit_id,
+                "storage_unit_size": storage.storage_size,
+                "field_data": _compact_checkpoint_fields(storage.field_data),
+                "active_keys": storage._active_keys,
+            }
+            with open(path, "wb") as output:
+                pickle.dump(state, output, protocol=pickle.HIGHEST_PROTOCOL)
+            body: dict[str, Any] = {"success": True}
+        except Exception as error:
+            # SAVE failures must reply over ZMQ, as in the pinned TQ handler.
+            LOGGER.exception("Storage checkpoint failed for %s", self.storage_unit_id)
+            body = {"success": False, "message": str(error)}
+        return ZMQMessage.create(
+            request_type=ZMQRequestType.SAVE_STORAGE_CHECKPOINT_RESPONSE,
+            sender_id=self.storage_unit_id,
+            body=body,
+        )
+
+
+class SnapshotStorageMixin(CompactStorageCheckpointMixin):
     """Added before the pinned storage actor base; ZMQ and Ray share one lock."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -111,6 +179,10 @@ class SnapshotStorageMixin:
         with self._snapshot_lock:
             state = self._snapshot_views[token]
         started = time.monotonic()
+        state = {
+            **state,
+            "field_data": _compact_checkpoint_fields(state["field_data"]),
+        }
         with open(path, "xb") as output:
             pickle.dump(state, output, protocol=pickle.HIGHEST_PROTOCOL)
         size = Path(path).stat().st_size
@@ -130,9 +202,25 @@ class SnapshotStorageMixin:
         del state
 
 
+def configure_simple_storage_compaction() -> None:
+    """Install bounded-storage persistence before SimpleStorage actors start."""
+    assert_stock_tq_version()
+    actor_class = bootstrap.SimpleStorageUnit
+    base = actor_class.__ray_metadata__.modified_class
+    if issubclass(base, CompactStorageCheckpointMixin):
+        return
+
+    class CompactStorageUnit(CompactStorageCheckpointMixin, base):  # pragma: no cover
+        pass
+
+    bootstrap.SimpleStorageUnit = ray.remote(**actor_class._default_options)(
+        CompactStorageUnit
+    )
+
+
 def configure_simple_checkpoint() -> None:
     """Patch bootstrap before tq.init; do not modify an already running actor."""
-    assert_stock_tq_version()
+    configure_simple_storage_compaction()
     configure_controller_checkpoint()
     actor_class = bootstrap.SimpleStorageUnit
     base = actor_class.__ray_metadata__.modified_class
