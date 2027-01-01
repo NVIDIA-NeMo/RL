@@ -18,7 +18,7 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast, get_args
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 from nemo_rl.config.constants import GYM_RETRY_STATUSES
 from nemo_rl.config.interfaces import EntryPoint
@@ -40,6 +40,7 @@ from nemo_rl.models.generation.disagg_layout import (
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.interfaces import DisaggConfig
+from nemo_rl.models.generation.sglang.config import SGLangHttpClientConfig
 from nemo_rl.models.generation.trtllm.config import (
     resolve_role_overrides,
     role_engine_config,
@@ -72,6 +73,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     vllm = generation["vllm_cfg"]
+    if vllm.get("precision") == "fp8" and not vllm.get("kv_cache_dtype"):
+        raise ValueError(
+            "For FP8 weights, set vllm_cfg.kv_cache_dtype explicitly, e.g. auto."
+        )
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     rollout = parse_nvfp4_pertoken_rollout(generation)
     is_mx = vllm.get("is_mx")
@@ -79,7 +84,39 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     env = get_env_config(config)
     transport = generation.get("refit_transport")
-    vllm_kwargs = generation.get("vllm_kwargs") or {}
+    try:
+        vllm_kwargs = TypeAdapter(dict[str, Any]).validate_python(
+            generation.get("vllm_kwargs", {}), strict=True
+        )
+    except ValueError as exc:
+        raise ValueError("Omit vllm_kwargs or set it to a mapping.") from exc
+    for key in (
+        "tensor_parallel_size",
+        "pipeline_parallel_size",
+        "gpu_memory_utilization",
+        "enforce_eager",
+        "max_model_len",
+        "enable_prefix_caching",
+        "load_format",
+    ):
+        if key in vllm_kwargs:
+            raise ValueError(f"Set {key} only in vllm_cfg, not in vllm_kwargs.")
+    # The worker passes these arguments explicitly alongside **vllm_kwargs.
+    for key in (
+        "model",
+        "served_model_name",
+        "skip_tokenizer_init",
+        "enable_expert_parallel",
+        "dtype",
+        "seed",
+        "trust_remote_code",
+        "enable_sleep_mode",
+        "disable_log_stats",
+    ):
+        if key in vllm_kwargs:
+            raise ValueError(
+                f"Remove vllm_kwargs.{key}. The worker sets {key} directly."
+            )
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     async_engine = uses_async_rollouts(config, generation)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
@@ -590,6 +627,15 @@ def _check_sglang(generation: GenerationConfig) -> None:
     if quantization_scheme != "bf16":
         raise ValueError(
             f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
+        )
+
+    SGLangHttpClientConfig.model_validate(sglang.get("sglang_http_client_config", {}))
+    if router.get("use_external_router") and (
+        router.get("sglang_router_ip") is None
+        or router.get("sglang_router_port") is None
+    ):
+        raise ValueError(
+            "Set sglang_router_ip and sglang_router_port when use_external_router=true."
         )
 
     # managed router retry budgets

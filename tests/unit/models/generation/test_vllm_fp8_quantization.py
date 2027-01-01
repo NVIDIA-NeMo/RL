@@ -683,6 +683,7 @@ def test_mxfp8_rejects_invalid_ignore_patterns(patterns, error):
             {
                 "vllm_cfg": {
                     "precision": "fp8",
+                    "kv_cache_dtype": "auto",
                     "is_mx": True,
                     "quantization_ignore_patterns": patterns,
                 }
@@ -741,6 +742,7 @@ def test_regular_fp8_rejects_modelopt_ignore_patterns():
             {
                 "vllm_cfg": {
                     "precision": "fp8",
+                    "kv_cache_dtype": "auto",
                     "is_mx": False,
                     "quantization_ignore_patterns": ["lm_head"],
                 }
@@ -1539,7 +1541,16 @@ def test_apply_monolithic_mxfp8_moe_rejects_hidden_size_mismatch(fp8_module):
 )
 def test_mxfp8_rejects_non_pow2_scales(field):
     with pytest.raises(ValueError, match=f"{field}=false is not supported"):
-        check_vllm({"vllm_cfg": {"precision": "fp8", "is_mx": True, field: False}})
+        check_vllm(
+            {
+                "vllm_cfg": {
+                    "precision": "fp8",
+                    "kv_cache_dtype": "auto",
+                    "is_mx": True,
+                    field: False,
+                }
+            }
+        )
 
 
 def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(

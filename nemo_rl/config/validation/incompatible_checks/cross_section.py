@@ -173,6 +173,11 @@ def _check_resources(
                     f"pipeline_parallel_size={pp}."
                 )
             model_parallel_size = tp * cp * pp
+            if rm_nodes * rm_gpus % model_parallel_size:
+                raise ValueError(
+                    f"Reward model TP * CP * PP ({model_parallel_size}) must divide "
+                    f"the allocated {rm_nodes * rm_gpus} GPUs."
+                )
             rm_dp_size = rm_nodes * rm_gpus // model_parallel_size
             if rm_dp_size > 1:
                 raise ValueError(
@@ -197,7 +202,10 @@ def _check_resources(
     # non-colocated teachers
     if grpo_teachers and not uses_async_rollouts(config, generation):
         raise ValueError("Non-colocated OPD teachers require async rollouts.")
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and teachers_enabled:
+    if teachers_enabled and entrypoint in (
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.GRPO,
+    ):
         nodes_before_teachers = policy_nodes
 
         # teacher_worker_group imports the policy schema through the loss modules
@@ -213,6 +221,36 @@ def _check_resources(
                 raise ValueError(
                     f"OPD teacher '{teacher.alias}' requests gpus_per_node={teacher.gpus_per_node} > "
                     f"cluster.gpus_per_node={cluster.gpus_per_node}. Each teacher placement group must fit on one node."
+                )
+            world = teacher.num_nodes * teacher.gpus_per_node
+            tp = teacher.tensor_model_parallel_size
+            pp = teacher.pipeline_model_parallel_size
+            cp = teacher.context_parallel_size
+            if min(
+                teacher.num_nodes, teacher.gpus_per_node, tp, pp, cp
+            ) <= 0 or world % (tp * pp * cp):
+                raise ValueError(
+                    f"Teacher {teacher.alias!r} needs positive resources and "
+                    f"TP * PP * CP ({tp} * {pp} * {cp}) must divide {world} GPUs."
+                )
+            # Teacher workers inherit the student's ETP unless an override replaces it.
+            policy = get_policy_config(config) or {}
+            megatron = policy.get("megatron_cfg") or {}
+            overrides = teacher.megatron_cfg_overrides
+            ep = overrides.get(
+                "expert_model_parallel_size", teacher.expert_model_parallel_size
+            )
+            etp = overrides.get(
+                "expert_tensor_parallel_size",
+                megatron.get("expert_tensor_parallel_size"),
+            )
+            if etp is None:
+                etp = overrides.get("tensor_model_parallel_size", tp)
+            expert_pp = overrides.get("pipeline_model_parallel_size", pp)
+            if min(ep, etp, expert_pp) <= 0 or world % (etp * ep * expert_pp):
+                raise ValueError(
+                    f"Teacher {teacher.alias!r} needs positive expert parallel sizes and "
+                    f"ETP * EP * PP ({etp} * {ep} * {expert_pp}) must divide {world} GPUs."
                 )
             policy_nodes -= teacher.num_nodes
 

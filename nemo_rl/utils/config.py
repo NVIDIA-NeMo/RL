@@ -97,12 +97,15 @@ def merge_with_override(
 def load_config_with_inheritance(
     config_path: Union[str, Path],
     base_dir: Optional[Union[str, Path]] = None,
+    *,
+    loaded_paths: Optional[list[Path]] = None,
 ) -> DictConfig:
     """Load a config file with inheritance support.
 
     Args:
         config_path: Path to the config file
         base_dir: Base directory for resolving relative paths. If None, uses config_path's directory
+        loaded_paths: Append each opened file in traversal order when supplied.
 
     Returns:
         Merged config dictionary
@@ -113,6 +116,8 @@ def load_config_with_inheritance(
     base_dir = Path(base_dir)
 
     config = OmegaConf.load(config_path)
+    if loaded_paths is not None:
+        loaded_paths.append(config_path.resolve())
     assert isinstance(config, DictConfig), (
         "Config must be a Dictionary Config (List Config not supported)"
     )
@@ -131,7 +136,7 @@ def load_config_with_inheritance(
             parent_path = resolve_path(base_dir, str(default))
             # Use parent's directory as base_dir for resolving its own defaults
             parent_config = load_config_with_inheritance(
-                parent_path, parent_path.parent
+                parent_path, parent_path.parent, loaded_paths=loaded_paths
             )
             base_config = cast(
                 DictConfig, merge_with_override(base_config, parent_config)

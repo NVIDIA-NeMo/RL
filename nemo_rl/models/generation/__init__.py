@@ -116,6 +116,24 @@ def configure_generation_config(
     if config["stop_token_ids"] is None:
         config["stop_token_ids"] = [tokenizer.eos_token_id]
 
+    return configure_generation_backend(
+        config,
+        is_eval=is_eval,
+        has_refit_draft_weights=has_refit_draft_weights,
+        trains_mtp=trains_mtp,
+        draft_full_refit=draft_full_refit,
+    )
+
+
+def configure_generation_backend(
+    config: GenerationConfig,
+    *,
+    is_eval: bool = False,
+    has_refit_draft_weights: bool = False,
+    trains_mtp: bool = False,
+    draft_full_refit: bool = False,
+) -> GenerationConfig:
+    """Apply backend defaults without loading a tokenizer."""
     if config["backend"] == "vllm":
         config = cast(VllmConfig, config)
         # Respect explicit checkpoint-loading overrides. Dummy loading relies

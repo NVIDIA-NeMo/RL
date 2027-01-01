@@ -460,6 +460,15 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
 
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
+        server = sglang.get("sglang_server_config") or {}
+        if server.get("pause_generation_mode") == "in_place":
+            raise_unsupported_feature(
+                feature="pause_generation_mode='in_place'",
+                condition="refitting SGLang weights",
+                suggestion="set pause_generation_mode='retract' to invalidate old KV entries.",
+            )
+
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor
         fault_tolerance = SGLangFaultToleranceConfig.model_validate(
@@ -765,8 +774,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="set policy.generation.top_k=null or use vLLM or TRT-LLM generation.",
             )
 
-    # single controller generation backends
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend not in (
+    # training generation backends
+    if entrypoint in (
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.GRPO,
+    ) and backend not in (
         "vllm",
         "megatron",
         "sglang",
@@ -774,7 +786,9 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         raise_unsupported_feature(
             feature=f"{backend} generation",
-            condition="using SingleController",
+            condition="using SingleController"
+            if entrypoint == EntryPoint.SINGLE_CONTROLLER
+            else "using GRPO",
             suggestion="use vLLM, Megatron, SGLang or TRT-LLM generation.",
         )
 
