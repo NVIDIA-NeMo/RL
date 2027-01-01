@@ -274,6 +274,28 @@ def test_single_commit_and_retained_gradients(worker):
         worker.finish_train_step()
 
 
+def test_split_step_samples_gpu_memory_at_chunk_and_step_boundaries(worker):
+    tags = []
+    worker._log_gpu_mem = tags.append
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    worker.finish_train_step()
+    assert tags == ["chunk_enter", "chunk_exit", "step_finish"]
+
+
+def test_train_samples_gpu_memory_at_exit(worker, monkeypatch):
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(implementation, "check_sequence_dim", lambda data, **kw: (1, 2))
+    tags = []
+    worker._log_gpu_mem = tags.append
+    worker.draft_runtime = worker.draft_model = None
+    data = Mock(size=4)
+    data.to.return_value = data
+    worker.train(data, Mock())
+    assert tags == ["train_exit"]
+
+
 def test_expert_parallel_commit_and_abort(worker, monkeypatch):
     worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
     clip = Mock(wraps=implementation.scale_grads_and_clip_grad_norm)

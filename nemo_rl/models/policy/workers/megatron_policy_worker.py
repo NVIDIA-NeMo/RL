@@ -1961,41 +1961,6 @@ class MegatronPolicyWorkerImpl(
             )
         return state
 
-    def _log_gpu_mem(self, tag: str) -> None:
-        """Emit per-rank CUDA allocator counters for memory forensics.
-
-        The ``max_*`` figures are interval peaks: the peak counters are reset on
-        every call, so each line reports the high-water mark since the previous
-        boundary rather than since process start. ``driver_used`` comes from the
-        driver and therefore includes NCCL's own device allocations, which the
-        torch counters do not see.
-
-        Resetting the peak counters is observable to anything else reading them,
-        so skip the whole body when the level is off rather than sampling and
-        discarding. Run with ``NRL_LOG_LEVEL=DEBUG`` to turn these on.
-
-        Args:
-            tag: Phase-boundary name this sample belongs to.
-        """
-        if not torch.cuda.is_available() or not log.isEnabledFor(logging.DEBUG):
-            return
-        dev = torch.cuda.current_device()
-        gib = float(1024**3)
-        free_b, total_b = torch.cuda.mem_get_info(dev)
-        log.debug(
-            "[gpumem] tag=%s rank=%d alloc=%.2f max_alloc=%.2f reserved=%.2f "
-            "max_reserved=%.2f driver_used=%.2f total=%.2f",
-            tag,
-            self.rank,
-            torch.cuda.memory_allocated(dev) / gib,
-            torch.cuda.max_memory_allocated(dev) / gib,
-            torch.cuda.memory_reserved(dev) / gib,
-            torch.cuda.max_memory_reserved(dev) / gib,
-            (total_b - free_b) / gib,
-            total_b / gib,
-        )
-        torch.cuda.reset_peak_memory_stats(dev)
-
     def _restore_saved_mcore_hooks(self, state: dict[str, Any]) -> None:
         """Restore the mcore hooks nulled in ``begin_train_step``.
 
