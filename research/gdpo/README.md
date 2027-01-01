@@ -68,6 +68,12 @@ Each likelihood evaluation costs `len(quadrature points) * mc_samples` forward p
 
 The exemplar trains LoRA adapters (`policy.automodel_cfg.lora_cfg`, r=128, alpha=64, dropout=0.05) on the seven projection modules used by the published recipe. This is not just a memory convenience: the ELBO keeps `quadrature * mc_samples` forward activations alive for the backward pass, so full fine-tuning an 8B dLLM needs considerably more room than the same model trained autoregressively.
 
+### Policy updates per rollout
+
+`grpo.num_iterations` sets how many policy updates reuse one rollout batch. Every update draws new masks, so the batch is not fitted to a single mask pattern. The importance ratio compares two ELBOs and is only meaningful when both use the same masks, so the old policy is scored once per update, before the first update. This adds `num_iterations` no-grad likelihood evaluations per rollout batch.
+
+The reference trainer also draws a seed per update, but it scores all old log probabilities under one seed, so most of its old and new masks differ and the ratio includes mask noise. This implementation pairs them instead.
+
 ### Mask token
 
 The mask token id is read from the model config (LLaDA publishes `mask_token_id`). Set `policy.masked_diffusion.mask_id` explicitly only for a model that does not publish one — a wrong value silently corrupts the likelihood rather than failing.

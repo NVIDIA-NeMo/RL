@@ -158,7 +158,10 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
         completion_mask = (
             processed_mb.data_dict["token_mask"].to(clean_input_ids.device).bool()
         )
-        seed = make_dllm_mask_seeds(clean_input_ids)
+        seed = make_dllm_mask_seeds(
+            clean_input_ids,
+            processed_mb.data_dict["mask_seed"].to(clean_input_ids.device),
+        )
 
         def score_fn(
             masked_input_ids: torch.Tensor, target_ids: torch.Tensor

@@ -88,7 +88,9 @@ _SIMPSON: tuple[tuple[float, ...], tuple[float, ...]] = (
 )
 
 
-def make_dllm_mask_seeds(input_ids: torch.Tensor) -> torch.Tensor:
+def make_dllm_mask_seeds(
+    input_ids: torch.Tensor, mask_seed: torch.Tensor
+) -> torch.Tensor:
     """Build a stable mask seed for each row of a token batch.
 
     The returned tensor can travel with a :class:`BatchedDataDict`, so slicing
@@ -96,6 +98,7 @@ def make_dllm_mask_seeds(input_ids: torch.Tensor) -> torch.Tensor:
 
     Args:
         input_ids: Token ids with shape ``[batch, sequence]``.
+        mask_seed: The policy update's seed, repeated to shape ``[batch]``.
 
     Returns:
         An int64 seed tensor with shape ``[batch]`` on the input device.
@@ -104,7 +107,7 @@ def make_dllm_mask_seeds(input_ids: torch.Tensor) -> torch.Tensor:
         1, input_ids.shape[1] + 1, dtype=torch.int64, device=input_ids.device
     )
     content_hash = (input_ids.to(torch.int64) * token_positions).sum(dim=-1)
-    return torch.remainder(content_hash, 2**31 - 1)
+    return torch.remainder(content_hash + mask_seed, 2**31 - 1)
 
 
 def get_quadrature(rule: str) -> tuple[tuple[float, ...], tuple[float, ...]]:

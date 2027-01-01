@@ -51,7 +51,10 @@ class FakeProcessedInputs:
 class FakeMicrobatch:
     def __init__(self, input_ids, token_mask):
         self.processed_inputs = FakeProcessedInputs(input_ids)
-        self.data_dict = {"token_mask": token_mask}
+        self.data_dict = {
+            "token_mask": token_mask,
+            "mask_seed": torch.zeros(input_ids.shape[0], dtype=torch.int64),
+        }
 
 
 def make_worker(quadrature="gauss-3", mc_samples=1):
@@ -138,6 +141,18 @@ class TestQuadratureIsolation:
         )
         for prepared_ids in spy:
             assert (prepared_ids[:, :2] != MASK_ID).all()
+
+    def test_the_mask_seed_selects_the_masks(self, batch, spy):
+        """Old and current ELBOs share masks within an update, not across updates."""
+        worker = make_worker("gauss-3")
+        for mask_seed in (0, 0, 1):
+            batch.data_dict["mask_seed"] = torch.full((2,), mask_seed)
+            worker._gdpo_elbo_logprobs(
+                processed_mb=batch, post_processing_fn=None, sequence_dim=1
+            )
+        first, repeated, redrawn = (torch.stack(spy[i : i + 3]) for i in (0, 3, 6))
+        assert torch.equal(first, repeated)
+        assert not torch.equal(first, redrawn)
 
     def test_more_points_prepare_more_forwards(self, batch, spy):
         make_worker("gauss-5")._gdpo_elbo_logprobs(
