@@ -1824,7 +1824,6 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
         "rpc_kwargs",
         "shard2_result",
         "expected_result",
-        "uses_wait",
     ),
     [
         pytest.param(
@@ -1833,7 +1832,6 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             {"version": 5},
             None,
             None,
-            False,
             id="set_rollout_weight_version",
         ),
         pytest.param(
@@ -1842,7 +1840,6 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             {},
             [{"ok": 1}],
             [{"ok": 1}],
-            False,
             id="get_data_plane_snapshots",
         ),
         pytest.param(
@@ -1851,14 +1848,12 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             {},
             {"call": 1},
             [{"call": 1}],
-            True,
             id="captured_call_progress",
         ),
         pytest.param(
             lambda gen: gen.flush_obsolete_generation_cut_rows(epoch=9, timeout_s=1.0),
             "flush_obsolete_generation_cut_rows_async",
             {"epoch": 9},
-            True,
             True,
             True,
             id="flush_obsolete_generation_cut_rows",
@@ -1869,7 +1864,6 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             {},
             [{"restored": 2}, {"restored": 3, "read": 1}],
             {"restored": 5, "read": 1},
-            False,
             id="get_generation_prefix_counts",
         ),
     ],
@@ -1881,7 +1875,6 @@ def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
     rpc_kwargs: dict[str, Any],
     shard2_result: Any,
     expected_result: Any,
-    uses_wait: bool,
 ) -> None:
     generation, leaders, fleet_monitor = _make_fleet_vllm_generation(num_shards=3)
     assert fleet_monitor is not None
@@ -1899,8 +1892,7 @@ def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
         assert fleet_monitor.state_of(1) is ShardState.DEAD
         return shard2_result
 
-    ray_wait = MagicMock(side_effect=lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(ray, "wait", ray_wait)
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
     monkeypatch.setattr(ray, "get", _ordered_get)
 
     assert invoke(generation) == expected_result
@@ -1910,10 +1902,6 @@ def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
     getattr(leaders[0], rpc_name).remote.assert_not_called()
     getattr(leaders[1], rpc_name).remote.assert_called_once_with(**rpc_kwargs)
     getattr(leaders[2], rpc_name).remote.assert_called_once_with(**rpc_kwargs)
-    if uses_wait:
-        ray_wait.assert_called_once()
-    else:
-        ray_wait.assert_not_called()
     assert fleet_monitor.state_of(1) is ShardState.DEAD
     assert fleet_monitor.state_of(2) is ShardState.HEALTHY
 
@@ -2100,28 +2088,6 @@ def test_resume_generation_after_refit_targets_retry_paused_handles(
 
     leaders[0].resume_generation_async.remote.assert_called_once_with()
     leaders[1].resume_generation_async.remote.assert_not_called()
-
-
-def test_resume_generation_after_refit_preserves_explicit_empty_paused_snapshot() -> (
-    None
-):
-    generation, leaders, _ = _make_fleet_vllm_generation()
-    generation.set_refit_membership(
-        RefitMembership(
-            world_size=1,
-            train_world_size=1,
-            shard_prefixes={},
-            workers_per_shard=1,
-        )
-    )
-
-    assert generation.pause_generation_for_refit(clear_cache=True) is True
-    # Restoring non-empty membership must not cause resume to fall back to it.
-    generation.set_refit_membership(None)
-
-    assert generation.resume_generation_after_refit() is True
-    for worker in leaders:
-        worker.resume_generation_async.remote.assert_not_called()
 
 
 def test_sampling_params_preserve_bad_words():

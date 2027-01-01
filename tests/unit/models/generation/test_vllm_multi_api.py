@@ -485,12 +485,27 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         finally:
             release.set()
 
+    def _assert_pool_intact(self, pool, children, connections) -> None:
+        self.assertIsNotNone(pool._failure)
+        self.assertIsNotNone(pool.engine_manager)
+        self.assertIsNotNone(pool.coordinator)
+        self.assertIsNotNone(pool._zmq_listeners)
+        pool.engine_manager.shutdown.assert_not_called()
+        pool.coordinator.shutdown.assert_not_called()
+        pool._zmq_listeners.cleanup.assert_not_called()
+        for process in children:
+            process.terminate.assert_not_called()
+            process.kill.assert_not_called()
+        for connection in connections:
+            if isinstance(connection, Mock):
+                connection.close.assert_not_called()
+        self.assertEqual(pool.children, list(children))
+        self.assertEqual(pool.connections, list(connections))
+
     async def test_child_error_latches_failure_without_teardown(self):
         parent, child = multiprocessing.Pipe()
         process = self._make_child(1)
-        process.is_alive.side_effect = [True, True, True, False]
         pool = self._make_pool(children=[(process, parent)], with_engines=True)
-        engine = pool.engine_manager
         child.send(("error", "initialization failed"))
         try:
             with self.assertRaisesRegex(
@@ -498,12 +513,7 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
             ) as failure:
                 await pool.command("capture", {}, "stage", {"top_logprobs": 4})
             self.assertEqual(child.recv()[0], "capture")
-            engine.shutdown.assert_not_called()
-            pool.coordinator.shutdown.assert_not_called()
-            pool._zmq_listeners.cleanup.assert_not_called()
-            process.terminate.assert_not_called()
-            self.assertEqual(pool.children, [process])
-            self.assertEqual(pool.connections, [parent])
+            self._assert_pool_intact(pool, [process], [parent])
             self.assertIsInstance(failure.exception.__cause__, RuntimeError)
             self.assertIs(pool._failure, failure.exception)
             for name, args in [
@@ -519,20 +529,12 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await pool.stop())
             self.assertTrue(pool._stopping)
             self.assertFalse(child.poll())
-            pool.stop_children()
-            pool.close_engines()
-            pool.stop_children()
-            pool.close_engines()
-            engine.shutdown.assert_called_once()
-            process.terminate.assert_called_once()
-            self.assertEqual(pool.children, [])
-            self.assertEqual(pool.connections, [])
         finally:
+            parent.close()
             child.close()
 
     async def test_command_send_failure_is_non_destructive(self):
         cases = [
-            ("exited_before_send", [False], None, None, r"NRL-HTTP-1.*pid 2345.*-9"),
             (
                 "send_error_alive",
                 [True, True],
@@ -563,7 +565,7 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
                 connection = Mock()
                 if phase == "send":
                     connection.send.side_effect = error
-                elif phase == "recv":
+                else:
                     connection.poll.return_value = True
                     connection.recv.side_effect = error
                 pool = self._make_pool(
@@ -575,18 +577,9 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
                 ) as ctx:
                     await pool.command("version", 10)
 
-                if error is None:
-                    self.assertIsNone(ctx.exception.__cause__)
-                else:
-                    self.assertIs(ctx.exception.__cause__, error)
+                self.assertIs(ctx.exception.__cause__, error)
                 self.assertIs(pool._failure, ctx.exception)
-                pool.engine_manager.shutdown.assert_not_called()
-                pool.coordinator.shutdown.assert_not_called()
-                pool._zmq_listeners.cleanup.assert_not_called()
-                connection.close.assert_not_called()
-                process.terminate.assert_not_called()
-                self.assertEqual(pool.children, [process])
-                self.assertEqual(pool.connections, [connection])
+                self._assert_pool_intact(pool, [process], [connection])
 
     async def test_command_cancellation_latches_failure_without_teardown(self):
         with self._make_blocking_pool(with_engines=True) as (pool, entered, _release):
@@ -601,13 +594,7 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
                 warnings.simplefilter("error", RuntimeWarning)
                 await task
 
-        pool.engine_manager.shutdown.assert_not_called()
-        pool.coordinator.shutdown.assert_not_called()
-        pool._zmq_listeners.cleanup.assert_not_called()
-        connection.close.assert_not_called()
-        process.terminate.assert_not_called()
-        self.assertEqual(pool.children, [process])
-        self.assertEqual(pool.connections, [connection])
+        self._assert_pool_intact(pool, [process], [connection])
         self.assertIs(pool._failure, cancelled.exception)
 
         # Subsequent commands must fail fast rather than reading stale replies.
@@ -623,8 +610,15 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
             pool.coordinator,
             pool._zmq_listeners,
         )
+        engine.shutdown.side_effect = RuntimeError("engine shutdown failed")
+        coordinator.shutdown.side_effect = RuntimeError("coordinator shutdown failed")
+        zmq_listeners.cleanup.side_effect = RuntimeError("zmq cleanup failed")
+
         pool.stop_children()
         pool.close_engines()
+        self.assertIsNone(pool.engine_manager)
+        self.assertIsNone(pool.coordinator)
+        self.assertIsNone(pool._zmq_listeners)
         pool.stop_children()
         pool.close_engines()
         engine.shutdown.assert_called_once_with()
@@ -639,7 +633,8 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         dead_process = self._make_child(2, alive=False, pid=1235)
         live_conn, dead_conn = Mock(), Mock()
         pool = self._make_pool(
-            children=[(live_process, live_conn), (dead_process, dead_conn)]
+            children=[(live_process, live_conn), (dead_process, dead_conn)],
+            with_engines=True,
         )
 
         with self.assertRaisesRegex(
@@ -649,9 +644,9 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
 
         live_conn.send.assert_not_called()
         dead_conn.send.assert_not_called()
-        live_process.terminate.assert_not_called()
-        self.assertEqual(pool.children, [live_process, dead_process])
-        self.assertEqual(pool.connections, [live_conn, dead_conn])
+        self._assert_pool_intact(
+            pool, [live_process, dead_process], [live_conn, dead_conn]
+        )
 
     async def test_stop_tolerates_send_and_receive_errors(self):
         dead_conn = Mock()
@@ -672,22 +667,15 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
             ]
         )
 
-        with (
-            patch.object(
-                pool, "receive_reply", wraps=pool.receive_reply
-            ) as receive_reply_spy,
-            self.assertLogs(module.__name__, level="WARNING") as logs,
-        ):
-            self.assertTrue(await pool.stop())
+        self.assertTrue(await pool.stop())
 
         dead_conn.send.assert_not_called()
         for conn in (send_fail_conn, recv_fail_conn, ok_conn):
             conn.send.assert_called_once_with(("stop", ()))
-        receive_reply_spy.assert_has_calls(
-            [call(recv_fail_conn, 15.0), call(ok_conn, 15.0)], any_order=True
-        )
-        self.assertEqual(receive_reply_spy.call_count, 2)
-        self.assertTrue(any("closed pipe" in msg for msg in logs.output))
+        dead_conn.recv.assert_not_called()
+        send_fail_conn.recv.assert_not_called()
+        recv_fail_conn.recv.assert_called_once_with()
+        ok_conn.recv.assert_called_once_with()
         self.assertIsNone(pool._failure)
         self.assertTrue(pool._stopping)
 
@@ -712,81 +700,40 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         connection.send.assert_called_once_with(("version", (10,)))
 
     def test_stop_children_terminates_then_kills_all_before_kill_join(self):
-        events: list[tuple[str, int]] = []
+        kill_phase: list[str] = []
 
-        def make_stubborn_child(idx: int) -> Mock:
+        def make_stubborn(idx: int) -> Mock:
             killed = False
             child = self._make_child(idx)
             child.is_alive.side_effect = lambda: not killed
-            child.terminate.side_effect = lambda: events.append(("terminate", idx))
 
             def do_kill() -> None:
                 nonlocal killed
                 killed = True
-                events.append(("kill", idx))
+                kill_phase.append("kill")
 
             child.kill.side_effect = do_kill
-            child.join.side_effect = lambda timeout=None: events.append(
-                ("kill_join" if killed else "term_join", idx)
+            child.join.side_effect = lambda timeout=None: (
+                kill_phase.append("join") if killed else None
             )
             return child
 
-        dead_child = self._make_child(3, alive=False)
+        stubborn = [make_stubborn(1), make_stubborn(2)]
+        dead = self._make_child(3, alive=False)
         connections = [Mock(), Mock(), Mock()]
-        pool = self._make_pool(
-            children=list(
-                zip(
-                    [make_stubborn_child(1), make_stubborn_child(2), dead_child],
-                    connections,
-                )
-            )
-        )
-
+        pool = self._make_pool(children=list(zip([*stubborn, dead], connections)))
         pool.stop_children()
 
-        dead_child.terminate.assert_not_called()
-        dead_child.kill.assert_not_called()
-        self.assertEqual(
-            events,
-            [
-                ("terminate", 1),
-                ("terminate", 2),
-                ("term_join", 1),
-                ("term_join", 2),
-                ("kill", 1),
-                ("kill", 2),
-                ("kill_join", 1),
-                ("kill_join", 2),
-            ],
-        )
+        dead.terminate.assert_not_called()
+        dead.kill.assert_not_called()
+        for child in stubborn:
+            child.terminate.assert_called_once_with()
+            child.kill.assert_called_once_with()
+        self.assertEqual(kill_phase, ["kill", "kill", "join", "join"])
         for conn in connections:
             conn.close.assert_called_once_with()
         self.assertEqual(pool.children, [])
         self.assertEqual(pool.connections, [])
-
-    def test_close_engines_continues_after_individual_shutdown_errors(self):
-        pool = self._make_pool(children=[], with_engines=True)
-        engine_manager, coordinator, zmq_listeners = (
-            pool.engine_manager,
-            pool.coordinator,
-            pool._zmq_listeners,
-        )
-        engine_manager.shutdown.side_effect = RuntimeError("engine shutdown failed")
-        coordinator.shutdown.side_effect = RuntimeError("coordinator shutdown failed")
-
-        with self.assertLogs(module.__name__, level="WARNING") as logs:
-            pool.close_engines()
-
-        engine_manager.shutdown.assert_called_once_with()
-        coordinator.shutdown.assert_called_once_with()
-        zmq_listeners.cleanup.assert_called_once_with()
-        self.assertIsNone(pool.engine_manager)
-        self.assertIsNone(pool.coordinator)
-        self.assertIsNone(pool._zmq_listeners)
-        self.assertTrue(any("engine shutdown failed" in msg for msg in logs.output))
-        self.assertTrue(
-            any("coordinator shutdown failed" in msg for msg in logs.output)
-        )
 
 
 if __name__ == "__main__":

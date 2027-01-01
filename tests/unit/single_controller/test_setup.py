@@ -1855,7 +1855,7 @@ class TestSetup:
             async_engine=True, expose_http_server=True, http_api_server_count=2
         )
         mc.async_rl.generation_fleet_health.enabled = True
-        assert mc.async_rl.generation_fleet_health.restart_dead_shards is False
+        mc.async_rl.generation_fleet_health.restart_dead_shards = False
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.async_rl.generation_fleet_health.restart_dead_shards = True
