@@ -502,7 +502,6 @@ def math_data_processor(
     """Process a datum dictionary (directly loaded from dataset) into a DatumSpec for the Math Environment."""
     problem = datum_dict["problem"]
     solution = str(datum_dict["expected_answer"])
-    extra_env_info = {"ground_truth": solution}
 
     # Render the full conversation together, as in math_hf_data_processor.
     message_list = []
@@ -514,6 +513,7 @@ def math_data_processor(
         problem = task_data_spec.prompt.format(problem)
     user_message = {"role": "user", "content": problem}
     message_list.append(user_message)
+    extra_env_info = {"ground_truth": solution, "prompt_messages": message_list}
     message = tokenizer.apply_chat_template(
         message_list,
         tokenize=False,
@@ -560,7 +560,6 @@ def math_hf_data_processor(
     """Process a datum dictionary (directly loaded from data/hf_datasets/openmathinstruct2.py) into a DatumSpec for the Reward Model Environment."""
     user_message = datum_dict["messages"]
     problem = user_message[0]["content"]
-    extra_env_info = {"ground_truth": user_message[1]["content"]}
 
     # merge system prompt and user prompt
     message_list = []
@@ -575,6 +574,11 @@ def math_hf_data_processor(
         task_data_spec.prompt.format(problem) if task_data_spec.prompt else problem
     )
     message_list.append({"role": "user", "content": formatted_content})
+    # The reward model needs these turns before the policy adds its chat template.
+    extra_env_info = {
+        "ground_truth": user_message[1]["content"],
+        "prompt_messages": message_list,
+    }
 
     message: str = tokenizer.apply_chat_template(  # type: ignore
         message_list,
@@ -863,9 +867,6 @@ def multichoice_qa_processor(
     question = datum_dict["question"]
     answer = str(datum_dict["answer"])
     options = datum_dict["options"]
-    extra_env_info = {"ground_truth": answer}
-    if "subject" in datum_dict:
-        extra_env_info.update({"subject": datum_dict["subject"]})
 
     # Render the full conversation together, as in math_hf_data_processor.
     message_list = []
@@ -879,6 +880,9 @@ def multichoice_qa_processor(
         )
     user_message = {"role": "user", "content": question}
     message_list.append(user_message)
+    extra_env_info = {"ground_truth": answer, "prompt_messages": message_list}
+    if "subject" in datum_dict:
+        extra_env_info["subject"] = datum_dict["subject"]
     message = tokenizer.apply_chat_template(
         message_list,
         tokenize=False,

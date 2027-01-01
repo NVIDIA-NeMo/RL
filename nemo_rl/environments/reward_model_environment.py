@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from collections.abc import Sequence
 from typing import Any, Dict, List, NotRequired, Optional, Tuple, TypedDict
 
 import ray
@@ -180,7 +181,9 @@ class RewardModelEnvironment(EnvironmentInterface):
         print("✅ REWARD MODEL ENVIRONMENT INITIALIZATION COMPLETE")
 
     def preprocess_data(
-        self, message_logs: List[LLMMessageLogType]
+        self,
+        message_logs: List[LLMMessageLogType],
+        env_infos: Sequence[dict[str, Any] | None] | None = None,
     ) -> BatchedDataDict[GenerationDatumSpec]:
         """Preprocess the message logs for the reward model.
 
@@ -194,6 +197,8 @@ class RewardModelEnvironment(EnvironmentInterface):
         Args:
             message_logs: List of conversation message logs, where each log contains
                          a list of messages with 'role' and 'content' fields.
+            env_infos: Per-log metadata. When present, prompt_messages contains
+                the original turns represented by the policy's first user message.
 
         Returns:
             BatchedDataDict containing tokenized and formatted data ready for
@@ -201,7 +206,12 @@ class RewardModelEnvironment(EnvironmentInterface):
         """
         # Tokenize each message_log
         tokenized_message_logs = []
-        for message_log in message_logs:
+        for message_log, info in zip(
+            message_logs, env_infos or [None] * len(message_logs), strict=True
+        ):
+            prompt = info.get("prompt_messages") if info else None
+            if prompt and message_log and message_log[0]["role"] == "user":
+                message_log = [*prompt, *message_log[1:]]
             tokenized_log = get_formatted_message_log(
                 message_log,
                 tokenizer=self.tokenizer,
@@ -230,7 +240,7 @@ class RewardModelEnvironment(EnvironmentInterface):
     def step(
         self,
         message_logs: List[LLMMessageLogType],
-        env_infos: List[Dict[str, Any]],
+        env_infos: Sequence[dict[str, Any] | None],
     ) -> EnvironmentReturn:
         """Calculate rewards for the given message logs using the reward model.
 
@@ -242,8 +252,7 @@ class RewardModelEnvironment(EnvironmentInterface):
         Args:
             message_logs: List of conversation message logs to be scored.
                          Each log should contain alternating user and assistant messages.
-            env_infos: List of environment info dictionaries (currently unused
-                      but required by the interface).
+            env_infos: Per-log metadata with optional unrendered prompt messages.
 
         Returns:
             EnvironmentReturn containing:
@@ -256,7 +265,7 @@ class RewardModelEnvironment(EnvironmentInterface):
 
         """
         # Preprocess the message logs
-        reward_data = self.preprocess_data(message_logs)
+        reward_data = self.preprocess_data(message_logs, env_infos)
 
         # Score the message logs
         rewards = self.reward_model_policy.score(reward_data)["scores"]
