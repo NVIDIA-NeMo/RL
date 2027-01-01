@@ -327,6 +327,10 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": owner}, output)
     )
+    # Older checkpoints can contain a graph-attributed terminal.
+    legacy_heuristic = policy == "all_captured" and interleaved
+    if legacy_heuristic:
+        processed["receipt"]["terminal_selection"] = "heuristic"
     processed["receipt"]["manifest"].reverse()
     checks = RewardChecks(False, False, False)
     context = RewardLogContext("agent", '{"answer":"done"}')
@@ -381,6 +385,9 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
         reward_log_contexts=log_contexts,
     )
     assert result.meta is not None
+    assert result.metrics["finalize/terminal_selection_heuristic_count"] == int(
+        legacy_heuristic
+    )
     assert result.meta.size == expected_rows
     assert result.total_row_count == result.valid_row_count == expected_rows
     selected = (
@@ -550,6 +557,9 @@ def test_subagent_failures_reach_final_training_rows(
         or (failure == "cancel_after_commit" and policy == "all_captured")
     )
     assert processed["receipt"]["capture_poisoned"] is masked
+    if pending:
+        assert processed["receipt"]["terminal_selection"] is None
+        assert processed["receipt"]["terminal_model_call_id"] is None
     truncated = policy == "all_captured" and failure in (
         "length_leaf",
         "max_tokens_leaf",
@@ -823,13 +833,13 @@ def test_all_captured_attributes_exported_content(
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, result)
     )
+    if not cumulative and not unique_output:
+        # Identical final answers cannot distinguish the scored call from the worker.
+        assert processed["receipt"]["failure_reason"] == "terminal_not_identified"
+        assert processed["receipt"]["terminal_selection"] is None
+        return
     assert processed["receipt"]["terminal_model_call_id"] == records[1].model_call_id
-    # The fixture returns the same "answer" on every call, so the final text
-    # alone is ambiguous; the parent-link heuristic then names the continued leaf.
-    ambiguous = not cumulative and not unique_output
-    assert processed["receipt"]["terminal_selection"] == (
-        "heuristic" if ambiguous else "content"
-    )
+    assert processed["receipt"]["terminal_selection"] == "content"
     assert not processed["receipt"]["capture_poisoned"]
     assert set(processed["logical_selection"].response_ids) == {
         record.response_id for record in records
@@ -849,25 +859,90 @@ def test_all_captured_attributes_exported_content(
     assert_loss_once(forest, records, records)
 
 
-@pytest.mark.parametrize(
-    "parents,contradictory,terminal",
-    [
-        # No witness: the heuristic follows the continued root to its leaf.
-        ([None, 0, None], False, 1),
-        # Several continued roots: the earliest-admitted one is followed.
-        ([None, 0, None, 2], False, 1),
-        # No witness and a fork with two leaves: the heuristic cannot choose.
-        ([None, 0, 0], False, None),
-        # A declared terminal that the scored response contradicts never falls back.
-        ([None, None], True, None),
-    ],
-)
-def test_unattributed_terminal_falls_back_or_masks(
-    forest, parents, contradictory, terminal
-):
-    records, replies = forest.capture(parents)
+def test_returned_history_keeps_graph_telemetry_for_references(forest):
+    records, _ = forest.capture([None, 0])
+    result = {
+        "reward": 1.0,
+        "ng_trajectory": {
+            "turns": [
+                {"model_calls": [{"response_id": r.response_id}]} for r in records
+            ]
+        },
+    }
+    processed = asyncio.run(
+        _env(forest.harness)._postprocess_receipt_mode(
+            {"_ng_rollout_id": "attempt"}, result
+        )
+    )
+    assert processed["receipt"]["terminal_selection"] == "heuristic"
+    assert processed["receipt"]["terminal_model_call_id"] == records[-1].model_call_id
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+@pytest.mark.parametrize("captured", [False, True])
+def test_missing_scored_call_masks_only_its_owner(forest, limit, captured):
+    # In #5862 the harness scored C in A -> B, C but returned a local ID.
+    # The parent links alone would incorrectly pick B and a cap of one would drop C.
+    _, history = forest.capture(
+        [None, 0, None] if captured else [None, 0], owner="attempt"
+    )
+    _, replies = forest.capture([None], owner="healthy")
     env = _env(forest.harness)
     env._selection_policy = "all_captured"
+    env._max_rows_per_rollout = limit
+    owners = ["attempt", "healthy"]
+    outputs = [
+        ordinary(history if captured else [], terminal="harness-local")
+        | {"reward": 1.0},
+        ordinary(replies) | {"reward": 0.75},
+    ]
+    processed = [
+        asyncio.run(env._postprocess_receipt_mode({"_ng_rollout_id": owner}, output))
+        for owner, output in zip(owners, outputs, strict=True)
+    ]
+    result = forest.finalizer.finalize_group(
+        "group",
+        owners,
+        [p["receipt"] for p in processed],
+        [1.0, 0.75],
+        mask_sample=[False, False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0", "group_g1"],
+        logical_selections=[p["logical_selection"] for p in processed],
+    )
+    assert result.metrics["finalize/terminal_not_identified_rollouts"] == 1
+    assert result.valid_row_count == 1
+    assert result.meta is not None
+    masked, healthy = [
+        forest.plane.rows["canonical", key] for key in result.meta.sample_ids
+    ]
+    assert masked["sample_mask"].item() == 0
+    assert masked["token_mask"].count_nonzero().item() == 0
+    assert healthy["sample_mask"].item() == 1
+    assert healthy["total_reward"].item() == 0.75
+    assert not any(partition == "staged" for partition, _ in forest.plane.rows)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    ["all_captured", "nemo_rl.environments.call_selection:select_all_captured"],
+)
+@pytest.mark.parametrize(
+    "parents,contradictory",
+    [
+        ([None, 0, None], False),
+        ([None, 0, None, 2], False),
+        ([None, 0, 0], False),
+        ([None, None], True),
+    ],
+)
+def test_unattributed_terminal_masks_rollout(
+    forest, parents, contradictory, policy: str
+):
+    _, replies = forest.capture(parents)
+    env = _env(forest.harness)
+    env._selection_policy = policy
     result = {"reward": 1.0}
     if contradictory:
         result.update(response=replies[0], terminal_response_id=replies[1]["id"])
@@ -875,30 +950,27 @@ def test_unattributed_terminal_falls_back_or_masks(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, result)
     )
     receipt = processed["receipt"]
-    if terminal is None:
-        assert receipt["capture_poisoned"]
-        assert receipt["failure_reason"] == "terminal_not_identified"
-        assert receipt["terminal_model_call_id"] is None
-        assert receipt["terminal_selection"] == (
-            "declared" if contradictory else "heuristic"
-        )
-        assert processed["logical_selection"].response_ids == ()
-        finalized = forest.finalizer.finalize_group(
-            "group",
-            ["attempt"],
-            [receipt],
-            [1.0],
-            mask_sample=[False],
-            fallback_weight_version=7,
-            prompt_idx=99,
-            canonical_sample_ids=["group_g0"],
-            logical_selections=[processed["logical_selection"]],
-        )
-        assert finalized.metrics["finalize/terminal_not_identified_rollouts"] == 1
-    else:
-        assert not receipt["capture_poisoned"]
-        assert receipt["terminal_selection"] == "heuristic"
-        assert receipt["terminal_model_call_id"] == records[terminal].model_call_id
+    assert receipt["capture_poisoned"]
+    assert receipt["failure_reason"] == "terminal_not_identified"
+    assert receipt["terminal_model_call_id"] is None
+    assert receipt["terminal_selection"] == ("declared" if contradictory else None)
+    assert processed["logical_selection"].response_ids == ()
+    finalized = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[processed["logical_selection"]],
+    )
+    assert finalized.metrics["finalize/terminal_not_identified_rollouts"] == 1
+    assert finalized.metrics["finalize/terminal_selection_heuristic_count"] == 0
+    assert finalized.valid_row_count == 0
+    if contradictory:
+        assert "witness_disagreement" in receipt["terminal_attribution_reason"]
 
 
 @pytest.mark.parametrize("final_text,empty", [("Done.", False), ("", True)])
@@ -1740,27 +1812,43 @@ def test_physical_row_cap_keeps_the_scored_row_in_plan_order(
 
 
 @pytest.mark.parametrize("limit", [None, 1])
-@pytest.mark.parametrize("parents,scored", [([None, None, 1], 2), ([None, 0, None], 1)])
-def test_terminal_fallback_and_row_cap_share_a_rollout(
+@pytest.mark.parametrize(
+    "parents,scored,method",
+    [
+        ([None, None, 1], 2, "response_id"),
+        ([None, 0, None], 2, "response_id"),
+        ([None, 0, None], 1, "response_id"),
+        ([None, 0, None], 2, "declared"),
+    ],
+)
+def test_witnessed_terminal_survives_row_cap(
     forest: ForestCapture,
     limit: int | None,
     parents: list[int | None],
     scored: int,
+    method: str,
 ) -> None:
-    records, _ = forest.capture(parents)
+    records, replies = forest.capture(parents)
+    # Only the continued branch contains the unwanted token.
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [1002]}
+    )
+    forest.finalizer._forest_penalty_scope = "scored_segment"
     env = _env(forest.harness)
     env._selection_policy = "all_captured"
     env._max_rows_per_rollout = limit
-    output = {
-        "reward": 1.0,
-        "response": {"id": "unmatched-response", "output": []},
-    }
+    if method == "declared":
+        output = ordinary(replies, terminal="harness-local")
+        output["terminal_response_id"] = records[scored].response_id
+    else:
+        output = {"response": {"id": records[scored].response_id, "output": []}}
+    output["reward"] = 1.0
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
     )
     owner_receipt = processed["receipt"]
     assert not owner_receipt["capture_poisoned"]
-    assert owner_receipt["terminal_selection"] == "heuristic"
+    assert owner_receipt["terminal_selection"] == method
     assert owner_receipt["terminal_model_call_id"] == records[scored].model_call_id
     descriptor = processed["logical_selection"]
     assert descriptor.response_ids == tuple(record.response_id for record in records)
@@ -1790,6 +1878,8 @@ def test_terminal_fallback_and_row_cap_share_a_rollout(
         logical_selections=[descriptor],
     )
     assert finalized.valid_row_count == len(plans)
+    expected_reward = 1.0 if parents[scored] is None else 0.0
+    assert [obs.reward for obs in finalized.reward_observations] == [expected_reward]
     assert finalized.metrics["finalize/segments_dropped_by_cap"] == 2 - len(plans)
     assert_loss_once(
         forest,
