@@ -216,8 +216,9 @@ EXCLUDED_UNIT_TESTS=(
     # Retriever — GPU + Ray + model loading (~175s)
     --ignore=unit/environments/test_retriever.py
 
-    # Reward model environment — requires model loading (~75s)
-    --ignore=unit/environments/test_reward_model_environment.py
+    # Only the fixture class and the GPU backend comparison load reward models.
+    --deselect=tests/unit/environments/test_reward_model_environment.py::TestRewardModelEnvironment
+    --deselect=tests/unit/environments/test_reward_model_environment.py::test_vllm_concurrent_scores_match_automodel
 
     # Code environment — exclude vllm integration (~82s)
     --deselect=tests/unit/environments/test_code_environment.py::test_vllm_execute_code

@@ -3173,13 +3173,6 @@
       "severity": "error"
     },
     {
-      "column": 20,
-      "path": "nemo_rl/environments/reward_model_environment.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, Any]` is not assignable to parameter `config` with type `PolicyConfig` in function `nemo_rl.models.policy.lm_policy.Policy.__init__`",
-      "severity": "error"
-    },
-    {
       "column": 9,
       "path": "nemo_rl/environments/reward_model_environment.py",
       "name": "bad-override-param-name",

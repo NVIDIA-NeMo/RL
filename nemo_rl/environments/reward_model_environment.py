@@ -13,12 +13,24 @@
 # limitations under the License.
 
 import os
-from typing import Any, Dict, List, NotRequired, Optional, Tuple, TypedDict
+from typing import (
+    Any,
+    Dict,
+    List,
+    NotRequired,
+    Optional,
+    Tuple,
+    TypedDict,
+    cast,
+)
 
 import ray
 import torch
 
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config.interfaces import RewardModelBackend
+from nemo_rl.config.utils import uses_vllm_reward_model
+from nemo_rl.config.validation.unsupported_checks.other import check_vllm_reward_model
 from nemo_rl.data.interfaces import LLMMessageLogType, TaskDataSpec
 from nemo_rl.data.llm_message_utils import (
     batched_message_log_to_flat_message,
@@ -29,7 +41,12 @@ from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES, RayVirtualCluste
 from nemo_rl.environments.interfaces import EnvironmentInterface, EnvironmentReturn
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
 from nemo_rl.models.generation.vllm import VllmConfig
-from nemo_rl.models.policy import DynamicBatchingConfig, SequencePackingConfig
+from nemo_rl.models.generation.vllm.reward_model import VllmRewardModel
+from nemo_rl.models.policy import (
+    DynamicBatchingConfig,
+    PolicyConfig,
+    SequencePackingConfig,
+)
 from nemo_rl.models.policy.lm_policy import Policy
 
 
@@ -38,16 +55,17 @@ class RewardModelEnvironmentConfig(TypedDict):
 
     Attributes:
         enabled: Whether the reward model environment is enabled
+        backend: AutoModel by default, including when null, or vLLM pooling.
         model_name: Name of the reward model to use (e.g., "Skywork/Skywork-Reward-V2-Qwen3-0.6B")
         tokenizer: Tokenizer configuration
         precision: Model precision (e.g., "bfloat16", "float16", "float32")
-        batch_size: Batch size for processing conversations
+        batch_size: AutoModel batch limit. vLLM schedules requests independently.
         checkpoint_path: Path to model checkpoint (optional)
         max_model_len: Maximum sequence length for the model
         logprob_batch_size: Batch size for log probability computation
         resources: Resource allocation configuration
         reward_model_cfg: Reward model specific configuration
-        automodel_cfg: Automodel configuration for distributed training
+        automodel_cfg: AutoModel settings for the default scoring backend
         dynamic_batching: Dynamic batching configuration
         sequence_packing: Sequence packing configuration
         max_grad_norm: Maximum gradient norm for training
@@ -55,13 +73,15 @@ class RewardModelEnvironmentConfig(TypedDict):
     """
 
     enabled: bool
+    backend: NotRequired[RewardModelBackend]
     model_name: str
+    max_model_len: int
     precision: str
     batch_size: int
-    checkpoint_path: str
+    checkpoint_path: NotRequired[str | None]
     logprob_batch_size: int
     resources: Dict[str, Any]
-    automodel_cfg: Optional[Dict[str, Any]]
+    automodel_cfg: NotRequired[Dict[str, Any] | None]
     dynamic_batching: DynamicBatchingConfig = {"enabled": False}
     sequence_packing: NotRequired[SequencePackingConfig] = {"enabled": False}
     max_grad_norm: Optional[float] = None
@@ -80,7 +100,7 @@ class RewardModelEnvironment(EnvironmentInterface):
         config: Configuration dictionary containing all environment settings
         virtual_cluster: Ray virtual cluster for resource management
         tokenizer: Tokenizer for text processing
-        reward_model_policy: Policy object containing the reward model
+        reward_model_policy: AutoModel policy or vLLM scoring replicas
     """
 
     DEFAULT_PY_EXECUTABLE = PY_EXECUTABLES.BASE
@@ -113,32 +133,23 @@ class RewardModelEnvironment(EnvironmentInterface):
         assert not self.config["sequence_packing"]["enabled"], (
             "Sequence packing is currently not supported with reward model environment."
         )
-        assert (self.config.get("automodel_cfg") or {}).get("enabled"), (
-            "Reward model environment currently only support with Automodel. You can show your interest in mcore path by upvoting on https://github.com/NVIDIA-NeMo/RL/issues/1154"
-        )
-        assert self.config["max_grad_norm"] == None, (
-            "Max grad norm must be None in reward model environment."
-        )
-        assert not self.config["automodel_cfg"]["cpu_offload"], (
-            "CPU offload is currently not supported with reward model environment."
-        )
-        assert not self.config["automodel_cfg"]["activation_checkpointing"], (
-            "Activation checkpointing is currently not supported with reward model environment."
-        )
-        # Add values for reward model cfg. reward_model_cfg must be enabled in reward model environment config.
-        self.config.setdefault("reward_model_cfg", {})
-        self.config["reward_model_cfg"]["enabled"] = True
-        self.config["reward_model_cfg"]["reward_model_type"] = "bradley_terry"
-        # Dynamic batching and sequence packing are disabled in reward model environment config.
-        self.config.setdefault("dynamic_batching", {})
-        self.config.setdefault("sequence_packing", {})
-        self.config["dynamic_batching"]["enabled"] = False
-        self.config["sequence_packing"]["enabled"] = False
-        self.config["max_grad_norm"] = None
-        # Reward model environment is always using Automodel
-        self.config["automodel_cfg"]["enabled"] = True
-        self.config["automodel_cfg"]["cpu_offload"] = False
-        self.config["automodel_cfg"]["activation_checkpointing"] = False
+        use_vllm = uses_vllm_reward_model(config)
+        if use_vllm:
+            # A caller can also construct the Ray actor directly.
+            check_vllm_reward_model(config)
+        else:
+            assert (self.config.get("automodel_cfg") or {}).get("enabled"), (
+                "Enable automodel_cfg.enabled or set env.reward_model.backend=vllm."
+            )
+            assert self.config["max_grad_norm"] is None, (
+                "Max grad norm must be None in reward model environment."
+            )
+            assert not self.config["automodel_cfg"]["cpu_offload"], (
+                "CPU offload is currently not supported with reward model environment."
+            )
+            assert not self.config["automodel_cfg"]["activation_checkpointing"], (
+                "Activation checkpointing is currently not supported with reward model environment."
+            )
 
         self.task_data_spec = TaskDataSpec(
             task_name="reward_model_env",
@@ -159,23 +170,31 @@ class RewardModelEnvironment(EnvironmentInterface):
         )
         # Initialize reward model worker with proper resource management
         print("🔧 Setting up reward model worker...")
-        weights_path = self.config.get("checkpoint_path", None)
         # Initialize tokenizer
         self.tokenizer = get_tokenizer(self.config["tokenizer"])
 
         print(
             f"✅ Tokenizer initialized with pad_token_id: {self.tokenizer.pad_token_id}"
         )
-        self.reward_model_policy = None
-        self.reward_model_policy = Policy(
-            cluster=self.virtual_cluster,
-            config=self.config,
-            tokenizer=self.tokenizer,
-            name_prefix="reward_model_policy",
-            init_optimizer=False,
-            init_reference_model=False,
-            weights_path=weights_path,
-        )
+        self.reward_model_policy: Policy | VllmRewardModel | None = None
+        if use_vllm:
+            self.reward_model_policy = VllmRewardModel(
+                self.virtual_cluster,
+                model=config["model_name"],
+                precision=config["precision"],
+                max_model_len=config["max_model_len"],
+                tokenizer_pad_token_id=self.tokenizer.pad_token_id,
+            )
+        else:
+            self.reward_model_policy = Policy(
+                cluster=self.virtual_cluster,
+                config=cast(PolicyConfig, self.config),
+                tokenizer=self.tokenizer,
+                name_prefix="reward_model_policy",
+                init_optimizer=False,
+                init_reference_model=False,
+                weights_path=self.config.get("checkpoint_path"),
+            )
 
         print("✅ REWARD MODEL ENVIRONMENT INITIALIZATION COMPLETE")
 
@@ -189,7 +208,7 @@ class RewardModelEnvironment(EnvironmentInterface):
         - Tokenization of user and assistant messages
         - Formatting with proper special tokens
         - Batching and padding for efficient processing
-        - Sequence length validation and truncation
+        - Tracking the unpadded length of each conversation
 
         Args:
             message_logs: List of conversation message logs, where each log contains
@@ -218,7 +237,7 @@ class RewardModelEnvironment(EnvironmentInterface):
             pad_value_dict={"token_ids": self.tokenizer.pad_token_id},
         )
 
-        # Create data in the format expected by AutomodelPolicyWorker with is_reward_model=True
+        # Both backends consume the same token IDs and unpadded lengths.
         reward_data = BatchedDataDict[GenerationDatumSpec](
             {
                 "input_ids": cat_and_padded["token_ids"],
@@ -258,7 +277,8 @@ class RewardModelEnvironment(EnvironmentInterface):
         # Preprocess the message logs
         reward_data = self.preprocess_data(message_logs)
 
-        # Score the message logs
+        if self.reward_model_policy is None:
+            raise RuntimeError("The reward model has been shut down.")
         rewards = self.reward_model_policy.score(reward_data)["scores"]
 
         # Create observations with meaningful content based on rewards (like math environment)
@@ -340,15 +360,13 @@ class RewardModelEnvironment(EnvironmentInterface):
             The environment will also automatically call this method in its destructor,
             but it's recommended to call it explicitly for better resource management.
         """
-        if (
-            hasattr(self, "reward_model_policy")
-            and self.reward_model_policy is not None
-        ):
+        if getattr(self, "reward_model_policy", None) is not None:
             try:
                 self.reward_model_policy.shutdown()
             except Exception as e:
                 print(f"Warning: Error shutting down reward model policy: {e}")
             self.reward_model_policy = None
+        if getattr(self, "virtual_cluster", None) is not None:
             try:
                 self.virtual_cluster.shutdown()
             except Exception as e:

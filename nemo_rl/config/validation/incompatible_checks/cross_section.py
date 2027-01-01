@@ -34,6 +34,7 @@ from nemo_rl.config.utils import (
     is_validation_sampling_overridden,
     uses_async_rollouts,
     uses_reward_model,
+    uses_vllm_reward_model,
 )
 from nemo_rl.models import policy as policy_schema
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
@@ -160,8 +161,10 @@ def _check_resources(
                 f"env.reward_model.resources.num_nodes={rm_nodes} exceeds cluster.num_nodes=1."
             )
 
-        # single controller scores one sample at a time
-        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # AutoModel shards each request across copies. vLLM replicas serve separate requests.
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER and not uses_vllm_reward_model(
+            reward_model
+        ):
             automodel = reward_model.get("automodel_cfg") or {}
             tp = automodel.get("tensor_parallel_size", 1)
             cp = automodel.get("context_parallel_size", 1)
@@ -178,10 +181,10 @@ def _check_resources(
                 raise ValueError(
                     f"env.reward_model would run {rm_dp_size} data-parallel copies "
                     f"({rm_nodes * rm_gpus} GPUs / tensor x context x pipeline "
-                    f"parallel size {model_parallel_size}). SingleController scores one "
-                    "sample at a time, so extra copies add no throughput. Give the reward "
-                    "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
-                    "context_parallel_size or pipeline_parallel_size."
+                    f"parallel size {model_parallel_size}). AutoModel shards each single "
+                    "sample across copies. Use one AutoModel copy. If the model fits on "
+                    "one GPU, set env.reward_model.backend=vllm with all parallel sizes "
+                    "at 1 for independent scoring replicas."
                 )
 
         # remaining policy resources

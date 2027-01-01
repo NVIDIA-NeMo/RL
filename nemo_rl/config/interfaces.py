@@ -13,6 +13,9 @@
 # limitations under the License.
 
 from enum import Enum
+from typing import Literal
+
+RewardModelBackend = Literal["automodel", "vllm", None]
 
 
 class EntryPoint(str, Enum):

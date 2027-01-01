@@ -38,6 +38,9 @@ from __future__ import annotations
 import sys
 
 NEMO_GYM_ACTOR_FQN = "nemo_rl.environments.nemo_gym.NemoGym"
+VLLM_REWARD_MODEL_ACTOR_FQN = (
+    "nemo_rl.models.generation.vllm.reward_model.VllmRewardModelWorker"
+)
 ROLLOUT_REASSEMBLER_ACTOR_FQN = (
     "nemo_rl.experience.rollout_reassembler_actor.RolloutReassemblerActor"
 )
@@ -46,10 +49,8 @@ ROLLOUT_REASSEMBLER_ACTOR_FQN = (
 # ``None`` means the actor runs on the driver's interpreter and gets no venv.
 # Every extra must exist in ``[project.optional-dependencies]`` of pyproject.toml.
 ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
-    # vLLM workers always get vllm + nemo_gym. Token capture (token_capture.enabled)
-    # imports nemo_gym inside the worker, and worker venvs are cached by actor class
-    # name -- a venv prebuilt with plain "vllm" is reused as-is, so the extras have to
-    # be fixed here rather than swapped in at runtime.
+    # vLLM generation workers need nemo_gym for token capture. Environments are
+    # cached by actor class, so generation must include both extras up front.
     "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker": [
         "vllm",
         "nemo_gym",
@@ -58,6 +59,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
         "vllm",
         "nemo_gym",
     ],
+    VLLM_REWARD_MODEL_ACTOR_FQN: ["vllm"],
     "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker": ["sglang"],
     "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker": [
         "automodel"
