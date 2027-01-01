@@ -4885,10 +4885,8 @@ class SingleControllerActor:
                 self._stand_down_refit_deadline(shard_idx)
             except (Exception, asyncio.TimeoutError) as error:
                 if _is_generation_shard_unavailable(error):
-                    # Conclusive shard unavailability (e.g. a dead frontend pool) while
-                    # the Ray actor itself is still up: condemn the shard immediately
-                    # without waiting out unhealthy_threshold, but do NOT stand down the
-                    # refit deadline because the NCCL peer process may still be alive.
+                    # Shard is conclusively unavailable while its actor is still up: condemn
+                    # immediately, but keep the refit deadline since the NCCL peer may be alive.
                     self._gen_fleet.record_actor_death(
                         shard_idx, error=f"{type(error).__name__}: {error}"
                     )

@@ -222,7 +222,6 @@ class VllmGeneration(GenerationInterface):
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
     dynamo_frontend_urls: tuple[str, ...] = ()
     fleet_monitor: Optional[GenerationFleetHealth] = None
-    _paused_refit_leaders: Optional[list[tuple[int, int, Any]]] = None
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
@@ -468,7 +467,6 @@ class VllmGeneration(GenerationInterface):
         # any run that never loses one -- so absence is a real value, not a missing one,
         # and it should not be discovered with getattr at the read site.
         self._refit_membership: Optional["RefitMembership"] = None
-        self._paused_refit_leaders: Optional[list[tuple[int, int, Any]]] = None
         # What setup_token_capture installed and the weight version last stamped, kept so
         # restart_shard can give a replacement leader the same capture as the fleet. None
         # means token capture was never set up.
@@ -934,17 +932,11 @@ class VllmGeneration(GenerationInterface):
 
     def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
         """Capture-client counters from every frontend on each DP-leader worker."""
-        if getattr(self, "fleet_monitor", None) is None:
-            futures = self.worker_group.run_all_workers_single_data(
-                "get_data_plane_snapshots",
-                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            )
-            responses = ray.get(futures)
-        else:
-            responses, _ = self._call_dp_leaders(
-                self._dp_leaders_by_shard(exclude_absent=True),
-                "get_data_plane_snapshots",
-            )
+        futures = self.worker_group.run_all_workers_single_data(
+            "get_data_plane_snapshots",
+            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+        )
+        responses = ray.get(futures)
         return [snapshot for snapshots in responses for snapshot in snapshots]
 
     def set_rollout_weight_version(self, version: int) -> None:
@@ -2255,13 +2247,11 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
-        self._paused_refit_leaders = None
         # Address surviving DP leaders directly. SingleController may have rebuilt the
         # refit communicator after losing a shard; walking the whole worker group here
         # would call the dead Ray actor and undo that recovery before the refit starts.
         leaders = self._refit_leaders_by_shard()
         if self.fleet_monitor is None:
-            self._paused_refit_leaders = list(leaders)
             futures = [
                 worker.pause_generation_async.remote(clear_cache=clear_cache)
                 for _, _, worker in leaders
@@ -2285,7 +2275,6 @@ class VllmGeneration(GenerationInterface):
                 f"vLLM generation pause aborted: committed shard(s) {absent_committed} are absent"
             )
 
-        self._paused_refit_leaders = list(leaders)
         _, unavailable_shards = self._call_dp_leaders(
             leaders,
             "pause_generation_async",
@@ -2308,23 +2297,11 @@ class VllmGeneration(GenerationInterface):
         """Collect each paused engine's running captured calls and their lengths."""
         if not self.cfg["vllm_cfg"]["async_engine"]:
             return []
-        if self.fleet_monitor is None:
-            futures = [
-                worker.captured_call_progress.remote()
-                for worker in self._refit_leader_workers()
-            ]
-            results = ray.get(futures, timeout=timeout_s)
-        else:
-            leaders = self._dp_leaders_by_shard(
-                use_refit_membership=True,
-                exclude_absent=True,
-            )
-            results, _ = self._call_dp_leaders(
-                leaders,
-                "captured_call_progress",
-                wait=True,
-                timeout_s=timeout_s,
-            )
+        futures = [
+            worker.captured_call_progress.remote()
+            for worker in self._refit_leader_workers()
+        ]
+        results = ray.get(futures, timeout=timeout_s)
         return [progress for progress in results if progress is not None]
 
     def resume_generation_after_refit(
@@ -2336,11 +2313,12 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
-        paused_leaders = self._paused_refit_leaders
-        self._paused_refit_leaders = None
         leaders = (
-            paused_leaders
-            if paused_leaders is not None
+            self._dp_leaders_by_shard(
+                use_refit_membership=True,
+                exclude_absent=True,
+            )
+            if self.fleet_monitor is not None
             else self._refit_leaders_by_shard()
         )
 

@@ -255,11 +255,7 @@ class MultiAPIServerPool:
                     )
                 )
                 return list(replies)
-            except asyncio.CancelledError as error:
-                if self._failure is None:
-                    self._failure = error
-                raise
-            except HTTPAPIPoolUnavailableError as error:
+            except (asyncio.CancelledError, HTTPAPIPoolUnavailableError) as error:
                 if self._failure is None:
                     self._failure = error
                 raise

@@ -2455,17 +2455,9 @@ class VllmAsyncGenerationWorkerImpl(
         Returns once the delete is done: TQ must not clear rows while the
         snapshot is saved.
         """
-        if self._api_server_pool is None:
-            await self._prefix_recovery.flush(epoch)
-        else:
-            results = await asyncio.gather(
-                self._prefix_recovery.flush(epoch),
-                self._api_server_pool.command("flush", epoch),
-                return_exceptions=True,
-            )
-            for result in results:
-                if isinstance(result, BaseException):
-                    raise result
+        await self._prefix_recovery.flush(epoch)
+        if self._api_server_pool is not None:
+            await self._api_server_pool.command("flush", epoch)
         return True
 
     def get_generation_prefix_counts(self) -> dict[str, int]:
@@ -2582,21 +2574,19 @@ class VllmAsyncGenerationWorkerImpl(
                     if graceful_stop:
                         await self.llm.collective_rpc("cleanup", args=tuple())
             finally:
-                try:
-                    if self.llm is not None:
-                        try:
-                            self.llm.shutdown()
-                        except Exception as e_stop:
-                            print(f"Error calling shutdown_background_loop: {e_stop}")
+                if self.llm is not None:
+                    try:
+                        self.llm.shutdown()
+                    except Exception as e_stop:
+                        print(f"Error calling shutdown_background_loop: {e_stop}")
 
-                        # Explicitly delete the engine. This may trigger its __del__ method.
-                        del self.llm
-                finally:
-                    self.llm = None
-                    pool, self._api_server_pool = self._api_server_pool, None
-                    if pool is not None:
-                        pool.stop_children()
-                        pool.close_engines()
+                    # Explicitly delete the engine. This may trigger its __del__ method.
+                    del self.llm
+                self.llm = None
+                pool, self._api_server_pool = self._api_server_pool, None
+                if pool is not None:
+                    pool.stop_children()
+                    pool.close_engines()
 
             self.tokenizer = None
 

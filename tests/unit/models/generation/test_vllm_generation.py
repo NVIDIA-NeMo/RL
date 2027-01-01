@@ -104,7 +104,6 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.weight_sync.membership import RefitMembership
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     check_generation,
@@ -1577,52 +1576,37 @@ async def test_pause_and_resume_generation_async_raise_on_dead_pool_child() -> N
 
 
 @pytest.mark.asyncio
-async def test_flush_obsolete_generation_cut_rows_waits_for_local_flush_before_raising() -> (
+async def test_flush_obsolete_generation_cut_rows_runs_local_flush_before_pool() -> (
     None
 ):
-    release_local_flush = asyncio.Event()
-    local_flush_started = asyncio.Event()
-    local_flush_finished = False
+    call_order: list[str] = []
 
     async def _local_flush(epoch: int) -> None:
-        nonlocal local_flush_finished
         assert epoch == 7
-        local_flush_started.set()
-        await release_local_flush.wait()
-        local_flush_finished = True
+        call_order.append("local")
+
+    async def _pool_command(cmd: str, epoch: int) -> None:
+        assert (cmd, epoch) == ("flush", 7)
+        call_order.append("pool")
+        raise HTTPAPIPoolUnavailableError("child died")
 
     worker = object.__new__(VllmAsyncGenerationWorkerImpl)
     worker._prefix_recovery = MagicMock(flush=AsyncMock(side_effect=_local_flush))
-    worker._api_server_pool = MagicMock(
-        command=AsyncMock(side_effect=HTTPAPIPoolUnavailableError("child died"))
-    )
+    worker._api_server_pool = MagicMock(command=AsyncMock(side_effect=_pool_command))
 
-    task = asyncio.create_task(worker.flush_obsolete_generation_cut_rows_async(7))
-    await local_flush_started.wait()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert not task.done()
-    assert not local_flush_finished
-
-    release_local_flush.set()
     with pytest.raises(HTTPAPIPoolUnavailableError, match="child died"):
-        await task
-    assert local_flush_finished
-    worker._api_server_pool.command.assert_awaited_once_with("flush", 7)
+        await worker.flush_obsolete_generation_cut_rows_async(7)
+    assert call_order == ["local", "pool"]
 
-
-@pytest.mark.asyncio
-async def test_flush_obsolete_generation_cut_rows_prioritizes_local_exception() -> None:
-    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
-    worker._prefix_recovery = MagicMock(
-        flush=AsyncMock(side_effect=RuntimeError("local flush failed"))
+    worker._prefix_recovery.flush = AsyncMock(
+        side_effect=RuntimeError("local flush failed")
     )
-    worker._api_server_pool = MagicMock(
-        command=AsyncMock(side_effect=HTTPAPIPoolUnavailableError("child died"))
+    worker._api_server_pool.command = AsyncMock(
+        side_effect=HTTPAPIPoolUnavailableError("child died")
     )
-
     with pytest.raises(RuntimeError, match="local flush failed"):
         await worker.flush_obsolete_generation_cut_rows_async(7)
+    worker._api_server_pool.command.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1835,22 +1819,6 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             id="set_rollout_weight_version",
         ),
         pytest.param(
-            lambda gen: gen.get_data_plane_snapshots(),
-            "get_data_plane_snapshots",
-            {},
-            [{"ok": 1}],
-            [{"ok": 1}],
-            id="get_data_plane_snapshots",
-        ),
-        pytest.param(
-            lambda gen: gen.captured_call_progress(timeout_s=1.0),
-            "captured_call_progress",
-            {},
-            {"call": 1},
-            [{"call": 1}],
-            id="captured_call_progress",
-        ),
-        pytest.param(
             lambda gen: gen.flush_obsolete_generation_cut_rows(epoch=9, timeout_s=1.0),
             "flush_obsolete_generation_cut_rows_async",
             {"epoch": 9},
@@ -2005,89 +1973,38 @@ def test_resume_generation_after_refit_condemns_unavailable_and_checks_exhaustio
     assert fleet_monitor.state_of(1) is ShardState.DEAD
 
 
-@pytest.mark.parametrize("partial_pause_failure", [False, True])
-def test_resume_generation_after_refit_uses_paused_incarnation_handles(
+def test_resume_generation_after_refit_skips_dead_and_ignores_stale_handle(
     monkeypatch: pytest.MonkeyPatch,
-    partial_pause_failure: bool,
 ) -> None:
-    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(num_shards=3)
     assert fleet_monitor is not None
-    old_leader0, old_leader1 = leaders
-    replaced_idx = 1 if partial_pause_failure else 0
-    outcomes = _stub_rpc_outcomes(
-        leaders,
-        "pause_generation_async",
-        {
-            0: True,
-            1: (
-                _pool_unavailable_task_error("pause_generation_async")
-                if partial_pause_failure
-                else True
-            ),
-        },
-    )
-    _stub_rpc_outcomes(
-        leaders,
-        "resume_generation_async",
-        {
-            replaced_idx: _pool_unavailable_task_error("resume_generation_async"),
-            1 - replaced_idx: True,
-        },
-        outcomes,
-    )
-    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
-
-    if partial_pause_failure:
-        with pytest.raises(RefitAborted, match="unavailable"):
-            generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-    else:
-        assert generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-
+    leader0, old_leader1, leader2 = leaders
     replacement = MagicMock()
-    generation.worker_group.workers[replaced_idx] = replacement
+    fleet_monitor.record_actor_death(0, error="already dead")
+    f1, f2 = object(), object()
+    old_leader1.resume_generation_async.remote.return_value = f1
+    leader2.resume_generation_async.remote.return_value = f2
+    err = _pool_unavailable_task_error("resume_generation_async")
+
+    def _get(future: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        if future is f1:
+            generation.worker_group.workers[1] = replacement
+            raise err
+        assert future is f2
+        return True
+
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
+    monkeypatch.setattr(ray, "get", _get)
 
     assert generation.resume_generation_after_refit(timeout_s=1.0) is True
-    old_leader0.resume_generation_async.remote.assert_called_once_with()
+    leader0.resume_generation_async.remote.assert_not_called()
     old_leader1.resume_generation_async.remote.assert_called_once_with()
     replacement.resume_generation_async.remote.assert_not_called()
-    assert fleet_monitor.state_of(0) is ShardState.HEALTHY
-    assert fleet_monitor.state_of(1) is (
-        ShardState.DEAD if partial_pause_failure else ShardState.HEALTHY
-    )
-
-
-def test_resume_generation_after_refit_targets_retry_paused_handles(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
-    assert fleet_monitor is not None
-    p0_first, p1_first, p0_retry, r0 = object(), object(), object(), object()
-    leaders[0].pause_generation_async.remote.side_effect = [p0_first, p0_retry]
-    leaders[1].pause_generation_async.remote.return_value = p1_first
-    leaders[0].resume_generation_async.remote.return_value = r0
-    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
-    monkeypatch.setattr(
-        ray,
-        "get",
-        _fake_ray_get({p0_first: True, p1_first: True, p0_retry: True, r0: True}),
-    )
-
-    assert generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-    fleet_monitor.record_actor_death(1, error="died during transfer")
-    generation.set_refit_membership(
-        RefitMembership(
-            world_size=2,
-            train_world_size=1,
-            shard_prefixes={0: 0},
-            workers_per_shard=1,
-        )
-    )
-    assert generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
-    assert generation.resume_generation_after_refit(timeout_s=1.0) is True
-
-    leaders[0].resume_generation_async.remote.assert_called_once_with()
-    leaders[1].resume_generation_async.remote.assert_not_called()
+    leader2.resume_generation_async.remote.assert_called_once_with()
+    assert fleet_monitor.state_of(0) is ShardState.DEAD
+    assert fleet_monitor.state_of(1) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(2) is ShardState.HEALTHY
 
 
 def test_sampling_params_preserve_bad_words():
