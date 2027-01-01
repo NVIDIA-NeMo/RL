@@ -103,9 +103,7 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     is_mx: NotRequired[bool]
     expose_http_server: NotRequired[bool]
     async_engine: NotRequired[bool]
-    # Duplicated from grpo.async_grpo because the generation backend never sees
-    # master_config.grpo. The exemplar interpolates them from there, so they
-    # cannot drift.
+    # The generation backend reads these settings without access to the trainer config.
     in_flight_weight_updates: NotRequired[bool]
     recompute_kv_cache_after_weight_updates: NotRequired[bool]
     default_chat_template_kwargs: NotRequired[dict[str, Any]]
@@ -153,18 +151,6 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         else:
             merged[key] = value
     return merged
-
-
-def requires_kv_cache_manager_v1(engine_cfg: dict[str, Any]) -> bool:
-    """Whether TRT-LLM's KV cache manager V1 is required to avoid KVCM2 refit crashes.
-
-    TRT-LLM v1.4.0rc6 defaults ``KvCacheConfig.use_kv_cache_manager_v2=True``,
-    whose ``clear_reusable_blocks()`` asserts zero open KV caches. During
-    in-flight weight updates (both aggregated and PD-disaggregated),
-    ``reset_prefix_cache()`` is called while KV caches remain open, tripping
-    that assertion until upstream TRT-LLM PR #20095 lands in a release.
-    """
-    return bool(engine_cfg.get("in_flight_weight_updates", False))
 
 
 def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:

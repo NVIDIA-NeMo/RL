@@ -82,7 +82,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
-    logprob_passes_required,
     resolve_grpo_chunk_alignment,
     resolve_grpo_group_multiple,
     resolve_ppo_chunk_alignment,
@@ -102,6 +101,7 @@ from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
 )
 from nemo_rl.algorithms.single_controller_utils.step_assembly import ShortfallCredit
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
+from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
@@ -595,7 +595,8 @@ def test_grpo_group_multiple_ignores_logprob_batch_size_without_a_logprob_pass()
     config.loss_fn = ClippedPGLossConfig(
         force_on_policy_ratio=True, reference_policy_kl_penalty=0
     )
-    assert not any(logprob_passes_required(config, config.grpo))
+    assert skip_policy_logprob(config.loss_fn, config.grpo)
+    assert skip_reference_logprob(config.loss_fn, config.grpo)
     # 32 x 4 = 128 samples is 8 groups of 16; lcm(4, 6) would give 384 -> 24.
     assert resolve_grpo_group_multiple(config, 32) == 8
 
@@ -1331,13 +1332,7 @@ class TestLookaheadSchedule:
         ctrl._sampler.set_gate_window.assert_called_once_with(expected)
 
     def test_steady_value_is_a_defensive_floor(self):
-        """Kept because ppo.py has it, but unreachable through a valid config.
-
-        The floor only binds when warmup < steady, which
-        InOrderSamplerConfig.validate_warmup_lookahead already rejects -- inside
-        the warmup branch the frontier term is always greater than steady. This
-        builds the config by hand to reach it at all.
-        """
+        """Exercise the defensive floor with a window that config validation rejects."""
         ctrl = _lookahead_controller(
             trainer_version=2,
             policy_training_start_step=100,
@@ -6734,8 +6729,11 @@ def test_advantage_stage_in_loss_seq_filter_keeps_legacy_participation(
         ),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
-    ctrl._policy_logprobs_required, ctrl._reference_logprobs_required = (
-        logprob_passes_required(ctrl._master_config, ctrl._algo_cfg)
+    ctrl._policy_logprobs_required = not skip_policy_logprob(
+        ctrl._master_config.loss_fn, ctrl._algo_cfg
+    )
+    ctrl._reference_logprobs_required = not skip_reference_logprob(
+        ctrl._master_config.loss_fn, ctrl._algo_cfg
     )
     ctrl._teacher_logprobs_required = False
     ctrl._train_data_dump = None

@@ -60,7 +60,7 @@ Authors are encouraged to write tests for their research projects. This template
 2. **Functional tests** - End-to-end tests with minimal configurations
 3. **Test suites** (nightlies) - Longer-running comprehensive validation tests
 
-Unit and functional tests are discovered under `research/*/tests/unit/` and `research/*/tests/functional/*.sh`. Before running them, CI changes into the project directory and runs `uv sync --locked --group test`. Declare runtime dependencies and a `test` dependency group in the project's `pyproject.toml`, add the project to the root uv workspace, and update `uv.lock`.
+Unit and functional tests are discovered under `research/*/tests/unit/` and `research/*/tests/functional/*.sh`. Before running them, CI changes into the project directory and runs `uv sync --frozen --group test` (`--locked` when `UV_FROZEN` is not set, as on a developer machine). Declare runtime dependencies and a `test` dependency group in the project's `pyproject.toml`, add the project to the root uv workspace, and update `uv.lock`.
 
 Each research project can pin a different torch. When you switch projects in one venv, run the exact `uv sync --locked --group test` (no `--inexact`) or use a fresh environment; otherwise packages built for the previous project's torch (for example TransformerEngine) stay behind and fail with an `undefined symbol` error.
 
