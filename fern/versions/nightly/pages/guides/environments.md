@@ -66,28 +66,6 @@ if multi_rewards is not None:
 ```
 For instance, when running `examples/configs/gdpo_math_1B.yaml`, the batch will contain `reward/correctness`, `reward/integer`, and `reward/format`. More details can be found in `HFMultiRewardVerifyWorker`. Users can implement their own multi-reward environments by returning a dict from `step()` with keys using the `reward/` prefix.
 
-## Code Environment
-
-The Code Environment is designed for code generation and execution tasks. It provides a sandboxed environment for executing Python code and evaluating the results.
-
-### Usage
-```python
-from nemo_rl.environments.code_environment import CodeEnvironment
-
-env_config = {
-    "num_workers": 2,
-    "terminate_on_evaluation": True,  # Terminate after code execution
-}
-
-code_env = CodeEnvironment.remote(env_config)
-```
-
-### Configuration
-- `num_workers`: Number of parallel workers for code execution
-- `terminate_on_evaluation`: Whether to terminate after code execution (True for single-turn, False for multi-turn).
-
-We are tracking an end-to-end example of this environment in [#858](https://github.com/NVIDIA-NeMo/RL/issues/858). Add a 👍 to show your interest.
-
 ## Code Jaccard Environment
 
 The Code Jaccard Environment evaluates code (or text) responses by measuring Jaccard-based similarity against ground-truth answers. This is a lightweight, text-similarity reward useful when an execution sandbox is unnecessary or unavailable.
