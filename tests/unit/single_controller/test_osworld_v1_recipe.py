@@ -13,35 +13,30 @@
 # limitations under the License.
 
 import runpy
-from pathlib import Path
 
 import pytest
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig as LegacyGRPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
     forest_execution_row_multiple,
-    validate_single_controller_config,
 )
-from nemo_rl.algorithms.single_controller_utils.entrypoint_utils import _load_config
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
+from tests.unit.osworld_gym_contract import (
+    AGENTENV_CONFIG,
+    GYM_ROOT,
+    RECIPES,
+    load_agentenv_recipe,
+    load_training_recipe,
+    resolve_gym_config,
+)
 
 pytestmark = pytest.mark.nemo_gym
 
-RECIPES = Path(__file__).resolve().parents[3] / "examples/nemo_gym"
 SMOKE_CONFIG = RECIPES / "osworld_nano_omni_30ba3b_opensandbox_smoke.yaml"
 TRAIN_CONFIG = RECIPES / "osworld_nano_omni_30ba3b_opensandbox.yaml"
 CHECKPOINT_CONFIG = RECIPES / "osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml"
-AGENTENV_CONFIG = RECIPES / "osworld_nano_omni_30ba3b_agentenv_same_state.yaml"
-
-
-def _load_training_recipe(overrides, *, config_path=SMOKE_CONFIG):
-    register_omegaconf_resolvers()
-    config = _load_config(str(config_path), overrides, simulator=None)
-    validate_single_controller_config(config)
-    return config
 
 
 def test_smoke_recipe_requires_single_controller_data_plane(monkeypatch):
@@ -49,7 +44,7 @@ def test_smoke_recipe_requires_single_controller_data_plane(monkeypatch):
     monkeypatch.setenv("NANO_OMNI_CHAT_TEMPLATE", "/models/omni/template")
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/train.jsonl")
     with pytest.raises(ValueError, match=r"data_plane\.enabled"):
-        _load_training_recipe(["data_plane.enabled=false"])
+        load_training_recipe(SMOKE_CONFIG, ["data_plane.enabled=false"])
 
 
 @pytest.fixture(autouse=True)
@@ -57,27 +52,6 @@ def _osworld_gym_environment(monkeypatch):
     monkeypatch.setenv("OSWORLD_CACHE_ROOT", "/cache/osworld")
     monkeypatch.setenv("OPENSANDBOX_BASE_URL", "opensandbox.example")
     monkeypatch.setenv("OPENSANDBOX_API_KEY", "test-key")
-
-
-def _resolve_gym_config(config):
-    # Only cross-repo profile checks need Gym; RL schema tests must still run
-    # when the optional Gym package isn't installed.
-    gym_config = pytest.importorskip("nemo_gym.config.global_config")
-    return gym_config.GlobalConfigDictParser().parse(
-        gym_config.GlobalConfigDictParserConfig(
-            initial_global_config_dict=OmegaConf.create(
-                config.env["nemo_gym"]
-                | {
-                    "policy_base_url": "http://unused.invalid/v1",
-                    "policy_api_key": "test-key",
-                    "policy_model_name": config.policy["model_name"],
-                }
-            ),
-            skip_load_from_cli=True,
-            skip_load_from_dotenv=True,
-            offline=True,
-        )
-    )
 
 
 @pytest.mark.parametrize("external_harness", [False, True])
@@ -122,7 +96,7 @@ def test_osworld_v1_recipe_composes_to_initial_cc_envelope(monkeypatch):
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
 
-    config = _load_training_recipe([])
+    config = load_training_recipe(SMOKE_CONFIG, [])
 
     assert config.grpo is not None
     assert config.ppo is None
@@ -221,7 +195,7 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     raw = OmegaConf.to_container(load_config(path), resolve=True)
     config = LegacyGRPOConfig.model_validate(raw)
 
-    gym = _resolve_gym_config(config)
+    gym = resolve_gym_config(config)
     agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert agent.asset_input_jsonl == "/data/eval.jsonl"
     assert agent.max_steps == config.grpo.max_rollout_turns == 100
@@ -231,9 +205,8 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     assert agent.history_policy.name == "fixed"
     assert dict(agent.history_policy.params) == {"keep_images": 2}
     assert agent.agent_kwargs.history_layout == "osworld"
-    gym_root = RECIPES.parents[1] / "3rdparty/Gym-workspace/Gym"
     reward_from_score = runpy.run_path(
-        str(gym_root / "responses_api_agents/osworld_agent/reward_modes.py")
+        str(GYM_ROOT / "responses_api_agents/osworld_agent/reward_modes.py")
     )["reward_from_score"]
     assert reward_from_score(agent.reward_mode, 0.75, "DONE") == 0.0
     assert reward_from_score(agent.reward_mode, 1.0, "DONE") == 1.0
@@ -247,7 +220,7 @@ def test_osworld_v1_recipe_uses_expected_gym_context_management(monkeypatch):
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
 
-    config = _load_training_recipe([])
+    config = load_training_recipe(SMOKE_CONFIG, [])
     gym = config.env["nemo_gym"]
 
     assert gym["config_paths"] == [
@@ -261,7 +234,7 @@ def test_osworld_v1_recipe_uses_expected_gym_context_management(monkeypatch):
         is False
     )
 
-    resolved = _resolve_gym_config(config)
+    resolved = resolve_gym_config(config)
     agent = resolved.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert agent.max_steps == 150
     assert agent.concurrency == 8
@@ -289,8 +262,8 @@ def test_osworld_v1_recipe_resolves_paired_gym_configs(monkeypatch):
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
 
-    config = _load_training_recipe([])
-    gym_config = _resolve_gym_config(config)
+    config = load_training_recipe(SMOKE_CONFIG, [])
+    gym_config = resolve_gym_config(config)
 
     agent = gym_config.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert agent.entrypoint == "app.py"
@@ -325,9 +298,7 @@ def test_opensandbox_training_recipe_composes_and_validates(monkeypatch):
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
     monkeypatch.delenv("OSWORLD_MAX_PARALLEL_ROLLOUTS", raising=False)
 
-    config = _load_training_recipe(
-        ["logger.log_dir=/logs/molt-override"], config_path=TRAIN_CONFIG
-    )
+    config = load_training_recipe(TRAIN_CONFIG, ["logger.log_dir=/logs/molt-override"])
 
     assert config.logger.log_dir == "/logs/molt-override"
     assert config.grpo is not None
@@ -365,7 +336,7 @@ def test_opensandbox_training_recipe_composes_and_validates(monkeypatch):
     assert config.checkpointing.enabled is False
     assert config.rollout_checkpointing.snapshot_attempt_interval_s is None
 
-    gym_config = _resolve_gym_config(config)
+    gym_config = resolve_gym_config(config)
     resolved_agent = (
         gym_config.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     )
@@ -397,8 +368,8 @@ def test_opensandbox_training_recipe_composes_and_validates(monkeypatch):
     monkeypatch.setenv("OSWORLD_MAX_STEPS", "20")
     monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", "osworld")
     monkeypatch.setenv("OSWORLD_MAX_PARALLEL_ROLLOUTS", "4")
-    smoke_config = _load_training_recipe([], config_path=TRAIN_CONFIG)
-    smoke_agent = _resolve_gym_config(
+    smoke_config = load_training_recipe(TRAIN_CONFIG, [])
+    smoke_agent = resolve_gym_config(
         smoke_config
     ).osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert smoke_agent.max_steps == 20
@@ -415,7 +386,7 @@ def test_opensandbox_checkpoint_recipe_composes_and_validates(monkeypatch):
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
     monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-v1")
 
-    config = _load_training_recipe([], config_path=CHECKPOINT_CONFIG)
+    config = load_training_recipe(CHECKPOINT_CONFIG, [])
 
     assert config.checkpointing.enabled is True
     assert config.checkpointing.checkpoint_dir == "/checkpoints/osworld-v1"
@@ -426,33 +397,9 @@ def test_opensandbox_checkpoint_recipe_composes_and_validates(monkeypatch):
     assert config.rollout_checkpointing.restore_mode == "trainer_checkpoint"
 
 
-def _load_agentenv_recipe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> tuple[MasterConfig, DictConfig]:
-    """Resolve the same training and Gym configs for validation and rollout tests."""
-    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
-    monkeypatch.setenv(
-        "NANO_OMNI_CHAT_TEMPLATE",
-        "/models/nemotron-omni/chat_template.jinja",
-    )
-    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
-    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
-    monkeypatch.setenv("OSWORLD_CACHE_ROOT", "/cache/osworld")
-    monkeypatch.setenv("AGENTENV_URL", "https://agentenv.invalid")
-    monkeypatch.setenv("AGENTENV_API_KEY", "test-key")
-    monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
-    monkeypatch.delenv("OSWORLD_RLVR_FUNCTIONS_ROOT", raising=False)
-    monkeypatch.delenv("OSWORLD_CANONICAL_HARNESS_ROOT", raising=False)
-    monkeypatch.delenv("OSWORLD_CANONICAL_AGENT_SHA256", raising=False)
-    monkeypatch.delenv("OSWORLD_CANONICAL_FEEDBACK_SHA256", raising=False)
-
-    config = _load_training_recipe([], config_path=AGENTENV_CONFIG)
-    return config, _resolve_gym_config(config)
-
-
 def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatch):
     monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
-    config, gym = _load_agentenv_recipe(monkeypatch)
+    config, gym = load_agentenv_recipe(AGENTENV_CONFIG, monkeypatch)
     assert config.grpo.adv_estimator.name == "grpo"
     assert config.grpo.adv_estimator.normalize_rewards is False
     assert config.loss_fn.is_correction_gating == "binary_kl"
@@ -465,7 +412,7 @@ def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatc
     assert agent.frozen_evaluator_root is None
 
     # The inner agent, not the outer server, rejects incompatible history settings.
-    monkeypatch.syspath_prepend(str(RECIPES.parents[1] / "3rdparty/Gym-workspace/Gym"))
+    monkeypatch.syspath_prepend(str(GYM_ROOT))
     from responses_api_agents.osworld_agent.runner_registry import load_attr
 
     load_attr(agent.agent_class_path)(
@@ -495,7 +442,7 @@ def test_agentenv_same_state_recipe_overrides_inherited_history_layout(
     else:
         monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", env_layout)
 
-    config = _load_training_recipe([], config_path=AGENTENV_CONFIG)
+    config = load_training_recipe(AGENTENV_CONFIG, [])
     agent_kwargs = config.env["nemo_gym"]["osworld_nano_omni_agent"][
         "responses_api_agents"
     ]["osworld_agent"]["agent_kwargs"]

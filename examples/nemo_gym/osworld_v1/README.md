@@ -132,7 +132,7 @@ Set these variables before launching a recipe:
 - `OSWORLD_CACHE_ROOT`: writable directory visible to Gym for the shared `osworld-assets` cache
 - `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
-- `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`, plus `OSWORLD_POOL_REF` (default `osworld-kvm`) for OpenSandbox only. Gym resolves both environment variables when loading the profile.
+- `OPENSANDBOX_BASE_URL` and `OPENSANDBOX_API_KEY`, plus `OSWORLD_POOL_REF` (default `osworld-kvm`) for OpenSandbox only. Gym resolves both connection variables when loading the profile. If authentication is disabled and your deployment accepts an empty key, run `export OPENSANDBOX_API_KEY=''` instead of leaving it unset.
 - `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
 
 ## 4. Launch training
@@ -223,7 +223,8 @@ input JSONL determines which tasks run.
 AgentENV-specific environment variables:
 
 - `AGENTENV_URL` and `AGENTENV_API_KEY`: endpoint and credential for your AgentENV deployment.
-- `AGENTENV_TEMPLATE` (default `osworld-slim`): an untagged template name. Use `AGENTENV_TEMPLATE_WEIGHTS` to sample untagged names per prompt group. For a tagged name or template ID, set `sandbox_spec.provider_options.template` on the OSWorld agent instead. A fixed provider template overrides image sampling.
+- `AGENTENV_TEMPLATE` (default `osworld-slim`): an untagged template name. For a tagged name or template ID, set `sandbox_spec.provider_options.template` on the OSWorld agent instead. A fixed provider template overrides image sampling.
+- `AGENTENV_TEMPLATE_WEIGHTS` *(optional)*: weights for sampling untagged template names. Each sibling requests an image, but all siblings run from the snapshot prepared for the first claim. The optional task artifact `run.json` records the requested `sandbox_image` for each rollout, which may differ from the shared snapshot's template. Do not use this field to reconstruct the actual template mix.
 - `OSWORLD_RLVR_FUNCTIONS_ROOT` *(optional)*: directory of frozen per-task evaluator modules (`<task_id>/getters/` and `<task_id>/metrics/`). Leave unset for standard OSWorld tasks.
 - `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave all three unset for Gym's bundled harness. For an external checkout, set the root to a directory readable by every worker and supply the lowercase SHA-256 hex digests of `mm_agents/nvidia/nemotron_agent.py` and `desktop_env/execution_feedback.py`, respectively.
 - `OSWORLD_TOP_P` *(optional)*: overrides `policy.generation.top_p` (default `1.0`).

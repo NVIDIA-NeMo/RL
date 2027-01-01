@@ -127,8 +127,7 @@ For each external dataset you elect to use, you are responsible for confirming t
 
 ### Build the sandbox container
 
-Several Gym environments used by the Lightning blend, including `ns_tools` and `math_formal_lean`, execute verification tools in a sandbox container.
-Build it from the [NeMo Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+Skip this step for the shipped recipes. Gym's bundled verifiers use their own sandbox provider. If a custom recipe requires the NeMo-Skills sidecar, build its image from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git
@@ -143,8 +142,6 @@ For Slurm clusters using enroot, convert it to a `.sqsh`:
 enroot import -o nemo-skills-sandbox.sqsh \
   dockerd://nemo-skills-sandbox:latest
 ```
-
-Pass this image as `SANDBOX_CONTAINER` when launching training.
 
 ### Prepare the policy and judge models
 
@@ -170,6 +167,7 @@ Optional knobs:
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `SANDBOX_CONTAINER` | _unset_ | Optional [NeMo-Skills sidecar image](#build-the-sandbox-container) for custom recipes only |
 | `WALLTIME` | `4:00:00` | Slurm `--time` |
 | `NUM_TRAIN_NODES`, `NUM_GEN_NODES`, `NUM_GYM_NODES` | `32`, `32`, `2` | Training, policy-generation, and in-cluster Gym node counts |
 | `NRL_MAX_STEPS` | _from YAML_ | Override `grpo.max_num_steps` |
@@ -178,7 +176,7 @@ Optional knobs:
 
 ### Launch RLVR
 
-The following command launches the complete 86-node reference topology. Run it from a NeMo RL checkout located under the shared filesystem root:
+The following command launches the complete 86-node reference topology. Run it from a NeMo RL checkout located under the shared filesystem root. The recipe's `code_gen` environment grades in OpenSandbox, so the command also sets `CODE_GEN_SANDBOX_IMAGE` (the verifier image), `OPENSANDBOX_DOMAIN` (the OpenSandbox endpoint) and `OPENSANDBOX_API_KEY` (your key); see [NeMo Gym Code Generation Sandbox](../../environments.md#nemo-gym-code-generation-sandbox), which also covers running without OpenSandbox:
 
 ```bash
 export SHARED_ROOT=/shared
@@ -192,7 +190,9 @@ GENRM_MODEL=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-GenRM \
 NL2BASH_JUDGE_MODEL=Qwen/Qwen3-235B-A22B-Instruct-2507-FP8 \
 SAFETY_JUDGE_MODEL=nvidia/Nemotron-Content-Safety-Reasoning-4B \
 CONTAINER=$SHARED_ROOT/containers/nemo-rl-lightning35.sqsh \
-SANDBOX_CONTAINER=$SHARED_ROOT/containers/nemo-skills-sandbox.sqsh \
+CODE_GEN_SANDBOX_IMAGE=your-registry/code-gen-verifier:tag \
+OPENSANDBOX_DOMAIN=https://opensandbox.example.com \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=$SHARED_ROOT/cache/lightning35-rlvr \
 HF_HOME=$SHARED_ROOT/cache/huggingface \
 HF_TOKEN=$HF_TOKEN \

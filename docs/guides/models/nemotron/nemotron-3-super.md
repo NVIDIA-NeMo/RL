@@ -80,7 +80,7 @@ The RLVR stage consists of 3 sub-stages with different data blends and the SWE R
 
 ### Build sandbox container
 
-Several [Gym](https://github.com/NVIDIA-NeMo/Gym) environments used during training rely on a sandbox container for code execution, including [NeMo-Skills tools](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/ns_tools) (stateful Python execution with math verification) and [Lean4 formal proof verification](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_formal_lean). To build the sandbox container, use the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+Skip this step for the shipped recipes. Gym's bundled verifiers use their own sandbox provider. If a custom recipe requires the NeMo-Skills sidecar, build its image from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git
@@ -100,8 +100,8 @@ enroot import -o nemo-skills-sandbox.sqsh dockerd://nemo-skills-sandbox:latest
 Each stage is launched with `super_launch.sh`. Set the following variables before running:
 
 * `$DATA_DIR`: Path to the **final** `data` directory produced in [Download and prepare the data](#download-and-prepare-the-data).
-* `$SANDBOX_CONTAINER`: The sandbox container image from [Build sandbox container](#build-sandbox-container) (`.sqsh` path or registry URI).
-* `$CODE_GEN_SANDBOX_IMAGE`: *(Stage 1 only)* The `code_gen` verifier image that OpenSandbox runs. Stage 1's `code_gen` environment grades in OpenSandbox, separately from the NeMo-Skills sandbox above; see [NeMo Gym Code Generation Sandbox](../../environments.md#nemo-gym-code-generation-sandbox), which also covers running without OpenSandbox.
+* `$SANDBOX_CONTAINER`: Optional. Set this only for custom recipes that need the [NeMo-Skills sidecar](#build-sandbox-container) (`.sqsh` path or registry URI).
+* `$CODE_GEN_SANDBOX_IMAGE`: *(Stage 1 only)* The `code_gen` verifier image that OpenSandbox runs; see [NeMo Gym Code Generation Sandbox](../../environments.md#nemo-gym-code-generation-sandbox), which also covers running without OpenSandbox.
 * `$OPENSANDBOX_DOMAIN`: *(Stage 1 only)* The OpenSandbox endpoint, for example `https://opensandbox.example.com`.
 * `$OPENSANDBOX_API_KEY`: *(Stage 1 only)* Your OpenSandbox access key.
 * `$PERSISTENT_CACHE`: Path to a directory used to store caches for vLLM and FlashInfer.
@@ -125,7 +125,6 @@ MODEL_PATH=/path/to/sft_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlvr1/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr1/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
 OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
 OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
@@ -145,7 +144,6 @@ MODEL_PATH=/path/to/rlvr1_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlvr2/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr2/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
 OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
 OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
@@ -165,7 +163,6 @@ MODEL_PATH=/path/to/rlvr2_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlvr3/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr3/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
 OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
 OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
@@ -187,7 +184,6 @@ MODEL_PATH=/path/to/rlvr3_checkpoint \
 TRAIN_PATH=$DATA_DIR/swe1/train-split.jsonl \
 VAL_PATH=$DATA_DIR/swe1/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -222,7 +218,6 @@ MODEL_PATH=/path/to/swe1_checkpoint \
 TRAIN_PATH=$DATA_DIR/swe2/train-split.jsonl \
 VAL_PATH=$DATA_DIR/swe2/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -239,7 +234,6 @@ MODEL_PATH=/path/to/swe2_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlhf/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlhf/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
-SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \

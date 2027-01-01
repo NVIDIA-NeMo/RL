@@ -132,7 +132,7 @@ cd RL
 
 ## Build the sandbox container
 
-Several [Gym](https://github.com/NVIDIA-NeMo/Gym) environments used during training (notably `ns_tools` for stateful Python execution with math verification, and `math_formal_lean` for Lean4 proof verification) rely on a sandbox container. Build it from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+Skip this step for the shipped recipes. Gym's bundled verifiers use their own sandbox provider. If a custom recipe requires the NeMo-Skills sidecar, build its image from the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git
@@ -161,7 +161,10 @@ Set the following before each `bash examples/nemo_gym/nemotron-3-ultra/ultra_lau
 | `TRAIN_PATH` | Training data JSONL. |
 | `VAL_PATH` | Validation data JSONL. |
 | `CONTAINER` | NeMo RL container image (`.sqsh` path or registry image URI). |
-| `SANDBOX_CONTAINER` | Sandbox image from [Build the sandbox container](#build-the-sandbox-container). |
+| `SANDBOX_CONTAINER` | _Optional._ Set this only for custom recipes that need the [NeMo-Skills sidecar](#build-the-sandbox-container). |
+| `CODE_GEN_SANDBOX_IMAGE` | *(Student RLVR and MOPD)* The `code_gen` verifier image that OpenSandbox runs; see [NeMo Gym Code Generation Sandbox](environments.md#nemo-gym-code-generation-sandbox), which also covers running without OpenSandbox. |
+| `OPENSANDBOX_DOMAIN` | *(Student RLVR and MOPD)* The OpenSandbox endpoint, for example `https://opensandbox.example.com`. |
+| `OPENSANDBOX_API_KEY` | *(Student RLVR and MOPD)* Your OpenSandbox access key. |
 | `PERSISTENT_CACHE` | Directory on a shared filesystem (e.g. Lustre) where vLLM/Triton/Inductor compile caches are persisted across runs. |
 | `EXTRA_MOUNTS` | Comma-separated `host:container` mount pairs for any shared filesystems holding your data, model checkpoints, and `PERSISTENT_CACHE` (e.g. `EXTRA_MOUNTS=/lustre:/lustre,/scratch:/scratch`). |
 | `SLURM_PARTITION`, `SLURM_ACCOUNT` | Your SLURM cluster credentials. |
@@ -227,7 +230,8 @@ NUM_GEN_NODES=172 \
 NUM_GYM_NODES=4 \
 BASE_LOG_DIR=/lustre/path/to/ray_logs \
 EXP_NAME=... CONFIG_PATH=... MODEL_PATH=... TRAIN_PATH=... VAL_PATH=... \
-CONTAINER=... SANDBOX_CONTAINER=... PERSISTENT_CACHE=... \
+CONTAINER=... PERSISTENT_CACHE=... \
+CODE_GEN_SANDBOX_IMAGE=... OPENSANDBOX_DOMAIN=... OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 SLURM_PARTITION=$SLURM_PARTITION SLURM_ACCOUNT=$SLURM_ACCOUNT \
 SAFETY_JUDGE_MODEL=nvidia/Nemotron-Content-Safety-Reasoning-4B \
 bash examples/nemo_gym/nemotron-3-ultra/ultra_launch.sh
@@ -262,7 +266,9 @@ MODEL_PATH=/path/to/ultra_sft_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlvr1.train.jsonl \
 VAL_PATH=$DATA_DIR/rlvr1.val.jsonl \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
+CODE_GEN_SANDBOX_IMAGE=your-registry/code-gen-verifier:tag \
+OPENSANDBOX_DOMAIN=https://opensandbox.example.com \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -289,7 +295,9 @@ MODEL_PATH=/path/to/ultra_sft_checkpoint \
 TRAIN_PATH=$DATA_DIR/rlvr2.train.jsonl \
 VAL_PATH=$DATA_DIR/rlvr2.val.jsonl \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
+CODE_GEN_SANDBOX_IMAGE=your-registry/code-gen-verifier:tag \
+OPENSANDBOX_DOMAIN=https://opensandbox.example.com \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -335,7 +343,6 @@ NUM_GEN_NODES=28 \
 NUM_GYM_NODES=20 \
 ENABLE_MTP_INFERENCE=1 \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -371,7 +378,6 @@ NUM_GEN_NODES=28 \
 NUM_GYM_NODES=20 \
 ENABLE_MTP_INFERENCE=1 \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -387,7 +393,7 @@ This is the teacher referred to as `NRL_CHAT_TEACHER1` / `NRL_RLHF_TEACHER` in t
 
 ### Reasoning Teacher
 
-General reasoning teacher. The training data subsamples an RLVR blend, where every prompt is graded by the `equivalence_llm_judge` agent (LLM-judge equivalence over freeform short answers). The output checkpoint serves the `code_gen`, `ns_tools`, `math_with_judge`, `equivalence_llm_judge`, and `mcqa` agent slots in MOPD — one checkpoint, many roles.
+General reasoning teacher. The training data subsamples an RLVR blend, where every prompt is graded by the `equivalence_llm_judge` agent (LLM-judge equivalence over freeform short answers). The output checkpoint serves the `code_gen`, `math_with_judge`, `equivalence_llm_judge`, and `mcqa` agent slots in MOPD — one checkpoint, many roles.
 
 **Config:** `examples/nemo_gym/nemotron-3-ultra/reasoning_teacher.yaml`
 - TP=8, EP=32, CP=8, PP=1 (half the expert parallelism of Student RLVR)
@@ -408,7 +414,6 @@ NUM_TRAIN_NODES=64 \
 NUM_GEN_NODES=54 \
 NUM_GYM_NODES=10 \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -516,7 +521,6 @@ NUM_GEN_NODES=64 \
 NUM_GYM_NODES=0 \
 SIF_DIR=/path/to/sif/images \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -544,7 +548,7 @@ Multi-Teacher On-Policy Distillation. The Student RLVR output is the student; ea
 | `general` | Student RLVR output | `lc_judge_simple_agent`, fallback for unset slots below |
 | `rlhf` | RLHF Teacher | `genrm_simple_agent`, `genrm_simple_agent_reasoning_off` |
 | `ifbench` | IFBench Teacher | `instruction_following_simple_agent`, `abstention_simple_agent`, `multichallenge_simple_agent` |
-| `reasoning` | Reasoning Teacher | `math_with_judge_simple_agent`, `equivalence_llm_judge_simple_agent`, `mcqa_simple_agent`, `ns_tools_simple_agent`, `code_gen_simple_agent` |
+| `reasoning` | Reasoning Teacher | `math_with_judge_simple_agent`, `equivalence_llm_judge_simple_agent`, `mcqa_simple_agent`, `code_gen_simple_agent` |
 | `swe` | SWE Teacher | all `swe_pivot_*`, `terminal_multi_harness_{opencode,agent006,codex}`, `droid_pivot_*`, `structured_outputs_v3_simple_agent`, `freeform_formatting_simple_agent`, `citation_format_simple_agent` |
 
 ### Launch
@@ -570,7 +574,9 @@ NRL_IFBENCH_TEACHER_PATH=/path/to/ifbench_teacher_output \
 NRL_REASONING_TEACHER_PATH=/path/to/reasoning_teacher_output \
 NRL_SWE_TEACHER_PATH=/path/to/swe_teacher_output \
 CONTAINER=/path/to/nemo-rl-container \
-SANDBOX_CONTAINER=/path/to/nemo-skills-sandbox.sqsh \
+CODE_GEN_SANDBOX_IMAGE=your-registry/code-gen-verifier:tag \
+OPENSANDBOX_DOMAIN=https://opensandbox.example.com \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=/path/to/persistent/cache \
 EXTRA_MOUNTS=/lustre:/lustre \
 SLURM_PARTITION=$SLURM_PARTITION \

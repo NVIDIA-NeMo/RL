@@ -797,10 +797,21 @@ EOF
 # Use the default prebuilt CUDA wheel at Gym's pinned version so Gym's venvs share
 # RL's torch/nvidia stack. UV_TORCH_BACKEND keeps torch on the same CUDA backend.
 ARG NEMO_GYM_CUDA=cu130
-ARG NEMO_GYM_VLLM_VERSION=0.33.0
+ARG NEMO_GYM_VLLM_VERSION
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 if [[ -n "${NEMO_GYM_PREFETCH_CONFIGS:-}" ]]; then
+    if [[ ! -v NEMO_GYM_VLLM_VERSION ]]; then
+        NEMO_GYM_VLLM_VERSION="$(python - <<'PY'
+import tomllib
+
+with open("3rdparty/Gym-workspace/Gym/pyproject.toml", "rb") as project:
+    extras = tomllib.load(project)["project"]["optional-dependencies"]
+(pin,) = (req for req in extras["vllm"] if req.startswith("vllm=="))
+print(pin.removeprefix("vllm=="))
+PY
+)"
+    fi
     # ether0 imports rdkit, whose bundled cairo links these libraries. The dry run below
     # starts ether0, and so does every job that runs it, but the base stage has no X11
     # libraries. swe_agents' `playwright install --with-deps` adds them only sometimes, and

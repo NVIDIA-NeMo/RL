@@ -122,7 +122,12 @@ from tests.unit.experience.test_rollouts import (
     rollout_cluster,  # noqa: F401
     rollout_tokenizer,  # noqa: F401
 )
-from tests.unit.osworld_gym_contract import GYM_ROOT, load_legacy_identity_contract
+from tests.unit.osworld_gym_contract import (
+    AGENTENV_CONFIG,
+    GYM_ROOT,
+    load_agentenv_recipe,
+    load_legacy_identity_contract,
+)
 from tests.unit.test_envs import MultiStepCalcMetadata
 
 
@@ -4010,13 +4015,10 @@ class TestGenerateForFinalizationFlow:
         from tests.unit.data_plane.token_capture_test_fixtures import (
             build_fixture_artifacts,
         )
-        from tests.unit.single_controller.test_osworld_v1_recipe import (
-            _load_agentenv_recipe,
-        )
 
         # A stale operator setting must not turn off the same-state guarantee.
         monkeypatch.setenv("OSWORLD_FORK_ROLLOUT_GROUPS", "false")
-        config, gym = _load_agentenv_recipe(monkeypatch)
+        config, gym = load_agentenv_recipe(AGENTENV_CONFIG, monkeypatch)
         name = "osworld_nano_omni_agent"
         settings = gym[name].responses_api_agents.osworld_agent
         agent = osworld.OSWorldAgent(
