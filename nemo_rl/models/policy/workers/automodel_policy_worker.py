@@ -930,7 +930,11 @@ class AutomodelPolicyWorkerImpl(
         self._rollout_num_gpus_per_engine = num_gpus_per_engine
 
     def _make_loss_post_processor(
-        self, loss_fn: LossFunction, *, draft_runtime: Optional[Any]
+        self,
+        loss_fn: LossFunction,
+        *,
+        draft_runtime: Optional[Any],
+        prepare_fn: Optional[Callable[..., Any]] = None,
     ) -> LossPostProcessor:
         """Build the loss post-processor shared by ``train`` and the SC step."""
         return LossPostProcessor(
@@ -941,9 +945,53 @@ class AutomodelPolicyWorkerImpl(
             dp_size=self.dp_size,
             enable_seq_packing=self.enable_seq_packing,
             sampling_params=self.sampling_params,
+            prepare_fn=prepare_fn,
             draft_runtime=draft_runtime,
             tp_mesh=self.tp_mesh,
         )
+
+    def _make_logprobs_post_processor(self) -> LogprobsPostProcessor:
+        """Build the post-processor used for policy likelihoods."""
+        return LogprobsPostProcessor(
+            cfg=self.cfg,
+            enable_seq_packing=self.enable_seq_packing,
+            sampling_params=self.sampling_params,
+        )
+
+    def _logprobs_for_microbatch(
+        self,
+        processed_mb: ProcessedMicrobatch,
+        post_processing_fn: LogprobsPostProcessor,
+        *,
+        sequence_dim: int,
+        router_replay_gates: Optional[list[Any]],
+    ) -> torch.Tensor:
+        """Score one processed microbatch."""
+        prepared = prepare_model_forward(
+            self.model,
+            processed_mb.processed_inputs,
+            device_mesh=self.device_mesh,
+            cp_size=self.cp_size,
+            padding_token_id=self.tokenizer.pad_token_id or 0,
+            allow_flash_attn_args=self.allow_flash_attn_args,
+        )
+        replay_context = microbatch_replay_context(
+            router_replay_gates, processed_mb, cp_sharder=prepared.cp_sharder
+        )
+        with (
+            replay_context,
+            prepared.model_context_factory(),
+            self._autocast_context(),
+        ):
+            token_logprobs, _metrics, _ = forward_with_post_processing_fn(
+                model=self.model,
+                prepared=prepared,
+                post_processing_fn=post_processing_fn,
+                processed_mb=processed_mb,
+                sampling_params=self.sampling_params,
+                sequence_dim=sequence_dim,
+            )
+        return token_logprobs
 
     def _forward_backward(
         self,
@@ -1579,11 +1627,7 @@ class AutomodelPolicyWorkerImpl(
         self.model.eval()
 
         # Create logprobs post-processor
-        logprobs_post_processor = LogprobsPostProcessor(
-            cfg=self.cfg,
-            enable_seq_packing=self.enable_seq_packing,
-            sampling_params=self.sampling_params,
-        )
+        logprobs_post_processor = self._make_logprobs_post_processor()
 
         if self.pipeline is not None:
             return_data = BatchedDataDict[LogprobOutputSpec]()
@@ -1609,35 +1653,14 @@ class AutomodelPolicyWorkerImpl(
             )
 
             for batch_idx, processed_mb in enumerate(processed_iterator):
-                processed_inputs = processed_mb.processed_inputs
-                prepared = prepare_model_forward(
-                    self.model,
-                    processed_inputs,
-                    device_mesh=self.device_mesh,
-                    cp_size=self.cp_size,
-                    padding_token_id=self.tokenizer.pad_token_id or 0,
-                    allow_flash_attn_args=self.allow_flash_attn_args,
-                )
-
-                replay_context = microbatch_replay_context(
-                    self._router_replay_gates if require_router_replay else None,
+                token_logprobs = self._logprobs_for_microbatch(
                     processed_mb,
-                    cp_sharder=prepared.cp_sharder,
+                    logprobs_post_processor,
+                    sequence_dim=sequence_dim,
+                    router_replay_gates=(
+                        self._router_replay_gates if require_router_replay else None
+                    ),
                 )
-                with (
-                    replay_context,
-                    prepared.model_context_factory(),
-                    self._autocast_context(),
-                ):
-                    # Use forward_with_post_processing_fn for forward pass and post-processing
-                    token_logprobs, _metrics, _ = forward_with_post_processing_fn(
-                        model=self.model,
-                        prepared=prepared,
-                        post_processing_fn=logprobs_post_processor,
-                        processed_mb=processed_mb,
-                        sampling_params=self.sampling_params,
-                        sequence_dim=sequence_dim,
-                    )
 
                 # skip keeping the logprobs for the dummy batches
                 if batch_idx >= iterator_len:

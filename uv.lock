@@ -57,6 +57,7 @@ conflicts = [[
 members = [
     "flow-grpo",
     "nemo-rl",
+    "nemo-rl-gdpo",
     "template-project",
 ]
 constraints = [
@@ -4591,6 +4592,21 @@ test = [
     { name = "pytest-cov" },
     { name = "pytest-shard" },
     { name = "pytest-testmon" },
+    { name = "pytest-timeout" },
+]
+
+[[package]]
+name = "nemo-rl-gdpo"
+version = "0.1.0"
+source = { editable = "research/gdpo" }
+dependencies = [
+    { name = "nemo-rl" },
+]
+
+[package.dev-dependencies]
+test = [
+    { name = "pytest" },
+    { name = "pytest-cov" },
     { name = "pytest-timeout" },
 ]
 

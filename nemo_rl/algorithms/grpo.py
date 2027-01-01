@@ -641,6 +641,10 @@ def setup(
     dataset: AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
     processor: Optional[AutoProcessor] = None,
+    generation_factory: Optional[
+        Callable[[PolicyConfig, ColocatablePolicyInterface], GenerationInterface]
+    ] = None,
+    generation_logprobs_available: bool = True,
 ) -> tuple[
     ColocatablePolicyInterface,
     Optional[GenerationInterface],
@@ -795,6 +799,7 @@ def setup(
     loss_fn = ClippedPGLossFn(
         loss_config,
         use_fused_linear_logprobs=use_fused_linear_logprobs,
+        generation_logprobs_available=generation_logprobs_available,
         seq_logprob_error_threshold=grpo_config.seq_logprob_error_threshold,
     )
     _restore_adaptive_loss_state(loss_fn, grpo_save_state)
@@ -910,6 +915,7 @@ def setup(
             num_gpus_per_node=policy_gpus_per_node,
             max_colocated_worker_groups=1
             if generation_config["backend"] == "megatron"
+            or generation_factory is not None
             else 2,
             port_range_low=cluster_config.master_port_range_low,
             port_range_high=cluster_config.master_port_range_high,
@@ -1364,8 +1370,25 @@ def setup(
 
         return policy_generation, policy
 
-    # Handle generation-specific setup
-    if backend == "megatron":
+    # Handle generation-specific setup. A caller-supplied factory lets research
+    # projects plug in their own generation backend.
+    if generation_factory is not None:
+        assert colocated_inference, (
+            "Custom generation factories currently require colocated generation."
+        )
+        policy, policy_time = init_policy()
+        setup_timing_metrics.policy_init_time_s = policy_time
+        generation_t0 = time.perf_counter()
+        policy_generation = generation_factory(policy_config, policy)
+        setup_timing_metrics.generation_init_time_s = (
+            time.perf_counter() - generation_t0
+        )
+        print(
+            f"  ✓ Using custom {backend} generation with {policy_config['model_name']}",
+            flush=True,
+        )
+
+    elif backend == "megatron":
         if enable_nemo_gym:
             print(
                 "  ⚡ Reserving the Megatron server address for overlapped NeMo Gym init",
@@ -3887,7 +3910,8 @@ def _grpo_train_impl(
                     del extra_multimodal_data
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
-                if skip_prev_logprobs:
+                # and real generation logprobs
+                if skip_prev_logprobs or not loss_fn.generation_logprobs_available:
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.
@@ -5697,7 +5721,8 @@ def async_grpo_train(
                     del logprob_data
 
                 # Separate-pass seq-level metrics/masking require real prev_logprobs
-                if skip_prev_logprobs:
+                # and real generation logprobs
+                if skip_prev_logprobs or not loss_fn.generation_logprobs_available:
                     # In-loss filtering reports counts through all_mb_metrics.
                     # Use {} so placeholder zeros cannot overwrite those counts
                     # when seq_logprob_error_metrics is merged after training.
