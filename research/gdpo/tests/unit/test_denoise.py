@@ -16,11 +16,14 @@
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from gdpo.denoise import (
     block_denoise,
     build_canvas,
     context_capped_generation_lengths,
     get_num_transfer_tokens,
+    sync_generation_width,
     unpack_generations,
 )
 
@@ -574,3 +577,61 @@ class TestUnpackGenerations:
         assert out["generation_lengths"].tolist() == [4, 4]
         assert out["output_ids"][0, :7].tolist() == [5, 6, 7, 3, 3, 3, 3]
         assert out["output_ids"][1, :6].tolist() == [8, 9, 3, 3, 3, 3]
+
+
+def _count_denoising_forwards(rank, world_size, init_file, forward_counts):
+    """Denoise one row whose context budget differs per rank."""
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+    )
+    try:
+        # Rank 0 has a full budget; rank 1's prompt leaves no room to generate.
+        input_ids = torch.full((1, 8), 5)
+        input_lengths = torch.tensor([2 if rank == 0 else 8])
+        generation_lengths = context_capped_generation_lengths(
+            input_lengths,
+            configured_max_new_tokens=6,
+            max_sequence_length=8,
+            block_length=2,
+        )
+        canvas, attention_mask = build_canvas(
+            input_ids,
+            input_lengths,
+            gen_length=generation_lengths,
+            mask_id=MASK_ID,
+            pad_id=PAD_ID,
+            generation_width=sync_generation_width(generation_lengths, dp_group=None),
+        )
+
+        def logits_fn(ids, mask):
+            forward_counts[rank] += 1
+            return constant_logits_fn(3)(ids, mask)
+
+        denoised = block_denoise(
+            logits_fn,
+            canvas,
+            attention_mask,
+            gen_start=8,
+            mask_id=MASK_ID,
+            steps=7,
+            block_length=2,
+        )
+        budget = int(generation_lengths.item())
+        assert (denoised[0, 8 : 8 + budget] == 3).all()
+        assert (denoised[0, 8 + budget :] == PAD_ID).all()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_every_rank_runs_the_same_number_of_denoising_forwards(tmp_path):
+    """Each FSDP forward is collective, so a rank that stops early hangs the rest."""
+    forward_counts = mp.get_context("spawn").Array("i", 2)
+    mp.spawn(
+        _count_denoising_forwards,
+        args=(2, str(tmp_path / "init"), forward_counts),
+        nprocs=2,
+    )
+    assert list(forward_counts) == [6, 6]

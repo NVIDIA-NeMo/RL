@@ -15,7 +15,7 @@
 
 Every function here is pure tensor math parameterized by a ``logits_fn``
 callable, so the sampler can be exercised on CPU with a stub model. The Ray
-worker that supplies the real forward pass lives in ``dllm_worker.py``.
+worker that supplies the real forward pass lives in ``worker.py``.
 
 The schedule follows LLaDA (https://github.com/ML-GSAI/LLaDA) as used by GDPO
 (https://arxiv.org/abs/2510.08554): the generation region is split into blocks
@@ -49,6 +49,23 @@ def context_capped_generation_lengths(
     return capped - capped.remainder(block_length)
 
 
+def sync_generation_width(
+    generation_lengths: torch.Tensor,
+    *,
+    dp_group: Optional[torch.distributed.ProcessGroup],
+) -> int:
+    """Returns the widest generation budget across the data-parallel ranks.
+
+    The width sets the number of denoising forwards, which must match on every
+    rank because each FSDP forward is collective.
+    """
+    width = generation_lengths.max()
+    torch.distributed.all_reduce(
+        width, op=torch.distributed.ReduceOp.MAX, group=dp_group
+    )
+    return int(width.item())
+
+
 def get_num_transfer_tokens(mask_index: torch.Tensor, steps: int) -> torch.Tensor:
     """Splits each row's masked positions into a per-step unmasking budget.
 
@@ -80,6 +97,7 @@ def build_canvas(
     gen_length: int | torch.Tensor,
     mask_id: int,
     pad_id: int,
+    generation_width: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Builds the left-padded denoising canvas from a right-padded prompt batch.
 
@@ -98,10 +116,12 @@ def build_canvas(
             for the canvas and pad each shorter row's unused suffix.
         mask_id: Token id of ``[MASK]``.
         pad_id: Token id to write into the inert left padding.
+        generation_width: Width of the generation region, at least the largest
+            ``gen_length``. Defaults to that largest length.
 
     Returns:
-        A tuple of the ``[B, P + gen_length]`` canvas and its matching
-        ``[B, P + gen_length]`` attention mask.
+        A tuple of the ``[B, P + generation_width]`` canvas and its matching
+        ``[B, P + generation_width]`` attention mask.
     """
     batch_size, prompt_width = input_ids.shape
     device = input_ids.device
@@ -117,12 +137,12 @@ def build_canvas(
 
     if isinstance(gen_length, torch.Tensor):
         generation_lengths = gen_length.to(device).view(batch_size, 1)
-        generation_width = int(generation_lengths.max().item())
     else:
-        generation_width = gen_length
         generation_lengths = torch.full(
-            (batch_size, 1), generation_width, dtype=torch.long, device=device
+            (batch_size, 1), gen_length, dtype=torch.long, device=device
         )
+    if generation_width is None:
+        generation_width = int(generation_lengths.max().item())
 
     generation_positions = torch.arange(generation_width, device=device).view(
         1, generation_width

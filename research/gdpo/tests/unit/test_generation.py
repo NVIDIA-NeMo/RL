@@ -21,6 +21,9 @@ from gdpo.generation import AutomodelGeneration
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
+PAD_ID = 7
+
+
 class FakeWorkerGroup:
     """Records the sharded dispatch and replays canned per-worker results."""
 
@@ -68,6 +71,7 @@ def make_backend(data_parallel_size=2, results=None, max_new_tokens=64):
             "stop_token_ids": None,
             "stop_strings": None,
             "colocated": {"enabled": True},
+            "_pad_token_id": PAD_ID,
         }
     }
     policy = FakePolicy(data_parallel_size, results)
@@ -137,6 +141,23 @@ class TestGenerate:
         out = backend.generate(make_input())
         assert out["output_ids"].shape[0] == 4
         assert out["generation_lengths"].shape[0] == 4
+
+    def test_an_uneven_batch_gives_every_rank_the_same_number_of_rows(self):
+        """FSDP forwards are collective, so no rank may run out of rows."""
+        backend, policy = make_backend(data_parallel_size=2)
+        out = backend.generate(make_input(batch_size=3))
+        shards = policy.worker_group.calls[0]["data"]
+        assert [shard.size for shard in shards] == [2, 2]
+        assert out["output_ids"].tolist() == [
+            [0, 1, 2, 3],
+            [4, 5, 6, 7],
+            [100, 101, 102, 103],
+        ]
+
+    def test_worker_outputs_are_padded_with_the_pad_token(self):
+        backend, _ = make_backend(results=[make_output(2), make_output(2, width=5)])
+        out = backend.generate(make_input())
+        assert out["output_ids"][:2, 4].tolist() == [PAD_ID, PAD_ID]
 
     def test_a_single_data_parallel_rank_still_shards(self):
         backend, policy = make_backend(data_parallel_size=1, results=[make_output(4)])

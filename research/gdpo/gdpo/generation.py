@@ -108,6 +108,12 @@ class AutomodelGeneration(GenerationInterface):
         """
         # Sequence packing and dynamic batching are rejected for dLLM policies
         # (see validate_gdpo_config), so a plain data-parallel split is enough.
+        # FSDP forwards are collective, so every rank needs rows to denoise. Repeat
+        # the first row to fill an uneven batch and drop the copies afterwards.
+        num_samples = data.size
+        num_padding = -num_samples % self._policy.data_parallel_size
+        if num_padding > 0:
+            data = data.select_indices(list(range(num_samples)) + [0] * num_padding)
         sharded_data = data.shard_by_batch_size(
             self._policy.data_parallel_size, batch_size=None
         )
@@ -120,9 +126,11 @@ class AutomodelGeneration(GenerationInterface):
             output_is_replicated=["context_parallel", "tensor_parallel"],
             common_kwargs={"greedy": greedy, "seed": seed},
         )
-        return BatchedDataDict.from_batches(
-            self._policy.worker_group.get_all_worker_results(futures)
+        outputs = BatchedDataDict.from_batches(
+            self._policy.worker_group.get_all_worker_results(futures),
+            pad_value_dict={"output_ids": self.cfg["_pad_token_id"]},
         )
+        return outputs.slice(0, num_samples) if num_padding > 0 else outputs
 
     def prepare_for_generation(self, *args: Any, **kwargs: Any) -> bool:
         """Returns success: the training weights are already resident."""
