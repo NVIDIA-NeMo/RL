@@ -1960,6 +1960,70 @@ def test_refit_dequantizes_with_metadata_before_selecting_hf_view(
         member_views.assert_not_called()
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize("num_experts", [1, 3])
+@pytest.mark.parametrize("noncontiguous", [False, True])
+@pytest.mark.parametrize(
+    ("proj", "split_dim", "split_index"),
+    [
+        ("gate_proj", -2, 0),
+        ("up_proj", 0, 1),
+        ("gate_proj", -1, 0),
+        ("up_proj", 1, 1),
+        ("down_proj", None, 0),
+    ],
+)
+def test_megatron_refit_unquantized_group_preserves_projection_values(
+    dtype: torch.dtype,
+    num_experts: int,
+    noncontiguous: bool,
+    proj: str,
+    split_dim: int | None,
+    split_index: int,
+) -> None:
+    # Keep the optional Megatron imports local to this mcore test.
+    from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+
+    import nemo_rl.models.policy.workers.megatron_policy_worker as worker_module
+
+    sources = tuple(
+        torch.arange(24, dtype=dtype).reshape(6, 4) + index * 32
+        for index in range(num_experts)
+    )
+    if noncontiguous:
+        sources = tuple(source.t() for source in sources)
+    prefix = "model.layers.0.mlp.experts"
+    members = [
+        worker_module.MegatronReshardParamSpecCollection._default_param_spec(
+            source,
+            LocalHFParamSpec(
+                f"{prefix}.{index}.{proj}.weight",
+                split_dim,
+                split_index,
+                1 if split_dim is None else 2,
+            ),
+        )
+        for index, source in enumerate(sources)
+    ]
+    grouped = worker_module.MegatronReshardParamSpecCollection._grouped_expert_spec(
+        proj, f"{prefix}.{proj}.weight", {(prefix, proj): members}
+    )
+    for _ in range(2):
+        logical = torch.stack(sources)
+        expected = (
+            logical
+            if split_dim is None
+            else logical.chunk(2, dim=split_dim % sources[0].ndim + 1)[split_index]
+        )
+        result = grouped.materialize().buf
+        assert result.dtype == grouped.wire_dtype == dtype
+        assert result.shape == expected.shape
+        assert result.is_contiguous()
+        assert torch.equal(result, expected)
+        for source in sources:
+            source.add_(1)
+
+
 def test_megatron_refit_quantized_hooks_read_current_fused_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
