@@ -32,6 +32,7 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
+    is_blockwise_fp8_param_storage,
     is_megatron_enabled,
     uses_async_rollouts,
 )
@@ -459,6 +460,23 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    quantization = sglang.get("quantization")
+    policy = get_policy_config(config)
+
+    # quantized weight refit
+    if quantization and quantization["scheme"] == "mxfp8" and policy is not None:
+        megatron = policy.get("megatron_cfg")
+        if not is_megatron_enabled(megatron):
+            raise_unsupported_feature(
+                feature="SGLang MXFP8 weight refit",
+                condition="training without a Megatron policy",
+                suggestion="use Megatron or set policy.generation.sglang_cfg.quantization.scheme=bf16 for Automodel.",
+            )
+        if is_blockwise_fp8_param_storage(megatron.get("fp8_cfg")):
+            raise_unsupported_feature(
+                feature="SGLang MXFP8 refit from blockwise FP8 weights",
+                suggestion="set policy.megatron_cfg.fp8_cfg.fp8_param=false.",
+            )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor

@@ -22,7 +22,7 @@ import warnings
 from datetime import timedelta
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, cast
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Literal, Optional, cast
 
 import torch
 import torch.distributed as dist
@@ -873,26 +873,42 @@ def materialize_refit_tensor(tensor: torch.Tensor) -> torch.Tensor:
 def iter_named_tensor_buckets(
     params_generator: Iterable[tuple[str, torch.Tensor]],
     buffer_size_bytes: int,
-) -> "Iterable[list[tuple[str, torch.Tensor]]]":
+) -> Iterator[list[tuple[str, torch.Tensor]]]:
     """Group ``(name, tensor)`` pairs into buckets of at most ``buffer_size_bytes``.
 
     Waits on async DTensor redistributes (``.wait()``) before sizing, so the
     yielded tensors are always materialized and safe to serialize.
     """
+    yield from iter_named_tensor_group_buckets(
+        ([(name, tensor)] for name, tensor in params_generator),
+        buffer_size_bytes=buffer_size_bytes,
+    )
+
+
+def iter_named_tensor_group_buckets(
+    named_tensor_groups: Iterable[Iterable[tuple[str, torch.Tensor]]],
+    buffer_size_bytes: int,
+) -> Iterator[list[tuple[str, torch.Tensor]]]:
+    """Bucket tensor groups without splitting companions from one source tensor."""
     if buffer_size_bytes <= 0:
         raise ValueError(f"buffer_size_bytes must be positive, got {buffer_size_bytes}")
 
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
-    for name, tensor in params_generator:
-        tensor = materialize_refit_tensor(tensor)
-        tensor_size = tensor.numel() * tensor.element_size()
-        if bucket and bucket_size + tensor_size > buffer_size_bytes:
+    for named_tensor_group in named_tensor_groups:
+        materialized_group: list[tuple[str, torch.Tensor]] = []
+        group_size = 0
+        for name, tensor in named_tensor_group:
+            tensor = materialize_refit_tensor(tensor)
+            materialized_group.append((name, tensor))
+            group_size += tensor.numel() * tensor.element_size()
+
+        if bucket and bucket_size + group_size > buffer_size_bytes:
             yield bucket
             bucket = []
             bucket_size = 0
-        bucket.append((name, tensor))
-        bucket_size += tensor_size
+        bucket.extend(materialized_group)
+        bucket_size += group_size
 
     if bucket:
         yield bucket
