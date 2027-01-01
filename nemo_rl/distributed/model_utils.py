@@ -1175,6 +1175,7 @@ def from_parallel_logits_to_logprobs(
     cp_group: Optional[torch.distributed.ProcessGroup] = None,
     chunk_size: Optional[int] = None,
     sampling_params: Optional[TrainingSamplingParams] = None,
+    reuse_logits_storage: bool = False,
 ) -> torch.Tensor:
     """Get log probabilities from TP+CP sharded vocab logits.
 
@@ -1190,6 +1191,10 @@ def from_parallel_logits_to_logprobs(
         cp_group (torch.distributed.ProcessGroup, optional): Context parallelism process group. Defaults to None.
         chunk_size (int, optional): Sequence dimension chunk size for computing the log probabilities.
         sampling_params (TrainingSamplingParams, optional): Sampling parameters for Top-k/Top-p filtering and temperature scaling.
+        reuse_logits_storage (bool): Let the chunked path write its grad into
+            the logits' storage. After backward the logits tensor holds the grad,
+            so reading it as logits afterwards gives wrong values. Only for callers
+            whose logits have no other consumer.
 
     Returns:
         torch.Tensor: Log probabilities tensor with shape [batch_size, seq_len-1].
@@ -1240,6 +1245,7 @@ def from_parallel_logits_to_logprobs(
                 chunk_size,
                 tp_group,
                 inference_only,
+                reuse_logits_storage,
             ).contiguous()
         else:
             logprobs: torch.Tensor = DistributedLogprob.apply(  # type: ignore
@@ -1831,6 +1837,7 @@ def get_next_token_logprobs_from_logits(
     sampling_params: Optional[TrainingSamplingParams] = None,
     chunk_size: Optional[int] = None,
     cp_sharder: Optional["ContextParallelSharder"] = None,
+    reuse_logits_storage: bool = False,
 ) -> torch.Tensor:
     """Compute token log-probabilities from logits, handling parallel and non-parallel cases.
 
@@ -1853,6 +1860,10 @@ def get_next_token_logprobs_from_logits(
             forward's model batch; set only when cp_size > 1. When set,
             ``next_token_logits`` is this rank's CP-local shard and the
             sharder owns the sequence layout.
+        reuse_logits_storage: Let the chunked logprob write its grad into the
+            logits' storage. Takes effect only on the chunked vocab-parallel
+            path without top-k/top-p and without ``cp_sharder``; the logits
+            must have no other consumer.
 
     Returns:
         Token log-probabilities of shape [batch_size, seq_len - 1]
@@ -1891,6 +1902,7 @@ def get_next_token_logprobs_from_logits(
             cp_group=context_parallel_group,
             sampling_params=sampling_params,
             chunk_size=chunk_size,
+            reuse_logits_storage=reuse_logits_storage and keeps_logits_dtype,
         )
         # slice off to the correct length to remove potential CP padding
         logprobs = logprobs[:, : input_ids.shape[1] - 1]

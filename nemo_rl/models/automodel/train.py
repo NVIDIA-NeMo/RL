@@ -807,6 +807,23 @@ class LossPostProcessor:
             if self.tp_mesh is not None and self.tp_mesh.size() == 1:
                 local_vocab_group = self.tp_mesh.get_group()
 
+        # Only the unpacked, non-CP chunked kernel can reuse the logits' storage: CP drops
+        # the flag, and packed sequences share one logits tensor. Fail rather than misbehave.
+        automodel = self.cfg.get("automodel_cfg")
+        reuse_logits_storage = bool(automodel and automodel.get("reuse_logits_storage"))
+        if reuse_logits_storage and (
+            local_vocab_group is None
+            or token_layout is not None
+            or self.enable_seq_packing
+        ):
+            raise ValueError(
+                "automodel_cfg.reuse_logits_storage=true needs the chunked logprob "
+                "kernel, which this loss does not use: it takes a LOGPROB loss, a "
+                "positive logprob_chunk_size, no top-k/top-p, unsharded logits, "
+                "a size-1 tensor-parallel mesh, no context parallelism and no "
+                "sequence packing. Set reuse_logits_storage=false."
+            )
+
         # Wrap prepare_loss_input with sampling_params
         prepare_loss_input_wrapped = partial(
             prepare_loss_input,
@@ -818,6 +835,7 @@ class LossPostProcessor:
                 self.cp_mesh.get_group() if self.cp_size > 1 else None
             ),
             cp_sharder=token_layout,
+            reuse_logits_storage=reuse_logits_storage,
         )
         # Wrap loss function for sequence packing if needed
         if self.enable_seq_packing:

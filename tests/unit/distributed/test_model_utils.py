@@ -2618,6 +2618,45 @@ def test_packed_logits_reuse_follows_the_flag_and_chunking(
     assert seen == [reuse and chunk_size is not None]
 
 
+@pytest.mark.parametrize(
+    "reuse,chunk_size", [(False, 3), (True, 3), (True, None)], ids=str
+)
+def test_unpacked_logits_reuse_follows_the_flag_and_chunking(
+    single_rank_gloo_group, reuse, chunk_size
+):
+    """The unpacked loss path writes the grad into the logits only when asked and chunked."""
+    from types import SimpleNamespace
+
+    from nemo_rl.algorithms.loss.interfaces import LossInputType
+    from nemo_rl.algorithms.loss.loss_input import prepare_loss_input
+
+    def run(reuse_logits_storage):
+        torch.manual_seed(5)
+        leaf = torch.randn(2, 7, 11, requires_grad=True)
+        logits = leaf * 1.0  # non-leaf, as in training
+        grad_storages = []
+        logits.register_hook(
+            lambda grad: grad_storages.append(grad.untyped_storage().data_ptr())
+        )
+        loss_input, _ = prepare_loss_input(
+            logits,
+            {"input_ids": torch.randint(0, 11, (2, 7))},
+            SimpleNamespace(input_type=LossInputType.LOGPROB),
+            vocab_parallel_rank=0,
+            vocab_parallel_group=single_rank_gloo_group,
+            chunk_size=chunk_size,
+            reuse_logits_storage=reuse_logits_storage,
+        )
+        (loss_input["next_token_logprobs"] * torch.randn(2, 6)).sum().backward()
+        reused = grad_storages == [logits.untyped_storage().data_ptr()]
+        return reused, leaf.grad
+
+    reused, grad = run(reuse)
+    _, reference_grad = run(False)
+    assert reused == (reuse and chunk_size is not None)
+    assert torch.equal(grad, reference_grad)
+
+
 def test_score_centering_chunked_grad_with_activation_logits(single_rank_gloo_group):
     """Both consumers of the packed logits get their grad from the original values."""
     from types import SimpleNamespace

@@ -61,6 +61,8 @@ def _check_automodel(
     draft = get_draft_config(policy)
     reward_model = policy.get("reward_model_cfg")
     dynamic_batching = policy.get("dynamic_batching")
+    chunk_size = policy.get("logprob_chunk_size")
+    generation = policy.get("generation")
 
     # value head
     if path == "value" and (
@@ -208,6 +210,52 @@ def _check_automodel(
             f"{path}.draft.speculator_type={draft.speculator_type} requires a "
             f"pretrained draft checkpoint. Set {path}.draft.model_name."
         )
+
+    # logits storage reuse
+    if automodel.get("reuse_logits_storage"):
+        # training loss: only log-prob losses run the chunked kernel
+        if path == "value" or (
+            path == "policy"
+            and entrypoint
+            in (
+                EntryPoint.RM,
+                EntryPoint.DISTILLATION,
+                EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION,
+            )
+        ):
+            raise ValueError(
+                f"{path}.automodel_cfg.reuse_logits_storage=true needs a log-prob "
+                f"training loss, which the {path} loss of {entrypoint.value} is not. "
+                f"Set {path}.automodel_cfg.reuse_logits_storage=false."
+            )
+
+        if chunk_size is None or chunk_size <= 0:
+            raise ValueError(
+                f"{path}.automodel_cfg.reuse_logits_storage=true requires a positive "
+                f"{path}.logprob_chunk_size"
+            )
+
+        # sampling filters
+        if generation and (
+            (generation["top_k"] is not None and generation["top_k"] > 0)
+            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
+        ):
+            raise ValueError(
+                f"{path}.automodel_cfg.reuse_logits_storage=true does not apply with "
+                f"training top-k/top-p filtering. Set {path}.generation.top_k=null "
+                f"and {path}.generation.top_p=1.0, or disable the reuse."
+            )
+
+        # score centering
+        if (
+            entrypoint == EntryPoint.SINGLE_CONTROLLER
+            and path == "policy"
+            and config.loss_fn.score_centering
+        ):
+            raise ValueError(
+                "loss_fn.score_centering needs the original logits. Disable "
+                "policy.automodel_cfg.reuse_logits_storage"
+            )
 
 
 def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:

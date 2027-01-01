@@ -198,6 +198,7 @@ policy:
     cpu_offload: False
     sequence_parallel: false
     activation_checkpointing: false
+    reuse_logits_storage: false  # Chunked logprob backward writes its grad into the logits' storage; needs logprob_chunk_size
     # Optional FSDP module output dtype: float32 (default), bfloat16, or float16.
     # Lower precision can save activation memory; validate numerics for your recipe.
     # fsdp_output_dtype: float32
