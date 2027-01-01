@@ -3,11 +3,9 @@
 # same model, batch shape, critic warmup and checkpoint/restore coverage, run
 # through examples/run_single_controller.py instead of run_ppo.py.
 #
-# Two settings could not carry over, and each is forced by what SC is:
-#   - train_global_batch_size is 8, not 4: SC requires
-#     num_prompts_per_step * num_generations_per_prompt == the global batch, so
-#     one RL step maps to one optimizer step.
-#   - No validation: SC has no validation loop yet.
+# SC requires the global batch to match the number of rollout samples.
+# Validation runs at startup and at the end of each segment, with an
+# additional periodic evaluation at step 3 after the restart.
 #
 # Step config lives under ppo:, not grpo: -- the two blocks are mutually
 # exclusive and the SC PPO exemplar nulls grpo out.
@@ -38,6 +36,11 @@ TRAIN_CMD=(
     ppo.seq_logprob_error_threshold=1000
     ppo.policy_training_start_step=1
     ppo.ppo_epochs=2
+    ppo.val_at_start=true
+    ppo.val_period=3
+    ppo.val_at_end=true
+    ppo.max_val_samples=2
+    ppo.val_batch_size=2
     policy.train_global_batch_size=8
     policy.logprob_batch_size=4
     policy.train_micro_batch_size=1
@@ -111,7 +114,15 @@ for run_spec in "run1 1" "run2 2"; do
     metrics="${EXP_DIR}/metrics_${run}.json"
     uv run tests/json_dump_tb_logs.py "${EXP_DIR}/logs_${run}" \
         --output_path "${metrics}"
+    expected_steps='{"0", "2"}'
+    if [[ "$run" == "run2" ]]; then
+        expected_steps='{"3", "4"}'
+    fi
     uv run tests/check_metrics.py "${metrics}" \
+        "set(data[\"validation/accuracy\"]) == set(data[\"validation/avg_length\"]) == set(data[\"validation/num_samples\"]) == ${expected_steps}" \
+        'all_finite(data["validation/accuracy"])' \
+        'all_finite(data["validation/avg_length"])' \
+        'min(data["validation/num_samples"]) == max(data["validation/num_samples"]) == 2' \
         'len(data["train/reward"]) == 2' \
         "len(data[\"train/loss\"]) == ${expected_policy_steps}" \
         'len(data["train/critic/loss"]) == 2' \

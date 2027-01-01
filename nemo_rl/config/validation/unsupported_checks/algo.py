@@ -304,6 +304,22 @@ def check_ppo(config: PPOMasterConfig) -> None:
             suggestion="use SingleController to train a privileged critic.",
         )
 
+    # SingleController validation settings
+    for field in (
+        "val_start_at",
+        "val_num_generations_per_prompt",
+        "stop_at_validation_metric",
+        "stop_at_validation_threshold",
+    ):
+        value = getattr(ppo, field)
+        default = type(ppo).model_fields[field].default
+        if value != default:
+            raise_unsupported_feature(
+                feature=f"ppo.{field}={value!r}",
+                condition="using legacy PPO",
+                suggestion=f"use SingleController or keep the default value ({default!r}).",
+            )
+
     # seq_logprob_error_in_loss
     if loss_fn.seq_logprob_error_in_loss:
         raise_unsupported_feature(
@@ -700,7 +716,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # validation
     if validation_enabled and (
-        grpo is None
+        (
+            ppo is not None
+            and (
+                backend != "vllm"
+                or generation.get("dynamo")
+                or config.env.get("should_use_nemo_gym")
+            )
+        )
         or backend not in ("vllm", "sglang")
         or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
         or generation["colocated"]["enabled"]
@@ -708,8 +731,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
+            condition=(
+                f"using {section.upper()} with backend={backend!r}, "
+                f"colocated={generation['colocated']['enabled']}, "
+                f"Dynamo={bool(generation.get('dynamo'))}, "
+                f"NeMo Gym={bool(config.env.get('should_use_nemo_gym'))}"
+            ),
+            suggestion="use direct non-colocated vLLM with native environments, or for GRPO use non-colocated SGLang with native environments.",
         )
 
     # token capture

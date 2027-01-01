@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 
 ROLLOUT_SNAPSHOT_SCHEMA_VERSION = 3
-BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION = 7
+BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION = 8
 BOOTSTRAP_DIRNAME = "bootstrap"
 BOOTSTRAP_MANIFEST_FILENAME = "manifest.json"
 ROLLOUT_SNAPSHOTS_DIRNAME = "rollout_snapshots"
@@ -62,6 +62,9 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "cluster",
         "data.num_workers",
         "data.validation",
+        "grpo.max_val_samples",
+        "grpo.stop_at_validation_*",
+        "grpo.val_*",
         "logger",
         "policy.generation.colocated",
         "policy.generation.port_range_high",
@@ -75,6 +78,9 @@ _BOOTSTRAP_FINGERPRINT_EXCLUDED_PATHS = frozenset(
         "policy.generation.vllm_cfg.zmq_refit_server_port",
         "policy.optimizer",
         "policy.scheduler",
+        "ppo.max_val_samples",
+        "ppo.stop_at_validation_*",
+        "ppo.val_*",
         "rollout_checkpointing",
         "rollout_recovery.gym_prepare_timeout_s",
         "rollout_recovery.prefix_read_max_rows",
@@ -390,7 +396,7 @@ def bootstrap_compatibility_identity(
 ) -> BootstrapCompatibilityIdentity:
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
-    # Preserve the fingerprint and exclusion list stored by earlier versions.
+    # Omit operational settings without changing the stored exclusion list.
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)
     async_rl.pop("max_inflight_val_prompts", None)

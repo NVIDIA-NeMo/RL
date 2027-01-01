@@ -3147,9 +3147,9 @@ def compute_and_apply_seq_logprob_error_masking(
 
 
 def _validation_stop_value(val_metrics: dict[str, Any], stop_metric: str) -> float:
-    """Value of the early-stop metric chosen by grpo.stop_at_validation_metric."""
+    """Value of the early-stop metric chosen by stop_at_validation_metric."""
     assert stop_metric in val_metrics, (
-        f"grpo.stop_at_validation_metric={stop_metric!r} is not a reported "
+        f"stop_at_validation_metric={stop_metric!r} is not a reported "
         f"validation metric; available: {sorted(val_metrics)}"
     )
     return val_metrics[stop_metric]
@@ -4529,7 +4529,7 @@ def aggregate_validation_metrics(
         metrics[VALIDATION_AVG_LENGTH_KEY] = total_length_tokens / num_samples
     if generations_per_prompt > 1:
         assert num_samples % generations_per_prompt == 0, (
-            "Validation rewards must be divisible by grpo.val_num_generations_per_prompt"
+            "Validation rewards must be divisible by val_num_generations_per_prompt"
         )
         metrics[VALIDATION_PASS_K_KEY] = (
             (rewards_tensor.view(-1, generations_per_prompt) > 0)
