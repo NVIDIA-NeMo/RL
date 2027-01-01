@@ -29,7 +29,7 @@ NUM_MINUTES=60
 exit_if_max_steps_reached
 
 cd ${PROJECT_ROOT}
-uv run examples/run_grpo.py \
+uv run examples/run_single_controller.py \
     --config ${CONFIG_PATH} \
     grpo.max_num_steps=${MAX_STEPS} \
     logger.log_dir=${LOG_DIR} \
@@ -49,7 +49,7 @@ if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | ma
     uv run tests/check_metrics.py ${JSON_METRICS} \
         'median(data["train/token_mult_prob_error"]) < 1.05' \
         'mean(data["train/gen_kl_error"]) < 0.004' \
-        'min(data["timing/train/prepare_for_generation/transfer_and_update_weights"]) > 0' \
+        'min(data["timing/train/weight_sync"]) > 0' \
         'all_finite(data["train/loss"])' \
         'max(data["train/reward"]) > 0.5'
 
