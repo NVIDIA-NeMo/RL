@@ -86,15 +86,26 @@ def calculate_kl(
                                      before output clamping. If input clamping
                                      applies to a token, the corresponding weight
                                      is detached so the clamp suppresses both KL
-                                     and sampling-weight gradients.
+                                     and sampling-weight gradients. For "k2",
+                                     weights are always detached because k2's
+                                     direct gradient already supplies the
+                                     unbiased KL gradient.
 
     Returns:
         torch.Tensor: Per-token KL penalty values (b, s)
     """
     logr = logprobs_reference - logprobs
+    if importance_sampling_weights is not None and kl_type == "k2":
+        # k2 = 0.5 * (log p - log q)^2 already has direct gradient
+        # (log p - log q) * grad(log p), whose expectation under p equals
+        # grad KL(p || q). Differentiating through importance_sampling_weights
+        # adds a spurious +0.5 * (log p - log q)^2 * grad(log p) term that
+        # biases the gradient and flips its sign whenever log p - log q < -2.
+        importance_sampling_weights = importance_sampling_weights.detach()
+
     if input_clamp_value is not None:
         logr_clamped = logr.clamp(min=-input_clamp_value, max=input_clamp_value)
-        if importance_sampling_weights is not None:
+        if importance_sampling_weights is not None and kl_type != "k2":
             importance_sampling_weights = torch.where(
                 logr == logr_clamped,
                 importance_sampling_weights,
