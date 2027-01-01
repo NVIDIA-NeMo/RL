@@ -1119,6 +1119,8 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Set async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train}) == "
             f"{algo_prefix}.num_prompts_per_step ({algo_cfg.num_prompts_per_step}). "
+            "For AutoModel full batches, also leave policy.train_max_physical_rows_per_dispatch "
+            "unset or set it to at least policy.train_global_batch_size. "
             "To stream with gae/raw_reward, set normalize_advantages=false; "
             "for PPO, also set ppo.masked_reward_policy=exclude; "
             "with opd, set subtract_global_baseline=false."

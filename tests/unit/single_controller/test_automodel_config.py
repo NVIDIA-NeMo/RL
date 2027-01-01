@@ -149,9 +149,13 @@ def test_full_batch_sampler_selection(
 def test_streaming_requires_in_order(config: dict[str, Any], name: str) -> None:
     config["async_rl"]["sampler"]["name"] = name
     config["async_rl"]["min_groups_for_streaming_train"] = 1
+    config["policy"]["train_max_physical_rows_per_dispatch"] = 1
     with pytest.raises(
         ValueError,
-        match=rf"async_rl\.sampler\.name='{name}'.*streaming.*in_order.*min_groups_for_streaming_train.*num_prompts_per_step",
+        match=(
+            rf"async_rl\.sampler\.name='{name}'.*streaming.*in_order.*min_groups_for_streaming_train.*num_prompts_per_step"
+            r".*train_max_physical_rows_per_dispatch.*train_global_batch_size"
+        ),
     ):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
