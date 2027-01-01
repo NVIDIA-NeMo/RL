@@ -1,0 +1,10 @@
+defaults: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
+async_rl:
+  min_groups_for_streaming_train: 4
+  max_groups_for_streaming_train: 4
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming
+logger:
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming
+  wandb:
+    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-streaming

@@ -1,0 +1,15 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+defaults: grpo-flint-3n4g-automodel-ep2-single-controller.yaml
+grpo:
+  max_num_steps: 3
+  num_prompts_per_step: 4
+checkpointing:
+  enabled: false
+logger:
+  log_dir: logs/grpo-flint-2n4g-automodel-ep2-single-controller-quick
+  wandb:
+    name: grpo-flint-2n4g-automodel-ep2-single-controller-quick
+cluster:
+  num_nodes: 2

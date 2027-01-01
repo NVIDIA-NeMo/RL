@@ -27,6 +27,8 @@ rebuild semantics to Gym's staging package.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -103,6 +105,7 @@ def partitions(tq_client):
             "generation_logprobs",
             "token_mask",
             "sample_mask",
+            "is_placeholder",
             "prompt_ids_for_adv",
             "total_reward",
             "mask_sample",
@@ -214,6 +217,7 @@ def _fetch_rows(tq_client, sample_ids):
         sample_ids=sample_ids,
         partition_id=CANONICAL_PARTITION,
         select_fields=[
+            "is_placeholder",
             "input_ids",
             "input_lengths",
             "generation_logprobs",
@@ -225,6 +229,86 @@ def _fetch_rows(tq_client, sample_ids):
             "truncated",
         ],
     )
+
+
+def test_finalize_group_publishes_reward_components(tq_client, partitions):
+    group_id = "grp_components"
+    receipt, _ = _stage_fixture(
+        tq_client, "worked_example", rollout_id=f"{group_id}_g0"
+    )
+    receipt["capture_key"] = f"{group_id}_g0"
+    rollout_ids = [f"{group_id}_g0", f"{group_id}_g1"]
+
+    _finalizer(tq_client).finalize_group(
+        group_id,
+        rollout_ids,
+        [receipt, None],  # second rollout lost its receipt -> placeholder
+        [1.5, 0.5],
+        mask_sample=[False, False],
+        fallback_weight_version=9,
+        prompt_idx=17,
+        reward_components=[
+            {"reward/correctness": 1.0, "reward/format": 0.5},
+            {"reward/correctness": 0.5, "reward/format": 0.0},
+        ],
+    )
+
+    rows = tq_client.get_samples(
+        sample_ids=rollout_ids,
+        partition_id=CANONICAL_PARTITION,
+        select_fields=["sample_mask", "reward/correctness", "reward/format"],
+    )
+    assert torch.as_tensor(rows["sample_mask"]).flatten().tolist() == [1.0, 0.0]
+    correctness = torch.as_tensor(rows["reward/correctness"]).flatten()
+    assert correctness.tolist() == [1.0, 0.5]
+    assert correctness.dtype == torch.float32
+    assert torch.as_tensor(rows["reward/format"]).flatten().tolist() == [0.5, 0.0]
+
+
+def test_finalize_group_zero_fills_missing_reward_components(tq_client, partitions):
+    group_id = "grp_partial_components"
+    rollout_ids = [f"{group_id}_g0", f"{group_id}_g1", f"{group_id}_g2"]
+
+    _finalizer(tq_client).finalize_group(
+        group_id,
+        rollout_ids,
+        [None, None, None],
+        [1.5, 0.0, 1.0],
+        mask_sample=[False, False, False],
+        fallback_weight_version=9,
+        prompt_idx=17,
+        # A sealed rollout has no components when its verifier omitted them or
+        # when it was restored from a schema 11 or earlier ledger.
+        reward_components=[
+            {"reward/correctness": 1.0, "reward/format": 0.5},
+            None,
+            {"reward/correctness": 1.0},
+        ],
+    )
+
+    rows = tq_client.get_samples(
+        sample_ids=rollout_ids,
+        partition_id=CANONICAL_PARTITION,
+        select_fields=["reward/correctness", "reward/format"],
+    )
+    correctness = torch.as_tensor(rows["reward/correctness"]).flatten()
+    assert correctness.tolist() == [1.0, 0.0, 1.0]
+    assert torch.as_tensor(rows["reward/format"]).flatten().tolist() == [0.5, 0.0, 0.0]
+
+
+def test_finalize_group_rejects_reward_components_for_forest_rows(tq_client):
+    with pytest.raises(ValueError, match="Forest rows do not carry reward components"):
+        _finalizer(tq_client).finalize_group(
+            "grp_forest",
+            ["grp_forest_g0"],
+            [None],
+            [1.0],
+            mask_sample=[False],
+            fallback_weight_version=9,
+            prompt_idx=17,
+            logical_selections=[],
+            reward_components=[{"reward/correctness": 1.0}],
+        )
 
 
 def test_finalize_group_publishes_n_rows_with_placeholder(tq_client, partitions):
@@ -284,6 +368,7 @@ def test_finalize_group_publishes_n_rows_with_placeholder(tq_client, partitions)
     rows = _fetch_rows(tq_client, rollout_ids)
     sample_mask = torch.as_tensor(rows["sample_mask"]).flatten()
     assert sample_mask.tolist() == [0.25, 0.0]
+    assert torch.as_tensor(rows["is_placeholder"]).flatten().tolist() == [False, True]
     input_ids = torch.as_tensor(rows["input_ids"][0]).flatten()
     assert input_ids[:valid_len].tolist() == expected.token_ids
     # Placeholder borrows the valid sibling's prompt for baseline grouping.
@@ -306,6 +391,153 @@ def test_finalize_group_publishes_n_rows_with_placeholder(tq_client, partitions)
     # The finalizer cleared its staged rows after publishing.
     with pytest.raises(KeyError):
         finalizer._source.fetch([receipt["manifest"][0]["staging_key"]])
+
+
+@pytest.mark.parametrize(
+    "infra_failure, expected, expected_rate",
+    [(None, 0.25, None), ([True], 0.0, 1.0), ([False], 0.25, 0.0)],
+)
+def test_finalize_group_zeroes_infra_failure_weight(
+    tq_client, partitions, infra_failure, expected, expected_rate
+):
+    """Under exclude_infra the dispatcher flags an infrastructure-failed row;
+    it publishes with the dataset weight of an unusable row (0), as the native
+    payload path does, while mask_sample still rides along unchanged. The
+    group reports the flagged share as infra_failure_sample_rate, like the
+    other trainers."""
+    group_id = "grp_infra"
+    receipt, expected_row = _stage_fixture(
+        tq_client, "worked_example", rollout_id=f"{group_id}_g0"
+    )
+    receipt["capture_key"] = f"{group_id}_g0"
+    finalizer = _finalizer(tq_client, max_seq_len=len(expected_row.token_ids) + 1)
+    finalized = finalizer.finalize_group(
+        group_id,
+        [f"{group_id}_g0"],
+        [receipt],
+        [0.0],
+        mask_sample=[True],
+        fallback_weight_version=9,
+        prompt_idx=17,
+        loss_multiplier=0.25,
+        infra_failure=infra_failure,
+    )
+
+    assert not finalized.dropped
+    rows = _fetch_rows(tq_client, [f"{group_id}_g0"])
+    assert torch.as_tensor(rows["sample_mask"]).flatten().tolist() == [expected]
+    assert torch.as_tensor(rows["is_placeholder"]).flatten().tolist() == [False]
+    assert torch.as_tensor(rows["mask_sample"]).flatten().tolist() == [True]
+    assert finalized.metrics.get("infra_failure_sample_rate") == expected_rate
+    # The zero-variance check reads the same flag per reward row.
+    assert finalized.reward_infra_failure == infra_failure
+
+
+def test_finalize_group_stamps_agent_names_for_agent_overrides(tq_client, partitions):
+    """grpo.agent_overrides: every published row's tag names its rollout's agent."""
+    group_id = "grp_agent_tags"
+    rollout_ids = [f"{group_id}_g{i}" for i in range(3)]
+    receipts = []
+    for rollout_id in rollout_ids:
+        receipt, _ = _stage_fixture(tq_client, "worked_example", rollout_id=rollout_id)
+        receipt["capture_key"] = rollout_id
+        receipts.append(receipt)
+    contexts = [
+        RewardLogContext("rubric_judge_agent", None),
+        None,
+        RewardLogContext("rubric_judge_agent", None),
+    ]
+    finalized = _finalizer(tq_client, stamp_agent_names=True).finalize_group(
+        group_id,
+        rollout_ids,
+        receipts,
+        [1.0, 0.0, 1.0],
+        mask_sample=[False, False, False],
+        fallback_weight_version=9,
+        prompt_idx=3,
+        reward_log_contexts=contexts,
+    )
+    # The row without a context takes its group's agent.
+    assert [tag["agent_name"] for tag in finalized.meta.tags] == [
+        "rubric_judge_agent"
+    ] * 3
+
+
+def test_finalize_group_does_not_stamp_agent_names_by_default(tq_client, partitions):
+    group_id = "grp_no_agent_tags"
+    rollout_ids = [f"{group_id}_g{i}" for i in range(2)]
+    receipts = []
+    for rollout_id in rollout_ids:
+        receipt, _ = _stage_fixture(tq_client, "worked_example", rollout_id=rollout_id)
+        receipt["capture_key"] = rollout_id
+        receipts.append(receipt)
+    finalized = _finalizer(tq_client).finalize_group(
+        group_id,
+        rollout_ids,
+        receipts,
+        [1.0, 0.0],
+        mask_sample=[False, False],
+        fallback_weight_version=9,
+        prompt_idx=3,
+        reward_log_contexts=[RewardLogContext("rubric_judge_agent", None)] * 2,
+    )
+    assert all("agent_name" not in tag for tag in finalized.meta.tags)
+
+
+@pytest.mark.parametrize(
+    ("stopped_call", "finish_reason", "attribution_reason", "truncated"),
+    [
+        # The scored terminal stopped at its output-token cap: truncated even
+        # though the row is far shorter than max_seq_len.
+        ("terminal", "length", None, True),
+        # Token-identical retries of the terminal recorded different finish
+        # reasons: Gym gives no verdict, so the row is not truncated.
+        ("terminal", "length", "finish_reason_disagreement", False),
+        # A normal stop, or a cap hit on an earlier call that the terminal
+        # continued from, is not truncation.
+        ("terminal", "stop", None, False),
+        ("parent", "length", None, False),
+    ],
+)
+def test_finalize_group_counts_output_cap_stops_as_truncated(
+    tq_client, partitions, stopped_call, finish_reason, attribution_reason, truncated
+):
+    group_id = "grpcap"
+    rollout_id = f"{group_id}_g0"
+    receipt, expected = _stage_fixture(
+        tq_client, "worked_example", rollout_id=rollout_id
+    )
+    receipt["capture_key"] = rollout_id
+    if attribution_reason is not None:
+        receipt["terminal_attribution_reason"] = attribution_reason
+    terminal = receipt["terminal_model_call_id"]
+    target = next(
+        record
+        for record in receipt["manifest"]
+        if (record["model_call_id"] == terminal) == (stopped_call == "terminal")
+    )
+    target["response_status"] = "completed" if finish_reason == "stop" else "incomplete"
+    target["finish_reason"] = finish_reason
+    finalizer = _finalizer(tq_client)
+    assert len(expected.token_ids) < 4096
+
+    finalized = finalizer.finalize_group(
+        group_id,
+        [rollout_id],
+        [receipt],
+        [0.5],
+        mask_sample=[False],
+        fallback_weight_version=0,
+        prompt_idx=0,
+        reward_log_contexts=[RewardLogContext("agent", None)],
+    )
+
+    assert finalized.metrics["finalize/invalid_row_rate"] == 0.0
+    assert finalized.metrics["finalize/truncated_count"] == float(truncated)
+    assert finalized.metrics["finalize/truncated_count/agent"] == float(truncated)
+    assert finalized.reward_truncated == [truncated]
+    rows = _fetch_rows(tq_client, [rollout_id])
+    assert torch.as_tensor(rows["truncated"]).flatten().tolist() == [truncated]
 
 
 def test_finalize_group_skips_unset_terminal_selection(tq_client, partitions):
@@ -1766,6 +1998,140 @@ class _TagTokenizer:
         return self.text
 
 
+def test_reassembler_import_skips_generation_workers() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "import nemo_rl.experience.rollout_reassembler\n"
+            "assert 'nemo_rl.models.generation.vllm' not in sys.modules",
+        ],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("vocab", "enabled", "warning"),
+    [
+        ({}, True, "single-token thinking tags"),
+        ({"<t>": 12, "</t>": 13}, True, "<|im_end|>"),
+        ({"<t>": 14, "</t>": 13, "<|im_end|>": 11}, True, "think_open=14"),
+        ({"<t>": 12, "</t>": 13, "<|im_end|>": 11}, True, None),
+        ({}, False, None),
+    ],
+)
+def test_thinking_close_warning(
+    vocab: dict[str, int],
+    enabled: bool,
+    warning: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+
+    _finalizer(
+        None,
+        tokenizer=SimpleNamespace(get_added_vocab=lambda: vocab),
+        thinking_tags=("<t>", "</t>"),
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=enabled,
+            token_ids=RewardPenaltyTokenIdsConfig(think_open=12, think_close=13),
+        ),
+    )
+    messages = [m for m in caplog.messages if "Thinking-cutoff close credit" in m]
+    if warning is None:
+        assert not messages
+    else:
+        assert len(messages) == 1
+        assert warning in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "reward_call_id", "expected", "forest_training"),
+    [
+        ("length", None, 0.75, False),
+        ("max_tokens", None, 0.75, False),
+        ("max_output_tokens", None, 0.75, False),
+        ("stop", None, 0.0, False),
+        ("content_filter", None, 0.0, False),
+        (None, None, 0.0, False),
+        ("length", "c1", 0.0, False),
+        ("length", None, 0.75, True),
+    ],
+)
+def test_thinking_close_belongs_to_the_selected_cutoff(
+    finish_reason: str | None,
+    reward_call_id: str | None,
+    expected: float,
+    forest_training: bool,
+) -> None:
+    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+    from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
+    from tests.unit.experience.test_logical_owner_finalization import MemoryDataPlane
+
+    class Tokenizer(_TagTokenizer):
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 10, "<think>": 12, "</think>": 13, "<|im_end|>": 11}
+
+    root = _record(
+        rollout_id="r",
+        model_call_id="c1",
+        parent_call_id=None,
+        prev_len=0,
+        token_ids=[10, 12, 30],
+        token_mask=[0, 0, 1],
+        logprobs=[0, 0, -0.5],
+        weight_version=1,
+    )
+    retry = _record(
+        rollout_id="r",
+        model_call_id="c2",
+        parent_call_id="c1",
+        prev_len=root.cum_len,
+        parent_chain_hash=root.chain_hash,
+        cumulative_prefix=root.token_ids_delta,
+        token_ids=[13, 11, 10, 12, 31, 13, 32],
+        token_mask=[0, 0, 0, 0, 1, 1, 1],
+        logprobs=[0, 0, 0, 0, -0.5, -0.5, -0.5],
+        weight_version=1,
+    )
+    client = MemoryDataPlane()
+    sink = TQTokenSink(client, staging_partition=STAGING_PARTITION)
+    for record in (root, retry):
+        assert sink.stage(record).ok
+    receipt = RolloutReceipt(
+        capture_key="r",
+        terminal_model_call_id="c2",
+        terminal_selection="declared",
+        manifest=[
+            _manifest(retry),
+            _manifest(root).model_copy(update={"finish_reason": finish_reason}),
+        ],
+    )
+    finalizer = _finalizer(
+        client,
+        forest_penalty_scope="all_segments" if forest_training else None,
+        tokenizer=Tokenizer("text"),
+        thinking_tags=("<think>", "</think>"),
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids=RewardPenaltyTokenIdsConfig(think_open=12, think_close=13),
+        ),
+    )
+    row = finalizer.finalize_rollout(
+        "r",
+        receipt.model_dump(),
+        reward=0.75,
+        reward_call_id=reward_call_id,
+        forest_training=forest_training,
+    )
+    assert row.valid, row.rejection_reason
+    assert row.token_ids == root.token_ids_delta + retry.token_ids_delta
+    assert row.token_mask == root.token_mask_delta + retry.token_mask_delta
+    assert row.reward == expected
+    assert row.penalty_counts["malformed_think_tag"] == int(expected == 0)
+
+
 @pytest.mark.parametrize(
     "decoded_text,expected_reward", [("plain answer", -2.0), ("<think>", 0.0)]
 )
@@ -1802,6 +2168,7 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
     from nemo_rl.experience.reward_penalties import (
         aggregate_capture_reward_metrics,
         compute_reward_checks,
+        scored_text_checks,
     )
     from nemo_rl.experience.rollouts import EffortLevelsConfig
 
@@ -1821,7 +2188,9 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
         "responses_create_params": {"input": [{"role": "user", "content": "budget"}]}
     }
     checks = [
-        compute_reward_checks({"response": {"output": output}}, prompt, effort)
+        compute_reward_checks(
+            prompt, effort, scored_text_checks({"response": {"output": output}})
+        )
         for output in ([], [{"content": "ok"}], [])
     ]
     finalizer = _finalizer(
@@ -1851,6 +2220,7 @@ def test_penalized_rewards_reach_grpo_advantages_without_token_changes(
     estimator = object.__new__(GRPOAdvantageEstimator)
     estimator.use_leave_one_out_baseline = False
     estimator.normalize_rewards = False
+    estimator.full_group_std = False
     advantages = estimator.compute_advantage(
         torch.stack(
             [torch.as_tensor(prompt).flatten() for prompt in rows["prompt_ids_for_adv"]]
@@ -1903,6 +2273,7 @@ def test_staged_penalties_match_non_capture_all_flags(
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.reward_penalties import (
         compute_reward_checks,
+        scored_text_checks,
     )
     from nemo_rl.experience.rollouts import (
         EffortLevelsConfig,
@@ -1955,7 +2326,9 @@ def test_staged_penalties_match_non_capture_all_flags(
     }
     _apply_effort_shaping([inline], [prompt], effort)
     counts = apply_reward_penalties([inline], resolved)
-    checks = compute_reward_checks(inline["full_result"], prompt, effort)
+    checks = compute_reward_checks(
+        prompt, effort, scored_text_checks(inline["full_result"])
+    )
     actual = _finalizer(
         tq_client, reward_penalty_config=config, effort_config=effort
     ).finalize_rollout(
@@ -1978,7 +2351,10 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
 ):
     from nemo_gym.token_id_capture.staging.records import RolloutReceipt
 
-    from nemo_rl.experience.reward_penalties import compute_reward_checks
+    from nemo_rl.experience.reward_penalties import (
+        compute_reward_checks,
+        scored_text_checks,
+    )
     from nemo_rl.experience.rollouts import EffortLevelsConfig, _apply_effort_shaping
     from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
 
@@ -2038,7 +2414,9 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
     inline = {"message_log": messages, "full_result": {"reward": raw_reward}}
     shaping = _apply_effort_shaping([inline], [prompt], config)
     finalizer = _finalizer(tq_client, effort_config=config)
-    checks = compute_reward_checks(inline["full_result"], prompt, config)
+    checks = compute_reward_checks(
+        prompt, config, scored_text_checks(inline["full_result"])
+    )
     for _ in range(2):
         actual = finalizer.finalize_rollout(
             "effort", receipt.model_dump(), reward=raw_reward, reward_checks=checks
@@ -2053,3 +2431,94 @@ def test_effort_uses_terminal_call_with_carries_and_abandoned_branch(
         assert actual.token_ids == full_tokens
         assert actual.token_mask == masks
         assert actual.logprobs == logprobs
+
+
+@pytest.mark.parametrize("length_type", ["chars", "all_generated_tokens"])
+def test_length_penalty_published_rewards_match_shared_hook(
+    tq_client, partitions, length_type
+):
+    from nemo_rl.experience.reward_penalties import RewardChecks
+    from nemo_rl.utils.length_penalty import (
+        LengthPenaltyConfig,
+        LengthPenaltyParams,
+        apply_group_length_penalties,
+        prepare_length_penalty_input,
+    )
+
+    group_id = "length-penalty"
+    rollout_ids = [f"{group_id}_g{i}" for i in range(3)]
+    receipts, rows, results = [], [], []
+    for i in range(2):
+        receipt, _ = _stage_fixture(
+            tq_client, "worked_example", rollout_id=rollout_ids[i]
+        )
+        receipts.append(receipt)
+        rows.append(
+            _finalizer(tq_client).finalize_rollout(rollout_ids[i], receipt, reward=1.0)
+        )
+        results.append(
+            {
+                "agent_ref": {"name": "agent"},
+                "full_result": {
+                    "reward": 1.0,
+                    "response": {
+                        "output": [
+                            {
+                                "type": "message",
+                                "content": [{"text": "x" * (i + 1) * 10}],
+                            }
+                        ]
+                    },
+                },
+                "message_log": [
+                    {
+                        "role": "assistant",
+                        "token_ids": [
+                            token
+                            for token, mask in zip(
+                                rows[-1].token_ids, rows[-1].token_mask
+                            )
+                            if mask
+                        ],
+                    }
+                ],
+            }
+        )
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type=length_type, group_total_length_penalty_coeff=0.2
+        )
+    )
+    checks = [
+        RewardChecks(
+            False,
+            False,
+            False,
+            prepare_length_penalty_input(result, result, config, None),
+        )
+        for result in results
+    ]
+    expected_metrics = apply_group_length_penalties(results, config, 2)
+    finalizer = _finalizer(tq_client, length_penalty_config=config)
+    finalized = finalizer.finalize_group(
+        group_id,
+        rollout_ids,
+        receipts + [None],
+        [1.0, 1.0, 0.0],
+        mask_sample=[False] * 3,
+        fallback_weight_version=0,
+        prompt_idx=7,
+        reward_checks=checks + [None],
+    )
+    batch = _fetch_rows(tq_client, rollout_ids)
+    expected = [result["full_result"]["reward"] for result in results]
+    assert batch["total_reward"].flatten().tolist() == pytest.approx(expected + [0.0])
+    assert [
+        observation.reward for observation in finalized.reward_observations
+    ] == pytest.approx(expected)
+    assert {
+        key: finalized.metrics[f"finalize/{key}_sum"] / len(results)
+        for key in expected_metrics
+    } == pytest.approx(expected_metrics)
+    assert finalized.valid_row_count == 2
+    assert finalized.total_row_count == 3

@@ -82,6 +82,9 @@ class FakeGymActor:
         participants: The server names of the participants a commit reports.
         generation_cut_counts: Gym's ``cut``/``cut_failed``/``cut_skipped``
             counts a prepare reports.
+        release_failures: The per-participant failures every release reports.
+        block_release: Hold each release until ``finish_release`` is set;
+            ``release_started`` is set when one arrives.
     """
 
     def __init__(
@@ -103,6 +106,8 @@ class FakeGymActor:
         restart_only_servers: tuple[str, ...] = (),
         participants: tuple[str, ...] = ("tools-agent", "tools-model"),
         generation_cut_counts: Optional[dict[str, int]] = None,
+        release_failures: Optional[dict[str, str]] = None,
+        block_release: bool = False,
     ) -> None:
         self.prepared = prepared
         self.resume_errors = list(resume_errors)
@@ -120,6 +125,9 @@ class FakeGymActor:
         self.forget_errors = list(forget_errors)
         self.restart_only_servers = list(restart_only_servers)
         self.participants = participants
+        self.release_failures = release_failures or {}
+        self.release_started = asyncio.Event() if block_release else None
+        self.finish_release = asyncio.Event() if block_release else None
         # Between a prepare that parked Gym and the resume that reopens it.
         self.checkpoint_open = False
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
@@ -130,6 +138,7 @@ class FakeGymActor:
         self.checkpoint_restore = _RemoteMethod(self._restore)
         self.checkpoint_resume = _RemoteMethod(self._resume)
         self.checkpoint_forget = _RemoteMethod(self._forget)
+        self.checkpoint_release = _RemoteMethod(self._release)
         self.checkpoint_restart_only_servers = _RemoteMethod(self._restart_only_servers)
 
     def operations(self) -> list[str]:
@@ -206,6 +215,14 @@ class FakeGymActor:
         if self.forget_errors:
             raise self.forget_errors.pop(0)
 
+    async def _release(self, *args, **kwargs) -> dict[str, str]:
+        await self._record("release", args, kwargs)
+        if self.release_started is not None and self.finish_release is not None:
+            self.release_started.set()
+            await self.finish_release.wait()
+            self.mark("release finished")
+        return dict(self.release_failures)
+
     async def _restore(self, *args, **kwargs) -> None:
         await self._record("restore", args, kwargs)
         if self.restore_error is not None:
@@ -231,10 +248,6 @@ def gym_coordinator(
     )
 
 
-async def no_staging_keys() -> list[str]:
-    return []
-
-
 def deadline_pausing_manager(
     registry: Optional[RequestDeadlineRegistry] = None,
 ) -> SimpleNamespace:
@@ -251,7 +264,6 @@ def gym_environment_checkpoint(
     ledger: Optional[RolloutRecoveryLedger] = None,
     *,
     manager: Optional[Any] = None,
-    list_staging_keys: Callable[[], Awaitable[list[str]]] = no_staging_keys,
     allow_restart_only_servers: bool = False,
     obsolete_cut_rows: Optional[ObsoleteGenerationCutRows] = None,
 ) -> GymEnvironmentCheckpoint:
@@ -260,7 +272,6 @@ def gym_environment_checkpoint(
         coordinator,
         ledger=ledger if ledger is not None else RolloutRecoveryLedger(),
         rollout_manager=manager if manager is not None else deadline_pausing_manager(),
-        list_staging_keys=list_staging_keys,
         allow_restart_only_servers=allow_restart_only_servers,
         obsolete_cut_rows=obsolete_cut_rows,
     )

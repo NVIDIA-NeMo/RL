@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
     ClippedPGLossFn,
@@ -34,10 +35,16 @@ from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
 from nemo_rl.algorithms.loss.utils import reconstruct_opd_full_teacher_logits
 from nemo_rl.algorithms.loss.wrapper import _SEQ_METRIC_MAX, _SEQ_METRIC_MIN
 from nemo_rl.algorithms.opd import (
+    OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
     get_opd_full_config,
     opd_full_teacher_index_field,
 )
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
+from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
     OPD_FULL_FIELDS,
@@ -70,13 +77,6 @@ def _loss_fn(*, opd_full=None, **cfg_overrides) -> ClippedPGLossFn:
 
 
 # ── Config schema ──────────────────────────────────────────────────────────
-
-
-def test_opd_full_config_rejects_a_degenerate_chunk_size():
-    with pytest.raises(ValueError, match="chunk_size must be >= 1"):
-        OnPolicyDistillationFullConfig(chunk_size=0)
-    # None means "the whole sequence in one chunk" and must stay legal.
-    OnPolicyDistillationFullConfig(chunk_size=None)
 
 
 def test_get_opd_full_config_requires_both_switches():
@@ -214,43 +214,44 @@ def test_enabled_opd_full_switches_to_the_opd_full_input():
     [
         ({"disable_ppo_ratio": False}, "disable_ppo_ratio"),
         ({"ratio_clip_c": 3.0}, "dual PPO clipping"),
-        ({"use_cispo": True}, "CISPO"),
+        ({"use_cispo": True}, "use_cispo"),
         ({"force_on_policy_ratio": True}, "force_on_policy_ratio"),
         ({"use_on_policy_kl_approximation": True}, "use_on_policy_kl_approximation"),
         (
             {"sequence_level_importance_ratios": True},
             "sequence_level_importance_ratios",
         ),
-        ({"use_importance_sampling_correction": True}, "exact expectation"),
+        (
+            {"use_importance_sampling_correction": True},
+            "use_importance_sampling_correction",
+        ),
         (
             {"truncated_importance_sampling_type": "tis"},
             "truncated_importance_sampling_type",
         ),
         ({"positive_example_nll_weight": 0.1}, "positive_example_nll_weight"),
         ({"use_kl_in_reward": True}, "use_kl_in_reward"),
+        ({"score_centering": True}, "score_centering"),
     ],
 )
 def test_opd_full_rejects_knobs_with_no_code_path(overrides, match):
-    """Every dead knob fails at construction rather than being ignored.
+    """Reject unused loss options during config validation.
 
     ``use_on_policy_kl_approximation`` is the one the shipped recipe inherits
     as ``true`` from its grandparent, so without this rejection it would have
     been silently dropped on a real run.
     """
+    config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
+        grpo=GRPOConfig(async_grpo=None, adv_estimator={"name": "opd"}),
+        policy={"generation": {"temperature": 1.0}},
+        loss_fn=ClippedPGLossConfig.model_validate(
+            {"disable_ppo_ratio": True, "reference_policy_kl_penalty": 0.0, **overrides}
+        ),
+        on_policy_distillation=OnPolicyDistillationConfig(enabled=True, full=_full()),
+    )
     with pytest.raises(ValueError, match=match):
-        _loss_fn(**overrides)
-
-
-def test_opd_full_rejects_fused_linear_logprobs():
-    """The fused forward returns logprobs, but the reverse KL needs raw logits."""
-    with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        ClippedPGLossFn(
-            ClippedPGLossConfig(
-                disable_ppo_ratio=True, reference_policy_kl_penalty=0.0
-            ),
-            use_fused_linear_logprobs=True,
-            opd_full=_full(),
-        )
+        check_single_controller(config)
 
 
 def test_opd_full_warns_but_allows_a_second_reference_kl():
@@ -329,8 +330,8 @@ _GLOBAL_VALID_SEQS = torch.tensor(2.0)
 _GLOBAL_VALID_TOKS = torch.tensor(5.0)
 
 
-def test_opd_full_token_level_loss_normalizes_by_the_global_token_count():
-    loss, metrics = _loss_fn(token_level_loss=True)(
+def test_opd_full_global_token_mean_normalizes_by_the_global_token_count():
+    loss, metrics = _loss_fn(normalization="global_token_mean")(
         data=_microbatch(),
         global_valid_seqs=_GLOBAL_VALID_SEQS,
         global_valid_toks=_GLOBAL_VALID_TOKS,
@@ -348,7 +349,7 @@ def test_opd_full_sequence_level_loss_averages_within_each_sequence_first():
     dividing once would mix the two units; each sequence must be averaged over
     its own valid tokens before the outer mean.
     """
-    loss, _ = _loss_fn(token_level_loss=False)(
+    loss, _ = _loss_fn(normalization="sequence_mean")(
         data=_microbatch(),
         global_valid_seqs=_GLOBAL_VALID_SEQS,
         global_valid_toks=_GLOBAL_VALID_TOKS,
@@ -361,7 +362,7 @@ def test_opd_full_sequence_level_loss_averages_within_each_sequence_first():
 
 def test_opd_full_diagnostics_stay_token_normalized_under_sequence_level_loss():
     """``opd_full_reverse_kl`` declares MetricNormalizer.TOKENS either way."""
-    _, metrics = _loss_fn(token_level_loss=False)(
+    _, metrics = _loss_fn(normalization="sequence_mean")(
         data=_microbatch(),
         global_valid_seqs=_GLOBAL_VALID_SEQS,
         global_valid_toks=_GLOBAL_VALID_TOKS,
@@ -421,7 +422,9 @@ def test_opd_full_reference_kl_gradient_carries_the_score_function_term():
     )
 
     with pytest.warns(UserWarning, match="second KL"):
-        loss_fn = _loss_fn(reference_policy_kl_penalty=penalty, token_level_loss=True)
+        loss_fn = _loss_fn(
+            reference_policy_kl_penalty=penalty, normalization="global_token_mean"
+        )
 
     loss, metrics = loss_fn(
         next_token_logprobs=next_token_logprobs,
@@ -847,7 +850,7 @@ def test_opd_full_excludes_sequences_masked_out_by_sample_mask():
     """
     divergence = torch.tensor([[1.0, 3.0, 2.0], [5.0, 7.0, 0.0], [99.0, 99.0, 99.0]])
 
-    loss, metrics = _loss_fn(token_level_loss=True)(
+    loss, metrics = _loss_fn(normalization="global_token_mean")(
         data=_microbatch_with_a_filtered_sequence(),
         global_valid_seqs=_GLOBAL_VALID_SEQS,
         global_valid_toks=_GLOBAL_VALID_TOKS,
@@ -867,7 +870,7 @@ def test_opd_full_filtered_sequences_receive_no_gradient():
         [[1.0, 3.0, 2.0], [5.0, 7.0, 0.0], [99.0, 99.0, 99.0]], requires_grad=True
     )
 
-    loss, _ = _loss_fn(token_level_loss=True)(
+    loss, _ = _loss_fn(normalization="global_token_mean")(
         data=_microbatch_with_a_filtered_sequence(),
         global_valid_seqs=_GLOBAL_VALID_SEQS,
         global_valid_toks=_GLOBAL_VALID_TOKS,
@@ -889,7 +892,7 @@ def test_opd_full_normalizes_by_the_global_counts_not_the_microbatch():
     global_valid_seqs = torch.tensor(8.0)
     global_valid_toks = torch.tensor(20.0)
 
-    loss, metrics = _loss_fn(token_level_loss=True)(
+    loss, metrics = _loss_fn(normalization="global_token_mean")(
         data=_microbatch(),
         global_valid_seqs=global_valid_seqs,
         global_valid_toks=global_valid_toks,
@@ -899,7 +902,7 @@ def test_opd_full_normalizes_by_the_global_counts_not_the_microbatch():
     assert loss.item() == pytest.approx((1 + 3 + 2 + 5 + 7) / 20)
     assert metrics["opd_full_reverse_kl"] == pytest.approx((1 + 3 + 2 + 5 + 7) / 20)
 
-    loss, _ = _loss_fn(token_level_loss=False)(
+    loss, _ = _loss_fn(normalization="sequence_mean")(
         data=_microbatch(),
         global_valid_seqs=global_valid_seqs,
         global_valid_toks=global_valid_toks,

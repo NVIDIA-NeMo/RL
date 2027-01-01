@@ -24,12 +24,12 @@ import torch
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.algorithms.x_token.token_aligner import TokenAligner
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
 )
 from nemo_rl.data.cross_tokenizer.native_chat import _render_and_tokenize_chat
+from nemo_rl.data.cross_tokenizer.token_aligner import TokenAligner
 from nemo_rl.data.datasets.response_datasets.oai_format_dataset import (
     OpenAIFormatDataset,
 )

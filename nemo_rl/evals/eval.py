@@ -17,11 +17,11 @@ import json
 import os
 from collections import Counter
 from itertools import combinations
-from typing import NotRequired, TypedDict
+from typing import Literal, NotRequired, Optional, TypedDict, cast
 
 import ray
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -36,6 +36,7 @@ from nemo_rl.environments.math_environment import MathEnvConfig
 from nemo_rl.environments.vlm_environment import VLMEnvConfig
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm import VllmGeneration
+from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.policy import TokenizerConfig
 
 # ===============================================================================
@@ -43,12 +44,14 @@ from nemo_rl.models.policy import TokenizerConfig
 # ===============================================================================
 
 
-class EvalConfig(TypedDict):
-    metric: str
-    num_tests_per_prompt: int
-    seed: int
-    k_value: int
-    save_path: str | None
+class EvalConfig(BaseModel, extra="allow"):
+    metric: Literal["pass@k", "cons@k"] = "pass@k"
+    # Every prompt is tested num_tests_per_prompt times; the average is the score.
+    num_tests_per_prompt: int = 1
+    seed: int = 42
+    k_value: PositiveInt = 1
+    # Where to save the evaluation results and config. None disables saving.
+    save_path: Optional[str] = None
 
 
 # TODO: this should updated, but is left to avoid breaking changes
@@ -93,30 +96,11 @@ def setup(
     """
     # Extract individual configs for easier access
     eval_config = master_config.eval
-    generation_config = master_config.generation
+    generation_config = cast(VllmConfig, master_config.generation)
     cluster_config = master_config.cluster
 
     # Set seed for reproducibility
-    set_seed(eval_config["seed"])
-
-    # Check settings
-    metric = eval_config["metric"]
-    k_value = eval_config["k_value"]
-    num_tests_per_prompt = eval_config["num_tests_per_prompt"]
-    temperature = generation_config["temperature"]
-    top_k = generation_config["top_k"]
-
-    # Validate metrics
-    assert metric in ["pass@k", "cons@k"], f"Invalid metric: {metric}"
-    if num_tests_per_prompt > 1:
-        assert temperature > 0 and top_k != 1, (
-            "temperature > 0 and top_k != 1 are required for multiple samples"
-        )
-
-    assert k_value >= 1, "k_value must be greater than or equal to 1"
-    assert num_tests_per_prompt >= k_value, (
-        "num_tests_per_prompt must be greater than or equal to k_value "
-    )
+    set_seed(eval_config.seed)
 
     # ==========================
     #           Data
@@ -149,10 +133,6 @@ def setup(
     #           Model
     # ==========================
     print("\n▶ Setting up model...")
-    # check backend
-    backend = generation_config["backend"]
-    assert backend == "vllm", "Only vLLM backend is supported for evaluation"
-
     # initialize vllm generation
     vllm_generation = VllmGeneration(cluster=cluster, config=generation_config)
     print(
@@ -312,9 +292,9 @@ async def _run_env_eval_impl(
     # Extract for easier access
     generation_config = master_config.generation
     eval_config = master_config.eval
-    metric = eval_config["metric"]
-    num_tests_per_prompt = eval_config["num_tests_per_prompt"]
-    k_value = eval_config["k_value"]
+    metric = eval_config.metric
+    num_tests_per_prompt = eval_config.num_tests_per_prompt
+    k_value = eval_config.k_value
 
     # List to collect evaluation data for parquet file
     evaluation_data = []
@@ -436,7 +416,7 @@ async def _run_env_eval_impl(
     vllm_generation.shutdown()
 
     # Save evaluation data to JSON file if save_path is specified
-    save_path = eval_config.get("save_path")
+    save_path = eval_config.save_path
     if evaluation_data and save_path is not None:
         _save_evaluation_data_to_json(evaluation_data, master_config, save_path)
 
@@ -486,9 +466,9 @@ def _save_evaluation_data_to_json(evaluation_data, master_config, save_path):
     config_data = {
         "model_name": master_config.generation["model_name"],
         "dataset_name": master_config.data["dataset_name"],
-        "metric": master_config.eval["metric"],
-        "k_value": master_config.eval["k_value"],
-        "num_tests_per_prompt": master_config.eval["num_tests_per_prompt"],
+        "metric": master_config.eval.metric,
+        "k_value": master_config.eval.k_value,
+        "num_tests_per_prompt": master_config.eval.num_tests_per_prompt,
         "temperature": master_config.generation["temperature"],
         "top_p": master_config.generation["top_p"],
         "top_k": master_config.generation["top_k"],
@@ -545,7 +525,7 @@ def _print_results(
     dataset_name = os.path.basename(master_config.data["dataset_name"])
     model_name = os.path.basename(generation_config["model_name"])
     max_new_tokens = generation_config["vllm_cfg"]["max_model_len"]
-    seed = master_config.eval["seed"]
+    seed = master_config.eval.seed
     temperature = generation_config["temperature"]
     top_p = generation_config["top_p"]
     top_k = generation_config["top_k"]

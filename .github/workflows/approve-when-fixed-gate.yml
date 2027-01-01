@@ -1,0 +1,109 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# An organization automation dispatches this workflow on the default branch with pr_number,
+# action and head_sha when a pull request is opened, pushed to, reopened, closed, labeled or
+# unlabeled; the gate then reads the PR from the API. A dispatch without pr_number refreshes
+# every open PR head.
+name: approve-when-fixed-gate
+run-name: "${{ inputs.pr_number && format('approve-when-fixed-gate #{0} {1}', inputs.pr_number, inputs.action) || github.workflow }}"
+
+on:
+  check_run:
+    types: [created, completed]
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number; empty refreshes every open PR head
+        required: false
+        type: string
+      action:
+        description: Pull request event action, such as synchronize or labeled
+        required: false
+        type: string
+      head_sha:
+        description: Head commit SHA of the pull request event; empty uses the current head
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  prepare:
+    if: >-
+      github.event_name != 'check_run' ||
+      (github.event.check_run.app.id == 4220094 &&
+       github.event.check_run.app.slug == 'nemo-autobot-upstream' &&
+       startsWith(github.event.check_run.name, 'Autobot approve-when-fixed approval #'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.heads.outputs.heads }}
+    steps:
+      - name: Read the gate from the default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Select immutable heads
+        id: heads
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+        run: python3 .github/scripts/approve_when_fixed_gate.py --heads
+
+  approval-gate:
+    needs: prepare
+    if: needs.prepare.outputs.heads != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.prepare.outputs.heads) }}
+    concurrency:
+      group: approve-when-fixed-gate-${{ matrix.head }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read the gate from the default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Publish the approval gate on the selected head
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ matrix.head }}
+          RECONCILE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.pr_number) }}
+        run: |
+          if [[ "$RECONCILE" == 'true' ]]; then
+            python3 .github/scripts/approve_when_fixed_gate.py --head "$HEAD" --if-changed
+          else
+            python3 .github/scripts/approve_when_fixed_gate.py --head "$HEAD"
+          fi

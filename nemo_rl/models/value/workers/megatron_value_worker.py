@@ -69,6 +69,7 @@ from nemo_rl.models.megatron.common import (
     get_moe_metrics,
     model_media_placeholder_token_id,
     model_slices_context_parallel_inputs,
+    validate_forest_routers,
 )
 from nemo_rl.models.megatron.data import (
     get_microbatch_iterator,
@@ -452,6 +453,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         init_telemetry_worker()
 
         self.cfg = config
+        self._keep_resident = bool(config.get("dedicated"))
         self.rank = get_rank_safe()
         # Fail on a bad manual_gc config before the expensive setup below; GC itself
         # is disabled at the end of __init__ (_maybe_enable_manual_gc).
@@ -566,8 +568,19 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             model_slices_context_parallel_inputs(self.model)
         )
 
+        # Set by configure_forest_router_padding under Forest training when the
+        # critic's expert-bias statistics need the padding mask.
+        self._forest_router_padding_mask = False
+
         print(f"MegatronValueWorker initialized on rank {self.rank}")
         self._maybe_enable_manual_gc()
+
+    def configure_forest_router_padding(self) -> None:
+        """Run the policy's Forest router checks; set the critic's padding mask flag."""
+        self._forest_router_padding_mask = validate_forest_routers(
+            self.model,
+            pack_sequences=self._policy_like_cfg["sequence_packing"]["enabled"],
+        )
 
     def enable_forward_pre_hook(self):
         if isinstance(self.model, DistributedDataParallel):
@@ -655,6 +668,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                     self._policy_like_cfg,
                     mbs,
                     straggler_timer=self.mcore_state.straggler_timer,
+                    create_router_padding_mask=self._forest_router_padding_mask,
                     model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                 )
                 total_num_microbatches += int(num_microbatches)
@@ -754,12 +768,9 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 losses.append(torch.tensor(mb_losses).sum().item())
 
         if not eval_mode:
-            # Step LR scheduler once per train() call, not per global batch.
-            # Megatron's OptimizerParamScheduler.step takes an `increment` in
-            # samples: NeMo init scales lr_warmup_steps by gbs internally, so
-            # passing increment=gbs cancels that scaling and one tick == one
-            # train() call regardless of batch size.
-            self.scheduler.step(increment=gbs)
+            # The schedule is sized in configured-batch samples, so one train()
+            # call ticks by the configured size even when gbs is the Forest row count.
+            self.scheduler.step(increment=self.cfg["train_global_batch_size"])
 
         # Aggregate metrics
         mb_metrics = defaultdict(list)
@@ -866,8 +877,11 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         model_config.finalize_model_grads_func = None
 
     @wrap_with_nvtx_name("megatron_value_worker/train_microbatch")
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Accumulate one DP shard without stepping or synchronizing gradients."""
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one DP shard without stepping or synchronizing gradients.
+
+        Returns no per-row outputs: the value loss returns none.
+        """
         state = self._assert_train_step_open()
         try:
             if data.size == 0:
@@ -945,6 +959,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             state.failed = True
             self._restore_train_hooks(state)
             raise
+        return {}
 
     @wrap_with_nvtx_name("megatron_value_worker/finish_train_step")
     def finish_train_step(self) -> dict[str, Any]:
@@ -962,15 +977,14 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 raise ValueError(
                     f"value train step has {samples} samples; expected {state.gbs}"
                 )
-            denominator = (
-                toks if state.loss_fn.loss_type == LossType.TOKEN_LEVEL else seqs
-            )
+            count = counts[1 if state.loss_fn.loss_type == LossType.TOKEN_LEVEL else 0]
+            denominator = count.item()
             if denominator <= 0:
                 raise ValueError(
                     "value train step has no valid training tokens or sequences"
                 )
             inv_n = 1.0 / denominator
-            self.model.scale_gradients(inv_n)
+            self.model.scale_gradients(count.reciprocal())
             if self.cfg["megatron_cfg"]["distributed_data_parallel_config"][
                 "overlap_grad_reduce"
             ]:
@@ -984,7 +998,8 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
             )
             lr = self.scheduler.get_lr(self.optimizer.param_groups[0])
             wd = self.scheduler.get_wd()
-            self.scheduler.step(increment=state.gbs)
+            # One tick per step by the configured size, as in train().
+            self.scheduler.step(increment=self.cfg["train_global_batch_size"])
             normalizers = getattr(state.loss_fn, "metric_normalizations", {})
             mb_metrics = defaultdict(list)
             for metrics in state.metrics:
@@ -1179,19 +1194,24 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
     def prepare_for_training(self) -> None:
         """Move model and optimizer to CUDA for training."""
-        self.model = self.move_model(
-            self.model, "cuda", move_grads=True, move_params=True
-        )
+        if not self._keep_resident:
+            self.model = self.move_model(
+                self.model, "cuda", move_grads=True, move_params=True
+            )
         self.model.train()
 
         if (
             hasattr(self, "optimizer")
             and self.optimizer is not None
             and not self.optimizer_cpu_offload
+            and not self._keep_resident
         ):
             self.move_optimizer("cuda")
 
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+        if (
+            not self._keep_resident
+            and self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1
+        ):
             torch.cuda.empty_cache()
 
     def prepare_for_inference(self):
@@ -1201,16 +1221,17 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 "finish or abort the value train step before inference/offload"
             )
 
-        self.model = self.move_model(self.model, "cuda", move_grads=False)
+        if not self._keep_resident:
+            self.model = self.move_model(self.model, "cuda", move_grads=False)
         self.model.eval()
 
         # Offload gradients
-        self.model = self.move_model(
-            self.model, "cpu", move_params=False, move_grads=True
-        )
-
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not self._keep_resident:
+            self.model = self.move_model(
+                self.model, "cpu", move_params=False, move_grads=True
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
 
     @torch.no_grad()
     def move_model(
@@ -1370,12 +1391,12 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
                 "finish or abort the value train step before inference/offload"
             )
 
-        self.model = self.move_model(
-            self.model, "cpu", move_params=True, move_grads=False
-        )
-
-        gc.collect()
-        torch.cuda.empty_cache()
+        if not self._keep_resident:
+            self.model = self.move_model(
+                self.model, "cpu", move_params=True, move_grads=False
+            )
+            gc.collect()
+            torch.cuda.empty_cache()
 
     def finish_training(self) -> None:
         """Offload model, gradients, and optimizer to CPU after training."""
@@ -1387,6 +1408,8 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
         # from A_log (-torch.exp(A_log.float())). Do this before model offload frees
         # CUDA parameter storage; refreshing afterward would read invalid storage.
         self.model.eval()
+        if self._keep_resident:
+            return
         self.model = self.move_model(
             self.model, "cpu", move_params=True, move_grads=True
         )

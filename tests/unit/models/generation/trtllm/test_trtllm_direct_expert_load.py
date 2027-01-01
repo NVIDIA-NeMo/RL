@@ -187,7 +187,7 @@ def _extension_on_tiny_model(tmp_path, model_type, ep_rank):
     # ModelLoader.reload only reads these two attributes of the loader.
     model_loader = SimpleNamespace(
         weight_mapper=mapper,
-        _call_load_weights=partial(ModelLoader._call_load_weights, None),
+        _weight_load_num_threads=None,
     )
 
     ext = NcclExtension.__new__(NcclExtension)

@@ -1,7 +1,7 @@
 #!/bin/bash
 # SingleController counterpart of tests/functional/ppo_async_megatron.sh:
 # same model, batch shape, critic warmup and checkpoint/restore coverage, run
-# through examples/run_grpo_single_controller.py instead of run_ppo.py.
+# through examples/run_single_controller.py instead of run_ppo.py.
 #
 # Two settings could not carry over, and each is forced by what SC is:
 #   - train_global_batch_size is 8, not 4: SC requires
@@ -28,7 +28,7 @@ TRAIN_CMD=(
     uv run coverage run -a
     --data-file="${PROJECT_ROOT}/tests/.coverage"
     --source="${PROJECT_ROOT}/nemo_rl"
-    "${PROJECT_ROOT}/examples/run_grpo_single_controller.py"
+    "${PROJECT_ROOT}/examples/run_single_controller.py"
     --config "${PROJECT_ROOT}/examples/configs/ppo_math_1B_megatron_single_controller.yaml"
     policy.model_name=Qwen/Qwen2.5-0.5B
     value.model_name=Qwen/Qwen2.5-0.5B

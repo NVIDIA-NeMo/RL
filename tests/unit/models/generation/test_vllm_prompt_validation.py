@@ -23,6 +23,9 @@ import torch
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.vllm.utils import validate_rollout_prompt
 
+PLACEHOLDER = "<|media|>"
+PLACEHOLDER_ID = 7
+
 
 @pytest.mark.parametrize("actual", [None, [41], [41, 42, 43], [41, 99]])
 def test_returned_prompt_mismatch_is_rejected(actual):
@@ -35,35 +38,57 @@ def test_returned_prompt_exact_match_and_empty_prompt():
     validate_rollout_prompt([], [])
 
 
-@pytest.mark.parametrize("async_engine", [False, True])
-@pytest.mark.parametrize("mismatch", [False, True])
-def test_workers_validate_returned_prompt_before_rebuilding_trace(
-    async_engine, mismatch, monkeypatch
-):
-    # Import the real workers, but replace only the engine/sampler: no GPUs or
-    # weights are needed to exercise request conversion and trace construction.
+@pytest.mark.parametrize("expanded_length", [1, 2, 35, 2048])
+def test_single_placeholder_expansion_is_accepted(expanded_length):
+    validate_rollout_prompt(
+        [41, PLACEHOLDER_ID, 42],
+        [41] + [PLACEHOLDER_ID] * expanded_length + [42],
+        expanded_placeholder_token_id=PLACEHOLDER_ID,
+    )
+
+
+@pytest.mark.parametrize(
+    "actual",
+    [
+        None,
+        [41, 42],
+        [99, 41, 7, 7, 42],
+        [99, 7, 7, 42],
+        [41, 7, 7, 99],
+        [41, 7, 99, 7, 42],
+        [41, 8, 8, 42],
+        [41, 7, 7, 42, 99],
+    ],
+)
+def test_expansion_never_hides_text_or_position_changes(actual):
+    with pytest.raises(ValueError, match="processed prompt differs"):
+        validate_rollout_prompt(
+            [41, PLACEHOLDER_ID, 42],
+            actual,
+            expanded_placeholder_token_id=PLACEHOLDER_ID,
+        )
+
+
+def test_expansion_requires_explicit_single_placeholder():
+    with pytest.raises(ValueError, match="processed prompt differs"):
+        validate_rollout_prompt([41, 7, 42], [41, 7, 7, 42])
+    with pytest.raises(ValueError, match="processed prompt differs"):
+        validate_rollout_prompt(
+            [41, 7, 42, 7], [41, 7, 7, 42, 7], expanded_placeholder_token_id=7
+        )
+
+
+def _worker(async_engine, response, *, vllm_cfg=None, tokenizer=None):
+    """Return a real native worker whose engine replies ``response``, and its submitted prompts.
+
+    Only the engine and sampler are replaced: no GPUs or weights are needed to
+    exercise request conversion and trace construction.
+    """
     from nemo_rl.models.generation.vllm.vllm_worker import VllmGenerationWorkerImpl
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
         VllmAsyncGenerationWorkerImpl,
     )
 
-    # Profiling annotations are the only CUDA calls in these adapter methods.
-    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
-    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
-
-    ids = [41, 3, 7, 7, 9, 42]
-    batch = BatchedDataDict(
-        input_ids=torch.tensor([ids + [0, 0]]),
-        input_lengths=torch.tensor([len(ids)]),
-        vllm_content=["text <image> question"],
-        vllm_multi_modal_data=[{"image": "image"}],
-    )
-    completion = SimpleNamespace(
-        token_ids=[101, 102], logprobs=None, finish_reason="stop"
-    )
-    response = SimpleNamespace(
-        prompt_token_ids=ids + [999] if mismatch else ids.copy(), outputs=[completion]
-    )
     submitted = []
 
     def generate(prompts, sampling_params, **kwargs):
@@ -85,26 +110,58 @@ def test_workers_validate_returned_prompt_before_rebuilding_trace(
     worker.cfg = {
         "_pad_token_id": 0,
         "max_new_tokens": 2,
-        "vllm_cfg": {"async_engine": async_engine, "max_model_len": 128},
+        "vllm_cfg": {
+            "async_engine": async_engine,
+            "max_model_len": 128,
+            **(vllm_cfg or {}),
+        },
     }
     worker._build_sampling_params = lambda **kwargs: None
+    tokenizer = tokenizer or SimpleNamespace(bos_token=None)
     worker.llm = SimpleNamespace(
         generate=generate_async if async_engine else generate,
-        renderer=SimpleNamespace(get_tokenizer=lambda: SimpleNamespace(bos_token=None)),
+        renderer=SimpleNamespace(get_tokenizer=lambda: tokenizer),
         llm_engine=SimpleNamespace(model_config=SimpleNamespace(max_model_len=128)),
     )
+    return worker, submitted
 
+
+def _generate(worker, batch, async_engine):
     async def collect():
         return [result async for _, result in worker.generate_async(batch)]
 
-    def run():
-        return asyncio.run(collect())[0] if async_engine else worker.generate(batch)
+    return asyncio.run(collect())[0] if async_engine else worker.generate(batch)
+
+
+@pytest.mark.parametrize("async_engine", [False, True])
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_workers_validate_returned_prompt_before_rebuilding_trace(
+    async_engine, mismatch, monkeypatch
+):
+    # Profiling annotations are the only CUDA calls in these adapter methods.
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+
+    ids = [41, 3, 7, 7, 9, 42]
+    batch = BatchedDataDict(
+        input_ids=torch.tensor([ids + [0, 0]]),
+        input_lengths=torch.tensor([len(ids)]),
+        vllm_content=["text <image> question"],
+        vllm_multi_modal_data=[{"image": "image"}],
+    )
+    completion = SimpleNamespace(
+        token_ids=[101, 102], logprobs=None, finish_reason="stop"
+    )
+    response = SimpleNamespace(
+        prompt_token_ids=ids + [999] if mismatch else ids.copy(), outputs=[completion]
+    )
+    worker, submitted = _worker(async_engine, response)
 
     if mismatch:
         with pytest.raises(ValueError, match="processed prompt differs"):
-            run()
+            _generate(worker, batch, async_engine)
     else:
-        result = run()
+        result = _generate(worker, batch, async_engine)
         assert result["output_ids"][0, : len(ids) + 2].tolist() == ids + [101, 102]
         assert result["generation_lengths"].tolist() == [2]
     assert submitted[0] == {
@@ -112,6 +169,64 @@ def test_workers_validate_returned_prompt_before_rebuilding_trace(
         "multi_modal_data": {"image": "image"},
     }
     assert batch["input_ids"][0, : len(ids)].tolist() == ids
+
+
+@pytest.mark.parametrize("async_engine", [False, True])
+@pytest.mark.parametrize("declare_placeholder", [False, True])
+@pytest.mark.parametrize("change_text", [False, True])
+def test_workers_keep_compact_response_and_logprob_positions(
+    monkeypatch, async_engine, declare_placeholder, change_text
+):
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    batch = BatchedDataDict(
+        input_ids=torch.tensor([[41, PLACEHOLDER_ID, 42, 0, 0]]),
+        input_lengths=torch.tensor([3]),
+        vllm_content=[f"instruction {PLACEHOLDER}"],
+        vllm_multi_modal_data=[{"audio": object()}],
+    )
+    completion = SimpleNamespace(
+        token_ids=[101, 102],
+        logprobs=[
+            {101: SimpleNamespace(logprob=-0.25)},
+            {102: SimpleNamespace(logprob=-0.5)},
+        ],
+        finish_reason="stop",
+    )
+    response = SimpleNamespace(
+        prompt_token_ids=[99 if change_text else 41] + [PLACEHOLDER_ID] * 35 + [42],
+        outputs=[completion],
+    )
+    worker, _ = _worker(
+        async_engine,
+        response,
+        vllm_cfg=(
+            {"expanded_placeholder_token": PLACEHOLDER} if declare_placeholder else {}
+        ),
+        tokenizer=SimpleNamespace(
+            bos_token=None, get_vocab=lambda: {PLACEHOLDER: PLACEHOLDER_ID}
+        ),
+    )
+    if not declare_placeholder or change_text:
+        with pytest.raises(ValueError, match="processed prompt differs"):
+            _generate(worker, batch, async_engine)
+        return
+    result = _generate(worker, batch, async_engine)
+    assert result["output_ids"][0, :5].tolist() == [41, 7, 42, 101, 102]
+    assert result["logprobs"][0, :5].tolist() == [0, 0, 0, -0.25, -0.5]
+    assert result["generation_lengths"].tolist() == [2]
+    assert result["unpadded_sequence_lengths"].tolist() == [5]
+
+
+def test_unknown_placeholder_token_is_rejected():
+    worker, _ = _worker(
+        False,
+        response=None,
+        vllm_cfg={"expanded_placeholder_token": "<|missing|>"},
+        tokenizer=SimpleNamespace(bos_token=None, get_vocab=lambda: {}),
+    )
+    with pytest.raises(ValueError, match="expanded_placeholder_token"):
+        worker._expanded_placeholder_token_id
 
 
 @pytest.fixture

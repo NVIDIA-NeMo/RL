@@ -21,6 +21,27 @@ NEMO_GYM_TASK_INDEX_KEY = "_ng_task_index"
 NEMO_GYM_GROUP_ID_KEY = "_ng_group_id"
 NEMO_GYM_GROUP_ATTEMPT_KEY = "_ng_group_attempt"
 NEMO_GYM_ROLLOUT_INDEX_KEY = "_ng_rollout_index"
+# Names owned by Gym (MODEL_SAMPLING_KEY_NAME, MODEL_SAMPLING_HEADER, MODEL_SAMPLING_NULL), copied because their
+# readers cannot import nemo_gym: the driver and vLLM-only actors set the row key, and the vLLM chat route also
+# serves workers built without nemo_gym (the ModelOpt workers). A test checks they still match.
+NEMO_GYM_MODEL_SAMPLING_KEY = "_ng_model_sampling"
+NEMO_GYM_MODEL_SAMPLING_HEADER = "x-ng-sampling"
+NEMO_GYM_MODEL_SAMPLING_NULL = "null"
+# Gym's verify-response field that names why a sample failed.
+FAILURE_KIND = "failure_kind"
+# Gym's MODEL_FAULT_KINDS minus the model-call kinds; test_default_policy_failure_kinds_follow_gyms_shared_kind_list checks it.
+# https://github.com/NVIDIA-NeMo/Gym/blob/main/nemo_gym/core/failure_kinds.py
+DEFAULT_POLICY_FAILURE_KINDS = (
+    "agent_timeout",
+    "agent_command_not_allowed",
+    "agent_limit",
+    "agent_invalid_output",
+    "model_context_limit",
+)
+# Gym's SKIP_TOKEN_CAPTURE_KEY_NAME, copied because the driver runs without nemo_gym;
+# a test checks they still match. True on a rollout RL does not train on (a
+# validation rollout), so Gym captures none of its model calls.
+NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY = "_ng_skip_token_capture"
 NEXT_NEMO_GYM_TASK_INDEX_KEY = "next_ng_task_index"
 # Unconsumed suffix of a gap-fill dataloader batch, carried in the async
 # collector's rollouts state so a checkpoint cannot strand yielded prompts.
@@ -49,6 +70,13 @@ class Completion:
     env_extras: Optional[dict[str, Any]]
     truncated: bool
     reward: float
+    # The environment's reward before effort shaping and reward penalties, which
+    # dynamic sampling filters on. ``None`` means nothing rewrote ``reward``.
+    reward_original: Optional[float] = None
+    # Per-component rewards of a multi-reward environment, keyed
+    # ``reward/<name>``. Effort shaping and reward penalties change ``reward``
+    # but not these. ``None`` for a single-reward environment.
+    reward_components: Optional[dict[str, float]] = None
 
 
 @dataclass

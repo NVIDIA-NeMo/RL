@@ -20,7 +20,9 @@ import multistorageclient as msc
 import pytest
 
 from nemo_rl.utils.checkpoint import (
+    CheckpointingConfig,
     CheckpointManager,
+    PublishedCheckpoint,
     _load_checkpoint_history,
     validate_warm_start_checkpoint,
 )
@@ -58,15 +60,16 @@ def manager(tmp_path, monkeypatch):
     monkeypatch.setenv("MSC_CONFIG", str(config))
     (tmp_path / "objects").mkdir()
     with CheckpointManager(
-        {
-            "checkpoint_dir": f"msc://{profile}/run",
-            "metric_name": None,
-            "higher_is_better": True,
-            "keep_top_k": None,
-            "save_period": 1,
-            "save_optimizer": False,
-            "save_data_plane": False,
-        }
+        CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=f"msc://{profile}/run",
+            metric_name=None,
+            higher_is_better=True,
+            keep_top_k=None,
+            save_period=1,
+            save_optimizer=False,
+            save_data_plane=False,
+        )
     ) as checkpointer:
         yield checkpointer
 
@@ -92,6 +95,17 @@ def test_failed_async_writer_never_publishes(manager):
         manager.finalize_pending()
     assert not msc.os.path.exists(checkpoint + "/_SUCCESS")
     assert manager.get_latest_checkpoint_path() is None
+
+
+def test_publish_hooks_receive_the_msc_uri(manager):
+    published = []
+    manager._publish_hooks = [published.append]
+    checkpoint = manager.init_tmp_checkpoint(1, {"step": 1})
+
+    manager.finalize_checkpoint(checkpoint)
+
+    assert checkpoint.startswith("msc://")
+    assert published == [PublishedCheckpoint(1, checkpoint, True)]
 
 
 def test_existing_checkpoint_cannot_be_overwritten(manager):

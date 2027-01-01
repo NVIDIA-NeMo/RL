@@ -36,8 +36,8 @@ from nemo_rl.models.megatron import zero_train_gen_mismatch as zgm
 GOOD_VERSIONS = {
     "transformer_engine": Version("2.18.0"),
     "flash_attn": Version("2.8.1"),
-    "flash-attn-4": Version("4.0.0b19"),
-    "nvidia-cutlass-dsl": Version("4.6.2"),
+    "flash-attn-4": Version("4.0.0b27"),
+    "nvidia-cutlass-dsl": Version("4.8.0"),
 }
 
 
@@ -298,13 +298,6 @@ def test_validate_rejects_a_non_megatron_generation_backend():
     assert any("generation.backend must be 'megatron'" in v for v in result.violations)
 
 
-def test_validate_rejects_colocated_generation():
-    config = _policy_config()
-    config["generation"]["colocated"] = {"enabled": True}
-    result = _validate(config)
-    assert any("does not support colocated generation" in v for v in result.violations)
-
-
 def test_validate_rejects_missing_generation_block():
     config = _policy_config()
     del config["generation"]
@@ -529,20 +522,10 @@ def test_packages_report_each_missing_or_old_dependency(
     assert any(expected in v for v in out.violations), out.violations
 
 
-def test_packages_accept_flash_attn_4_b19_below_the_mcore_gate(monkeypatch):
-    """MCore's own gate is b20; the zero-KL preset must not repeat it."""
-    versions = dict(GOOD_VERSIONS)
-    versions["flash-attn-4"] = Version("4.0.0b19")
-    _set_versions(monkeypatch, versions)
-    out = zgm.ZeroTrainGenValidation()
-    zgm._validate_packages(out)
-    assert not any("flash-attn-4" in v for v in out.violations)
-
-
 def test_packages_accept_the_underscore_distribution_name(monkeypatch):
     versions = dict(GOOD_VERSIONS)
     del versions["flash-attn-4"]
-    versions["flash_attn_4"] = Version("4.0.0b19")
+    versions["flash_attn_4"] = Version("4.0.0b27")
     _set_versions(monkeypatch, versions)
     out = zgm.ZeroTrainGenValidation()
     zgm._validate_packages(out)
@@ -610,71 +593,6 @@ def test_platform_requires_blackwell(monkeypatch, capability, expected):
 
 
 # --------------------------------------------------------------------------- #
-# allow_installed_flash_attn_4
-# --------------------------------------------------------------------------- #
-
-
-def _fake_mcore_attention(have_fa4: bool) -> types.ModuleType:
-    module = types.ModuleType("megatron.core.transformer.attention")
-    module.HAVE_FA4 = have_fa4  # type: ignore[attr-defined]
-    module.flash_attn4_varlen_func = None  # type: ignore[attr-defined]
-    return module
-
-
-def _fake_flash_attn_cute(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
-    module = types.ModuleType("flash_attn.cute")
-
-    def flash_attn_varlen_func(*args, **kwargs):
-        return "fa4"
-
-    module.flash_attn_varlen_func = flash_attn_varlen_func  # type: ignore[attr-defined]
-    _install_fake_module(monkeypatch, "flash_attn.cute", module)
-    return module
-
-
-def test_allow_installed_flash_attn_4_opens_mcores_version_gate(monkeypatch):
-    attention = _fake_mcore_attention(have_fa4=False)
-    _install_fake_module(monkeypatch, attention.__name__, attention)
-    cute = _fake_flash_attn_cute(monkeypatch)
-    monkeypatch.setattr(
-        zgm, "_first_package_version", lambda names: Version("4.0.0b19")
-    )
-
-    zgm.allow_installed_flash_attn_4()
-
-    assert attention.HAVE_FA4 is True
-    assert attention.flash_attn4_varlen_func is cute.flash_attn_varlen_func
-
-
-def test_allow_installed_flash_attn_4_leaves_an_open_gate_alone(monkeypatch):
-    attention = _fake_mcore_attention(have_fa4=True)
-    sentinel = object()
-    attention.flash_attn4_varlen_func = sentinel  # type: ignore[attr-defined]
-    _install_fake_module(monkeypatch, attention.__name__, attention)
-    _fake_flash_attn_cute(monkeypatch)
-
-    def unexpected(names):
-        raise AssertionError("package lookup must not run when FA4 is already enabled")
-
-    monkeypatch.setattr(zgm, "_first_package_version", unexpected)
-
-    zgm.allow_installed_flash_attn_4()
-
-    assert attention.flash_attn4_varlen_func is sentinel
-
-
-def test_allow_installed_flash_attn_4_does_nothing_when_not_installed(monkeypatch):
-    attention = _fake_mcore_attention(have_fa4=False)
-    _install_fake_module(monkeypatch, attention.__name__, attention)
-    monkeypatch.setattr(zgm, "_first_package_version", lambda names: None)
-
-    zgm.allow_installed_flash_attn_4()
-
-    assert attention.HAVE_FA4 is False
-    assert attention.flash_attn4_varlen_func is None
-
-
-# --------------------------------------------------------------------------- #
 # enable_batch_invariant_kernels / validate_zero_train_gen_kl
 # --------------------------------------------------------------------------- #
 
@@ -698,11 +616,7 @@ def _fake_batch_invariant_kernels(
 
 def test_enable_batch_invariant_kernels_passes_the_recipe_settings(monkeypatch):
     calls = _fake_batch_invariant_kernels(monkeypatch)
-    opened: list[bool] = []
     shimmed: list[bool] = []
-    monkeypatch.setattr(
-        zgm, "allow_installed_flash_attn_4", lambda: opened.append(True)
-    )
     monkeypatch.setattr(
         zgm, "_use_full_vocab_log_softmax", lambda: shimmed.append(True)
     )
@@ -710,16 +624,103 @@ def test_enable_batch_invariant_kernels_passes_the_recipe_settings(monkeypatch):
     monkeypatch.setattr(
         zgm, "_enable_mcore_deterministic_tuning", lambda: tuned.append(True)
     )
+    torch_swiglu: list[bool] = []
+    monkeypatch.setattr(zgm, "_use_torch_swiglu", lambda: torch_swiglu.append(True))
+    unfused_norm: list[bool] = []
+    monkeypatch.setattr(
+        zgm, "_use_unfused_mxfp8_rmsnorm", lambda: unfused_norm.append(True)
+    )
 
     zgm.enable_batch_invariant_kernels(_policy_config())
 
-    assert opened == [True]
     assert shimmed == [True]
     assert tuned == [True]
+    assert torch_swiglu == [True]
+    assert unfused_norm == [True]
     assert calls == [
         ("assert_te", (), {}),
         ("enable", (), {"backend": "te_native", "collective": "ordered"}),
     ]
+
+
+def test_swiglu_leaves_the_triton_path(monkeypatch):
+    fused_bias_swiglu = types.ModuleType("megatron.core.fusions.fused_bias_swiglu")
+    fused_bias_swiglu.HAVE_TRITON = True  # type: ignore[attr-defined]
+    _install_fake_module(monkeypatch, fused_bias_swiglu.__name__, fused_bias_swiglu)
+
+    zgm._use_torch_swiglu()
+
+    assert fused_bias_swiglu.HAVE_TRITON is False
+
+
+def test_swiglu_raises_when_the_triton_flag_is_gone(monkeypatch):
+    fused_bias_swiglu = types.ModuleType("megatron.core.fusions.fused_bias_swiglu")
+    _install_fake_module(monkeypatch, fused_bias_swiglu.__name__, fused_bias_swiglu)
+
+    with pytest.raises(AttributeError, match="HAVE_TRITON"):
+        zgm._use_torch_swiglu()
+
+
+class _FakeMXFP8Quantizer:
+    def __call__(self, tensor):
+        return ("mxfp8", tensor)
+
+
+def _fake_rmsnorm_fwd(calls: list[tuple]):
+    def rmsnorm_fwd(*args):
+        calls.append(args)
+        return "y", "mu", "rsigma"
+
+    return rmsnorm_fwd
+
+
+def _install_fake_te_norm(monkeypatch, calls: list[tuple]) -> types.ModuleType:
+    common = types.ModuleType("transformer_engine.pytorch.module._common")
+    funcs = {
+        ("RMSNorm", True): _fake_rmsnorm_fwd(calls),
+        ("RMSNorm", False): "rmsnorm_bwd",
+        ("LayerNorm", True): "layernorm_fwd",
+    }
+    common._get_normalization_func = lambda name, fwd: funcs[(name, fwd)]  # type: ignore[attr-defined]
+    mxfp8_tensor = types.ModuleType("transformer_engine.pytorch.tensor.mxfp8_tensor")
+    mxfp8_tensor.MXFP8Quantizer = _FakeMXFP8Quantizer  # type: ignore[attr-defined]
+    _install_fake_module(monkeypatch, common.__name__, common)
+    _install_fake_module(monkeypatch, mxfp8_tensor.__name__, mxfp8_tensor)
+    return common
+
+
+def test_mxfp8_rmsnorm_is_quantized_from_the_bf16_output(monkeypatch):
+    calls: list[tuple] = []
+    common = _install_fake_te_norm(monkeypatch, calls)
+
+    zgm._use_unfused_mxfp8_rmsnorm()
+    zgm._use_unfused_mxfp8_rmsnorm()  # a second call must not wrap twice
+    rmsnorm_fwd = common._get_normalization_func("RMSNorm", True)
+    quantizer = _FakeMXFP8Quantizer()
+
+    out = rmsnorm_fwd("x", "w", 1e-5, None, quantizer, "bf16", 0, False)
+
+    assert out == (("mxfp8", "y"), "mu", "rsigma")
+    assert calls == [("x", "w", 1e-5, None, None, "bf16", 0, False)]
+    assert common._get_normalization_func("RMSNorm", False) == "rmsnorm_bwd"
+    assert common._get_normalization_func("LayerNorm", True) == "layernorm_fwd"
+
+
+@pytest.mark.parametrize(
+    ("ln_out", "quantizer"), [(None, None), (None, object()), ("buffer", "mxfp8")]
+)
+def test_other_rmsnorm_calls_pass_through(monkeypatch, ln_out, quantizer):
+    calls: list[tuple] = []
+    common = _install_fake_te_norm(monkeypatch, calls)
+    if quantizer == "mxfp8":
+        quantizer = _FakeMXFP8Quantizer()
+
+    zgm._use_unfused_mxfp8_rmsnorm()
+    args = ("x", "w", 1e-5, ln_out, quantizer, "bf16", 0, False)
+    out = common._get_normalization_func("RMSNorm", True)(*args)
+
+    assert out == ("y", "mu", "rsigma")
+    assert calls == [args]
 
 
 def _fake_tuning(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:

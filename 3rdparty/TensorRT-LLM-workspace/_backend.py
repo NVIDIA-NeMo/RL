@@ -95,7 +95,7 @@ _METADATA_WHEEL_TAG = "py3-none-any"
 # with tools/build-custom-trtllm.sh, which reads BUILD_CUSTOM_TRTLLM_ARCH and
 # falls back to this same default. Folded into the wheel cache key below so
 # editing the arch list forces a rebuild instead of reusing a stale wheel.
-_DEFAULT_ARCH = "90-real;100-real"
+_DEFAULT_ARCH = "90-real;100-real;103-real"
 
 
 def _build_input_tag(arch: str) -> str:

@@ -28,6 +28,7 @@ from nemo_rl.weight_sync.checkpoint_engine_weight_synchronizer import (
     _sort_ranked_metadata,
 )
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
+from tests.unit.models.generation.config_validation import check_generation
 
 
 def _mock_policy(**overrides):
@@ -378,34 +379,22 @@ class TestCheckpointEngineWeightSynchronizer:
 
 class TestCheckpointEngineFactory:
     @pytest.mark.parametrize(
-        ("backend", "colocated", "expected"),
+        ("backend", "colocated", "error"),
         [
-            (VLLM_BACKEND, False, CheckpointEngineWeightSynchronizer),
-            (VLLM_BACKEND, True, ValueError),
-            (SGLANG_BACKEND, False, NotImplementedError),
+            (VLLM_BACKEND, True, "colocated generation"),
+            (SGLANG_BACKEND, False, "refit_transport"),
         ],
     )
-    def test_checkpoint_engine_factory_routing(self, backend, colocated, expected):
-        policy = _mock_policy(cfg={"offload_policy_before_refit": False})
-        gen = _mock_generation(cfg=_nixl_refit_cfg())
-        if isinstance(expected, type) and issubclass(expected, Exception):
-            with pytest.raises(expected):
-                create_weight_synchronizer(
-                    policy=policy,
-                    generation=gen,
-                    generation_backend=backend,
-                    colocated=colocated,
-                )
-            return
-        assert isinstance(
-            create_weight_synchronizer(
-                policy=policy,
-                generation=gen,
-                generation_backend=backend,
-                colocated=colocated,
-            ),
-            expected,
-        )
+    def test_invalid_checkpoint_engine_settings(self, backend, colocated, error):
+        with pytest.raises(ValueError, match=error):
+            check_generation(
+                {
+                    **_nixl_refit_cfg(),
+                    "backend": backend,
+                    "sglang_cfg": {"quantization": {"scheme": "bf16"}},
+                    "colocated": {"enabled": colocated},
+                }
+            )
 
     @pytest.mark.parametrize(
         "cfg",

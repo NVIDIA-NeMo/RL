@@ -51,15 +51,34 @@ uvx --from huggingface-hub hf download nvidia/Nemotron-RL-Super-Training-Blends 
 # Fill in placeholders in data blends
 chmod +x data_with_placeholders/fill_placeholders.py
 ./data_with_placeholders/fill_placeholders.py --input-dir data_with_placeholders --output-dir data_filled
+```
 
+[NeMo-Skills](https://github.com/NVIDIA-NeMo/Skills/pull/1565) is deprecated and no longer provides its code execution sandbox.
+[NeMo Gym #7400](https://github.com/NVIDIA-NeMo/Gym/pull/7400) removed the `ns_tools` and `math_formal_lean` environments that used it.
+With this version of Gym, rows for either environment cause training setup to fail.
 
-# Create train/val splits for each data blend (last 100 rows held out for validation)
-for f in data_filled/*.jsonl; do
-  name=$(basename "$f" .jsonl)
-  mkdir -p "data/$name"
-  head -n -100 "$f" > "data/$name/train-split.jsonl"
-  tail -n 100 "$f" > "data/$name/val-split.jsonl"
-done
+The Bash example below uses `jq` to skip those rows in your local data before the split.
+This changes the training mix. The last 100 remaining rows of each blend form the validation set.
+Keep `filter_removed=true` with the recipes in this repository: they no longer load either server, so these rows fail setup on any Gym version. Set it to `false` only for a recipe that still lists both servers' config paths, on a Gym version that still provides them.
+
+```bash
+(
+  set -e
+  filter_removed=true
+  tmp=$(mktemp data_filled/.split.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  for f in data_filled/*.jsonl; do
+    name=$(basename "$f" .jsonl)
+    mkdir -p "data/$name"
+    if [[ $filter_removed == true && $name == rlvr[123] ]]; then
+      jq -Rr 'select(fromjson | .agent_ref.name |
+        . != "ns_tools_simple_agent" and . != "math_formal_lean_refinement_agent")' "$f" > "$tmp"
+      f="$tmp"
+    fi
+    head -n -100 "$f" > "data/$name/train-split.jsonl"
+    tail -n 100 "$f" > "data/$name/val-split.jsonl"
+  done
+)
 ```
 
 ## Prepare the code
@@ -80,7 +99,7 @@ The RLVR stage consists of 3 sub-stages with different data blends and the SWE R
 
 ### Build sandbox container
 
-Several [Gym](https://github.com/NVIDIA-NeMo/Gym) environments used during training rely on a sandbox container for code execution, including [NeMo-Skills tools](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/ns_tools) (stateful Python execution with math verification) and [Lean4 formal proof verification](https://github.com/NVIDIA-NeMo/Gym/tree/main/resources_servers/math_formal_lean). To build the sandbox container, use the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+The launch scripts start a NeMo-Skills sandbox container next to the training job and require `SANDBOX_CONTAINER`. NeMo-Skills `main` no longer has the sandbox, so build the container from the pinned commit below, using its [Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/a5da59797890284af4df1c2a9c10990b33623a9d/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git
@@ -101,6 +120,9 @@ Each stage is launched with `super_launch.sh`. Set the following variables befor
 
 * `$DATA_DIR`: Path to the **final** `data` directory produced in [Download and prepare the data](#download-and-prepare-the-data).
 * `$SANDBOX_CONTAINER`: The sandbox container image from [Build sandbox container](#build-sandbox-container) (`.sqsh` path or registry URI).
+* `$CODE_GEN_SANDBOX_IMAGE`: *(Stage 1 only)* The `code_gen` verifier image that OpenSandbox runs. Stage 1's `code_gen` environment grades in OpenSandbox, separately from the NeMo-Skills sandbox above; see [NeMo Gym Code Generation Sandbox](../../environments.md#nemo-gym-code-generation-sandbox), which also covers running without OpenSandbox.
+* `$OPENSANDBOX_DOMAIN`: *(Stage 1 only)* The OpenSandbox endpoint, for example `https://opensandbox.example.com`.
+* `$OPENSANDBOX_API_KEY`: *(Stage 1 only)* Your OpenSandbox access key.
 * `$PERSISTENT_CACHE`: Path to a directory used to store caches for vLLM and FlashInfer.
 * `$EXTRA_MOUNTS`: Comma-separated `host:container` mount pairs for shared filesystems that your data, models, and checkpoints reside on (e.g. `EXTRA_MOUNTS=/scratch:/scratch,/lustre:/lustre`). The launch script only mounts the code snapshot directory by default.
 * `$SKIP_CODE_SNAPSHOT`: Optional. Set to `true` to run from the current checkout instead of creating or refreshing a code snapshot.
@@ -123,6 +145,9 @@ TRAIN_PATH=$DATA_DIR/rlvr1/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr1/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
 SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
+CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
+OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -140,6 +165,9 @@ TRAIN_PATH=$DATA_DIR/rlvr2/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr2/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
 SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
+CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
+OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \
@@ -157,6 +185,9 @@ TRAIN_PATH=$DATA_DIR/rlvr3/train-split.jsonl \
 VAL_PATH=$DATA_DIR/rlvr3/val-split.jsonl \
 CONTAINER=your-registry/nemo-rl:v0.7.0.prefetched_venvs \
 SANDBOX_CONTAINER=$SANDBOX_CONTAINER \
+CODE_GEN_SANDBOX_IMAGE=$CODE_GEN_SANDBOX_IMAGE \
+OPENSANDBOX_DOMAIN=$OPENSANDBOX_DOMAIN \
+OPENSANDBOX_API_KEY=$OPENSANDBOX_API_KEY \
 PERSISTENT_CACHE=$PERSISTENT_CACHE \
 EXTRA_MOUNTS=$EXTRA_MOUNTS \
 SLURM_PARTITION=$SLURM_PARTITION \
