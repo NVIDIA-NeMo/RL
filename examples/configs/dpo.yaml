@@ -72,6 +72,7 @@ policy:
       single_rank_consolidation: false
       consolidation_timeout_minutes: 30
     cpu_offload: False
+    offload_optimizer_in_train: false  # Optimizer state on CPU during train() forward/backward, back on GPU for the step
     sequence_parallel: false
     activation_checkpointing: false
     deterministic: false  # Bitwise-reproducible policy forward/backward; slower (sets CUBLAS_WORKSPACE_CONFIG, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0)

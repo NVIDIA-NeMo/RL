@@ -190,6 +190,14 @@ def _check_automodel(
             f"{path}.automodel_cfg.lora_cfg.enabled is false. Enable LoRA to warm start from an adapter checkpoint."
         )
 
+    # optimizer offload in train
+    if automodel.get("offload_optimizer_in_train") and automodel["cpu_offload"]:
+        raise ValueError(
+            f"{path}.automodel_cfg.offload_optimizer_in_train=true conflicts with "
+            f"{path}.automodel_cfg.cpu_offload=true, which already keeps the "
+            "optimizer state on the CPU. Set one of them to false."
+        )
+
     # dflash has no confidence head
     if (
         draft
