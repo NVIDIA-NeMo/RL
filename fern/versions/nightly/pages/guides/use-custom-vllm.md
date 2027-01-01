@@ -17,7 +17,7 @@ bash tools/build-custom-vllm.sh https://github.com/terrykong/vllm.git terryk/dem
 # VLLM_PRECOMPILED_WHEEL_LOCATION=http://.....whl \
 #   uv run --extra vllm vllm serve Qwen/Qwen3-0.6B
 #
-# [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
+# [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/fern/versions/nightly/pages/guides/use-custom-vllm.md
 # [IMPORTANT] Remember to set the shell variable 'VLLM_PRECOMPILED_WHEEL_LOCATION' when running NeMo RL apps with this custom vLLM to avoid re-compiling.
 ```
 
@@ -64,7 +64,7 @@ uv run examples/run_grpo.py
 
 Using a custom vllm may require you to rebuild the docker image. The two most common reasons are:
 
-1. The `ray` version was changed, so you **must** rebuild the image to allow `ray.sub` to start the ray cluster with the same version as the application.
+1. Your application needs a different Ray version. If every node already has a matching installation, you can skip the rebuild and set [`CC_RAY_BIN`](/environment-start/cluster#advanced-environment-configuration) to its `bin/ray` inside the container. This selects the Ray command for `ray.sub` only. The driver and worker environments must also use compatible versions of Ray and Python. Otherwise, rebuild the image to provide the matching installation.
 2. Many dependencies changed and add a large overhead when `NRL_FORCE_REBUILD_VENVS=true` is set to rebuild venvs, so you wish to cache the dependencies in the image to avoid re-build/re-pulling wheels.
 
 For convenience, you can have the image build your custom vLLM by running the same script inside the Docker build.

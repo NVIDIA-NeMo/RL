@@ -220,7 +220,7 @@ ARG NVTE_FRAMEWORK=pytorch
 # NCCL-EP headers. Custom NCCL-EP experiments can opt in explicitly with
 # ``--build-arg NVTE_WITH_NCCL_EP=1``.
 ARG NVTE_WITH_NCCL_EP=0
-# Only use for custom vllm installs. Learn more at https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
+# Only use for custom vllm installs. Learn more at https://github.com/NVIDIA-NeMo/RL/blob/main/fern/versions/nightly/pages/guides/use-custom-vllm.md
 ARG BUILD_CUSTOM_VLLM
 ARG BUILD_CUSTOM_VLLM_URL
 ARG BUILD_CUSTOM_VLLM_REF

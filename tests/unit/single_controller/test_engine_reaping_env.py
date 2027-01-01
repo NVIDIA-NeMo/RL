@@ -140,16 +140,18 @@ class TestTheClusterLauncher:
         exports = [
             i for i, line in enumerate(lines) if line.startswith(f"export {FLAG}=")
         ]
-        # Command lines only; the surrounding comments talk about `ray start` too.
+        # Match both roles regardless of which executable starts Ray.
         starts = [
-            i for i, line in enumerate(lines) if line.strip().startswith("ray start")
+            i
+            for i, line in enumerate(lines)
+            if line.split()[1:3] in (["start", "--head"], ["start", "--address"])
         ]
         assert exports, (
             f"ray.sub does not export {FLAG}. The raylet reads it at its own startup, "
             "so every Slurm run leaks a dead generation worker's EngineCore GPU no "
             "matter what the driver sets."
         )
-        assert starts, "expected ray.sub to run `ray start`"
+        assert len(starts) == 2, "expected ray.sub to start a head and workers"
         assert max(exports) < min(starts), (
             f"ray.sub exports {FLAG} at line {max(exports) + 1}, after `ray start` at "
             f"line {min(starts) + 1}; the raylet is already up with the old environment."
