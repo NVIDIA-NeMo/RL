@@ -192,7 +192,11 @@ class DSparkRuntime(_DraftRuntimeBase):
             teacher_logits = teacher_logits.index_select(
                 -1, self.draft_model._get_d2t_target_ids().to(teacher_logits.device)
             )
-        target_hidden_states = self.capture.collect()
+        # Targets that train without autocast (non-HF MoE) can capture float32; cast
+        # before the CP gather.
+        target_hidden_states = self.capture.collect().to(
+            self.draft_model.fc.weight.dtype
+        )
 
         input_ids = data_dict["input_ids"]
         if isinstance(input_ids, DTensor):
