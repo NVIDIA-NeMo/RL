@@ -31,6 +31,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models import policy as policy_schema
+from nemo_rl.models.policy.draft_config import draft_duty_cycle
 
 if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
@@ -206,6 +207,18 @@ def _check_automodel(
                 feature=", ".join(unsupported_draft_options),
                 condition=f"using Automodel draft training ({draft.speculator_type})",
                 suggestion=f"disable these options or set {path}.draft.enabled=false.",
+            )
+
+        # Only the GRPO loops pass the update index that picks the draft's training updates.
+        if draft_duty_cycle(draft) is not None and entrypoint not in (
+            EntryPoint.GRPO,
+            EntryPoint.EVAL,
+            EntryPoint.NONE,
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.draft.train_interval with train_burst < train_interval",
+                condition=f"using {entrypoint.value}",
+                suggestion=f"use GRPO or set {path}.draft.train_burst={path}.draft.train_interval.",
             )
 
     # pipeline_parallel_size

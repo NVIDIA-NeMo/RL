@@ -34,6 +34,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.policy import AutomodelKwargs, PolicyConfig
+from nemo_rl.models.policy.draft_config import DFlashDraftConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.utils.flops_tracker import FLOPTracker, get_hf_config
@@ -391,6 +392,167 @@ def test_update_moe_gate_bias_noop_when_unsupported():
 
     # Should be a no-op and must not raise.
     AutomodelPolicyWorkerImpl._update_moe_gate_bias_if_supported(worker)
+
+
+def _draft_train_worker(monkeypatch, draft: DFlashDraftConfig):
+    """A worker whose train() runs for real around recorders of what it delegates."""
+    real_tensor = torch.tensor
+    # train() puts the dataset size on CUDA; keep this test CPU-only.
+    monkeypatch.setattr(
+        torch,
+        "tensor",
+        lambda *args, device=None, **kwargs: real_tensor(*args, **kwargs),
+    )
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
+
+    policy_param = nn.Parameter(torch.zeros(4))
+    draft_params = [nn.Parameter(torch.zeros(4)), nn.Parameter(torch.ones(4))]
+    rec = SimpleNamespace(
+        draft_params=draft_params, draft_runtimes=[], draft_clips=[], steps=[]
+    )
+
+    optimizer = MagicMock(name="optimizer")
+    optimizer.param_groups = [
+        {"name": "policy", "params": [policy_param], "lr": 1.0e-6, "step": 3},
+        {"name": "draft", "params": draft_params, "lr": 1.0e-4, "step": 3},
+    ]
+
+    def fused_adam_like_step():
+        # TE FusedAdam advances every non-empty group's step, with or without grads.
+        rec.steps.append(
+            {
+                group["name"]: [param.grad is not None for param in group["params"]]
+                for group in optimizer.param_groups
+            }
+        )
+        for group in optimizer.param_groups:
+            group["step"] += 1
+
+    optimizer.step.side_effect = fused_adam_like_step
+
+    def make_loss_post_processor(loss_fn, *, draft_runtime):
+        rec.draft_runtimes.append(draft_runtime)
+        return SimpleNamespace(draft_runtime=draft_runtime)
+
+    def forward_backward(data_iterator, loss_post_processor, **kwargs):
+        policy_param.grad = torch.ones(4)
+        if loss_post_processor.draft_runtime is not None:
+            for param in draft_params:
+                param.grad = torch.ones(4)
+        return [(torch.tensor(0.5), {"num_valid_samples": 1, "loss": 0.5})]
+
+    def clip_draft(max_grad_norm, models, **kwargs):
+        rec.draft_clips.append(models)
+        return 1.0
+
+    def aggregate(**kwargs):
+        rec.mb_metrics = kwargs["all_mb_metrics"]
+        return {"global_loss": torch.tensor([0.5]), "grad_norm": kwargs["grad_norm"]}
+
+    monkeypatch.setattr(
+        worker_mod, "check_sequence_dim", lambda data, skip_keys=None: (1, None)
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "process_global_batch",
+        lambda data, *args, **kwargs: {
+            "batch": data,
+            "global_valid_seqs": torch.tensor(1),
+            "global_valid_toks": torch.tensor(2),
+        },
+    )
+    monkeypatch.setattr(
+        worker_mod, "get_microbatch_iterator", lambda *args, **kwargs: (iter([{}]), 1)
+    )
+    monkeypatch.setattr(
+        worker_mod, "synchronize_tp_replica_gradients", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(worker_mod, "scale_grads_and_clip_grad_norm", clip_draft)
+    monkeypatch.setattr(worker_mod, "aggregate_training_statistics", aggregate)
+
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.cfg = {"train_global_batch_size": 1, "train_micro_batch_size": 1}
+    worker.cfg["draft"] = draft
+    worker.timer = MagicMock(name="timer")
+    worker.dp_size, worker.cp_size = 1, 1
+    worker.dp_mesh, worker.device_mesh = MagicMock(), MagicMock()
+    worker.pipeline = None
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.max_grad_norm, worker.dtype = 1.0, torch.bfloat16
+    worker.model, worker.draft_model = MagicMock(name="model"), MagicMock(name="draft")
+    worker.draft_runtime = SimpleNamespace(name="draft_runtime")
+    worker.optimizer, worker.scheduler = optimizer, MagicMock(name="scheduler")
+    worker._make_loss_post_processor = make_loss_post_processor
+    worker._forward_backward = forward_backward
+    worker._clip_policy_grad_norm = lambda: torch.tensor(1.0)
+    worker._update_moe_gate_bias_if_supported = lambda: None
+
+    data = MagicMock(name="data")
+    data.size = 1
+    data.to.return_value = data
+    return worker, rec, data
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_train_holds_the_draft_on_updates_outside_its_duty_cycle(monkeypatch):
+    draft = DFlashDraftConfig(
+        enabled=True, model_name="draft", train_interval=4, train_burst=1
+    )
+    worker, rec, data = _draft_train_worker(monkeypatch, draft)
+    for param in rec.draft_params:
+        param.grad = torch.zeros(4)  # stale zero grads must not reach the step
+
+    metrics = AutomodelPolicyWorkerImpl.train(worker, data, MagicMock(), draft_update=5)
+
+    assert rec.draft_runtimes == [None]
+    worker.draft_model.train.assert_not_called()
+    assert rec.draft_clips == []
+    assert rec.steps == [{"policy": [True], "draft": [False, False]}]
+    assert [group["step"] for group in worker.optimizer.param_groups] == [4, 3]
+    worker.scheduler.step.assert_called_once_with()
+    assert "draft_grad_norm" not in metrics
+    assert "draft_lr" in rec.mb_metrics[0]
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize(
+    ("duty_cycle", "train_kwargs"),
+    [({"train_interval": 4, "train_burst": 1}, {"draft_update": 8}), ({}, {})],
+    ids=["training_update", "no_duty_cycle"],
+)
+def test_train_trains_the_draft_on_its_duty_cycle_updates(
+    monkeypatch, duty_cycle, train_kwargs
+):
+    draft = DFlashDraftConfig(enabled=True, model_name="draft", **duty_cycle)
+    worker, rec, data = _draft_train_worker(monkeypatch, draft)
+
+    metrics = AutomodelPolicyWorkerImpl.train(worker, data, MagicMock(), **train_kwargs)
+
+    assert rec.draft_runtimes == [worker.draft_runtime]
+    worker.draft_model.train.assert_called_once_with()
+    assert rec.draft_clips == [[worker.draft_model]]
+    assert rec.steps == [{"policy": [True], "draft": [True, True]}]
+    assert [group["step"] for group in worker.optimizer.param_groups] == [4, 4]
+    assert metrics["draft_grad_norm"].item() == 1.0
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_train_refuses_a_draft_duty_cycle_without_an_update_index(monkeypatch):
+    draft = DFlashDraftConfig(
+        enabled=True, model_name="draft", train_interval=4, train_burst=1
+    )
+    worker, rec, data = _draft_train_worker(monkeypatch, draft)
+
+    with pytest.raises(ValueError, match="draft_update"):
+        AutomodelPolicyWorkerImpl.train(worker, data, MagicMock())
+
+    assert rec.steps == []
 
 
 @pytest.mark.automodel

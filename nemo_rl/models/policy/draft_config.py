@@ -124,6 +124,10 @@ class _BlockDraftConfig(_DraftConfigBase):
     # Train the draft's embed_tokens/lm_head (streamed on every refit) instead
     # of keeping the checkpoint copies frozen.
     train_embed_and_head: bool = True
+    # Duty cycle: GRPO update u (1-based) trains the draft only when
+    # (u - 1) % train_interval >= train_interval - train_burst; (1, 1) trains every update.
+    train_interval: Annotated[int, Field(ge=1)] = 1
+    train_burst: Annotated[int, Field(ge=1)] = 1
 
 
 class DSparkDraftConfig(_BlockDraftConfig):
@@ -190,3 +194,21 @@ def draft_refit_enabled(
     """Return whether generation must accept refitted draft weights."""
     coerced = coerce_draft_config(config)
     return coerced is not None and coerced.enabled
+
+
+def draft_duty_cycle(
+    config: "Eagle3DraftConfig | DSparkDraftConfig | DFlashDraftConfig | Mapping[str, Any] | None",
+) -> tuple[int, int] | None:
+    """Return ``(train_interval, train_burst)`` if the draft skips some updates, else None.
+
+    Only an enabled block drafter whose burst is shorter than its interval has a
+    duty cycle; every other config trains the draft on every update.
+    """
+    coerced = coerce_draft_config(config)
+    if (
+        isinstance(coerced, _BlockDraftConfig)
+        and coerced.enabled
+        and coerced.train_burst < coerced.train_interval
+    ):
+        return coerced.train_interval, coerced.train_burst
+    return None

@@ -523,3 +523,20 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             optimizer = draft.optimizer
             if optimizer.min_lr is not None and optimizer.min_lr > optimizer.lr:
                 raise ValueError(f"{path}.draft.optimizer.min_lr must not exceed lr.")
+
+        # draft duty cycle
+        if isinstance(draft, policy_schema.Eagle3DraftConfig):
+            # EAGLE-3 keeps unknown keys as extras and would train every update.
+            duty_cycle_keys = sorted(
+                {"train_interval", "train_burst"} & set(draft.model_extra or {})
+            )
+            if duty_cycle_keys:
+                keys = ", ".join(f"{path}.draft.{key}" for key in duty_cycle_keys)
+                raise ValueError(
+                    f"{keys} requires speculator_type dspark or dflash, got eagle3."
+                )
+        elif draft and draft.train_burst > draft.train_interval:
+            raise ValueError(
+                f"{path}.draft.train_burst ({draft.train_burst}) must not exceed "
+                f"{path}.draft.train_interval ({draft.train_interval})."
+            )

@@ -129,6 +129,7 @@ class PolicyInterface(ABC):
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
         timer: Optional[Timer] = None,
+        draft_update: Optional[int] = None,
     ) -> dict[str, Any]:
         """Train the policy on a global batch of data.
 
@@ -138,6 +139,8 @@ class PolicyInterface(ABC):
             eval_mode: Whether to run in evaluation mode (no gradient updates)
             gbs: Global batch size override (if None, uses config default)
             mbs: Micro batch size override (if None, uses config default)
+            draft_update: 1-based GRPO update index that picks a duty-cycled
+                draft's training updates (if None, the draft has no duty cycle)
         """
         pass
 

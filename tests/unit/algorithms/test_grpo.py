@@ -5827,6 +5827,72 @@ def test_grpo_ft_save_period_triggers_periodic_saves(
     assert saved_steps == [2, 4, 5]
 
 
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+@pytest.mark.parametrize(
+    ("completed_steps", "expected_updates"),
+    [(0, [1, 2, 3]), (96, [97, 98])],
+    ids=["fresh", "resumed"],
+)
+def test_grpo_passes_the_update_index_to_policy_train(
+    mock_grpo_components, train_func, completed_steps, expected_updates
+):
+    """A duty-cycled drafter picks its training updates from this 1-based index, across resumes."""
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    mock_rollout_metrics = {"mean_gen_tokens_per_sample": 2.0}
+    policy = mock_grpo_components["policy"]
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = completed_steps + len(expected_updates)
+    master_config.grpo.max_num_epochs = None
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.checkpointing.enabled = False
+    save_state = _initial_grpo_save_state()
+    save_state.current_step = completed_steps
+    save_state.total_steps = completed_steps
+
+    if train_func == async_grpo_train:
+        master_config.policy["generation"]["colocated"]["enabled"] = False
+        loop_patches = mock_async_grpo_infrastructure(mock_batch, mock_rollout_metrics)
+    else:
+        # Two-batch epochs: update 3 opens epoch 2, where current_step restarts at 0.
+        train_dataloader = mock_grpo_components["train_dataloader"]
+        train_dataloader.__iter__ = lambda _self: iter([mock_batch] * 2)
+        train_dataloader.__len__.return_value = 2
+        loop_patches = ExitStack()
+        for target, value in (
+            ("run_multi_turn_rollout", (mock_batch, mock_rollout_metrics)),
+            ("run_async_multi_turn_rollout", (mock_batch, mock_rollout_metrics)),
+            (
+                "compute_and_apply_seq_logprob_error_masking",
+                _mock_seq_logprob_error_result(),
+            ),
+        ):
+            loop_patches.enter_context(
+                patch(f"nemo_rl.algorithms.grpo.{target}", return_value=value)
+            )
+    with loop_patches, _patched_logprob_phase(policy):
+        train_func(
+            policy,
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            save_state,
+            master_config,
+        )
+
+    assert [
+        call.kwargs.get("draft_update") for call in policy.train.call_args_list
+    ] == expected_updates
+
+
 def test_async_grpo_colocated_save_defers_wake_until_after_checkpoint(
     mock_grpo_components, tmp_path
 ):

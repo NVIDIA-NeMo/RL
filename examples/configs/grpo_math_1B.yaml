@@ -454,6 +454,10 @@ policy:
     # l1_loss_alpha: 0.9
     # confidence_loss_alpha: 1.0
     # loss_decay_gamma: 4.0
+    # Duty cycle (GRPO only): train the draft on the last train_burst of every
+    # train_interval updates; 1/1 trains every update.
+    # train_interval: 1
+    # train_burst: 1
 
   # See docs/design-docs/sequence-packing-and-dynamic-batching.md 
   # for more details on dynamic batching and sequence packing.
