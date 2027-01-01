@@ -1207,6 +1207,54 @@ def test_calculate_kl_output_clamp_includes_importance_sampling_weight():
     )
 
 
+def test_calculate_kl_k2_detaches_importance_sampling_weights():
+    """k2 direct gradient already equals grad KL(p || q), so IS weights must be detached."""
+    logits_ref = torch.tensor([2.0, 0.0, -2.0], dtype=torch.float64, requires_grad=True)
+    p = torch.softmax(logits_ref, dim=-1)
+    q = torch.tensor([0.5, 0.3, 0.2], dtype=torch.float64)
+    true_grad = torch.autograd.grad((p * (p.log() - q.log())).sum(), logits_ref)[0]
+
+    for off_policy in (False, True):
+        logits = torch.tensor([2.0, 0.0, -2.0], dtype=torch.float64, requires_grad=True)
+        logp = torch.log_softmax(logits, dim=-1)
+        mu = (
+            torch.tensor([0.3, 0.4, 0.3], dtype=torch.float64)
+            if off_policy
+            else logp.exp().detach()
+        )
+        isw = (logp - mu.log()).exp()
+        kl = calculate_kl(
+            logprobs=logp.unsqueeze(0),
+            logprobs_reference=q.log().unsqueeze(0),
+            kl_type="k2",
+            input_clamp_value=20.0,
+            output_clamp_value=10.0,
+            importance_sampling_weights=isw.unsqueeze(0),
+        ).squeeze(0)
+        grad = torch.autograd.grad((mu * kl).sum(), logits)[0]
+        torch.testing.assert_close(grad, true_grad, atol=1e-12, rtol=1e-12)
+
+    # Verify input clamping (grad == 0) and sign preservation at delta = -3 (grad == -3).
+    lp = torch.tensor([[-30.0, -4.0]], dtype=torch.float64, requires_grad=True)
+    lr = torch.tensor([[0.0, -1.0]], dtype=torch.float64)
+    isw = torch.exp(lp - lp.detach())
+    kl = calculate_kl(
+        logprobs=lp,
+        logprobs_reference=lr,
+        kl_type="k2",
+        input_clamp_value=20.0,
+        output_clamp_value=None,
+        importance_sampling_weights=isw,
+    )
+    kl.sum().backward()
+    torch.testing.assert_close(
+        lp.grad,
+        torch.tensor([[0.0, -3.0]], dtype=torch.float64),
+        atol=1e-12,
+        rtol=1e-12,
+    )
+
+
 # Simplified KL Penalty Test using original Loss
 @pytest.mark.parametrize(
     "top_k, kept_positions, expected_token_mask, expected_loss_value",
