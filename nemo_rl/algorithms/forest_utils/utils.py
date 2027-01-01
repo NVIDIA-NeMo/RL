@@ -18,7 +18,11 @@ import torch
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
-from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS, forest_step_padding_id
+from nemo_rl.data_plane.schema import (
+    PROMPT_LENGTH_TAG,
+    ROUTER_EXCLUDED_ROWS,
+    forest_step_padding_id,
+)
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 
 
@@ -33,6 +37,7 @@ async def pad_forest_step_rows(
     Pad rows copy the last row under new sample IDs with ``sample_mask``
     zeroed and router-excluded, so they extend the last group: the advantage
     stage splits a batch by group only when each group's rows are contiguous.
+    A pad row has prompt length 0, so it stores all its tokens when rows share prompts.
     Returns the padded meta and the pad rows' meta for post-step cleanup, or
     ``(meta, None)``.
     """
@@ -68,6 +73,8 @@ async def pad_forest_step_rows(
             "uses_borrowed_input": True,
         }
         | {key: 0 for key in VIOLATION_TAG_KEYS if key in meta.tags[source]}
+        # Routers skip the tokens a row stores, not a prompt that another row holds for it.
+        | ({PROMPT_LENGTH_TAG: 0} if PROMPT_LENGTH_TAG in meta.tags[source] else {})
     )
     async with barrier.mutation("other"):
         for pad_id in pad_ids:
