@@ -636,6 +636,17 @@ By multiplying the first term of the loss function by the importance weights $\f
 
 To enable the importance sampling correction, set the config `use_importance_sampling_correction=True` in the `ClippedPGLossConfig`. By default, we set this config to False to align with standard GRPO.
 
+##### Sequence-level rollout correction
+
+For GSPO, set `loss_fn.normalization: sequence_mean`, `loss_fn.sequence_level_importance_ratios: true` and `loss_fn.use_importance_sampling_correction: true` to apply one detached correction weight per response. The correction compares the previous training policy with the rollout policy. The GSPO update compares the current and previous training policies using the mean log ratio.
+
+| `loss_fn.sequence_is_log_ratio_reduction` | Correction before clipping |
+| --- | --- |
+| `sum` (default) | Exponentiate the sum of masked log ratios to obtain the trajectory likelihood ratio. |
+| `mean` | Exponentiate the masked mean log ratio to obtain the geometric mean of the token ratios. |
+
+A log ratio of −0.005 on each of 8,192 response tokens gives a product of about 1.63 × 10⁻¹⁸ and a geometric mean of about 0.995. The mean reduces length sensitivity but introduces bias relative to trajectory importance sampling. With `tis`, a finite sequence log ratio whose exponential overflows saturates at the configured upper bound.
+
 ##### Adaptive PPO clip
 
 `truncated_importance_sampling_type: adaptive-ppo-clip` filters tokens by importance weight $w$ according to the sign of their advantage, with an upper bound that adapts to policy entropy. It is intended for async RL and requires `force_on_policy_ratio: true`. It also requires `metrics_level: full` (the default), because the trainer reads `approx_entropy` to update the bound:
@@ -911,7 +922,7 @@ This is simply $\frac{1}{|T|}\sum_{t \in \text{tokens}}\text{exp}(\text{log}(\pi
 
 Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), this is a measure of how far off your inference backend is from your training framework. However, this metric is meant to find the bias in that error, rather than the variance, as it does not take the absolute value of the error. With some noise, this should hover around 1.
 
-This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. The per-token version (without the mean) is used in the loss function when [Importance Sampling Correction](#importance-sampling-correction) is enabled.
+This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. With [Importance Sampling Correction](#importance-sampling-correction) enabled, the loss uses per-token weights or one weight per response according to `sequence_level_importance_ratios`. The sequence metric averages the resulting response weights.
 
 ### Entropy
 This feature is controlled by the parameter `approx_entropy`. It estimates the entropy of the policy distribution, which can be used to encourage exploration and prevent premature convergence during training. We roughly approximate the entropy of the LLM's distribution throughout training by calculating:

@@ -113,6 +113,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
         # sequence-level ratios
+        if loss_fn.sequence_is_log_ratio_reduction == "mean" and not (
+            sequence_ratios and correction
+        ):
+            raise ValueError(
+                "loss_fn.sequence_is_log_ratio_reduction=mean requires "
+                "loss_fn.sequence_level_importance_ratios=true and "
+                "loss_fn.use_importance_sampling_correction=true."
+            )
         if sequence_ratios and normalization != "sequence_mean":
             raise ValueError(
                 "loss_fn.sequence_level_importance_ratios requires loss_fn.normalization=sequence_mean."

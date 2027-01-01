@@ -87,6 +87,7 @@ loss_fn:
   truncated_importance_sampling_adaptive_k_step: 0.25
   truncated_importance_sampling_adaptive_k_max: 1.0
   truncated_importance_sampling_adaptive_outer_bound: 50.0
+  sequence_is_log_ratio_reduction: sum
   sequence_level_importance_ratios: false
   # global_token_mean (default) or sequence_mean.
   normalization: null
