@@ -54,7 +54,10 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     TQReplayGroupMetadata,
     validate_forest_checkpoint_metadata,
 )
-from nemo_rl.algorithms.async_utils.staleness_sampler import QueueRecycleSampler
+from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    QueueRecycleSampler,
+    WeightFifoSamplerConfig,
+)
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
     list_staging_keys,
@@ -421,12 +424,57 @@ class RolloutRestorer(_UsesRolloutParts):
                     )
             # The replay buffer restored its own permits for waiting completions.
             return restored
+
+        incomplete = self._incomplete_fifo_indices(groups)
+        if incomplete:
+            self._groups_to_regenerate = [groups[i] for i in incomplete]
+            removed = await self._buffer.remove(incomplete, remove_in_dp=True)
+            if removed != len(incomplete):
+                raise RuntimeError(
+                    f"Expected to remove {len(incomplete)} incomplete weight_fifo "
+                    f"replay groups, removed {removed}"
+                )
+            restored -= removed
+            print(
+                f"📦 Regenerating {removed} prompt group(s) from incomplete "
+                "weight_fifo batches on the current policy",
+                flush=True,
+            )
+
         # Each buffered group holds one _buffer_capacity permit. Restore fails
         # above if the saved group count exceeds current capacity.
         assert restored <= self._async_cfg.max_buffered_rollouts
         for _ in range(restored):
             await self._buffer_capacity.acquire()
         return restored
+
+    def _incomplete_fifo_indices(
+        self, groups: list[TQReplayGroupMetadata]
+    ) -> list[int]:
+        """Find older FIFO groups that cannot form a full batch after restart."""
+        sampler = self._async_cfg.sampler
+        batch_size = self._algo_cfg.num_prompts_per_step
+        if (
+            not isinstance(sampler, WeightFifoSamplerConfig)
+            or self._master_config.token_capture.enabled
+            or self._async_cfg.min_groups_for_streaming_train != batch_size
+        ):
+            return []
+
+        # Plain rollouts restart on the current weights. Unlike token capture,
+        # they cannot fill a partial batch from an older version. Keep the first
+        # complete batches in FIFO order and regenerate only each version's tail.
+        current = self._read_progress().trainer_version
+        oldest = current - sampler.max_staleness_versions
+        tails: dict[int, list[int]] = {}
+        for index, group in enumerate(groups):
+            weight = group["start_weight"]
+            if oldest <= weight < current:
+                tail = tails.setdefault(weight, [])
+                tail.append(index)
+                if len(tail) == batch_size:
+                    tail.clear()
+        return sorted(index for tail in tails.values() for index in tail)
 
     async def _restore_recovery_ledger(
         self,
