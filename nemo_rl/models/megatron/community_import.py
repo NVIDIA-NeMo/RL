@@ -440,6 +440,13 @@ def export_model_from_megatron(
     bridge = AutoBridge.from_hf_pretrained(
         hf_model_name, trust_remote_code=True, **hf_overrides
     )
+    # The bridge saves hf_model_name's tokenizer, but training may have used another one.
+    if hf_tokenizer_path != hf_model_name:
+        from transformers import AutoTokenizer
+
+        bridge.hf_pretrained.tokenizer = AutoTokenizer.from_pretrained(
+            hf_tokenizer_path, trust_remote_code=True
+        )
 
     # Export performs on CPU with proper distributed context
     with temporary_distributed_context(backend="gloo"):
