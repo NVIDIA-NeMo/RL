@@ -199,7 +199,7 @@ async def answer_generation_cut(
     """Answer one generation-cut call with its HTTP status and JSON body.
 
     Shared by every server of the route: the worker's FastAPI app, and the
-    Dynamo frontend's route (``dynamo/vllm/generation_cut.py``). ``inventory`` is
+    Dynamo frontend's route (``dynamo/generation_cut.py``). ``inventory`` is
     the call's JSON body, Gym's ``GenerationCutInventory``.
     """
     # Deferred: nemo_gym is an optional extra.

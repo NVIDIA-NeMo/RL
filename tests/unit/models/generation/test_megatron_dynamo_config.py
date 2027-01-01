@@ -490,11 +490,6 @@ def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
             id="kv_cache_mode",
         ),
         pytest.param(
-            _set("mcore_generation_config", "expose_http_server", value=True),
-            "expose_http_server",
-            id="http_server",
-        ),
-        pytest.param(
             _set("disaggregation", "num_prefill_engines", value=0),
             "at least one prefill and one decode",
             id="zero_prefill",
@@ -552,6 +547,13 @@ def test_validation_rejects_native_refit_backends_the_engines_cannot_use(
         ValueError, match=r"refit_backend must be one of \['nccl', 'gloo'\]"
     ):
         validate_megatron_dynamo_generation(config)
+
+
+def test_validation_accepts_the_http_server_for_nemo_gym() -> None:
+    # Each engine's rank zero serves NeMo-Gym over the frontend from that server.
+    config = _megatron_config()
+    config["mcore_generation_config"]["expose_http_server"] = True
+    validate_megatron_dynamo_generation(config)
 
 
 @pytest.mark.parametrize(

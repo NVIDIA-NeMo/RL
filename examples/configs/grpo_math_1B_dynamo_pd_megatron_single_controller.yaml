@@ -48,6 +48,11 @@ policy:
       request_timeout_s: null
       frontend_args:
         router_mode: kv
+        # Keep a NeMo-Gym rollout on one decode engine while it idles up to
+        # this many seconds (null disables it).
+        session_affinity_ttl_secs: null
+        # Processes that render NeMo-Gym's chat calls and build their replies.
+        render_workers: 8
         extra_cli_args: []
     # One prefill and one decode engine per replica; every engine has the
     # layout of policy.megatron_cfg with mcore_generation_config applied, plus
@@ -61,7 +66,8 @@ policy:
       # is the allocator decode admission reuses. Both are required.
       enable_prefix_caching: true
       kv_cache_management_mode: persist
-      # The Dynamo frontend is the HTTP surface.
+      # NeMo RL's own rollouts go to the Dynamo frontend. true serves NeMo-Gym
+      # from each engine's rank zero, over the frontend (env.should_use_nemo_gym).
       expose_http_server: false
       # Only read by refit_transport: mcore (then nccl or gloo).
       refit_backend: null

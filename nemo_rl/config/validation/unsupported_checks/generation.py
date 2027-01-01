@@ -618,11 +618,16 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
             # nemo_gym
             env = get_env_config(config)
-            if env and env.get("should_use_nemo_gym"):
+            mcore = cast("MCoreGenerationConfig", generation)["mcore_generation_config"]
+            if (
+                env
+                and env.get("should_use_nemo_gym")
+                and not mcore["expose_http_server"]
+            ):
                 raise_unsupported_feature(
-                    feature="NeMo-Gym rollouts",
+                    feature="NeMo-Gym rollouts without mcore_generation_config.expose_http_server=true",
                     condition="using Megatron with policy.generation.dynamo=true",
-                    suggestion="set env.should_use_nemo_gym=false or disable Dynamo; Gym needs a server URL before generation is built, and the frontend's is known only once the runtime is up.",
+                    suggestion="set expose_http_server=true; the Dynamo frontend serves NeMo-Gym's chat calls only when it is set.",
                 )
 
             # ignore_eos
