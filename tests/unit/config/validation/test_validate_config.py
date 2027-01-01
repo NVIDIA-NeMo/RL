@@ -19,6 +19,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from nemo_rl.config import EntryPoint, validate_config, validation
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -126,3 +127,54 @@ def test_non_string_key_raises_validation_error():
         validate_config(
             {"steps": 3, 1: "invalid"}, entrypoint=EntryPoint.EVAL, config_type=Config
         )
+
+
+@pytest.mark.parametrize(
+    "attn_implementation", ["te", "flash_attention_2", "flex_attention"]
+)
+def test_context_parallel_rejects_non_sdpa_attention(attn_implementation):
+    class Config(BaseModel):
+        policy: dict
+
+    config = Config(
+        policy={
+            "automodel_cfg": {
+                "enabled": True,
+                "context_parallel_size": 4,
+                "automodel_kwargs": {"attn_implementation": attn_implementation},
+            },
+            "sequence_packing": {"enabled": False},
+        }
+    )
+    with pytest.raises(
+        ValueError,
+        match="context_parallel_size=4 requires .*attn_implementation='sdpa'",
+    ):
+        check_incompatible_config(config, entrypoint=EntryPoint.NONE)
+
+
+@pytest.mark.parametrize(
+    ("context_parallel_size", "automodel_kwargs"),
+    [
+        (4, {"attn_implementation": "sdpa"}),
+        (4, {}),
+        (1, {"attn_implementation": "te"}),
+    ],
+)
+def test_context_parallel_allows_sdpa_or_no_override(
+    context_parallel_size, automodel_kwargs
+):
+    class Config(BaseModel):
+        policy: dict
+
+    config = Config(
+        policy={
+            "automodel_cfg": {
+                "enabled": True,
+                "context_parallel_size": context_parallel_size,
+                "automodel_kwargs": automodel_kwargs,
+            },
+            "sequence_packing": {"enabled": False},
+        }
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.NONE)
