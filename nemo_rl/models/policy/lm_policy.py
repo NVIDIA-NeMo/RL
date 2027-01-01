@@ -55,7 +55,6 @@ from nemo_rl.models.policy.interfaces import (
 )
 from nemo_rl.models.policy.utils import (
     DETERMINISTIC_ENV_VARS,
-    aggregate_per_sample_handles,
     resolve_policy_worker_cls,
     validate_automodel_pipeline_config,
 )
@@ -768,64 +767,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             stacked.reorder_data(unsorted_data_indices)
 
         return stacked
-
-    def get_full_logits_ipc(
-        self,
-        data: BatchedDataDict[GenerationDatumSpec],
-        micro_batch_size: Optional[int] = None,
-        timer: Optional[Timer] = None,
-    ) -> list[dict[str, Any]]:
-        """Ship the teacher's full-vocab logits to the student via CUDA IPC.
-
-        Used by cross-tokenizer distillation; supports heterogeneous teacher
-        TP/CP. Gathers each worker's ``{"dp_rank", "per_sample_handles"}`` and
-        returns the global-batch-ordered list produced by
-        :func:`aggregate_per_sample_handles`: a length-``gbs`` list where
-        element ``i`` is ``{"teacher_shards": [shard, ...]}`` holding every
-        TP×CP shard of global sample ``i``. Each shard carries the IPC payload
-        plus the ``buf_idx`` / ``sample_index_in_buf`` slot index and the TP/CP
-        shard metadata; the loss consumer reassembles the full ``[T_t, V_t]``
-        teacher logits (or its CP-local window) from these shards.
-
-        The producer-side IPC storage is persistent and reused across calls
-        (via ``copy_``); the caller releases it once via
-        :meth:`release_ipc_buffer` at the end of training / validation (and on
-        error), not per call.
-
-        v0 limitation: no dynamic batching, no sequence packing.
-        """
-        if self.use_dynamic_batches or self.use_sequence_packing:
-            raise NotImplementedError(
-                "get_full_logits_ipc does not support dynamic batching "
-                "or sequence packing in v0."
-            )
-        dp_size = self.data_parallel_size
-        with timer.time("get_full_logits_ipc/shard_data") if timer else nullcontext():
-            sharded_data = data.shard_by_batch_size(  # type: ignore
-                dp_size,
-                batch_size=None,
-            )
-        with timer.time("get_full_logits_ipc/submit") if timer else nullcontext():
-            futures = self.worker_group.run_all_workers_sharded_data(
-                "get_full_logits_ipc",
-                data=sharded_data,
-                in_sharded_axes=["data_parallel"],
-                replicate_on_axes=[
-                    "context_parallel",
-                    "tensor_parallel",
-                    "pipeline_parallel",
-                ],
-                # Keep every TP × CP output; consumer routes via overlap.
-                output_is_replicated=["pipeline_parallel"],
-                common_kwargs={"micro_batch_size": micro_batch_size},
-            )
-        worker_results = self.worker_group.get_all_worker_results(futures)
-        return aggregate_per_sample_handles(worker_results)
-
-    def release_ipc_buffer(self) -> None:
-        """Tell all workers to drop their stashed IPC tensors."""
-        futures = self.worker_group.run_all_workers_single_data("release_ipc_buffer")
-        ray.get(futures)
 
     def train(
         self,

@@ -31,9 +31,6 @@ from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.cross_tokenizer_distillation import (
-        MasterConfig as XTokenMasterConfig,
-    )
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
@@ -113,8 +110,6 @@ def check_incompatible_config(config: BaseModel, *, entrypoint: EntryPoint) -> N
         algo.check_sft_v2(cast("SFTV2MasterConfig", config))
     elif entrypoint == EntryPoint.SINGLE_CONTROLLER:
         algo.check_single_controller(cast("SingleControllerMasterConfig", config))
-    elif entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION:
-        algo.check_xtoken_off_policy_distillation(cast("XTokenMasterConfig", config))
     elif entrypoint == EntryPoint.NONE:
         pass
     else:

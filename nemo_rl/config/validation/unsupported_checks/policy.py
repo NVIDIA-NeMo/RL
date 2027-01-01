@@ -211,15 +211,11 @@ def _check_automodel(
     # pipeline_parallel_size
     if pp_enabled:
         # DPO and MPO double the microbatch size for chosen/rejected pairs.
-        # Teachers need get_topk_logits or get_full_logits_ipc, which lack PP support.
+        # Teachers need get_topk_logits, which lacks PP support.
         if (
             path == "value"
             or (path == "policy" and entrypoint in (EntryPoint.DPO, EntryPoint.MPO))
             or (path == "teacher" and entrypoint == EntryPoint.DISTILLATION)
-            or (
-                path.startswith("teachers.")
-                and entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
-            )
         ):
             if path != "value":
                 condition = f"using {entrypoint.value}"
@@ -370,16 +366,6 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 feature=f"{path}.router_replay.enabled with virtual pipeline parallelism",
                 suggestion=f"set {path}.megatron_cfg.virtual_pipeline_model_parallel_size=1.",
             )
-
-    # xtoken student and teachers
-    if entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION and (
-        path == "policy" or path.startswith("teachers.")
-    ):
-        raise_unsupported_feature(
-            feature="Megatron",
-            condition=f"using XToken distillation with {path}",
-            suggestion=f"set {path}.automodel_cfg.enabled=true and {path}.megatron_cfg.enabled=false.",
-        )
 
     # draft training
     if draft is not None and draft.enabled:

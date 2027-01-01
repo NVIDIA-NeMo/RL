@@ -2256,7 +2256,6 @@ class TestAutomodelForwardBackwardWithGradients:
             (LossInputType.LOGIT, 3.0),
             (LossInputType.LOGPROB, 3.0),
             (LossInputType.DISTILLATION, 3.0),
-            (LossInputType.DISTILLATION_CROSS_TOKENIZER, 6.0),
         ],
     )
     @patch("nemo_rl.models.automodel.train.prepare_loss_input")

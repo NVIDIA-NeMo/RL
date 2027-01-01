@@ -882,8 +882,3 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             condition="using SingleController",
             suggestion="remove ppo.length_penalty.",
         )
-
-
-def check_xtoken_off_policy_distillation(config: BaseModel) -> None:
-    """Reject unsupported configurations for xtoken_off_policy_distillation."""
-    pass

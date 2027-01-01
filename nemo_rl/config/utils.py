@@ -70,7 +70,7 @@ def get_policy_config(config: BaseModel) -> PolicyConfig | None:
 
 
 def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
-    """Read a validated draft or a raw draft mapping from an XToken teacher."""
+    """Read a validated draft or a raw draft mapping from a policy config."""
     draft = policy.get("draft")
     if draft is None:
         return None

@@ -42,9 +42,6 @@ from nemo_rl.models.megatron.alignment import (
 from nemo_rl.utils.length_penalty import split_length_settings_in_use
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.cross_tokenizer_distillation import (
-        MasterConfig as XTokenMasterConfig,
-    )
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
@@ -1319,97 +1316,3 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise ValueError("Validation batch size must be positive")
         if grpo.max_val_samples is not None and grpo.max_val_samples < 1:
             raise ValueError("max_val_samples must be positive or null")
-
-
-def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
-    """Check configuration prerequisites and conflicts for XToken off-policy distillation."""
-    # resolve config
-    policy = config.policy
-    automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
-    student_div = policy["make_sequence_length_divisible_by"]
-    loss_fn = config.loss_fn
-    mode = loss_fn.kd_loss_mode
-
-    # cross-tokenizer loss
-    if loss_fn.xtoken_loss and not loss_fn.gold_loss:
-        raise ValueError("loss_fn.xtoken_loss=True requires loss_fn.gold_loss=True.")
-
-    # teacher weighting
-    if mode != "sum":
-        # weighting metric
-        if loss_fn.sum_weights_metric is not None:
-            raise ValueError(
-                f"loss_fn.sum_weights_metric={loss_fn.sum_weights_metric!r} "
-                f"requires kd_loss_mode=sum, got {mode}."
-            )
-
-        # vocabulary normalization
-        if loss_fn.normalize_teacher_by_vocab:
-            raise ValueError(
-                f"loss_fn.normalize_teacher_by_vocab requires kd_loss_mode=sum, got {mode}."
-            )
-
-    # averaged logits divide by the sum of the teacher weights
-    if mode == "averaged_logits":
-        teacher_weights = [teacher.weight for teacher in config.teachers]
-        if sum(teacher_weights) == 0:
-            raise ValueError(
-                "Teacher weights must not sum to zero in "
-                f"kd_loss_mode=averaged_logits, got {teacher_weights}."
-            )
-
-    # student context parallelism
-    if automodel_enabled:
-        student_cp = automodel["context_parallel_size"]
-        if student_div % student_cp != 0:
-            raise ValueError(
-                f"policy.make_sequence_length_divisible_by ({student_div}) must be a "
-                f"multiple of policy.automodel_cfg.context_parallel_size ({student_cp})."
-            )
-
-    # teacher settings
-    for index, teacher in enumerate(config.teachers):
-        # resolve config
-        teacher_automodel = getattr(teacher, "automodel_cfg", None)
-        teacher_automodel_enabled = is_automodel_enabled(teacher_automodel)
-
-        # per-teacher loss overrides
-        if mode == "sum" and teacher.aligner.projection_matrix_path is not None:
-            gold = (
-                teacher.gold_loss
-                if teacher.gold_loss is not None
-                else loss_fn.gold_loss
-            )
-            xtoken = (
-                teacher.xtoken_loss
-                if teacher.xtoken_loss is not None
-                else loss_fn.xtoken_loss
-            )
-            if xtoken and not gold:
-                raise ValueError(
-                    f"teacher {index}: xtoken_loss=True requires gold_loss=True."
-                )
-
-        # teacher context parallelism
-        if teacher_automodel_enabled:
-            teacher_cp = teacher_automodel["context_parallel_size"]
-
-            # same-vocabulary teachers forward the student batch
-            if teacher.aligner.projection_matrix_path is None:
-                if student_div % teacher_cp != 0:
-                    raise ValueError(
-                        f"teachers.{index} is a same-vocab teacher, which forwards the "
-                        f"student batch: policy.make_sequence_length_divisible_by "
-                        f"({student_div}) must be a multiple of its "
-                        f"automodel_cfg.context_parallel_size ({teacher_cp})."
-                    )
-            else:
-                # cross-tokenizer teachers use their own padding
-                teacher_div = teacher.make_sequence_length_divisible_by
-                if teacher_div % teacher_cp != 0:
-                    raise ValueError(
-                        f"teachers.{index}.make_sequence_length_divisible_by ({teacher_div}) "
-                        f"must be a multiple of its automodel_cfg.context_parallel_size "
-                        f"({teacher_cp})."
-                    )

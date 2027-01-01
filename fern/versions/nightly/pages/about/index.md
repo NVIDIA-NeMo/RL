@@ -141,11 +141,6 @@ Parameter-efficient fine-tuning with LoRA: backend support, Automodel vs Megatro
 Extend a model's context window with YaRN RoPE scaling on the Megatron backend for SFT, GRPO, and other workflows.
 </Card>
 
-<Card title="Cross-Tokenizer Off-Policy Distillation" href="/guides/cross-tokenizer-distillation">
-
-Off-policy distillation across mismatched tokenizers — build a (student, teacher) projection matrix and run x-token KD via CUDA-IPC teacher logits.
-</Card>
-
 <Card title="Weight Refit" href="/guides/refit">
 
 Choose among colocated IPC, NCCL, sparse delta, and NIXL refit transports.

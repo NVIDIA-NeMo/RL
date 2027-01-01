@@ -77,8 +77,6 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
         algo.check_sft_v2(cast("SFTV2MasterConfig", config))
     elif entrypoint == EntryPoint.SINGLE_CONTROLLER:
         algo.check_single_controller(cast("SingleControllerMasterConfig", config))
-    elif entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION:
-        algo.check_xtoken_off_policy_distillation(config)
     elif entrypoint == EntryPoint.NONE:
         pass
     else:

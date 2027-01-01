@@ -85,7 +85,6 @@ PostProcessingFunction = Union[
     "LossPostProcessor",
     "LogprobsPostProcessor",
     "TopkLogitsPostProcessor",
-    "FullLogitsPostProcessor",
     "ScorePostProcessor",
 ]
 
@@ -437,7 +436,6 @@ def post_process_logits(
             LossPostProcessor,
             LogprobsPostProcessor,
             TopkLogitsPostProcessor,
-            FullLogitsPostProcessor,
         ),
     ):
         # Temperature scaling is element-wise, directly applying it here.
@@ -474,17 +472,6 @@ def post_process_logits(
         else:
             vals, idx = result
             metrics = {"topk_logits": vals, "topk_indices": idx}
-    elif isinstance(post_processing_fn, FullLogitsPostProcessor):
-        result = post_processing_fn(
-            logits=logits,
-            data_dict=data_dict,
-            processed_inputs=processed_inputs,
-            original_batch_size=processed_mb.original_batch_size,
-            original_seq_len=processed_mb.original_seq_len,
-            cp_sharder=cp_sharder,
-            sequence_dim=sequence_dim,
-        )
-        metrics = {"full_logits": result}
     elif isinstance(post_processing_fn, ScorePostProcessor):
         result = post_processing_fn(
             logits=logits,
@@ -777,7 +764,6 @@ class LossPostProcessor:
             elif input_type not in (
                 LossInputType.LOGPROB,
                 LossInputType.DISTILLATION,
-                LossInputType.DISTILLATION_CROSS_TOKENIZER,
             ):
                 raise NotImplementedError(
                     f"Loss input type {input_type} is not supported with "
@@ -1223,88 +1209,6 @@ class TopkLogitsPostProcessor:
             idx = unpacked_idx
 
         return vals, idx
-
-
-class FullLogitsPostProcessor:
-    """Export this rank's raw teacher logits (full vocab, no reduction at the worker).
-
-    Used by cross-tokenizer distillation; the loss fn does all vocab
-    reduction (none at the worker) so the distributed result matches the
-    single-GPU PyTorch reference. Teacher TP/CP
-    are supported and may differ from the student's: under TP each rank emits
-    its vocab shard, under CP it allgathers and re-emits its contiguous seq
-    slice; the IPC consumer reassembles the global ``[B, T_t, V_t]``.
-    Sequence packing raises ``NotImplementedError``.
-    """
-
-    def __init__(
-        self,
-        cfg: PolicyConfig,
-        cp_mesh: Any,
-        cp_size: int,
-        enable_seq_packing: bool = False,
-    ):
-        """Initialize FullLogitsPostProcessor.
-
-        Args:
-            cfg: Configuration dictionary
-            cp_mesh: Context parallel mesh, used to pick this rank's contiguous
-                IPC window. The sequence layout of the logits themselves belongs
-                to the per-microbatch ``cp_sharder``.
-            cp_size: Context parallel size
-            enable_seq_packing: Whether sequence packing is enabled
-        """
-        self.cfg = cfg
-        self.cp_mesh = cp_mesh
-        self.cp_size = cp_size
-        self.enable_seq_packing = enable_seq_packing
-
-    def __call__(
-        self,
-        logits: torch.Tensor,
-        data_dict: BatchedDataDict[Any],
-        processed_inputs: Any,
-        original_batch_size: int,
-        original_seq_len: int,
-        *,
-        cp_sharder: Optional[ContextParallelSharder],
-        sequence_dim: int = 1,
-    ) -> torch.Tensor:
-        if self.enable_seq_packing:
-            raise NotImplementedError(
-                "FullLogitsPostProcessor: sequence packing is not supported in v0."
-            )
-        if isinstance(logits, DTensor):
-            logits = logits.to_local()
-        # fp32 for the consumer's precision-sensitive log_softmax / top-k /
-        # projection (KL math), and a dtype-consistent IPC buffer producer<->consumer.
-        logits = logits.to(torch.float32)
-
-        # Automodel's CP layout is not contiguous per rank, but the IPC consumer
-        # routes by contiguous ``global_seq_start`` over the teacher CP group.
-        # Restore canonical order (trimming Automodel's CP padding) and emit this
-        # rank's contiguous slice, else heterogeneous teacher_cp != student_cp
-        # lands teacher data at the wrong seq positions in the consumer's dest
-        # tensor.
-        if cp_sharder is not None and self.cp_mesh is not None:
-            full = cp_sharder.gather_token_tensor(
-                logits, seq_dim=sequence_dim, trim=True
-            )
-            full_seq_len = full.shape[sequence_dim]
-            if full_seq_len % self.cp_size != 0:
-                raise ValueError(
-                    "X-token teacher sequence length must be divisible by the "
-                    "teacher context parallel size, but got "
-                    f"sequence_length={full_seq_len}, cp_size={self.cp_size}. "
-                    "Set the teacher's make_sequence_length_divisible_by to a "
-                    "multiple of its automodel_cfg.context_parallel_size."
-                )
-            local_len = full_seq_len // self.cp_size
-            cp_rank = torch.distributed.get_rank(self.cp_mesh.get_group())
-            logits = full.narrow(
-                sequence_dim, cp_rank * local_len, local_len
-            ).contiguous()
-        return logits  # [B, S_local_contiguous, V_t]
 
 
 class ScorePostProcessor:
