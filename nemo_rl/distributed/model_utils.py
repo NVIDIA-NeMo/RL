@@ -2900,8 +2900,8 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         seq_size = int(tensor_parallel_hidden_states.shape[0])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
         all_grad_input_hidden_states = []
-        all_grad_input_output_layer = []
-        grad_input_output_layer = torch.zeros_like(output_weight_layer)
+        # Round only after all sequence chunks contribute to the shared weight.
+        weight_grad = torch.zeros_like(output_weight_layer, dtype=torch.float32)
         for chunk_idx in range(num_chunks):
             chunk_start = chunk_idx * chunk_size
             chunk_end = min(seq_size, (chunk_idx + 1) * chunk_size)
@@ -2928,23 +2928,18 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             grad_input_hidden_states = torch.matmul(
                 grad_input, output_weight_layer.to(dtype=torch.float32)
             )  # [chunk_start:chunk_end, :, :]
-            grad_input_output_layer_local = torch.einsum(
-                "bsd, bsv -> dv",
+            weight_grad.addmm_(
+                grad_input.flatten(0, 1).T,
                 tensor_parallel_hidden_states[chunk_start:chunk_end, :, :]
                 .transpose(0, 1)
-                .contiguous()
-                .to(dtype=torch.float32),
-                grad_input.to(dtype=torch.float32),
+                .flatten(0, 1)
+                .float(),
             )
             all_grad_input_hidden_states.append(grad_input_hidden_states)
-            grad_input_output_layer.add_(
-                grad_input_output_layer_local.transpose(0, 1).contiguous()
-            )
 
         grad_input_hidden_states = (
             torch.cat(all_grad_input_hidden_states, dim=1).transpose(0, 1).contiguous()
         )
-        weight_grad = grad_input_output_layer
         local_seq_size = seq_size // tp_group_size
 
         sharded_grad_hidden_states = torch.empty_like(
@@ -2963,7 +2958,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         return (
             sharded_grad_hidden_states,
             None,
-            weight_grad,
+            weight_grad.to(output_weight_layer.dtype),
             None,
             None,
             None,
