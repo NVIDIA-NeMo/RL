@@ -79,6 +79,7 @@ policy:
     vllm_kwargs:
       attention_backend: FLASHINFER
       moe_backend: flashinfer_trtllm
+      block_size: 16
     colocated:
       resources:
         gpus_per_node: 4
