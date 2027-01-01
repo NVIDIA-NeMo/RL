@@ -51,6 +51,7 @@ try:
     )
     from nemo_rl.models.policy.workers.automodel_policy_worker import (
         AutomodelPolicyWorkerImpl,
+        _gather_model_owned_views,
         _maybe_adapt_tensor_to_hf,
         automodel_lora_params_generator,
         automodel_params_generator,
@@ -751,6 +752,37 @@ class TestMaybeAdaptTensorToHF:
         )
 
 
+def _adapter_renamed_router_model() -> nn.Module:
+    """Router model whose HF adapter renames ``e_score_correction_bias`` to ``bias``."""
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([nn.Module()])
+    mlp = nn.Module()
+    gate = nn.Module()
+    gate.weight = nn.Parameter(torch.randn(4, 8, dtype=torch.float32))
+    gate.register_buffer(
+        "e_score_correction_bias",
+        torch.tensor([8.989123, 9.012345, 27.444321, 27.471234], dtype=torch.float32),
+    )
+    proj = nn.Module()
+    proj.bias = nn.Parameter(torch.ones(4, dtype=torch.float32))
+    mlp.gate = gate
+    mlp.proj = proj
+    model.model.layers[0].mlp = mlp
+
+    rename_map = {
+        "model.layers.0.mlp.gate.e_score_correction_bias": "layers.0.ffn.gate.bias",
+        "model.layers.0.mlp.gate.weight": "layers.0.ffn.gate.weight",
+        "model.layers.0.mlp.proj.bias": "layers.0.ffn.proj.bias",
+    }
+    adapter = Mock()
+    adapter.convert_single_tensor_to_hf.side_effect = lambda fqn, tensor, **_: [
+        (rename_map.get(fqn, fqn), tensor)
+    ]
+    model.state_dict_adapter = adapter
+    return model
+
+
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 class TestAutomodelParamsGenerator:
@@ -830,6 +862,58 @@ class TestAutomodelParamsGenerator:
 
         assert results["e_score_correction_bias"].dtype == torch.float32
         assert results["ordinary_buffer"].dtype == torch.bfloat16
+
+    def test_preserves_fp32_router_correction_bias_renamed_by_hf_adapter(self):
+        """FP32 router bias stays FP32 even when the HF adapter renames its leaf."""
+        model = _adapter_renamed_router_model()
+        bias = model.model.layers[0].mlp.gate.e_score_correction_bias
+
+        results = dict(automodel_params_generator(model, torch.bfloat16))
+
+        assert results["layers.0.ffn.gate.bias"].dtype == torch.float32
+        assert torch.equal(results["layers.0.ffn.gate.bias"], bias)
+        assert not torch.equal(
+            results["layers.0.ffn.gate.bias"], bias.bfloat16().float()
+        )
+        assert results["layers.0.ffn.gate.weight"].dtype == torch.bfloat16
+        assert results["layers.0.ffn.proj.bias"].dtype == torch.bfloat16
+
+    def test_gather_model_owned_views_preserves_fp32_renamed_router_bias(self):
+        """Model-owned refit specs keep FP32 for adapter-renamed router biases."""
+        model = _adapter_renamed_router_model()
+        bias = model.model.layers[0].mlp.gate.e_score_correction_bias
+        ordinary_bias = model.model.layers[0].mlp.proj.bias
+        group = MagicMock()
+
+        def _fake_all_gather(output_list, obj, group=None):
+            output_list[0] = obj
+
+        with (
+            patch("torch.distributed.get_rank", return_value=0),
+            patch("torch.distributed.get_world_size", return_value=1),
+            patch("torch.distributed.all_gather_object", side_effect=_fake_all_gather),
+        ):
+            _, router_specs = _gather_model_owned_views(
+                model,
+                "model.layers.0.mlp.gate.e_score_correction_bias",
+                bias,
+                process_group=group,
+                target_dtype=torch.bfloat16,
+            )
+            _, linear_specs = _gather_model_owned_views(
+                model,
+                "model.layers.0.mlp.proj.bias",
+                ordinary_bias,
+                process_group=group,
+                target_dtype=torch.bfloat16,
+            )
+
+        assert [(s.name, s.dtype) for s in router_specs] == [
+            ("layers.0.ffn.gate.bias", torch.float32)
+        ]
+        assert [(s.name, s.dtype) for s in linear_specs] == [
+            ("layers.0.ffn.proj.bias", torch.bfloat16)
+        ]
 
     @staticmethod
     def _lora_block(seed: int = 0) -> nn.Module:
@@ -1426,6 +1510,25 @@ def test_prepare_refit_info_preserves_fp32_router_correction_bias():
 
     assert refit_info["e_score_correction_bias"][1] == torch.float32
     assert refit_info["ordinary_buffer"][1] == torch.bfloat16
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+def test_prepare_refit_info_preserves_fp32_router_bias_renamed_by_hf_adapter():
+    """Refit metadata must keep FP32 for adapter-renamed router biases."""
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = _adapter_renamed_router_model()
+    worker.pipeline = None
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+
+    refit_info = AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
+
+    assert refit_info["layers.0.ffn.gate.bias"] == (torch.Size([4]), torch.float32)
+    assert refit_info["layers.0.ffn.gate.weight"][1] == torch.bfloat16
+    assert refit_info["layers.0.ffn.proj.bias"][1] == torch.bfloat16
 
 
 @pytest.mark.automodel
