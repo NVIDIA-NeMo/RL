@@ -4095,27 +4095,10 @@ def test_use_reference_model_preserves_forward_pre_hook_state(hook_enabled) -> N
     assert hook_events == (["disable", "enable"] if hook_enabled else [])
 
 
-@pytest.mark.parametrize("init_reference_model", [False, True])
-@pytest.mark.parametrize(
-    ("load_rng", "finetune", "optimizer_path"),
-    [
-        (False, False, None),
-        (True, False, None),
-        (True, False, "optimizer"),
-        (True, True, None),
-    ],
-    ids=["fresh", "weights-only-resume", "full-resume", "finetune"],
-)
-def test_worker_initialization_preserves_only_restored_rng(
-    monkeypatch: pytest.MonkeyPatch,
-    load_rng: bool,
-    finetune: bool,
-    optimizer_path: str | None,
-    init_reference_model: bool,
-) -> None:
-    # Execute the complete production constructor without importing the optional
-    # GPU stack, as in the method-level CPU test above. Only its boundaries are
-    # doubled; the preservation condition and reference/finalizer order are real.
+def _exec_worker_init(
+    monkeypatch: pytest.MonkeyPatch, **boundaries: object
+) -> dict[str, Any]:
+    """Compile ``MegatronPolicyWorkerImpl.__init__`` with its GPU-stack boundaries doubled."""
     source_path = (
         Path(__file__).parents[4]
         / "nemo_rl/models/policy/workers/megatron_policy_worker.py"
@@ -4128,7 +4111,7 @@ def test_worker_initialization_preserves_only_restored_rng(
         for node in cls.body
         if isinstance(node, ast.FunctionDef) and node.name == "__init__"
     )
-    namespace = {
+    namespace: dict[str, Any] = {
         name: MagicMock(return_value=None)
         for name in (
             "log_gpu_memory_diagnostics",
@@ -4152,6 +4135,59 @@ def test_worker_initialization_preserves_only_restored_rng(
             "_reserved_http_server_port_for_rank",
         )
     }
+    namespace.update(
+        torch=torch,
+        os=os,
+        ray=SimpleNamespace(get_gpu_ids=lambda: [0]),
+        nullcontext=nullcontext,
+        traced_worker_init=lambda *_args, **_kwargs: lambda method: method,
+        get_rank_safe=lambda: 0,
+        validate_model_paths=lambda _: ("model", "pretrained", True),
+        compile_cache=SimpleNamespace(
+            seed=MagicMock(),
+            ShapeProfiles=SimpleNamespace(load=MagicMock(return_value=None)),
+            warn_if_autotuning_is_shared=MagicMock(),
+        ),
+        _SHAPE_PROFILE_LAYOUT=(),
+    )
+    namespace.update(boundaries)
+    exec(
+        compile(
+            ast.Module(body=[method], type_ignores=[]),
+            str(source_path),
+            "exec",
+            flags=__future__.annotations.compiler_flag,
+        ),
+        namespace,
+    )
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("NRL_DISABLE_NUMA_BINDING", "1")
+    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    return namespace
+
+
+@pytest.mark.parametrize("init_reference_model", [False, True])
+@pytest.mark.parametrize(
+    ("load_rng", "finetune", "optimizer_path"),
+    [
+        (False, False, None),
+        (True, False, None),
+        (True, False, "optimizer"),
+        (True, True, None),
+    ],
+    ids=["fresh", "weights-only-resume", "full-resume", "finetune"],
+)
+def test_worker_initialization_preserves_only_restored_rng(
+    monkeypatch: pytest.MonkeyPatch,
+    load_rng: bool,
+    finetune: bool,
+    optimizer_path: str | None,
+    init_reference_model: bool,
+) -> None:
+    # Execute the complete production constructor without importing the optional
+    # GPU stack, as in the method-level CPU test above. Only its boundaries are
+    # doubled; the preservation condition and reference/finalizer order are real.
     runtime = MagicMock()
     runtime.megatron_cfg.checkpoint = SimpleNamespace(
         load_rng=load_rng, finetune=finetune
@@ -4169,39 +4205,14 @@ def test_worker_initialization_preserves_only_restored_rng(
     # The existing Bridge helper is separately qualified natively. This CPU
     # double tests whether the worker places its RNG-consuming setup inside it.
     preserve_rng = MagicMock(side_effect=lambda: torch.random.fork_rng(devices=[]))
-    namespace.update(
-        torch=torch,
-        os=os,
-        ray=SimpleNamespace(get_gpu_ids=lambda: [0]),
-        nullcontext=nullcontext,
-        traced_worker_init=lambda *_args, **_kwargs: lambda method: method,
+    namespace = _exec_worker_init(
+        monkeypatch,
         _preserve_rng_state=preserve_rng,
-        get_rank_safe=lambda: 0,
-        validate_model_paths=lambda _: ("model", "pretrained", True),
         validate_and_set_config=MagicMock(return_value=runtime),
         setup_model_and_optimizer=MagicMock(return_value=components),
         setup_reference_model_state=MagicMock(side_effect=reference),
         finalize_megatron_setup=MagicMock(side_effect=finalize),
-        compile_cache=SimpleNamespace(
-            seed=MagicMock(),
-            ShapeProfiles=SimpleNamespace(load=MagicMock(return_value=None)),
-            warn_if_autotuning_is_shared=MagicMock(),
-        ),
-        _SHAPE_PROFILE_LAYOUT=(),
     )
-    exec(
-        compile(
-            ast.Module(body=[method], type_ignores=[]),
-            str(source_path),
-            "exec",
-            flags=__future__.annotations.compiler_flag,
-        ),
-        namespace,
-    )
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("NRL_DISABLE_NUMA_BINDING", "1")
-    monkeypatch.setattr(torch.cuda, "set_device", lambda _: None)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     worker = MagicMock()
     worker._get_model_config.return_value.mtp_num_layers = None
     with torch.random.fork_rng(devices=[]):
@@ -4233,6 +4244,55 @@ def test_worker_initialization_preserves_only_restored_rng(
     )
     namespace["finalize_megatron_setup"].assert_called_once()
     namespace["compile_cache"].seed.assert_called_once_with("megatron")
+
+
+@pytest.mark.parametrize("is_refit_destination", [False, True])
+@pytest.mark.parametrize(
+    ("init_optimizer", "matches_inference", "expect_spec"),
+    [(True, False, False), (True, True, True), (False, False, True)],
+)
+def test_worker_initialization_inference_optimized_layer_spec(
+    monkeypatch: pytest.MonkeyPatch,
+    is_refit_destination: bool,
+    init_optimizer: bool,
+    matches_inference: bool,
+    expect_spec: bool,
+) -> None:
+    """Training needs the inference spec only when its MoE forward runs the inference kernel."""
+    runtime = MagicMock()
+    runtime.megatron_cfg.checkpoint = SimpleNamespace(load_rng=False, finetune=False)
+    runtime.megatron_cfg.model.transformer_impl = "inference_optimized"
+    runtime.megatron_cfg.model.moe_training_matches_inference = matches_inference
+    namespace = _exec_worker_init(
+        monkeypatch,
+        _preserve_rng_state=MagicMock(),
+        validate_and_set_config=MagicMock(return_value=runtime),
+        setup_model_and_optimizer=MagicMock(
+            return_value=MagicMock(param_sync_func=None)
+        ),
+        setup_reference_model_state=MagicMock(return_value={}),
+        finalize_megatron_setup=MagicMock(return_value=(None, None, False, 1)),
+        _configure_inference_optimized_layer_spec=MagicMock(),
+    )
+    worker = MagicMock()
+    worker._get_model_config.return_value.mtp_num_layers = None
+    namespace["__init__"](
+        worker,
+        {
+            "model_name": "model",
+            "megatron_cfg": {},
+            "sequence_packing": {"enabled": False},
+        },
+        SimpleNamespace(pad_token="pad"),
+        init_optimizer=init_optimizer,
+        init_reference_model=False,
+        worker_sharding_annotations=None,
+        is_refit_destination=is_refit_destination,
+    )
+    assert namespace["enable_batch_invariant_mode"].call_args.kwargs == {
+        "generation_only": is_refit_destination
+    }
+    assert namespace["_configure_inference_optimized_layer_spec"].called is expect_spec
 
 
 @pytest.mark.parametrize("update_successful", [False, True])

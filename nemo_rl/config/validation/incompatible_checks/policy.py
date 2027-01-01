@@ -456,7 +456,7 @@ def _check_megatron(
 
     # zero train-gen mismatch
     if (
-        entrypoint == EntryPoint.GRPO
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and path == "policy"
         and (
             megatron.get("zero_train_gen_mismatch")

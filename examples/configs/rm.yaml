@@ -113,6 +113,8 @@ policy:
     use_fused_weighted_squared_relu: false
     reuse_logits_storage: false
     freeze_params_regex: null
+    inference_moe_nvfp4_recipe: null
+    moe_training_matches_inference: false
 
     optimizer:
       optimizer: "adam"

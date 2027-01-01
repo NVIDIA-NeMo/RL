@@ -140,6 +140,8 @@ policy:
     sequence_parallel: true
     freeze_moe_router: false
     freeze_params_regex: null
+    inference_moe_nvfp4_recipe: null
+    moe_training_matches_inference: false
     moe_router_dtype: fp64
     moe_router_load_balancing_type: aux_loss
     moe_router_bias_update_rate: 1.0e-3

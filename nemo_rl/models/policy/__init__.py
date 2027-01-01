@@ -532,6 +532,13 @@ class MegatronConfig(TypedDict):
     # rows for the local expert count (Nano-30B: >=256 rows at 16 local experts,
     # >=1024 at 64); smaller capacities fail CUDA-graph capture.
     inference_flashinfer_mxfp8_token_capacity: NotRequired[int | None]
+    # Routed experts as NVFP4 weights x per-token NVFP4 activations on FlashInfer
+    # (MCore inference_moe_nvfp4_recipe). Only 'per_token'; None keeps BF16 experts.
+    # Requires inference_grouped_gemm_backend='flashinfer' and BF16 (no fp8_cfg).
+    inference_moe_nvfp4_recipe: NotRequired[Literal["per_token"] | None]
+    # Training MoE forward runs generation's FlashInfer expert kernel, backward from TE
+    # recompute; needs zero_train_gen_mismatch, which checks the prerequisites.
+    moe_training_matches_inference: NotRequired[bool]
     # Setup clears a single router group (num_groups=1) to None on every model:
     # InferenceTopKRouter requires None, and training must route the same way.
     moe_router_num_groups: NotRequired[int | None]
@@ -655,8 +662,8 @@ class MegatronConfig(TypedDict):
     num_layers_at_start_in_bf16: NotRequired[int]
     num_layers_at_end_in_bf16: NotRequired[int]
     # Path to a per-module Transformer Engine precision recipe loaded into
-    # Megatron quant_recipe.
-    te_precision_config_file: NotRequired[str]
+    # Megatron quant_recipe. null clears one inherited from a parent recipe.
+    te_precision_config_file: NotRequired[str | None]
     # Passed through to the Megatron model's freeze() method.
     # Supported keys are model-specific, such as freeze_vision_model,
     # freeze_vision_projection, and freeze_language_model.

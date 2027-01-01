@@ -278,6 +278,10 @@ def merged_inference_megatron_cfg(
         "context_parallel_size": 1,
         "freeze_params_regex": None,
     }
+    # Training-only: generation already runs the inference kernel, and MCore
+    # rejects the mode without the MoE recompute that generation disables.
+    if merged.get("moe_training_matches_inference"):
+        merged["moe_training_matches_inference"] = False
     # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
     if merged.get("transformer_impl") == "inference_optimized":
         merged["expert_tensor_parallel_size"] = 1
