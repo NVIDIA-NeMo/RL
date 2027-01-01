@@ -15,7 +15,10 @@
 from typing import Any, Optional
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
-from nemo_rl.data.datasets.utils import load_dataset_from_path
+from nemo_rl.data.datasets.utils import (
+    attach_source_sample_id_column,
+    load_dataset_from_path,
+)
 
 
 class ResponseDataset(RawDataset):
@@ -60,6 +63,11 @@ class ResponseDataset(RawDataset):
         # load from local or huggingface
         self.dataset = load_dataset_from_path(data_path, subset, split)
 
+        # Attach IDs first: formatting drops columns and the split reorders rows.
+        self.dataset = attach_source_sample_id_column(
+            self.dataset, data_path=data_path, subset=subset, split=split
+        )
+
         # format the dataset
         if "messages" not in self.dataset.column_names:
             self.dataset = self.dataset.map(
@@ -82,4 +90,5 @@ class ResponseDataset(RawDataset):
                 {"role": "assistant", "content": data[self.output_key]},
             ],
             "task_name": self.task_name,
+            "sample_id": data["sample_id"],
         }
