@@ -377,7 +377,6 @@ def validate_and_prepare_config(
                 "Please set policy.sequence_packing.enabled = False to train VLM models."
             )
         print(f"[Rank {rank}] Sequence packing is enabled for model {model_name}")
-        print(f"[Rank {rank}] Using FlashAttention2 for sequence packing")
 
     # Get HF config overrides
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}

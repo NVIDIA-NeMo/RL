@@ -226,7 +226,11 @@ packed:
 0 0 0 p 1 1 1 1 p p 3 3
 ```
 
-Internally, Automodel and Megatron-Core are made aware of sequence packing with either `FlashAttentionArgs` or `PackedSeqParams`, which contain `cu_seqlens_q` and `cu_seqlens_kv`, which are the cumulative sequence lengths of the sequence in the packed batch without CP.
+Internally, sequence-packing boundary metadata is passed according to the model backend:
+
+- **Hugging Face / HF-attention AutoModel models** receive nested `flash_attn_kwargs` (`FlashAttentionArgs`) containing `cu_seqlens_q` and `cu_seqlens_kv` (setup still selects `attn_implementation="flash_attention_2"` when CP=1; see `docs/model-quirks.md`).
+- **Native AutoModel Transformer Engine (TE) models** (such as NemotronH, Qwen3-MoE, and DeepSeek-V3) receive top-level THD boundary arguments (`qkv_format="thd"`, `cu_seqlens`, `cu_seqlens_padded`, `max_seqlen`, and `padding_mask`) translated from `flash_attn_kwargs`, with any trailing `min_seq_len` padding isolated into its own segment.
+- **Megatron-Core models** receive `PackedSeqParams` containing `cu_seqlens_q` and `cu_seqlens_kv` (the cumulative sequence lengths of the sequences in the packed batch without CP).
 
 ### Nuances
 - With using Sequence Packing with Megatron + Pipeline Parallelism (PP), note that all packed sequences will be padded up to the maximum packed sequence length because PP requires maintaining a fixed-size batch x seqlen buffer for PP communications. In practice, however, we find that packing is _so efficient_ that this hardly makes a difference.
