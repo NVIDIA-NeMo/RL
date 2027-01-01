@@ -105,6 +105,11 @@ DP_TRAIN_FIELDS = (
 # outputs are stored padded.
 CURR_LOGPROBS = "curr_logprobs"
 
+# Per-sample reward the loss reads for the positive-example NLL term, after
+# reward scaling and shaping. Kept out of DP_TRAIN_FIELDS: only runs with
+# loss_fn.positive_example_nll_weight > 0 write it.
+LOSS_REWARDS_FIELD = "rewards"
+
 # Full-vocabulary MOPD teacher payload columns; exactly one is written per run,
 # selected by ``on_policy_distillation.full.teacher_payload``. Both are jagged-
 # packed per-token ``[N, S, D]``, with ``D`` the hidden size or vocabulary size.

@@ -138,6 +138,7 @@ from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
     GROUP_TOKEN_MEAN_WEIGHT,
+    LOSS_REWARDS_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     SC_ROLLOUT_SCHEMA_FIELDS,
 )
@@ -8171,3 +8172,21 @@ def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
         "_build_trainer",
     ]:
         patched_factories[name].assert_not_called()
+
+
+@pytest.mark.parametrize("token_capture", [False, True])
+@pytest.mark.parametrize("weight", [0.0, 0.3])
+def test_partition_warmup_registers_loss_rewards(token_capture, weight):
+    mc = _make_master_config(
+        loss_cfg=ClippedPGLossConfig(positive_example_nll_weight=weight)
+    )
+    mc.token_capture.enabled = token_capture
+    dp_client = MagicMock()
+    sc_setup_mod._register_single_controller_partitions(
+        dp_client,
+        master_config=mc,
+        partition_id="rollout_data",
+        include_multimodal_fields=False,
+    )
+    fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
+    assert (LOSS_REWARDS_FIELD in fields) is (weight > 0)
