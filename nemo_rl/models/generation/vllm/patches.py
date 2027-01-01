@@ -914,6 +914,109 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
 
 
+def _patch_vllm_glm_loop_routed_experts_visits(logger) -> None:
+    """Give every GLM-5.4 loop visit its own routed-experts row.
+
+    vLLM binds one capture row per MoE module, and looped layers share the module, so each
+    cycle overwrites the first cycle's row and later rows stay zero.
+    """
+    try:
+        capturer_file = _get_vllm_file(
+            "model_executor/layers/fused_moe/routed_experts_capturer.py"
+        )
+        model_file = _get_vllm_file("models/glm_loop/nvidia/model.py")
+    except RuntimeError:
+        return  # vLLM without GLM Loop: nothing to patch.
+
+    capturer_old = """    def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        if not 0 <= layer_id < self.device_buffer.shape[1]:"""
+    capturer_new = """    def capture(self, layer_id: int, topk_ids: torch.Tensor) -> None:
+        layer_id += _ROUTED_EXPERTS_ROW_OFFSET[0]
+        if not 0 <= layer_id < self.device_buffer.shape[1]:"""
+    helper_old = "logger = logging.getLogger(__name__)\n"
+    helper_new = (
+        helper_old
+        + """
+# Row offset of the decoder visit being captured (looped models share one MoE across visits).
+_ROUTED_EXPERTS_ROW_OFFSET = [0]
+
+
+def routed_experts_row_offset(offset: int):
+    import contextlib
+
+    @contextlib.contextmanager
+    def _offset():
+        previous = _ROUTED_EXPERTS_ROW_OFFSET[0]
+        _ROUTED_EXPERTS_ROW_OFFSET[0] = previous + offset
+        try:
+            yield
+        finally:
+            _ROUTED_EXPERTS_ROW_OFFSET[0] = previous
+
+    return _offset()
+"""
+    )
+    with _locked_file_patch(capturer_file) as (content, write_back):
+        if "_ROUTED_EXPERTS_ROW_OFFSET" in content:
+            logger.info("vLLM GLM Loop routed-experts capture patch already applied.")
+        elif content.count(capturer_old) != 1 or content.count(helper_old) != 1:
+            logger.warning(
+                "Could not apply vLLM GLM Loop routed-experts capture patch: expected "
+                "capturer source shape was not found in %s.",
+                capturer_file,
+            )
+            return
+        else:
+            write_back(
+                content.replace(capturer_old, capturer_new, 1).replace(
+                    helper_old, helper_new, 1
+                )
+            )
+
+    model_old_fwd = """    the cycle-0 layer's forward.
+    \"\"\"
+
+    forward = _decoder_forward
+"""
+    model_new_fwd = """    the cycle-0 layer's forward.
+    \"\"\"
+
+    def forward(self, *args, **kwargs):
+        from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
+            routed_experts_row_offset,
+        )
+
+        # The shared MoE captures at its cycle-0 slot's row; move it to this slot's row.
+        with routed_experts_row_offset(self.layer_idx - self.routed_experts_source_slot):
+            return _decoder_forward(self, *args, **kwargs)
+"""
+    model_old_init = """        self.mlp = source.mlp
+        self.mlp_output_reduced = getattr(source, "mlp_output_reduced", False)
+"""
+    model_new_init = (
+        model_old_init
+        + """        self.routed_experts_source_slot = source.layer_idx
+"""
+    )
+    with _locked_file_patch(model_file) as (content, write_back):
+        if "routed_experts_source_slot" in content:
+            logger.info("vLLM GLM Loop later-cycle capture patch already applied.")
+            return
+        if content.count(model_old_fwd) != 1 or content.count(model_old_init) != 1:
+            logger.warning(
+                "Could not apply vLLM GLM Loop later-cycle capture patch: expected "
+                "model source shape was not found in %s.",
+                model_file,
+            )
+            return
+        write_back(
+            content.replace(model_old_fwd, model_new_fwd, 1).replace(
+                model_old_init, model_new_init, 1
+            )
+        )
+    logger.info("Installed GLM Loop per-visit routed-experts capture.")
+
+
 _RADIO_INDEX_FILE = "model.safetensors.index.json"
 
 
@@ -1217,6 +1320,7 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+    _patch_vllm_glm_loop_routed_experts_visits(patch_logger)
 
 
 def _apply_vllm_patches(
@@ -1239,6 +1343,7 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+    _patch_vllm_glm_loop_routed_experts_visits(patch_logger)
 
     # ModelFlag reads configs before vLLM registers them. Remove these patches
     # when the vLLM environment uses Transformers >= 5.21.0.
@@ -1249,3 +1354,11 @@ def _apply_vllm_patches(
         AutoConfig.register("flint", configs.FlintConfig)
     if "muse_spark" not in CONFIG_MAPPING and hasattr(configs, "MuseSparkConfig"):
         AutoConfig.register("muse_spark", configs.MuseSparkConfig)
+    # vLLM does not register its GLM-5.4 config classes with Transformers.
+    for model_type, cls_name in (
+        ("glm_loop", "GlmLoopConfig"),
+        ("glm_loop_text", "GlmLoopTextConfig"),
+        ("glm_loop_vision", "GlmLoopVisionConfig"),
+    ):
+        if model_type not in CONFIG_MAPPING and hasattr(configs, cls_name):
+            AutoConfig.register(model_type, getattr(configs, cls_name))
