@@ -873,11 +873,11 @@ class VllmAsyncGenerationWorkerImpl(
             self.server_thread, self.base_url, self.http_server = (
                 self._setup_vllm_server()
             )
-            if (pool := self._api_server_pool) is not None:
-                child_urls = await pool.command("start")
+            if self._api_server_pool is not None:
+                child_urls = await self._api_server_pool.command("start")
                 assert self._peer_control_url is not None
                 control_urls = [self._peer_control_url, *child_urls]
-                await pool.command("peers", control_urls)
+                await self._api_server_pool.command("peers", control_urls)
                 self.set_generation_cut_peers(control_urls)
 
     def announce_dynamo_chat_settings_to(self, queue: RayQueue) -> None:
@@ -2569,19 +2569,15 @@ class VllmAsyncGenerationWorkerImpl(
                 if self._sparse_refit_receiver is not None:
                     await asyncio.to_thread(self._sparse_refit_receiver.shutdown)
 
-                if self.llm is not None:
+                if self.llm is not None and graceful_stop:
                     # Clean up extension resources (e.g., ZMQ sockets)
-                    if graceful_stop:
-                        await self.llm.collective_rpc("cleanup", args=tuple())
+                    await self.llm.collective_rpc("cleanup", args=tuple())
             finally:
                 if self.llm is not None:
                     try:
                         self.llm.shutdown()
                     except Exception as e_stop:
                         print(f"Error calling shutdown_background_loop: {e_stop}")
-
-                    # Explicitly delete the engine. This may trigger its __del__ method.
-                    del self.llm
                 self.llm = None
                 pool, self._api_server_pool = self._api_server_pool, None
                 if pool is not None:

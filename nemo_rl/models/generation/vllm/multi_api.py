@@ -250,7 +250,7 @@ class MultiAPIServerPool:
                     connection.send((name, args))
                 replies = await asyncio.gather(
                     *(
-                        asyncio.to_thread(self.receive_reply, connection, 600)
+                        asyncio.to_thread(self.receive_reply, connection)
                         for connection in self.connections
                     )
                 )

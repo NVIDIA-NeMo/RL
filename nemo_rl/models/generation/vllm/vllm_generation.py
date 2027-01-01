@@ -936,8 +936,7 @@ class VllmGeneration(GenerationInterface):
             "get_data_plane_snapshots",
             run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
         )
-        responses = ray.get(futures)
-        return [snapshot for snapshots in responses for snapshot in snapshots]
+        return [snapshot for snapshots in ray.get(futures) for snapshot in snapshots]
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version refit members stamp on captured model calls.
@@ -1222,13 +1221,12 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
         workers = self.worker_group.workers
-        membership = self._refit_membership if use_refit_membership else None
-        if membership is None:
+        if use_refit_membership and self._refit_membership is not None:
+            per_shard = self._refit_membership.workers_per_shard
+            shard_indices = self._refit_membership.shard_prefixes
+        else:
             per_shard = len(workers) // self.dp_size
             shard_indices = range(self.dp_size)
-        else:
-            per_shard = membership.workers_per_shard
-            shard_indices = membership.shard_prefixes
         # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
         # mid-restart is never addressed before restart_shard finishes initializing it.
         leaders = []
@@ -2301,8 +2299,11 @@ class VllmGeneration(GenerationInterface):
             worker.captured_call_progress.remote()
             for worker in self._refit_leader_workers()
         ]
-        results = ray.get(futures, timeout=timeout_s)
-        return [progress for progress in results if progress is not None]
+        return [
+            progress
+            for progress in ray.get(futures, timeout=timeout_s)
+            if progress is not None
+        ]
 
     def resume_generation_after_refit(
         self, *, timeout_s: Optional[float] = None
@@ -2313,13 +2314,9 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
-        leaders = (
-            self._dp_leaders_by_shard(
-                use_refit_membership=True,
-                exclude_absent=True,
-            )
-            if self.fleet_monitor is not None
-            else self._refit_leaders_by_shard()
+        leaders = self._dp_leaders_by_shard(
+            use_refit_membership=True,
+            exclude_absent=True,
         )
 
         # Settle all calls within one budget before inspecting failures. A dead leader
