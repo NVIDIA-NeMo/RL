@@ -180,7 +180,9 @@ class RewardModelEnvironment(EnvironmentInterface):
         print("✅ REWARD MODEL ENVIRONMENT INITIALIZATION COMPLETE")
 
     def preprocess_data(
-        self, message_logs: List[LLMMessageLogType]
+        self,
+        message_logs: List[LLMMessageLogType],
+        env_infos: Optional[List[Optional[Dict[str, Any]]]] = None,
     ) -> BatchedDataDict[GenerationDatumSpec]:
         """Preprocess the message logs for the reward model.
 
@@ -194,6 +196,10 @@ class RewardModelEnvironment(EnvironmentInterface):
         Args:
             message_logs: List of conversation message logs, where each log contains
                          a list of messages with 'role' and 'content' fields.
+            env_infos: Optional per-log ``extra_env_info``. If it carries
+                      ``prompt_messages`` (the unrendered prompt turns), they replace
+                      the leading user turn, whose ``content`` the data processor
+                      already rendered with the policy's chat template.
 
         Returns:
             BatchedDataDict containing tokenized and formatted data ready for
@@ -201,7 +207,11 @@ class RewardModelEnvironment(EnvironmentInterface):
         """
         # Tokenize each message_log
         tokenized_message_logs = []
-        for message_log in message_logs:
+        for i, message_log in enumerate(message_logs):
+            env_info = env_infos[i] if env_infos and i < len(env_infos) else None
+            prompt_messages = (env_info or {}).get("prompt_messages")
+            if prompt_messages and message_log and message_log[0]["role"] == "user":
+                message_log = [dict(m) for m in prompt_messages] + list(message_log[1:])
             tokenized_log = get_formatted_message_log(
                 message_log,
                 tokenizer=self.tokenizer,
@@ -242,8 +252,8 @@ class RewardModelEnvironment(EnvironmentInterface):
         Args:
             message_logs: List of conversation message logs to be scored.
                          Each log should contain alternating user and assistant messages.
-            env_infos: List of environment info dictionaries (currently unused
-                      but required by the interface).
+            env_infos: List of environment info dictionaries; only
+                      ``prompt_messages`` is used (see ``preprocess_data``).
 
         Returns:
             EnvironmentReturn containing:
@@ -256,7 +266,7 @@ class RewardModelEnvironment(EnvironmentInterface):
 
         """
         # Preprocess the message logs
-        reward_data = self.preprocess_data(message_logs)
+        reward_data = self.preprocess_data(message_logs, env_infos)
 
         # Score the message logs
         rewards = self.reward_model_policy.score(reward_data)["scores"]
