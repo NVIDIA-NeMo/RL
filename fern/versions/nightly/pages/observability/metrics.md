@@ -194,6 +194,20 @@ The counters carry the step's delta, so summing them across steps reconstructs t
 
 These are the family names vLLM registers. The reader returns family names, which `prometheus_client` strips of `_total`, so no suffixed alias is needed on this path. `test_engine_metric_names_match_vllm` checks the copies against vLLM itself. A series that matches nothing is **omitted**, leaving a visible gap in the dashboard rather than a plausible-looking zero, and so is one whose total went backwards, which means an engine restarted mid-step.
 
+## Speculative decoding step metrics
+
+With vLLM speculative decoding enabled, GRPO logs these metrics under `train/vllm/`. Adaptive verification can leave some draft tokens unverified. Check both rates to see how often the target verified a proposal and how often it accepted a verified token.
+
+| Metric | Meaning |
+|---|---|
+| `spec_num_verified_tokens` | Draft tokens vLLM reports as verified by the target during the step |
+| `spec_verification_rate` | Verified tokens divided by proposed tokens |
+| `spec_acceptance_rate_given_verified` | Accepted tokens divided by verified tokens |
+| `spec_acceptance_rate` | Accepted tokens divided by all proposed tokens |
+
+For example, if the drafter proposes 10 tokens and the target verifies 6 and accepts 4, the verification rate is 60%, acceptance among verified tokens is 66.7%, and overall acceptance is 40%.
+NeMo RL omits the first three metrics when verification counters are missing or inconsistent. Each of the two verification ratios also requires a positive denominator.
+
 <span id="driver-side-generation-metrics-gen-ai"></span>
 
 ## Driver-side generation metrics (`gen_ai.*`)

@@ -1109,6 +1109,108 @@ def test_aggregate_spec_decode_counters():
     assert "other_metric" not in counters
 
 
+def _spec_token_counts(
+    *, drafted: int, verified: int | None, accepted: int
+) -> dict[str, float | list[float]]:
+    counters: dict[str, float | list[float]] = {
+        "vllm:spec_decode_num_draft_tokens": drafted,
+        "vllm:spec_decode_num_accepted_tokens": accepted,
+    }
+    if verified is not None:
+        counters["vllm:spec_decode_num_verified_tokens"] = verified
+    return counters
+
+
+def test_spec_decode_verification_rates_use_token_deltas_across_workers() -> None:
+    start = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=5, verified=5, accepted=2)] * 2
+    )
+    end = aggregate_spec_decode_counters(
+        [
+            _spec_token_counts(drafted=13, verified=9, accepted=4),
+            _spec_token_counts(drafted=7, verified=7, accepted=4),
+        ]
+    )
+
+    metrics = compute_spec_decode_metrics(start, end)
+
+    assert metrics["vllm/spec_num_verified_tokens"] == 6
+    assert metrics["vllm/spec_verification_rate"] == pytest.approx(6 / 10)
+    assert metrics["vllm/spec_acceptance_rate_given_verified"] == pytest.approx(4 / 6)
+    assert metrics["vllm/spec_acceptance_rate"] == pytest.approx(4 / 10)
+
+
+def test_spec_decode_all_tokens_verified() -> None:
+    end = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=5, verified=5, accepted=2)]
+    )
+    metrics = compute_spec_decode_metrics({}, end)
+
+    assert metrics["vllm/spec_verification_rate"] == 1
+    assert (
+        metrics["vllm/spec_acceptance_rate_given_verified"]
+        == metrics["vllm/spec_acceptance_rate"]
+    )
+
+
+@pytest.mark.parametrize("drafted", [0, 5])
+def test_spec_decode_zero_verified_tokens(drafted: int) -> None:
+    end = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=drafted, verified=0, accepted=0)]
+    )
+
+    metrics = compute_spec_decode_metrics({}, end)
+
+    assert metrics["vllm/spec_num_verified_tokens"] == 0
+    assert "vllm/spec_acceptance_rate_given_verified" not in metrics
+    if drafted:
+        assert metrics["vllm/spec_verification_rate"] == 0
+    else:
+        assert "vllm/spec_verification_rate" not in metrics
+
+
+@pytest.mark.parametrize(
+    "verified",
+    [None, 4, 6, 11],
+    ids=["missing", "reset", "below_accepted", "above_drafted"],
+)
+def test_spec_decode_omits_incomplete_or_inconsistent_verification(
+    verified: int | None,
+) -> None:
+    start = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=10, verified=5, accepted=2)]
+    )
+    end = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=15, verified=verified, accepted=4)]
+    )
+
+    metrics = compute_spec_decode_metrics(start, end)
+
+    assert metrics["vllm/spec_acceptance_rate"] == pytest.approx(2 / 5)
+    assert "vllm/spec_num_verified_tokens" not in metrics
+    assert "vllm/spec_verification_rate" not in metrics
+    assert "vllm/spec_acceptance_rate_given_verified" not in metrics
+
+
+def test_spec_decode_omits_verification_with_partial_worker_coverage() -> None:
+    partial = aggregate_spec_decode_counters(
+        [
+            _spec_token_counts(drafted=5, verified=None, accepted=1),
+            _spec_token_counts(drafted=5, verified=4, accepted=1),
+        ]
+    )
+    complete = aggregate_spec_decode_counters(
+        [_spec_token_counts(drafted=12, verified=6, accepted=3)] * 2
+    )
+
+    assert "vllm/spec_num_verified_tokens" not in compute_spec_decode_metrics(
+        {}, partial
+    )
+    assert "vllm/spec_num_verified_tokens" not in compute_spec_decode_metrics(
+        partial, complete
+    )
+
+
 def test_compute_spec_decode_metrics():
     """Test computation of speculative decoding metrics from counter snapshots."""
     start_counters = {
