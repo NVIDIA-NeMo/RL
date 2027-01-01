@@ -2,8 +2,18 @@ defaults: ../../../../examples/modelopt/qa_grpo_nano3_megatron.yaml
 grpo:
   max_num_steps: 1
   val_period: 0
+  async_grpo: null
 checkpointing:
   checkpoint_dir: results/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real
+  metric_name: null
+  save_data_plane: true
+data_plane:
+  enabled: true
+async_rl:
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
 policy:
   model_name: nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16
   tokenizer:
@@ -13,10 +23,15 @@ policy:
   generation:
     quant_cfg: null
     real_quant: true
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        num_nodes: 2
     vllm_cfg:
-      # Keep vLLM conservative because the full-parameter Nano3 policy and
-      # reference model are colocated on these GPUs. With TP=4, this leaves
-      # refit headroom while providing ample KV cache for the 2K smoke workload.
+      async_engine: true
+      # Keep vLLM conservative with TP=4 to leave refit headroom while
+      # providing ample KV cache for the 2K smoke workload.
       gpu_memory_utilization: 0.35
       enable_prefix_caching: false
     vllm_kwargs:
