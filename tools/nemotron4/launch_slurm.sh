@@ -14,9 +14,10 @@
 # limitations under the License.
 # Submit a Nemotron 4 Shortcut Lightning GRPO run with Slurm and the repository's ray.sub.
 #   IMAGE=<image> MODEL=<checkpoint dir> ACCOUNT=<account> [PARTITION=.. QOS=.. TIME=..] \
-#     tools/nemotron4/launch_slurm.sh <proxy|full> <max_steps> <run_name> [hydra overrides...]
+#     tools/nemotron4/launch_slurm.sh <proxy|full|super> <max_steps> <run_name> [hydra overrides...]
 # proxy: 3 nodes, the 12-layer proxy recipe; MODEL is the proxy directory from make_layer_proxy.py.
-# full:  5 nodes in one NVL72 rack segment, the full-model recipe; MODEL is the Lightning checkpoint.
+# full:  5 nodes in one NVL72 rack segment, the Lightning recipe; MODEL is the Lightning checkpoint.
+# super: 18 nodes, one whole NVL72 rack (16 training, 2 generation), the Super recipe; MODEL is the Super checkpoint.
 # Launching again with the same run_name resumes from the latest checkpoint in RUN_ROOT/checkpoints/<run_name>
 # (checkpointing is on in the full recipe; for the proxy add checkpointing.enabled=true).
 set -euo pipefail
@@ -29,6 +30,7 @@ RECIPES=examples/configs/recipes/llm
 case $MODE in
   proxy) RECIPE=$RECIPES/grpo-nemotron4-lightning-proxy-3n4g-automodel-ep8-single-controller-smoke.yaml; NODES=3; SEGMENT="" ;;
   full)  RECIPE=$RECIPES/grpo-nemotron4-lightning-5n4g-automodel-ep16-vllm-r3-single-controller.yaml; NODES=5; SEGMENT="--segment=5" ;;
+  super) RECIPE=$RECIPES/grpo-nemotron4-super-18n4g-automodel-ep64-vllm-r3-single-controller.yaml; NODES=18; SEGMENT="--segment=18" ;;
   *) echo "unknown mode $MODE" >&2; exit 2 ;;
 esac
 OUT=$RUN_ROOT/$NAME; CKPT=$RUN_ROOT/checkpoints/$NAME

@@ -177,6 +177,7 @@ tests/test_suites/llm/ppo-dsr1-7b-math-8n8g-megatron.sh
 tests/test_suites/llm/sft-llama3.2-1b-1n8g-automodel.v3.sh
 
 # Nemotron 4 Shortcut Lightning AutoModel SC: on-demand. The proxy is a 3-node plumbing check on a 12-layer cut of the
-# model; the full recipe needs 5 GB200 nodes.
+# model; the Lightning recipe needs 5 GB200 nodes and the Super recipe 18, one whole NVL72 rack.
 tests/test_suites/llm/grpo-nemotron4-lightning-proxy-3n4g-automodel-ep8-single-controller-smoke.sh
 tests/test_suites/llm/grpo-nemotron4-lightning-5n4g-automodel-ep16-vllm-r3-single-controller.sh
+tests/test_suites/llm/grpo-nemotron4-super-18n4g-automodel-ep64-vllm-r3-single-controller.sh
