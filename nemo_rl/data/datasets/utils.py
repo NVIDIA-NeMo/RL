@@ -161,6 +161,24 @@ def load_dataset_from_path(
     return raw_dataset
 
 
+def task_name_from_data_path(data_path: str) -> str:
+    """Build a task name from the last two parts of a dataset path.
+
+    ``data/math/train.jsonl`` becomes ``math-train`` and ``openai/gsm8k`` becomes
+    ``openai-gsm8k``. Only the file name loses its extension, so a dotted
+    directory such as ``v1.5`` stays whole instead of cutting the name short.
+
+    Args:
+        data_path: Local file path or Hugging Face dataset id.
+
+    Returns:
+        The task name.
+    """
+    parts = data_path.split("/")[-2:]
+    parts[-1] = parts[-1].split(".")[0]
+    return "-".join(parts).removeprefix("-")
+
+
 def resolve_external_dataset_class(dataset_name: str) -> type:
     """Resolve a fully-qualified dotted dataset path to a class.
 

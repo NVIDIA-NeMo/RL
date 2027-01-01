@@ -15,7 +15,10 @@
 import os
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
-from nemo_rl.data.datasets.utils import load_dataset_from_path
+from nemo_rl.data.datasets.utils import (
+    load_dataset_from_path,
+    task_name_from_data_path,
+)
 from nemo_rl.data.interfaces import NemoGymSourceIdentity
 
 
@@ -39,9 +42,7 @@ class NemoGymDataset(RawDataset):
         **kwargs,
     ) -> None:
         if task_name is None:
-            task_name = "-".join(data_path.split("/")[-2:]).split(".")[0]
-            if task_name[0] == "-":
-                task_name = task_name[1:]
+            task_name = task_name_from_data_path(data_path)
         self.task_name = task_name
 
         # Record a stable source identity for JSONL sources so the setup-time
