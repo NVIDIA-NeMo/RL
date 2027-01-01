@@ -97,6 +97,9 @@ from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_grpo as check_grpo_config,
+)
 from nemo_rl.config.validation.incompatible_checks.other import (
     check_other as check_other_compatibility,
 )
@@ -118,7 +121,7 @@ from nemo_rl.environments.interfaces import (
     EnvironmentInterface,
     EnvironmentReturn,
 )
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import NemoGym, should_use_nemo_gym
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience import rollouts as rollouts_mod
 from nemo_rl.experience.interfaces import (
@@ -148,6 +151,7 @@ from nemo_rl.utils.timer import Timer
 from tests.unit.algorithms.utils import (
     create_mock_batch,
 )
+from tests.unit.osworld_gym_contract import scored_context_stop
 
 
 def _mock_policy_generation() -> MagicMock:
@@ -4383,6 +4387,151 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
 
 
 @pytest.mark.parametrize(
+    ("resume_mode", "published", "restore"),
+    [
+        ("never", True, False),
+        ("required", True, True),
+        ("required", False, None),
+        ("auto", False, False),
+        ("auto", True, True),
+    ],
+)
+def test_setup_respects_checkpoint_source(
+    mock_grpo_components, monkeypatch, tmp_path, resume_mode, published, restore
+):
+    """Select a published policy, never a partial save or an accidental fallback."""
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = resume_mode
+    config.checkpointing = CheckpointingConfig(
+        enabled=False,
+        checkpoint_dir=str(tmp_path),
+        metric_name=None,
+        higher_is_better=True,
+    )
+    config.policy.update(
+        model_name="test-model",
+        automodel_cfg={"enabled": False},
+        megatron_cfg={"enabled": False},
+    )
+    config.policy["generation"]["backend"] = "megatron"
+    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
+    manager = grpo_mod.CheckpointManager(config.checkpointing)
+    try:
+        if published:
+            path = manager.init_tmp_checkpoint(7, {"total_steps": 7})
+            manager.finalize_checkpoint(path)
+        manager.init_tmp_checkpoint(8, {"total_steps": 8})
+        monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: manager)
+
+        class StateSelected(Exception):
+            pass
+
+        selected = MagicMock(side_effect=StateSelected)
+        monkeypatch.setattr(grpo_mod, "_get_grpo_save_state", selected)
+        if restore is None:
+            with pytest.raises(ValueError, match="no published checkpoint"):
+                setup(config, MagicMock(), MagicMock(), None)
+            selected.assert_not_called()
+        else:
+            with pytest.raises(StateSelected):
+                setup(config, MagicMock(), MagicMock(), None)
+            selected.assert_called_once_with({"total_steps": 7} if restore else None)
+    finally:
+        manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("saving", "val_at_resume", "reason"),
+    [
+        (True, False, "checkpointing.enabled=false"),
+        (False, True, "grpo.val_at_resume=true"),
+    ],
+)
+def test_skip_resume_requires_read_only_fresh_run(
+    mock_grpo_components, saving, val_at_resume, reason
+):
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "never"
+    config.grpo.val_at_start = True
+    config.grpo.val_at_resume = val_at_resume
+    config.checkpointing.enabled = saving
+    with pytest.raises(ValueError, match=reason):
+        check_grpo_config(config)
+
+
+@pytest.mark.parametrize("root", ["", "   "])
+def test_required_resume_rejects_blank_checkpoint_root(mock_grpo_components, root):
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "required"
+    config.checkpointing.checkpoint_dir = root
+    with pytest.raises(ValueError, match="resume_mode='required'.*checkpoint_dir"):
+        check_grpo_config(config)
+
+
+def test_resume_validation_requires_initial_validation(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    config.grpo.val_at_resume = True
+    config.grpo.val_at_start = False
+    with pytest.raises(ValueError, match="grpo.val_at_start=true"):
+        check_grpo_config(config)
+
+
+@pytest.mark.parametrize("load_optimizer", [False, True, None])
+@pytest.mark.parametrize("require_resume", [False, True])
+def test_setup_restores_optimizer_by_default_and_supports_weights_only(
+    mock_grpo_components: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    load_optimizer: bool | None,
+    require_resume: bool,
+) -> None:
+    config = mock_grpo_components["master_config"]
+    config.grpo.resume_mode = "required" if require_resume else "auto"
+    config.grpo.val_period = 0
+    config.grpo.batch_multiplier = 1
+    config.data.update(shuffle=False, num_workers=0)
+    config.policy.update(
+        model_name="test-model",
+        automodel_cfg={"enabled": False},
+        megatron_cfg={"enabled": False},
+    )
+    config.policy["generation"]["backend"] = "megatron"
+    if load_optimizer is not None:
+        config.checkpointing.load_optimizer = load_optimizer
+
+    checkpoint = tmp_path / "step_3"
+    weights = checkpoint / "policy" / "weights"
+    optimizer = checkpoint / "policy" / "optimizer"
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = checkpoint
+    checkpointer.load_training_info.return_value = None
+    checkpointer.get_resume_paths.return_value = (weights, optimizer)
+    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
+    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
+    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
+    monkeypatch.setattr(grpo_mod, "load_dataloader_state", MagicMock())
+    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
+    monkeypatch.setattr(
+        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
+    )
+
+    class PolicyInitReached(Exception):
+        pass
+
+    policy_init = MagicMock(side_effect=PolicyInitReached)
+    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
+    with pytest.raises(PolicyInitReached):
+        grpo_mod.setup(config, MagicMock(), MagicMock(), None)
+
+    checkpointer.get_resume_paths.assert_called_once_with(checkpoint)
+    policy_init.assert_called_once()
+    kwargs = policy_init.call_args.kwargs
+    assert kwargs["require_resume"] is require_resume
+    assert kwargs["weights_path"] == weights
+    assert kwargs["optimizer_path"] == (None if load_optimizer is False else optimizer)
+
+
+@pytest.mark.parametrize(
     ("kv_cache_dtype", "precision", "error"),
     [
         ("fp8", "fp8", "Automodel backend is not supported"),
@@ -6763,15 +6912,40 @@ def test_training_stops_at_validation_threshold(mock_grpo_components, train_func
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
-def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
-    """A val_at_start result meeting the threshold stops before any training."""
+@pytest.mark.parametrize(
+    ("restored_step", "val_at_resume", "should_validate"),
+    [
+        pytest.param(0, None, True, id="fresh"),
+        pytest.param(2, True, True, id="resume-enabled"),
+        pytest.param(2, False, False, id="resume-disabled"),
+        pytest.param(2, None, False, id="resume-omitted"),
+    ],
+)
+def test_training_stops_at_initial_validation(
+    mock_grpo_components, train_func, restored_step, val_at_resume, should_validate
+):
+    """Initial validation can stop training before the next optimizer step."""
     master_config = mock_grpo_components["master_config"]
-    master_config.grpo.max_num_steps = 5
-    master_config.grpo.val_period = 2
+    master_config.grpo.max_num_steps = restored_step + 1
+    master_config.grpo.val_period = 0
     master_config.grpo.val_at_start = True
+    if val_at_resume is not None:
+        master_config.grpo.val_at_resume = val_at_resume
     master_config.grpo.stop_at_validation_metric = "accuracy"
     master_config.grpo.stop_at_validation_threshold = 0.5
     master_config.grpo.val_at_end = False
+    save_state = _get_grpo_save_state(
+        {
+            # A synchronous checkpoint can be at a new epoch's first batch.
+            "current_step": 0 if train_func is grpo_train else restored_step,
+            "total_steps": restored_step,
+            "consumed_samples": restored_step,
+        }
+    )
+    policy = mock_grpo_components["policy"]
+    logger = mock_grpo_components["logger"]
+    val_metrics = {"accuracy": 0.75}
+    val_timings = {"validation": 0.1}
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
     mock_rollout_metrics = {
         "mean_gen_tokens_per_sample": 10.0,
@@ -6780,6 +6954,8 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
     }
 
     with ExitStack() as stack:
+        # Memory snapshots query Ray even when rollouts and training are mocked.
+        stack.enter_context(patch("nemo_rl.algorithms.grpo.MemoryTracker"))
         validate_target = _enter_stop_test_mocks(
             stack,
             train_func,
@@ -6789,10 +6965,10 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
             mock_rollout_metrics,
         )
         mock_validate = stack.enter_context(
-            patch(validate_target, return_value=({"accuracy": 0.75}, {}))
+            patch(validate_target, return_value=(val_metrics, val_timings))
         )
         train_func(
-            mock_grpo_components["policy"],
+            policy,
             _mock_policy_generation(),
             mock_grpo_components["train_dataloader"],
             mock_grpo_components["val_dataloader"],
@@ -6800,15 +6976,69 @@ def test_training_stops_at_initial_validation(mock_grpo_components, train_func):
             mock_grpo_components["loss_fn"],
             mock_grpo_components["task_to_env"],
             mock_grpo_components["val_task_to_env"],
-            mock_grpo_components["logger"],
+            logger,
             mock_grpo_components["checkpointer"],
-            _initial_grpo_save_state(),
+            save_state,
             master_config,
         )
 
-    # The initial validation already meets the threshold, so training exits
-    # before the periodic step-2/step-4 validations ever run.
-    assert [call.kwargs["step"] for call in mock_validate.call_args_list] == [0]
+    validation_logs = [
+        (call.kwargs["prefix"], *call.args)
+        for call in logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") in {"validation", "timing/validation"}
+    ]
+    if should_validate:
+        mock_validate.assert_called_once()
+        assert mock_validate.call_args.kwargs["step"] == restored_step
+        assert validation_logs == [
+            ("validation", val_metrics, restored_step),
+            ("timing/validation", val_timings, restored_step),
+        ]
+        policy.train.assert_not_called()
+    else:
+        mock_validate.assert_not_called()
+        assert not validation_logs
+        policy.train.assert_called_once()
+
+
+def test_async_resume_at_limit_validates_without_collecting(mock_grpo_components):
+    parts = mock_grpo_components
+    config = parts["master_config"]
+    config.grpo.max_num_steps = 2
+    config.grpo.val_at_start = True
+    config.grpo.val_at_resume = True
+    config.policy["generation"]["colocated"]["enabled"] = False
+    generation = _mock_policy_generation()
+    with (
+        patch.object(grpo_mod, "refit_policy_generation") as refit,
+        patch.object(grpo_mod, "validate", return_value=({"accuracy": 0.5}, {})) as run,
+        patch("nemo_rl.algorithms.async_utils.AsyncTrajectoryCollector") as collector,
+        patch("nemo_rl.algorithms.async_utils.ReplayBuffer") as buffer,
+    ):
+        async_grpo_train(
+            parts["policy"],
+            generation,
+            parts["train_dataloader"],
+            parts["val_dataloader"],
+            parts["tokenizer"],
+            parts["loss_fn"],
+            parts["task_to_env"],
+            parts["val_task_to_env"],
+            parts["logger"],
+            parts["checkpointer"],
+            _get_grpo_save_state({"current_step": 2, "total_steps": 2}),
+            config,
+        )
+    refit.assert_called_once()
+    run.assert_called_once()
+    assert run.call_args.kwargs["step"] == 2
+    parts["logger"].log_metrics.assert_any_call(
+        {"accuracy": 0.5}, 2, prefix="validation"
+    )
+    parts["policy"].train.assert_not_called()
+    collector.options.assert_not_called()
+    buffer.options.assert_not_called()
+    parts["checkpointer"].shutdown.assert_called_once()
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
@@ -8112,7 +8342,10 @@ class TestValidateFunction:
             repeated_batch["total_reward"] = torch.tensor([1.0, 0.0, 0.0, 0.0])
             return MagicMock(
                 final_batch=repeated_batch,
-                rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+                rollout_metrics={
+                    "mean_gen_tokens_per_sample": 1.0,
+                    "gen_tokens_per_sample/mean": 1.0,
+                },
             )
 
         with (
@@ -8140,6 +8373,136 @@ class TestValidateFunction:
         assert mock_rollout.call_args.kwargs["skip_token_capture"] is True
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
+        assert val_metrics["avg_length"] == 1.0
+        assert val_metrics["mean_gen_tokens_per_sample"] == 1.0
+        assert val_metrics["gen_tokens_per_sample/mean"] == 1.0
+
+    @pytest.mark.parametrize("lengths", [(None, 2.0), (2.0, None)])
+    def test_gym_validation_omits_partial_lengths(
+        self,
+        mock_grpo_components: dict[str, Any],
+        lengths: tuple[float | None, ...],
+    ) -> None:
+        config = mock_grpo_components["master_config"]
+        config.grpo.max_val_samples = len(lengths)
+        config.grpo.val_batch_size = 1
+        config.logger.wandb_enabled = False
+        config.logger.wandb = WandbConfig.model_construct()
+        batches = [
+            SimpleNamespace(
+                final_batch=BatchedDataDict(
+                    {
+                        "message_log": [[]],
+                        "total_reward": torch.tensor([float(length is None)]),
+                    }
+                ),
+                rollout_metrics={}
+                if length is None
+                else {
+                    "mean_gen_tokens_per_sample": length,
+                    "gen_tokens_per_sample/mean": length,
+                },
+            )
+            for length in lengths
+        ]
+        with (
+            patch.object(grpo_mod, "should_use_nemo_gym", return_value=True),
+            patch.object(grpo_mod, "run_nemo_gym_rollout_sync", side_effect=batches),
+        ):
+            metrics, _ = validate(
+                MagicMock(),
+                [batch.final_batch for batch in batches],
+                mock_grpo_components["tokenizer"],
+                {},
+                step=0,
+                master_config=config,
+            )
+        assert metrics["accuracy"] == 0.5
+        assert "avg_length" not in metrics
+        assert "mean_gen_tokens_per_sample" not in metrics
+        assert "gen_tokens_per_sample/mean" not in metrics
+
+    @pytest.mark.nemo_gym
+    @pytest.mark.parametrize("log_tables", [True, False])
+    @pytest.mark.parametrize(
+        ("policy", "score", "accuracy", "pass_k"),
+        [("fail", 0.0, 0.25, 0.5), ("evaluate", 1.0, 0.375, 1.0)],
+    )
+    def test_gym_validation_keeps_scored_context_stops_in_order(
+        self,
+        mock_grpo_components: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+        log_tables: bool,
+        policy: str,
+        score: float,
+        accuracy: float,
+        pass_k: float,
+    ) -> None:
+        config = mock_grpo_components["master_config"]
+        config.grpo.val_batch_size = config.grpo.max_val_samples = 2
+        config.grpo.val_num_generations_per_prompt = 4
+        config.policy["generation"].update(
+            max_new_tokens=128, stop_strings=[], stop_token_ids=[]
+        )
+        config.logger.wandb_enabled = False
+        config.logger.wandb = WandbConfig.model_construct()
+        agent = {"type": "responses_api_agents", "name": "desktop"}
+        batch = BatchedDataDict(
+            {
+                "extra_env_info": [{"agent_ref": agent} for _ in range(2)],
+                "message_log": [[], []],
+                "loss_multiplier": torch.ones(2),
+            }
+        )
+        env = object.__new__(NemoGym.__ray_metadata__.modified_class)
+        rewards = [1.0, 1.0, 0.0, 0.0, score, 0.0, 0.0, 0.0]
+        stop = scored_context_stop(policy=policy, score=score)
+
+        async def stream(buckets, *_args):
+            [(label, _, rows)] = buckets
+            for i in (0, 4, 5, 6, 1, 7, 2, 3):
+                if i == 4:
+                    result = env._postprocess_nemo_gym_to_nemo_rl_result(
+                        rows[i], stop, None
+                    )
+                else:
+                    prompt = {"role": "user", "token_ids": [1]}
+                    result = {
+                        "input_message_log": [prompt],
+                        "message_log": [
+                            prompt,
+                            {"role": "assistant", "token_ids": [2]},
+                        ],
+                        "full_result": {
+                            "reward": rewards[i],
+                            "response": {"output": []},
+                        },
+                    }
+                yield i, agent, result, None, label
+
+        monkeypatch.setattr(rollouts_mod, "_merge_nemo_gym_instance_streams", stream)
+        monkeypatch.setattr(grpo_mod, "should_use_nemo_gym", lambda _: True)
+        monkeypatch.setattr(
+            grpo_mod, "should_log_nemo_gym_full_result_tables", lambda **_: log_tables
+        )
+        logger = MagicMock()
+        metrics, _ = validate(
+            SimpleNamespace(cfg={"max_total_sequence_length": 2048}),
+            [batch],
+            mock_grpo_components["tokenizer"],
+            {"nemo_gym": env},
+            step=7,
+            master_config=config,
+            logger=logger,
+        )
+        assert logger.log_batched_dict_as_jsonl.call_args.args[0]["rewards"] == rewards
+        assert metrics["accuracy"] == metrics["desktop/reward/mean"] == accuracy
+        assert metrics["pass_k"] == pass_k
+        assert metrics["desktop/num_groups"] == 2
+        assert "avg_length" not in metrics
+        assert "mean_gen_tokens_per_sample" not in metrics
+        assert "desktop/truncation_rate" not in metrics
+        assert ("desktop/full_result" in metrics) is log_tables
 
     @pytest.fixture
     def sampling_config(self, mock_grpo_components) -> MasterConfig:

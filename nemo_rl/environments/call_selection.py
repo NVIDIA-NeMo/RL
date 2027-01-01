@@ -36,6 +36,10 @@ type SelectionPolicy = Callable[
 ]
 
 
+class NoAcceptedCapturedGenerationsError(ValueError):
+    """A well-formed history reports no accepted calls and no witness contradicts it."""
+
+
 def flatten_transition_snapshots(output: list[Any]) -> list[dict[str, Any]]:
     """Merge transition snapshots into one item list, keeping each item ID once."""
     items = []
@@ -113,6 +117,64 @@ def _output_items(
                 native_id if native_id in captured_response_ids else None
             )
     return items, terminals
+
+
+def _validate_empty_history(
+    responses: list[dict[str, Any]],
+    *,
+    declared: str | None,
+    captured_response_ids: set[str],
+) -> None:
+    """Capture records attempts, including rejected retries, not acceptance.
+
+    Without independent evidence we must trust the harness's explicit empty
+    output. OSWorld also reports parser decisions and can name a rejected terminal.
+    """
+    rejected_terminal = False
+    for response in responses:
+        count = (response.get("trajectory_contract") or {}).get("model_call_count")
+        if count and not (
+            response.get("trajectory_model_calls")
+            or response.get("model_call_summaries")
+        ):
+            raise ValueError(
+                f"Empty returned history is missing model call evidence: expected {count} calls"
+            )
+        for field in ("trajectory_model_calls", "model_call_summaries"):
+            calls = response.get(field)
+            if calls is None:
+                continue
+            if not isinstance(calls, list) or (
+                count is not None and len(calls) != count
+            ):
+                actual = len(calls) if isinstance(calls, list) else type(calls).__name__
+                expected = "a list" if count is None else f"{count} calls"
+                raise ValueError(
+                    f"Incomplete {field} for empty returned history: expected {expected}, got {actual}"
+                )
+            for index, call in enumerate(calls):
+                if not isinstance(call, dict) or call.get("accepted") is not False:
+                    evidence = call if isinstance(call, dict) else {}
+                    raise ValueError(
+                        f"Empty returned history contradicts {field}[{index}]: "
+                        f"response_id={evidence.get('response_id')!r}, accepted={evidence.get('accepted')!r}"
+                    )
+                if declared and call.get("response_id") == declared:
+                    rejected_terminal = True
+        for index, transition in enumerate(
+            response.get("trajectory_transitions") or []
+        ):
+            call_id = (transition.get("action") or {}).get("accepted_model_call_id")
+            if call_id:
+                raise ValueError(
+                    f"Empty returned history omits an accepted action at transition {index}: "
+                    f"accepted_model_call_id={call_id!r}"
+                )
+    if declared and (declared not in captured_response_ids or not rejected_terminal):
+        raise ValueError(
+            f"Declared terminal is absent from accepted history: response_id={declared!r}, "
+            f"captured={declared in captured_response_ids}, rejected={rejected_terminal}"
+        )
 
 
 def select_captured_calls(
@@ -273,13 +335,18 @@ def select_captured_calls(
             )
     else:
         selected = referenced
-    if not selected:
-        raise ValueError("No accepted captured generations")
-    if len({record.model_call_id for record in selected}) != len(selected):
-        raise ValueError("Accepted generations are duplicated")
     if terminal is not None and terminal not in selected:
         raise ValueError("Scored response is absent from accepted history")
     declared = result.get("terminal_response_id")
+    if not selected:
+        _validate_empty_history(
+            result.get("responses") or [result["response"]],
+            declared=declared,
+            captured_response_ids=set(by_response),
+        )
+        raise NoAcceptedCapturedGenerationsError("No accepted captured generations")
+    if len({record.model_call_id for record in selected}) != len(selected):
+        raise ValueError("Accepted generations are duplicated")
     if declared:
         if declared not in {record.response_id for record in selected}:
             raise ValueError("Declared terminal is absent from accepted history")

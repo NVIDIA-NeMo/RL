@@ -22,6 +22,7 @@ checkpointing:
   save_period: ${rm.val_period}
   checkpoint_must_save_by: null
   save_optimizer: true
+  # load_optimizer: true  # Shared default; only used by legacy GRPO.
   publish_hooks: []
 
 policy:
@@ -35,6 +36,9 @@ policy:
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
   train_global_batch_size: 128
   train_micro_batch_size: 1
+  # Reward modeling does not use bounded TransferQueue dispatch. Leave both unset or null.
+  # train_max_physical_rows_per_dispatch: null
+  # logprob_max_physical_rows_per_dispatch: null
   max_total_sequence_length: 8192
   precision: "bfloat16"
   activation_checkpointing_enabled: false

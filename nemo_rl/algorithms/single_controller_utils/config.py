@@ -55,12 +55,20 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
     is_ppo_run,
     skip_policy_logprob,
     skip_reference_logprob,
 )
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_single_controller_checkpoint_dir,
+)
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_single_controller_resume,
+)
+from nemo_rl.config.validation.unsupported_checks.other import check_checkpointing
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -438,12 +446,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     recompute_kv_cache_after_weight_updates: bool = True
     # Min ready groups the streaming trainer waits for before dispatching a batch.
     min_groups_for_streaming_train: int = 32
-    # Max groups the streaming trainer dispatches in one chunk. ``None`` leaves
-    # chunks unbounded, so a buffer that is already warm hands the whole step
-    # over at once and the trainers and advantage stage materialize a step's
-    # worth of rows together. A cap bounds that peak: the chunk is what gets
-    # sharded to the DP ranks and what the advantage stage fetches, so it is
-    # what decides host-memory high-water mark on a generation-bound run.
+    # Limit groups per sampler selection and input to the advantage stage.
+    # Policy training and scoring can split that selection into smaller calls.
     max_groups_for_streaming_train: Optional[PositiveInt] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
@@ -1123,6 +1127,8 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Set async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train}) == "
             f"{algo_prefix}.num_prompts_per_step ({algo_cfg.num_prompts_per_step}). "
+            "For AutoModel full batches, also leave policy.train_max_physical_rows_per_dispatch "
+            "unset or set it to at least policy.train_global_batch_size. "
             "To stream with gae/raw_reward, set normalize_advantages=false; "
             "for PPO, also set ppo.masked_reward_policy=exclude; "
             "with opd, set subtract_global_baseline=false."
@@ -1367,6 +1373,9 @@ def validate_automodel_grpo_chunk_alignment(
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Check resolved SingleController components and warn about ineffective settings."""
+    check_single_controller_checkpoint_dir(master_config)
+    check_checkpointing(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_single_controller_resume(master_config)
     async_config = master_config.async_rl
     algo_cfg = get_algo_config(master_config)
 

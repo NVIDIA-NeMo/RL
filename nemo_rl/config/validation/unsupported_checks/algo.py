@@ -450,6 +450,17 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
         )
 
 
+def check_single_controller_resume(config: SingleControllerMasterConfig) -> None:
+    """Reject legacy GRPO evaluator options in both YAML and direct setup."""
+    grpo = config.grpo
+    if grpo is not None and (grpo.val_at_resume or grpo.resume_mode != "auto"):
+        raise_unsupported_feature(
+            feature="grpo.val_at_resume=true or a non-default grpo.resume_mode",
+            condition="using SingleController",
+            suggestion="use the legacy GRPO evaluator or leave both options at their defaults.",
+        )
+
+
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Reject unsupported configurations for SingleController.
 
@@ -528,20 +539,38 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             if is_vlm
             else ("in_order", "ready_first", "weight_fifo", "windowed")
         )
+        train_cap = policy.get("train_max_physical_rows_per_dispatch")
+        batch_size = policy["train_global_batch_size"]
+
+        # full-batch training
+        if not streaming and train_cap is not None and train_cap < batch_size:
+            raise_unsupported_feature(
+                feature=f"policy.train_max_physical_rows_per_dispatch={train_cap}",
+                condition="using non-streaming AutoModel SingleController training",
+                suggestion=f"unset the cap or set it to at least policy.train_global_batch_size ({batch_size}).",
+            )
 
         # streaming training
+        full_batch_suggestion = (
+            "set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step "
+            "and leave policy.train_max_physical_rows_per_dispatch unset or at least "
+            "policy.train_global_batch_size."
+        )
         if grpo is not None and streaming and is_vlm:
             raise_unsupported_feature(
                 feature="policy.is_vlm with streaming",
                 condition="using SingleController with Automodel",
-                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step.",
+                suggestion=full_batch_suggestion,
             )
 
         if pp_enabled and grpo is not None and streaming:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",
-                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+                suggestion=(
+                    "set policy.automodel_cfg.pipeline_parallel_size=1 or, for full batches, "
+                    f"{full_batch_suggestion}"
+                ),
             )
         if (
             grpo is not None
@@ -553,8 +582,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature=f"async_rl.sampler.name='{sampler.name}' with Automodel streaming",
                 condition="using SingleController",
                 suggestion=(
-                    "use async_rl.sampler.name=in_order, or switch to full-batch dispatch "
-                    "by setting async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step."
+                    "use async_rl.sampler.name=in_order or, for full batches, "
+                    f"{full_batch_suggestion}"
                 ),
             )
 
@@ -698,7 +727,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="set policy.megatron_cfg.fp8_cfg.fp8_param=false or use full-batch PPO.",
             )
 
-    # validation
+    # checkpoint source and validation
+    check_single_controller_resume(config)
+
     if validation_enabled and (
         grpo is None
         or backend not in ("vllm", "sglang")

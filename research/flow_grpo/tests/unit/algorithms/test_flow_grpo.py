@@ -40,6 +40,21 @@ def test_project_configs_validate(config_path):
     validate_config(config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
 
+def test_master_config_rejects_weights_only_resume() -> None:
+    # Flow GRPO uses its own schema, outside the built-in entrypoint checks.
+    from flow_grpo.algorithms.flow_grpo import MasterConfig
+    from omegaconf import OmegaConf
+
+    from nemo_rl.config import EntryPoint, validate_config
+    from nemo_rl.utils.config import load_config
+
+    cfg = load_config("configs/recipes/flow_grpo_qwen_image_ocr.yaml")
+    cfg.checkpointing.load_optimizer = False
+    raw = cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True))
+    with pytest.raises(ValueError, match=r"checkpointing\.load_optimizer=true"):
+        validate_config(raw, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
+
+
 def test_master_config_rejects_kl_with_full_param():
     import pytest
     from flow_grpo.algorithms.flow_grpo import MasterConfig

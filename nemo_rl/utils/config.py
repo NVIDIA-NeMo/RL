@@ -271,6 +271,16 @@ def warn_if_config_path_overridden(
     )
 
 
+def _nonempty_path(value: str) -> str:
+    # Interpolating a blank parent into "${...}/child" would select /child.
+    if not value.strip():
+        raise ValueError(
+            "Expected a nonempty path. Set the directory or unset its environment "
+            "variable to use the default."
+        )
+    return value
+
+
 def register_omegaconf_resolvers() -> None:
     """Register shared OmegaConf resolvers used in configs."""
     if not OmegaConf.has_resolver("add"):
@@ -281,3 +291,5 @@ def register_omegaconf_resolvers() -> None:
         OmegaConf.register_new_resolver("div", lambda a, b: a / b)
     if not OmegaConf.has_resolver("max"):
         OmegaConf.register_new_resolver("max", lambda a, b: max(a, b))
+    if not OmegaConf.has_resolver("nonempty_path"):
+        OmegaConf.register_new_resolver("nonempty_path", _nonempty_path)

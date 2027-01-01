@@ -322,6 +322,23 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     )
 
 
+def test_old_bootstrap_anchor_accepts_legacy_grpo_evaluator_defaults(
+    tmp_path: Path,
+) -> None:
+    def identity(**options: Any) -> BootstrapCompatibilityIdentity:
+        config = _DumpedConfig({"grpo": {"num_prompts_per_step": 8, **options}})
+        return bootstrap_compatibility_identity(cast(Any, config))
+
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=identity())
+    validate_bootstrap_anchor(
+        anchor, identity=identity(val_at_resume=False, resume_mode="auto")
+    )
+    with pytest.raises(ValueError, match="num_prompts_per_step"):
+        validate_bootstrap_anchor(
+            anchor, identity=identity(num_prompts_per_step=16, val_at_resume=False)
+        )
+
+
 def test_bootstrap_fingerprint_includes_unknown_config_by_default() -> None:
     base = {"custom_algo": {"semantic_setting": "one"}}
     changed = {"custom_algo": {"semantic_setting": "two"}}
@@ -404,6 +421,12 @@ def test_rollout_checkpoint_config_rejects_invalid_extra_excluded_path(
 ) -> None:
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
+        checkpointing=CheckpointingConfig(
+            enabled=False,
+            checkpoint_dir="results/checkpoints",
+            metric_name=None,
+            higher_is_better=False,
+        ),
         rollout_checkpointing=RolloutCheckpointConfig(
             extra_fingerprint_excluded_paths=[path]
         ),

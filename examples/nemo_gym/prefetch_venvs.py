@@ -36,10 +36,8 @@ from nemo_rl.environments.nemo_gym import (
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
 )
-from nemo_rl.utils.config import load_config
+from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from nemo_rl.utils.venvs import create_local_venv_on_each_node
-
-OmegaConf.register_new_resolver("mul", lambda a, b: a * b)
 
 
 def prefetch_nemo_gym_venvs(config_paths: list[str]) -> None:
@@ -49,6 +47,7 @@ def prefetch_nemo_gym_venvs(config_paths: list[str]) -> None:
         config_paths: List of paths to NeMo RL config files that contain
             an env.nemo_gym section.
     """
+    register_omegaconf_resolvers()
     init_ray()
 
     nemo_gym_py_exec = get_actor_python_env("nemo_rl.environments.nemo_gym.NemoGym")

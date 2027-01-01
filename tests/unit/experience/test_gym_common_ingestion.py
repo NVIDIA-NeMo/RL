@@ -25,7 +25,10 @@ from nemo_gym.token_id_capture.staging.records import (
     RolloutManifest,
 )
 
-from nemo_rl.environments.call_selection import select_captured_calls
+from nemo_rl.environments.call_selection import (
+    NoAcceptedCapturedGenerationsError,
+    select_captured_calls,
+)
 from nemo_rl.environments.nemo_gym import _normalize_gym_validity
 from tests.unit.experience.test_agent_output_compatibility import (
     assert_training_rows,
@@ -419,6 +422,50 @@ def test_empty_synthetic_envelopes_do_not_erase_native_identity(
         assert [r.response_id for r in select_captured_calls(records, result)[0]] == [
             "response-1"
         ]
+
+
+def test_output_without_captured_generations_is_a_typed_failure() -> None:
+    with pytest.raises(NoAcceptedCapturedGenerationsError):
+        select_captured_calls(
+            [call(1, [message("first")])],
+            {"response": {"id": "harness-local", "output": []}},
+        )
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        {"trajectory_model_calls": [{"accepted": True}]},
+        {"model_call_summaries": [{"accepted": True}]},
+        {"trajectory_transitions": [{"action": {"accepted_model_call_id": "call-1"}}]},
+        {"trajectory_contract": {"model_call_count": 1}},
+        {
+            "trajectory_contract": {"model_call_count": 2},
+            "trajectory_model_calls": [{"accepted": False}],
+        },
+        {"trajectory_model_calls": [{"response_id": "response-1"}]},
+    ],
+)
+def test_empty_output_cannot_hide_inconsistent_call_evidence(evidence: dict) -> None:
+    result = {"response": {"id": "export", "output": [], **evidence}}
+    with pytest.raises(ValueError, match="(?i)empty returned history"):
+        select_captured_calls([call(1, [message("first")])], result)
+
+
+@pytest.mark.parametrize("declared", ["response-1", "outside-capture"])
+def test_empty_output_requires_evidence_of_a_rejected_terminal(declared: str) -> None:
+    result = {
+        "response": {
+            "id": "export",
+            "output": [],
+            "trajectory_model_calls": [
+                {"response_id": "outside-capture", "accepted": False}
+            ],
+        },
+        "terminal_response_id": declared,
+    }
+    with pytest.raises(ValueError, match="Declared terminal is absent"):
+        select_captured_calls([call(1, [message("first")])], result)
 
 
 def test_empty_native_envelope_cannot_claim_a_captured_generation() -> None:

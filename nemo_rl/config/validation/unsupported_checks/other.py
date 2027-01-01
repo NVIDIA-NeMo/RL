@@ -36,7 +36,8 @@ if TYPE_CHECKING:
     )
 
 
-def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Check checkpoint support for both CLI validation and direct controller setup."""
     checkpointing = getattr(config, "checkpointing", None)
     sft = getattr(config, "sft", None)
     if checkpointing is None and sft is None:
@@ -54,6 +55,18 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
         elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
             snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
+
+    # weights-only resume
+    if (
+        checkpointing is not None
+        and entrypoint not in (EntryPoint.GRPO, EntryPoint.NONE)
+        and not checkpointing.load_optimizer
+    ):
+        raise_unsupported_feature(
+            feature="checkpointing.load_optimizer=false",
+            condition=f"using {entrypoint.value}",
+            suggestion="use legacy GRPO for weights-only evaluation or restore the optimizer.",
+        )
 
     # defer_async_checkpoint_finalize
     if (
@@ -281,7 +294,7 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     If the checks for a section grow too large, move them into a separate module.
     """
     # dispatch checks
-    _check_checkpointing(config, entrypoint=entrypoint)
+    check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
     _check_nemogym(config, entrypoint=entrypoint)

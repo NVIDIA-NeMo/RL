@@ -399,6 +399,13 @@ def bootstrap_compatibility_identity(
         forest = capture.get("forest")
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
+    grpo = dumped.get("grpo")
+    if grpo is not None:
+        # Older SC anchors predate these legacy evaluator options.
+        if grpo.get("val_at_resume") is False:
+            grpo.pop("val_at_resume")
+        if grpo.get("resume_mode") == "auto":
+            grpo.pop("resume_mode")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

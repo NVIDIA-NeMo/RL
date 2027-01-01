@@ -21,7 +21,9 @@ when the cluster size is insufficient for the specified parallelism configuratio
 """
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -562,7 +564,9 @@ def test_policy_quant_worker_is_selected_from_config(
 _MEGATRON_WORKERS = "nemo_rl.models.policy.workers.megatron_policy_worker."
 
 
-def _construct_megatron_policy(config: PolicyConfig) -> tuple[MagicMock, MagicMock]:
+def _construct_megatron_policy(
+    config: PolicyConfig, **kwargs: Any
+) -> tuple[MagicMock, MagicMock]:
     """Build a Policy with the Ray side mocked; return the worker builder and group mocks."""
     with (
         patch("nemo_rl.models.policy.lm_policy.get_hf_config"),
@@ -576,8 +580,33 @@ def _construct_megatron_policy(config: PolicyConfig) -> tuple[MagicMock, MagicMo
             cluster=create_mock_cluster(world_size=1),
             config=config,
             tokenizer=create_mock_tokenizer(),
+            **kwargs,
         )
     return worker_builder, worker_group
+
+
+def test_required_resume_reaches_megatron_workers(tmp_path: Path) -> None:
+    worker_builder, _ = _construct_megatron_policy(
+        create_megatron_config("test-model", tp=1),
+        require_resume=True,
+        weights_path=tmp_path,
+    )
+    kwargs = worker_builder.call_args.kwargs
+    assert kwargs["require_resume"] is True
+    assert Path(kwargs["weights_path"]) == tmp_path
+
+
+@pytest.mark.parametrize("skip_weight_load", [False, True])
+def test_required_resume_rejects_skipping_weights(
+    tmp_path: Path, skip_weight_load: bool
+) -> None:
+    with pytest.raises(ValueError, match="Required policy resume"):
+        _construct_megatron_policy(
+            create_megatron_config("test-model", tp=1),
+            require_resume=True,
+            weights_path=tmp_path if skip_weight_load else None,
+            skip_weight_load=skip_weight_load,
+        )
 
 
 @pytest.mark.parametrize("role", [None, "prefill", "decode"])

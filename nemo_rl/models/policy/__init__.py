@@ -764,7 +764,18 @@ class OnPolicyDistillationFullTransport(TypedDict):
     teacher_index_field: str | None
 
 
+DispatchLimit = Annotated[int, Field(strict=True, gt=0)] | None
+
+
 class PolicyConfig(TypedDict):
+    """Policy model, backend, batching and generation settings shared by trainers."""
+
+    # Automatic splits require a multiple of DP, or DP times the static microbatch size.
+    # Producer-placed batches must fit the cap across all ranks and stay intact.
+    train_max_physical_rows_per_dispatch: NotRequired[DispatchLimit]
+    # Omission inherits the training bound; explicit null disables this cap.
+    # Must satisfy the same DP (and static logprob_batch_size) alignment.
+    logprob_max_physical_rows_per_dispatch: NotRequired[DispatchLimit]
     model_name: str
     tokenizer: TokenizerConfig
     train_global_batch_size: int

@@ -28,7 +28,7 @@ import warnings
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, Literal, Optional, cast
 from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
@@ -153,6 +153,7 @@ from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.policy import MegatronConfig
+from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
     load_config,
@@ -593,6 +594,76 @@ def test_forest_restores_discovered_checkpoint(
         )
     else:
         resolve.assert_not_called()
+
+
+@pytest.mark.parametrize("saving", [False, True])
+@pytest.mark.parametrize("root", ["", "   "])
+def test_single_controller_rejects_blank_checkpoint_directory(
+    saving: bool, root: str
+) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.enabled = saving
+    config.checkpointing.checkpoint_dir = root
+    with pytest.raises(ValueError, match=r"nonempty checkpointing\.checkpoint_dir"):
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(ValueError, match=r"nonempty checkpointing\.checkpoint_dir"):
+        validate_single_controller_config(config)
+
+
+@pytest.mark.parametrize("option", ["required", "never", "val_at_resume"])
+def test_single_controller_rejects_legacy_resume_options(
+    option: Literal["required", "never", "val_at_resume"],
+    patched_factories: dict[str, Any],
+) -> None:
+    config = _make_forest_master_config()
+    assert config.grpo is not None
+    if option == "val_at_resume":
+        config.grpo.val_at_start = config.grpo.val_at_resume = True
+    else:
+        config.grpo.resume_mode = option
+    with pytest.raises(
+        ValueError, match="grpo.resume_mode.*SingleController"
+    ) as central:
+        check_single_controller(config)
+    with pytest.raises(ValueError) as direct:
+        setup_single_controller(config, MagicMock(pad_token_id=0))
+    assert str(direct.value) == str(central.value)
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_trainer"].assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.SINGLE_CONTROLLER, EntryPoint.PPO])
+def test_legacy_weights_only_option_is_not_ignored(entrypoint: EntryPoint) -> None:
+    config = _make_forest_master_config()
+    config.checkpointing.load_optimizer = False
+    with pytest.raises(ValueError, match=r"checkpointing\.load_optimizer=false"):
+        check_other(config, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
+def test_weights_only_resume_is_rejected_before_setup(
+    algorithm: Literal["grpo", "ppo"],
+    patched_factories: dict[str, Any],
+) -> None:
+    config = _make_forest_master_config()
+    if algorithm == "ppo":
+        config = _forest_ppo_config(config)
+    config.checkpointing.enabled = True
+    config.checkpointing.save_data_plane = True
+    config.checkpointing.load_optimizer = False
+
+    with pytest.raises(
+        ValueError, match=r"checkpointing\.load_optimizer=false"
+    ) as central:
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    with pytest.raises(
+        ValueError, match=r"checkpointing\.load_optimizer=false"
+    ) as direct:
+        setup_single_controller(config, MagicMock(pad_token_id=0))
+
+    assert str(direct.value) == str(central.value)
+    patched_factories["_build_clusters"].assert_not_called()
+    patched_factories["_build_trainer"].assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -5416,6 +5487,103 @@ def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
         assert actor_args.grpo_group_multiple == group_multiple
         trainer.run_all_workers_single_data.assert_any_call("validate_sc_moe_gates")
         assert rollout_manager.call_args.kwargs["filter_zero_variance_groups"]
+
+
+@pytest.mark.parametrize(
+    "policy_pass,reference_pass,caps,error",
+    [
+        (True, False, {"logprob_max_physical_rows_per_dispatch": 6}, "logprob"),
+        (False, True, {"train_max_physical_rows_per_dispatch": 6}, "train"),
+        (False, False, {"train_max_physical_rows_per_dispatch": 3}, "train"),
+        (False, False, {"logprob_max_physical_rows_per_dispatch": 6}, None),
+        (
+            True,
+            False,
+            {
+                "train_max_physical_rows_per_dispatch": 6,
+                "logprob_max_physical_rows_per_dispatch": None,
+            },
+            None,
+        ),
+    ],
+    ids=["policy", "reference-inherits", "train", "unused", "explicit-null"],
+)
+def test_setup_checks_active_row_caps_before_rollouts(
+    patched_factories: dict[str, Any],
+    policy_pass: bool,
+    reference_pass: bool,
+    caps: dict[str, int | None],
+    error: str | None,
+) -> None:
+    mc = _make_master_config(megatron_enabled=True)
+    mc.policy.update(
+        dynamic_batching={"enabled": False},
+        train_micro_batch_size=1,
+        logprob_batch_size=2,
+        **caps,
+    )
+    mc.loss_fn.force_on_policy_ratio = not policy_pass
+    mc.grpo.seq_logprob_error_threshold = None
+    mc.loss_fn.reference_policy_kl_penalty = 0.1 if reference_pass else 0.0
+    mc.grpo.skip_reference_policy_logprobs_calculation = not reference_pass
+    trainer = object.__new__(TQPolicy)
+    trainer.cfg = mc.policy
+    trainer.sharding_annotations = SimpleNamespace(get_axis_size=lambda axis: 2)
+    patched_factories["_build_trainer"].return_value = (trainer, 0.0)
+    with patch.object(sc_setup_mod, "RolloutManager") as rollout_manager:
+        if error is None:
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            rollout_manager.assert_called_once()
+        else:
+            with pytest.raises(
+                ValueError, match=f"{error}_max_physical_rows_per_dispatch=.*alignment"
+            ):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+            rollout_manager.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "current_step,policy_start,expected",
+    [
+        (0, 1, (True, True)),
+        (1, 1, (True, False)),
+        (0, 4, (False, True)),
+        (4, 1, None),
+    ],
+    ids=["warmup-and-train", "resumed", "warmup-only", "complete"],
+)
+def test_ppo_row_cap_checks_follow_remaining_steps(
+    patched_factories: dict[str, Any],
+    current_step: int,
+    policy_start: int,
+    expected: tuple[bool, bool] | None,
+) -> None:
+    mc = _ppo_master_config(megatron_enabled=True)
+    mc.ppo.policy_training_start_step = policy_start
+    mc.ppo.ppo_epochs = 1
+    mc.ppo.seq_logprob_error_threshold = 2.0
+    mc.ppo.adv_estimator.normalize_advantages = False
+    mc.loss_fn.force_on_policy_ratio = True
+    mc.loss_fn.seq_logprob_error_in_loss = True
+    mc.policy["train_max_physical_rows_per_dispatch"] = 4
+    value = MagicMock()
+    value.sharding_annotations.get_axis_size.return_value = 1
+    with (
+        patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
+        patch.object(
+            sc_setup_mod,
+            "_get_grpo_save_state",
+            return_value=_save_state(step=current_step),
+        ),
+    ):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    # The dataloader clamps the configured 100 steps to four.
+    check = patched_factories["fake_policy"].validate_dispatch_limits
+    if expected is None:
+        check.assert_not_called()
+    else:
+        check.assert_called_once_with(train=expected[0], logprobs=expected[1])
 
 
 def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(

@@ -107,6 +107,8 @@ from nemo_rl.config.utils import (
     get_reward_model_reservation,
     is_ppo_run,
     rollout_snapshots_enabled,
+    skip_policy_logprob,
+    skip_reference_logprob,
     uses_reward_model,
     windowed_can_close_short,
 )
@@ -2748,6 +2750,24 @@ def setup_single_controller(
                         f"  ✓ Trainer warm-up (rank 0): {ray.get(refs)[0]}", flush=True
                     )
                     warmup_kwargs = None  # done; the controller must not run it again
+            # The dataset can shorten the run and cause a trainer rebuild.
+            if not no_op_trainer and save_state.current_step < algo_cfg.max_num_steps:
+                policy_start = (
+                    algo_cfg.policy_training_start_step
+                    if is_ppo_run(master_config)
+                    else 0
+                )
+                # During critic warmup the policy loss cannot do the filtering.
+                warmup_scoring = (
+                    save_state.current_step < policy_start
+                    and master_config.loss_fn.seq_logprob_error_in_loss
+                )
+                trainer.validate_dispatch_limits(
+                    train=policy_start < algo_cfg.max_num_steps,
+                    logprobs=warmup_scoring
+                    or not skip_policy_logprob(master_config.loss_fn, algo_cfg)
+                    or not skip_reference_logprob(master_config.loss_fn, algo_cfg),
+                )
             if start_communicator_early:
                 communicator_future = _start_on_daemon_thread(
                     _init_communicator, name="refit-communicator"

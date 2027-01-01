@@ -74,6 +74,7 @@ def attach_rollout_checkpointing(controller: Any) -> None:
     controller._rollout_snapshots, controller._rollout_restorer = build(
         controller,
         bootstrap_identity=snapshots._bootstrap_identity if snapshots else None,
+        capture_media=restorer._capture_media if restorer else False,
         # A test sets what the run resumed from on the controller; otherwise
         # keep what the restorer was built with.
         resume=getattr(

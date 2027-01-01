@@ -40,6 +40,9 @@ from nemo_rl.algorithms.grpo import MasterConfig, refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy_dispatch_limits,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
@@ -67,6 +70,10 @@ ACTOR_ENVIRONMENT_REGISTRY[
 def main(config: MasterConfig) -> None:
     # 0) Config
     policy_config = config.policy
+    # Common validation does not know this example trains with plain Policy.
+    check_policy_dispatch_limits(
+        policy_config, path="policy", entrypoint=EntryPoint.NONE
+    )
     tokenizer = get_tokenizer(policy_config["tokenizer"])
     policy_config["generation"] = configure_generation_config(
         policy_config["generation"], tokenizer

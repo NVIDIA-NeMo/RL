@@ -99,6 +99,8 @@ def _aggregate_megatron_flops_metrics(
 
 
 class Policy(ColocatablePolicyInterface, GenerationInterface):
+    """Coordinate distributed policy workers for training and generation."""
+
     def __init__(
         self,
         cluster: RayVirtualCluster,
@@ -115,7 +117,14 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         skip_weight_load: bool = False,
         is_refit_destination: bool = False,
         reserved_http_server_ports: Optional[dict[int, int]] = None,
+        *,
+        require_resume: bool = False,
     ):
+        """Start workers with an explicit weights path and loading enabled for required restores."""
+        if require_resume and (not weights_path or skip_weight_load):
+            raise ValueError(
+                "Required policy resume needs a weights_path and skip_weight_load=False."
+            )
         self.debug_payload_metrics = False
         configured_extension_fqn = config.get("worker_extension_cls_fqn")
         if (
@@ -276,6 +285,9 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         )
         if megatron_enabled:
             worker_kwargs["is_refit_destination"] = is_refit_destination
+            if require_resume:
+                # Unlike AutoModel, Bridge can fall back to pretrained weights.
+                worker_kwargs["require_resume"] = True
         elif is_refit_destination:
             raise ValueError("is_refit_destination=True requires the Megatron backend.")
         if skip_weight_load:
