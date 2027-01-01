@@ -722,6 +722,34 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 | *(no legacy equivalent — matches legacy `max_trajectory_age + 1` batches in flight)* | `max_inflight_prompts: num_prompts_per_step × (max_lookahead_versions + 1)` |
 | *(no legacy equivalent — legacy sizes its buffer to `num_prompts_per_step × max_trajectory_age_steps × 2`)* | `max_buffered_rollouts: num_prompts_per_step × (max_lookahead_versions + 1)` (tight; see the [Config → behavior map](#config--behavior-map) for per-sampler values) |
 
+### Compare frozen drafters with streaming GRPO
+
+The [LLM performance recipes](https://github.com/NVIDIA-NeMo/RL/tree/main/examples/configs/recipes/llm/performance) with `single-controller-streaming4` in the name use Megatron training and a separate vLLM pool. Each optimizer update splits the prompt batch into four equal chunks. The policy trains while the drafter stays fixed. The `in_order` sampler allows one version of lookahead for `1off` and eight for `8off`.
+
+On a four-node allocation with four GB200 GPUs per node, run the control and one drafter in separate launches from the repository root.
+
+```bash
+recipes=examples/configs/recipes/llm/performance
+base=grpo-qwen3-30ba3b-4n4g-async-1off-single-controller-streaming4
+uv run examples/run_single_controller.py --config "$recipes/$base-collective.yaml"
+uv run examples/run_single_controller.py --config "$recipes/$base-dspark.yaml"
+```
+
+Use the same model, topology and precision for both runs. Remove the final `-eagle3`, `-dflash` or `-dspark` suffix to find the autoregressive control. For the Qwen3-30B-A3B 4n4g BF16 example above, add `-collective` to the base name to match the drafter's collective weight transfer and CUDA graphs. The unsuffixed control preserves the legacy recipe's NCCL reshard and default graphs for a separate comparison of the two controllers.
+
+| Target | Layouts, nodes × GPUs | Additional precision variants | EAGLE-3 K | DFlash K | DSpark K |
+| --- | --- | --- | ---: | ---: | ---: |
+| Llama 3.1 8B Instruct | 2×4, 2×8 | FP8 on 2×8 | 3 | 9 | 7 |
+| Qwen3-30B-A3B | 4×4, 4×8, 24×8 | MXFP8 rollout on 4×4 | 2 | 7 | 5 |
+| Qwen3-32B | 8×4, 8×8 | MXFP8 rollout on 8×4 | 3 | 15 | — |
+| Qwen3-235B-A22B | 32×4, 32×8 | MXFP8 rollout on 32×4 | 3 | — | — |
+| Nemotron 3 Super 120B-A12B | 32×4, 32×8 | MXFP8 rollout on 32×4 | — | 7 | — |
+| Nemotron 3 Ultra 550B-A55B | 64×4 | — | — | 7 | — |
+
+The 24×8 Qwen3-30B-A3B control uses 16 prompts and 32 responses per prompt to keep one optimizer update at global batch size 512. The legacy recipe generates 64 prompt groups per rollout batch. Compare throughput per training token when the amount of work differs.
+
+Each recipe runs 20 updates with validation and checkpointing off. Use steps 6–20 for the steady-state comparison. Check `timing/train/total_step_time`, `timing/train/valid_tokens_per_sec_per_gpu`, `train/weight_version_lag_max` and the ratio of total accepted to proposed draft tokens. These K values are starting points. Check acceptance and memory on the selected precision and hardware before increasing K or `max_num_seqs`. Public draft weights are pinned in each YAML. Access to gated target weights such as Llama is still required.
+
 ## Known Missing Features
 
 The SC path is still under active development. Feature gaps are tracked in [issue #2625](https://github.com/NVIDIA-NeMo/RL/issues/2625). Notable items:

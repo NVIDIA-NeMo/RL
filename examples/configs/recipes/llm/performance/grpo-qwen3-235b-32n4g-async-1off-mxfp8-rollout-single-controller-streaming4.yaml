@@ -1,0 +1,36 @@
+defaults: ./grpo-qwen3-235b-32n4g-async-1off-mxfp8-rollout.yaml
+
+grpo:
+  async_grpo: null
+  max_num_steps: 20
+  val_period: 0
+
+data_plane:
+  enabled: true
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: 4
+  max_groups_for_streaming_train: ${async_rl.min_groups_for_streaming_train}
+  max_inflight_prompts: 32
+  max_buffered_rollouts: ${async_rl.max_inflight_prompts}
+  recompute_kv_cache_after_weight_updates: true
+
+rollout_checkpointing:
+  telemetry_interval_s: 15.0
+
+policy:
+  generation:
+    refit_transport: null
+
+checkpointing:
+  enabled: false
+  checkpoint_dir: results/grpo-qwen3-235b-32n4g-async-1off-mxfp8-rollout-single-controller-streaming4
+
+logger:
+  tensorboard_enabled: true
+  log_dir: logs/grpo-qwen3-235b-32n4g-async-1off-mxfp8-rollout-single-controller-streaming4
+  wandb:
+    name: grpo-qwen3-235b-32n4g-async-1off-mxfp8-rollout-single-controller-streaming4
