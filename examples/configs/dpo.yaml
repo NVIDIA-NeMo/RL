@@ -51,6 +51,9 @@ policy:
   # so the actual batch size processed by the model is train_global_batch_size * 2
   train_global_batch_size: 128
   train_micro_batch_size: 2
+  # DPO does not use bounded TransferQueue dispatch. Leave both unset or null.
+  # train_max_physical_rows_per_dispatch: null
+  # logprob_max_physical_rows_per_dispatch: null
 
   ## TODO(@ashors) support
   #logprob_batch_size: ${policy.train_micro_batch_size}

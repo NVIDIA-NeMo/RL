@@ -442,7 +442,13 @@ def test_reinforce_plus_plus_requires_full_batch_statistics() -> None:
     cfg.grpo.adv_estimator.name = "reinforce_plus_plus"
     cfg.async_rl.min_groups_for_streaming_train = 2
 
-    with pytest.raises(ValueError, match="reinforce_plus_plus.*min_groups"):
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"reinforce_plus_plus.*min_groups.*AutoModel.*policy\.train_max_physical_rows_per_dispatch"
+            r".*unset.*at least policy\.train_global_batch_size"
+        ),
+    ):
         validate_single_controller_config(cfg)
 
     cfg.async_rl.min_groups_for_streaming_train = cfg.grpo.num_prompts_per_step

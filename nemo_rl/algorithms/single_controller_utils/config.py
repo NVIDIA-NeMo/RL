@@ -438,12 +438,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     recompute_kv_cache_after_weight_updates: bool = True
     # Min ready groups the streaming trainer waits for before dispatching a batch.
     min_groups_for_streaming_train: int = 32
-    # Max groups the streaming trainer dispatches in one chunk. ``None`` leaves
-    # chunks unbounded, so a buffer that is already warm hands the whole step
-    # over at once and the trainers and advantage stage materialize a step's
-    # worth of rows together. A cap bounds that peak: the chunk is what gets
-    # sharded to the DP ranks and what the advantage stage fetches, so it is
-    # what decides host-memory high-water mark on a generation-bound run.
+    # Limit groups per sampler selection and input to the advantage stage.
+    # Policy training and scoring can split that selection into smaller calls.
     max_groups_for_streaming_train: Optional[PositiveInt] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
@@ -1123,6 +1119,8 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Set async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train}) == "
             f"{algo_prefix}.num_prompts_per_step ({algo_cfg.num_prompts_per_step}). "
+            "For AutoModel full batches, also leave policy.train_max_physical_rows_per_dispatch "
+            "unset or set it to at least policy.train_global_batch_size. "
             "To stream with gae/raw_reward, set normalize_advantages=false; "
             "for PPO, also set ppo.masked_reward_policy=exclude; "
             "with opd, set subtract_global_baseline=false."

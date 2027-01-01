@@ -448,9 +448,41 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
             )
 
 
+def check_policy_dispatch_limits(
+    policy: PolicyConfig, *, path: str, entrypoint: EntryPoint
+) -> None:
+    """Reject caps that the selected training or scoring path would ignore."""
+    if path == "policy" and entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        return
+    condition = (
+        "using plain Policy"
+        if entrypoint == EntryPoint.NONE
+        else f"using {entrypoint.value} with {path}"
+    )
+    # Placed SFT v2 checks its train batch but never dispatches logprobs.
+    placed_policy = path == "policy" and entrypoint == EntryPoint.SFT_V2
+    if (
+        policy.get("train_max_physical_rows_per_dispatch") is not None
+        and not placed_policy
+    ):
+        raise_unsupported_feature(
+            feature=f"{path}.train_max_physical_rows_per_dispatch",
+            condition=condition,
+            suggestion="leave this unset or null outside SingleController or SFT v2 policy training.",
+        )
+    if policy.get("logprob_max_physical_rows_per_dispatch") is not None:
+        raise_unsupported_feature(
+            feature=f"{path}.logprob_max_physical_rows_per_dispatch",
+            condition=condition,
+            suggestion="leave this unset or null outside SingleController policy inference.",
+        )
+
+
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported configurations for each training backend."""
     for path, policy in get_policy_configs(config):
+        if entrypoint != EntryPoint.NONE:
+            check_policy_dispatch_limits(policy, path=path, entrypoint=entrypoint)
         megatron = policy.get("megatron_cfg")
         automodel = policy.get("automodel_cfg")
         if (

@@ -15,6 +15,7 @@
 """Actual train-pump/GRPO and PPO composition; storage, learners and sampler are doubles."""
 
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -191,7 +192,9 @@ def test_complete_logical_batch_streams_all_segments_but_steps_once(
                 tag["weight_version"] = index % 3
     versions = [[tag["weight_version"] for tag in meta.tags] for meta in metas]
 
-    def check_advantages(meta: KVBatchMeta, *, train_fields: tuple[str, ...]) -> dict:
+    def check_advantages(
+        meta: KVBatchMeta, *, train_fields: tuple[str, ...], stop_event: threading.Event
+    ) -> dict:
         data = ctrl._dp_client.get_samples(
             sample_ids=meta.sample_ids,
             partition_id=meta.partition_id,
@@ -314,7 +317,7 @@ def test_forest_partial_step_matches_same_survivors_in_a_full_step(
             ),
         )
 
-        def collect(meta, *, train_fields):
+        def collect(meta, *, train_fields, stop_event: threading.Event):
             captured.append(
                 ctrl._dp_client.get_samples(
                     sample_ids=meta.sample_ids,
