@@ -204,8 +204,8 @@ class VllmSpecificArgs(TypedDict):
     # uses native reload automatically over the default transport (CUDA IPC
     # when colocated, NCCL otherwise) regardless of this flag.
     refit_with_reload_api: NotRequired[bool]
-    # A filepath that can be imported to register a vLLM reasoning parser
-    reasoning_parser_plugin: NotRequired[str]
+    # Path to a vLLM reasoning parser plugin; null clears an inherited path.
+    reasoning_parser_plugin: NotRequired[str | None]
     pow2_weight_scaling_factors: NotRequired[bool]
     pow2_activation_scaling_factors: NotRequired[bool]
 

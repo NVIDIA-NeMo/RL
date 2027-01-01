@@ -447,6 +447,28 @@ class TestGymFailureRowsKeepTheirRow:
         assert isinstance(failure, GymTransportError) is http_status_is_infra(status)
         assert str(status) in str(failure)
 
+    @pytest.mark.parametrize(
+        "code", ["webarena_seed_unavailable", "webarena_initial_setup_failed"]
+    )
+    def test_truncated_seed_code_is_not_a_known_failure(self, code: str) -> None:
+        # The read limit falls just before the suffix of a longer, unknown code.
+        field = f'","code":"{code}'.encode()
+        message = b'{"detail":{"message":"WebArena seed failed: status=500 '.ljust(
+            _GYM_VALIDATION_PREFIX_BYTES - len(field), b"x"
+        )
+        prefix = message + field
+        error = TestTheRayActorBoundary._realistic_response_error(422)
+        error.response_content = prefix + b'_unknown"}}'
+
+        for failure in (
+            _typed_gym_failure(error),
+            _gym_failure_row_error(
+                {"_rowidx": 0}, _gym_failure_row(status=422, body=prefix.decode())
+            ),
+        ):
+            assert type(failure) is RolloutDataFailure
+            assert str(failure) == "NeMo-Gym /run failed with HTTP 422"
+
     def test_no_http_reply_is_transport_unless_the_reply_was_not_json(self):
         transport = _gym_failure_row_error(
             {"_rowidx": 0},
@@ -593,6 +615,11 @@ class TestGymFailureRowsKeepTheirRow:
             ),
             (
                 422,
+                b'{"detail":{"code":"webarena_seed_unavailable","message":"<pad>"}}',
+                GymTransportError,
+            ),
+            (
+                422,
                 b'{"detail":[{"msg":"WebArena seed failed: status=500"}]}',
                 RolloutDataFailure,
             ),
@@ -618,6 +645,7 @@ class TestGymFailureRowsKeepTheirRow:
             "bad-setup",
             "coded-setup-error",
             "coded-browser-outage",
+            "complete-code-truncated-message",
             "schema-error-with-misleading-text",
             "truncated-schema-error",
             "truncated-seed-outage",
@@ -734,7 +762,7 @@ class TestGymFailureRowsKeepTheirRow:
     def test_an_environment_server_failure_is_re_sent_unless_terminal(
         self, terminal, expected
     ):
-        """Gym says a terminal episode must not be attempted again."""
+        """A flat row's terminal failure uses the ordinary data attempt budget."""
         failure = _gym_failure_row_error(
             {"_rowidx": 0},
             {

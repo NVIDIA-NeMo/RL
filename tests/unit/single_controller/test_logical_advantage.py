@@ -670,6 +670,28 @@ def test_group_token_mean_weights_give_each_dispatch_group_equal_mass():
     torch.testing.assert_close(weights[4], torch.tensor(1 / 5))
 
 
+def test_group_token_mean_weights_use_final_owner_masks() -> None:
+    meta, data = _group_token_mean_batch()
+    # One failed segment masks its whole rollout, even when its reward still votes.
+    data["mask_sample"][[1, 4, 5]] = True
+    ctrl = _controller(
+        meta,
+        data,
+        grpo={"masked_reward_policy": "include"},
+        loss={"normalization": "group_token_mean"},
+    )
+    train_meta, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert valid and GROUP_TOKEN_MEAN_WEIGHT in train_meta.fields
+    assert data["sample_mask"].tolist() == [0, 0, 0, 1, 0, 0, 0, 0]
+    weights = data[GROUP_TOKEN_MEAN_WEIGHT]
+    torch.testing.assert_close(weights[3], torch.tensor(0.5))
+    assert weights[4:7].count_nonzero() == 0
+    reduction = ctrl._advantage_stage_config.objective_reduction
+    _, tokens, groups = reduction.local_counts(data)
+    assert tokens.item() == 2 and groups.item() == 1
+
+
 def test_group_token_mean_weights_are_off_by_default():
     meta, data = _group_token_mean_batch()
     ctrl = _controller(meta, data)
@@ -714,6 +736,23 @@ def test_group_rewards_log_one_line_per_group(capsys, enabled):
     assert lines[0].startswith("GROUP_REWARDS trainer_version=3 ")
     assert "prompt_idx=7 group=a n=2 rewards=[0.0, 1.0]" in lines[0]
     assert "prompt_idx=9 group=b n=2 rewards=[0.0, 1.0]" in lines[1]
+
+
+@pytest.mark.parametrize("error", [ValueError, BrokenPipeError])
+def test_group_rewards_stream_failure_allows_advantage_writeback(
+    error: type[Exception],
+) -> None:
+    meta, data = _group_token_mean_batch()
+    ctrl = _controller(meta, data, log_group_rewards=True)
+    ctrl._trainer_version = 3
+    with patch(
+        "nemo_rl.algorithms.single_controller_utils.advantage_stage.print",
+        side_effect=error("stream unavailable"),
+    ) as write:
+        _, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert write.called and valid
+    torch.testing.assert_close(data["advantages"][3], torch.full((3,), 0.5))
 
 
 def test_group_rewards_preserves_ordinary_group_id(capsys):

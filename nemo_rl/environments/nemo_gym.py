@@ -625,6 +625,12 @@ def _webarena_seed_failure(body: object) -> str | None:
             payload = from_json(
                 body, allow_partial="trailing-strings", cache_strings=False
             )
+            # Match partial strings only in legacy messages. A structured
+            # code cut mid-string could match a shorter, unrelated code.
+            if isinstance(payload, Mapping) and isinstance(
+                payload.get("detail"), Mapping
+            ):
+                payload = from_json(body, allow_partial=True, cache_strings=False)
         except ValueError:
             return None
         detail = payload.get("detail") if isinstance(payload, Mapping) else payload

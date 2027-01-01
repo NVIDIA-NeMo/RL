@@ -13,9 +13,14 @@
 #
 # Slurm: export CONTAINER, MOUNTS (shared repo and paths above) and SETUP_COMMAND.
 # Each node must finish setup before starting Ray locally. Export CC_RAY_BIN
-# if the in-container Ray executable is not on PATH. Submit from the repo root:
+# if the in-container Ray executable is not on PATH.
+# Export WANDB_API_KEY for the controller, or append logger.wandb_enabled=false
+# to COMMAND before submitting to run without W&B.
+#
+# Submit from the repo root on a partition that allows four hours. This leaves
+# 15 minutes beyond the 3 h 45 min training deadline for shutdown.
 #   export COMMAND='uv run --extra nemo_gym python examples/run_single_controller.py --config examples/nemo_gym/grpo_cuagym_web_cc_sc.yaml'
-#   RAY_STRICT_SETUP=1 sbatch --export=ALL --account="$ACCOUNT" --partition="$PARTITION" --nodes=4 --gres=gpu:8 ray.sub
+#   RAY_STRICT_SETUP=1 sbatch --time=04:00:00 --export=ALL --account="$ACCOUNT" --partition="$PARTITION" --nodes=4 --gres=gpu:8 ray.sub
 #
 # ray.sub runs COMMAND as written. To resize, append cluster.num_nodes and
 # policy.generation.colocated.resources.num_nodes overrides to COMMAND.

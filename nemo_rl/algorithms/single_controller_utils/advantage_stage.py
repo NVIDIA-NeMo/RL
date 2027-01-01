@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
@@ -375,7 +376,9 @@ def _log_group_rewards(
                 flush=True,
             )
     except Exception as exc:
-        print(f"GROUP_REWARDS logging failed: {exc!r}", flush=True)
+        # A closed or broken stream cannot report its own write failure.
+        with suppress(OSError, ValueError):
+            print(f"GROUP_REWARDS logging failed: {exc!r}", flush=True)
 
 
 def split_meta_by_prompt_group(
