@@ -5,6 +5,8 @@ cluster:
   gpus_per_node: 8
 
 policy:
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
   generation:
     colocated:
       resources:
