@@ -12,6 +12,9 @@ async_rl:
     name: in_order
     max_lookahead_versions: 0
 
+checkpointing:
+  save_data_plane: true
+
 cluster:
   gpus_per_node: 8
   segment_size: null
