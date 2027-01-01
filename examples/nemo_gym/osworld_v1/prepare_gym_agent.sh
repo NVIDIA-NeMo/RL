@@ -21,12 +21,27 @@ set -euo pipefail
 : "${NEMO_GYM_VENV_DIR:?}"
 
 agent_dir="$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent"
-agent_venv="$NEMO_GYM_VENV_DIR/responses_api_agents/osworld_agent/.venv"
-agent_python="$agent_venv/bin/python"
 model_dir="$OSWORLD_GYM_ROOT/responses_api_models/vllm_model"
-model_venv="$NEMO_GYM_VENV_DIR/responses_api_models/vllm_model/.venv"
 environment_dir="$OSWORLD_GYM_ROOT/environment_servers/legacy_agent"
-environment_venv="$NEMO_GYM_VENV_DIR/environment_servers/legacy_agent/.venv"
+
+component_venv() {
+  "$OSWORLD_DRIVER_PYTHON" - "$1" "$NEMO_GYM_VENV_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+from nemo_gym.config.global_config import UV_VENV_DIR_KEY_NAME
+from nemo_gym.server_runtime.supervisor.server_venv import get_venv_path
+from omegaconf import OmegaConf
+
+config = OmegaConf.create({UV_VENV_DIR_KEY_NAME: sys.argv[2]})
+print(get_venv_path(Path(sys.argv[1]), config))
+PY
+}
+
+agent_venv="$(component_venv "$agent_dir")"
+agent_python="$agent_venv/bin/python"
+model_venv="$(component_venv "$model_dir")"
+environment_venv="$(component_venv "$environment_dir")"
 driver_ray_version="$("$OSWORLD_DRIVER_PYTHON" -c 'import ray; print(ray.__version__)')"
 setup_helper="$OSWORLD_GYM_ROOT/nemo_gym/utils/venv_setup.py"
 locked_env="$OSWORLD_GYM_ROOT/nemo_gym/server_runtime/supervisor/_locked_env.py"

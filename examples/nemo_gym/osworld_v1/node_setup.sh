@@ -118,6 +118,7 @@ from pathlib import Path
 
 from omegaconf import OmegaConf
 
+from examples.nemo_gym.osworld_v1.eval_gym import check_eval_gym
 from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.metric_utils import VALIDATION_ACCURACY_KEY, VALIDATION_PASS_K_KEY
 from nemo_rl.config import EntryPoint, validate_config
@@ -168,26 +169,9 @@ if threshold is None or not math.isfinite(threshold) or threshold > 0:
 gym = config.env["nemo_gym"]
 if gym.get("is_trajectory_collection"):
     raise ValueError("Evaluation requires env.nemo_gym.is_trajectory_collection=false")
-# An explicit recipe root wins over the prepared OSWorld component environments.
-if "uv_venv_dir" in gym:
-    configured = gym["uv_venv_dir"]
-    prepared = os.environ["NEMO_GYM_VENV_DIR"]
-    if (
-        not isinstance(configured, str)
-        or not Path(configured).is_absolute()
-        or Path(configured).resolve() != Path(prepared).resolve()
-    ):
-        raise ValueError(
-            f"env.nemo_gym.uv_venv_dir={configured!r} must be an absolute path matching "
-            f"NEMO_GYM_VENV_DIR={prepared!r}. Omit the key and use OSWORLD_GYM_VENV_DIR."
-        )
-# An omitted mode inherits Gym's OSWORLD_REWARD_MODE. Either signed rewards
-# or effort shaping can put accuracy below the initial stop threshold.
-agent = gym["osworld_nano_omni_agent"]["responses_api_agents"]["osworld_agent"]
-if agent.get("reward_mode") != "binary":
-    raise ValueError("OSWorld evaluation requires explicit reward_mode=binary in the recipe")
 if effort_shaping_enabled(get_effort_config(config.env)):
     raise ValueError("OSWorld evaluation requires disabling env.nemo_gym.effort_levels")
+check_eval_gym(gym)
 
 if config.data.get("use_multiple_dataloader"):
     raise ValueError(f"Evaluation requires data.use_multiple_dataloader=false in {config_path}")

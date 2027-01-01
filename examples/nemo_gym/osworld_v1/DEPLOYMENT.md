@@ -8,8 +8,8 @@ See `examples/nemo_gym/osworld_v1/README.md` for agent settings and dataset prep
 - `download_container.sh`: imports a standard NeMo RL image with Enroot and prints the shared file path and SHA-256 for the launcher.
 - `env.example`: template environment file for cluster paths, Slurm settings, and OpenSandbox credentials.
 - `submit.sh` / `submit_eval.sh`: Slurm wrappers around top-level `ray.sub` with dry-run mount validation, segment directory management, and optional job chaining.
-- `runtime_env.sh`: exports container paths, runtime libraries, and Python/uv locations inside the container.
-- `node_setup.sh`: per-node preflight checks (Python, Ray, RL/Gym import provenance, training files or resolved evaluation config).
+- `runtime_env.sh`: exports container paths and Python/uv locations, and checks the libraries staged by `submit.sh` from `runtime_libs.txt`.
+- `node_setup.sh`: per-node preflight checks (Python, Ray, RL/Gym import provenance, training files or resolved evaluation config). `eval_gym.py` checks Gym settings for evaluation.
 - `prepare_gym_agent.sh`: synchronizes and verifies cached NeMo Gym component venvs (`osworld_agent`, `vllm_model`, `legacy_agent`).
 - `driver.sh` / `eval_driver.sh`: container driver entry points invoked by `ray.sub` for training and evaluation. Training uses `examples/run_single_controller.py --config examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml` so the standard driver validates the configuration once with all launch overrides.
 
@@ -160,6 +160,8 @@ Omit `env.nemo_gym.uv_venv_dir` so Gym uses the environments prepared with the O
 The evaluator uses the GRPO training entrypoint. To stop before any training update, keep synchronous GRPO, `grpo.val_at_start=true` and, for checkpoint evaluation, `grpo.val_at_resume=true`. Use `grpo.stop_at_validation_metric=accuracy` (or `pass_k` with more than one generation per prompt) and a finite `grpo.stop_at_validation_threshold` at or below zero. Leave trajectory collection disabled.
 
 Explicitly set `reward_mode: binary` on the OSWorld agent in the evaluation recipe, as the supplied recipes do. Otherwise Gym can inherit signed rewards from `OSWORLD_REWARD_MODE`. Disable `env.nemo_gym.effort_levels` by omitting it or setting `low_weight: 0`. Negative rewards can prevent the initial validation from stopping training.
+
+If you use `env.nemo_gym.shards`, every shard must use the prepared venv root. Check that each OSWorld agent still has binary rewards after Gym loads its `config_paths` and applies the inherited settings and overrides. Shards that host only other servers do not need an OSWorld agent.
 
 Node setup checks these settings and requires a single validation dataset. Its `data_path`, inherited from `data.default` if omitted, must point to the requested `OSWORLD_GRPO_VAL_DATA` shard. The agent's `asset_input_jsonl` may cover a larger set of tasks.
 

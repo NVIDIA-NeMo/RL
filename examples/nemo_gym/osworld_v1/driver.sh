@@ -82,12 +82,6 @@ if [[ -n "${OSWORLD_STORAGE_UNIT_PLACEMENT:-}" ]]; then
   fi
   OVERRIDES+=("+data_plane.simple.storage_unit_placement=$placement")
 fi
-if [[ -n "${OSWORLD_TEMPERATURE:-}" ]]; then
-  OVERRIDES+=(
-    "policy.generation.temperature=$OSWORLD_TEMPERATURE"
-    "policy.generation.val_temperature=$OSWORLD_TEMPERATURE"
-  )
-fi
 if [[ -n "${OSWORLD_MAX_INFLIGHT_PROMPTS:-}" ]]; then
   OVERRIDES+=(
     "async_rl.max_inflight_prompts=$OSWORLD_MAX_INFLIGHT_PROMPTS"
@@ -116,16 +110,6 @@ fi
 if [[ -n "${OSWORLD_TRAIN_GLOBAL_BATCH_SIZE:-}" ]]; then
   OVERRIDES+=(
     "policy.train_global_batch_size=$OSWORLD_TRAIN_GLOBAL_BATCH_SIZE"
-  )
-fi
-if [[ -n "${OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH:-}" ]]; then
-  OVERRIDES+=(
-    "policy.train_max_physical_rows_per_dispatch=$OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH"
-  )
-fi
-if [[ -n "${OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH:-}" ]]; then
-  OVERRIDES+=(
-    "policy.logprob_max_physical_rows_per_dispatch=$OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH"
   )
 fi
 

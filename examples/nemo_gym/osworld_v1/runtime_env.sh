@@ -78,8 +78,12 @@ else
   export UV_PYTHON_DOWNLOADS=never
 fi
 
-for runtime_lib in libopenblas.so.0 libgfortran.so.5 libquadmath.so.0 libgcc_s.so.1; do
-  test -r "$OSWORLD_RUNTIME_LIB_DIR/$runtime_lib"
+mapfile -t runtime_libs < "$SCRIPT_DIR/runtime_libs.txt"
+for runtime_lib in "${runtime_libs[@]}"; do
+  if [[ ! -r "$OSWORLD_RUNTIME_LIB_DIR/$runtime_lib" ]]; then
+    echo "Missing or unreadable runtime library: $OSWORLD_RUNTIME_LIB_DIR/$runtime_lib" >&2
+    exit 2
+  fi
 done
 export LD_LIBRARY_PATH="$OSWORLD_RUNTIME_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 

@@ -23,14 +23,12 @@ from pathlib import Path
 
 import pytest
 
+from examples.nemo_gym.osworld_v1.eval_gym import check_eval_gym
+from nemo_rl.environments.nemo_gym_shards import ShardSetupError
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPTS = Path("examples/nemo_gym/osworld_v1")
-RUNTIME_LIBS = (
-    "libopenblas.so.0",
-    "libgfortran.so.5",
-    "libquadmath.so.0",
-    "libgcc_s.so.1",
-)
+RUNTIME_LIBS = (REPO_ROOT / SCRIPTS / "runtime_libs.txt").read_text().splitlines()
 
 
 def _executable(path: Path, script: str) -> None:
@@ -45,6 +43,7 @@ def checkout(tmp_path: Path) -> Path:
     scripts.mkdir(parents=True)
     for script in (REPO_ROOT / SCRIPTS).glob("*.sh"):
         shutil.copy(script, scripts)
+    shutil.copy(REPO_ROOT / SCRIPTS / "runtime_libs.txt", scripts)
     runtime = scripts / "runtime_env.sh"
     runtime.write_text(runtime.read_text().replace("/opt/nemo-rl", str(checkout)))
     shutil.copyfile(REPO_ROOT / ".python-version", checkout / ".python-version")
@@ -100,6 +99,11 @@ driver=driver.sh
 if [[ -n "$TEST_EVAL_MODE" ]]; then
   driver=eval_driver.sh
   echo "$OSWORLD_GRPO_VAL_DATA" >> shards
+else
+  # A separate open must contend with the checkpoint lock, not just the series lock.
+  rc=0
+  flock -n -E 75 "$OSWORLD_CHECKPOINT_DIR/.osworld-writers" true || rc=$?
+  test "$rc" = 75
 fi
 test "$COMMAND" = "bash '$root/$driver'"
 test -z "${SBATCH_WAIT:-}"
@@ -148,6 +152,36 @@ def _submit(
         ["bash", str(checkout / SCRIPTS / args[0]), *args[1:]],
         cwd=checkout,
         env={**env, "PATH": path, "TEST_EVAL_MODE": eval_mode or ""},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def _run_container_script(
+    checkout: Path, script: str, **env: str
+) -> subprocess.CompletedProcess[str]:
+    root = checkout.parent
+    cache = root / "results/.cache"
+    return subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -a; source osworld.env; set +a; exec bash "$1"',
+            "test",
+            str(checkout / SCRIPTS / script),
+        ],
+        cwd=root,
+        env={
+            "PATH": os.defpath,
+            "OSWORLD_RUN_ROOT": str(root / "run"),
+            "OSWORLD_CACHE_ROOT": str(cache),
+            "OSWORLD_RUNTIME_LIB_DIR": str(cache / "runtime-libs"),
+            "OSWORLD_CHECKPOINT_DIR": str(root / "checkpoints"),
+            "OSWORLD_DRIVER_VENV": str(root),
+            "OSWORLD_COMPONENT_PYTHON": sys.executable,
+            **env,
+        },
         capture_output=True,
         text=True,
         timeout=30,
@@ -397,6 +431,17 @@ def test_failed_runtime_library_copy_is_not_cached(
     retry = _submit(checkout)
     assert retry.returncode == 0, retry.stderr
     assert cached.read_bytes() == source.read_bytes()
+
+
+@pytest.mark.parametrize("library", RUNTIME_LIBS)
+def test_node_setup_names_missing_runtime_library(
+    tmp_path: Path, checkout: Path, library: str
+) -> None:
+    missing = tmp_path / "results/.cache/runtime-libs" / library
+    missing.unlink()
+    result = _run_container_script(checkout, "node_setup.sh")
+    assert result.returncode == 2, result.stderr
+    assert f"Missing or unreadable runtime library: {missing}" in result.stderr
 
 
 def test_dry_run_rejects_unmountable_checkout(checkout: Path) -> None:
@@ -655,7 +700,7 @@ checkpointing:
             env={
                 "PATH": os.defpath,
                 "PYTHON": sys.executable,
-                "PYTHONPATH": str(checkout),
+                "PYTHONPATH": os.pathsep.join((str(checkout), str(REPO_ROOT))),
                 "OSWORLD_RL_ROOT": str(REPO_ROOT),
                 "OSWORLD_GYM_ROOT": str(REPO_ROOT / "3rdparty/Gym-workspace/Gym"),
                 "NEMO_GYM_VENV_DIR": str(tmp_path / "gym-venvs"),
@@ -794,6 +839,115 @@ checkpointing:
     )
     unsupported = preflight(root, "sft")
     assert unsupported.returncode != 0 and "resume_mode support" in unsupported.stderr
+
+
+@pytest.fixture
+def prepared_gym(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "gym-venvs"
+    root.mkdir()
+    monkeypatch.setenv("NEMO_GYM_VENV_DIR", str(root))
+    monkeypatch.setenv("OSWORLD_RL_ROOT", str(tmp_path))
+    monkeypatch.setenv(
+        "NEMO_GYM_EXTRA_ROOTS", str(REPO_ROOT / "3rdparty/Gym-workspace/Gym")
+    )
+    monkeypatch.setenv("OSWORLD_REWARD_MODE", "signed_v1")
+    return root
+
+
+@pytest.mark.nemo_gym
+def test_eval_preflight_checks_inherited_and_overridden_shard_settings(
+    tmp_path: Path, prepared_gym: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OSWORLD_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", str(tmp_path / "tasks.jsonl"))
+    monkeypatch.setenv("OPENSANDBOX_BASE_URL", "unused.invalid")
+    monkeypatch.setenv("OPENSANDBOX_API_KEY", "")
+    name = "osworld_nano_omni_agent"
+    binary = {
+        name: {"responses_api_agents": {"osworld_agent": {"reward_mode": "binary"}}}
+    }
+    signed = {
+        name: {"responses_api_agents": {"osworld_agent": {"reward_mode": "signed_v1"}}}
+    }
+    shard = {
+        "name": "desktop",
+        "config_paths": ["benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml"],
+    }
+    gym = {"config_paths": None, "shards": [shard], **binary}
+    # A single shard inherits the recipe override over the file's signed mode.
+    check_eval_gym(gym)
+    for override in (signed, {name: None}):
+        with pytest.raises(ValueError, match="reward_mode=binary.*desktop"):
+            check_eval_gym(gym | {"shards": [shard | {"overrides": override}]})
+    with pytest.raises(ValueError, match="desktop.*uv_venv_dir"):
+        check_eval_gym(
+            gym | {"shards": [shard | {"overrides": {"uv_venv_dir": "/other"}}]}
+        )
+    with pytest.raises(ValueError, match="desktop.*uv_venv_dir"):
+        check_eval_gym(gym | {"uv_venv_dir": "/other"})
+    # Shard overlays remove a top-level null, so RL restores the prepared root.
+    check_eval_gym(
+        gym
+        | {
+            "uv_venv_dir": "/other",
+            "shards": [shard | {"overrides": {"uv_venv_dir": None}}],
+        }
+    )
+    # The actor sees the shard's final settings, not the parent or common defaults.
+    check_eval_gym(
+        gym
+        | {
+            "common_inherited_overlays": [name],
+            "common_overrides": signed | {"uv_venv_dir": "/other"},
+            "shards": [
+                shard | {"overrides": binary | {"uv_venv_dir": str(prepared_gym)}}
+            ],
+        }
+    )
+
+
+@pytest.mark.nemo_gym
+def test_eval_preflight_resolves_file_only_agents_and_unrelated_shards(
+    tmp_path: Path, prepared_gym: Path
+) -> None:
+    agent = tmp_path / "agent.yaml"
+    agent.write_text(
+        "renamed:\n  responses_api_agents:\n    osworld_agent:\n"
+        "      entrypoint: app.py\n      reward_mode: binary\n"
+    )
+    other = tmp_path / "other.yaml"
+    model = "judge:\n  responses_api_models:\n    vllm_model: {entrypoint: app.py}\n"
+    other.write_text(model)
+    desktop = {"name": "desktop", "config_paths": [str(agent)]}
+    judge = {"name": "judge", "config_paths": [str(other)]}
+    gym = {"shards": [desktop, judge]}
+    check_eval_gym(gym)
+    with pytest.raises(ValueError, match="osworld_agent"):
+        check_eval_gym({"shards": [judge]})
+    with pytest.raises(ShardSetupError, match="renamed.*both shard"):
+        check_eval_gym({"shards": [desktop, desktop | {"name": "duplicate"}]})
+    with pytest.raises(ValueError, match="judge.*uv_venv_dir"):
+        check_eval_gym(
+            {"shards": [desktop, judge | {"overrides": {"uv_venv_dir": "relative"}}]}
+        )
+    other.write_text(model + "moved_root: ${inherit_from:uv_venv_dir}\n")
+    with pytest.raises(ValueError, match="judge.*uv_venv_dir"):
+        check_eval_gym(gym)
+    other.write_text(
+        model + "unknown:\n  responses_api_agents:\n    osworld_agent: {}\n"
+    )
+    with pytest.raises(ValueError, match="Cannot resolve.*judge.*unknown"):
+        check_eval_gym(gym)
+    for mode in ("", "      reward_mode: signed_v1\n"):
+        other.write_text(
+            "hidden:\n  responses_api_agents:\n    osworld_agent:\n"
+            f"      entrypoint: app.py\n{mode}"
+        )
+        with pytest.raises(ValueError, match="reward_mode=binary.*judge.*hidden"):
+            check_eval_gym(gym)
+    other.write_text("{}\n")
+    with pytest.raises(ValueError, match="No runnable Gym entries.*judge"):
+        check_eval_gym(gym)
 
 
 @pytest.mark.parametrize("eval_mode", ["sft", "checkpoint"])
@@ -1065,6 +1219,9 @@ def test_osworld_prepare_reconciles_cached_components_before_marking_ready(
     _executable(
         driver,
         f"""\
+if [[ "$1" == - ]]; then
+  PYTHONPATH="$OSWORLD_GYM_ROOT" exec {shlex.quote(sys.executable)} -BP "$@"
+fi
 if [[ "$1" != -c ]]; then exec {shlex.quote(sys.executable)} "$@"; fi
 if [[ "$2" == *server_venv_requirements* ]]; then
   if [[ "$NEMO_LENS_ENABLED" == 1 ]]; then
@@ -1078,6 +1235,25 @@ fi
 
     locked_env = gym / "nemo_gym/server_runtime/supervisor/_locked_env.py"
     locked_env.parent.mkdir(parents=True)
+    # Execute the real stdin lookup against a different Gym key and cache layout.
+    (gym / "nemo_gym/__init__.py").touch()
+    (gym / "nemo_gym/config").mkdir()
+    (gym / "nemo_gym/config/global_config.py").write_text(
+        'UV_VENV_DIR_KEY_NAME = "test_venv_root"\n'
+    )
+    (locked_env.parent / "server_venv.py").write_text(
+        """\
+import os
+from pathlib import Path
+
+from omegaconf import DictConfig
+
+def get_venv_path(dir_path: Path, global_config_dict: DictConfig) -> Path:
+    assert isinstance(global_config_dict, DictConfig)
+    assert dir_path.parent.parent == Path(os.environ["OSWORLD_GYM_ROOT"])
+    return Path(global_config_dict.test_venv_root) / f"resolved-{dir_path.name}"
+"""
+    )
     locked_env.write_text(
         """\
 import os
@@ -1086,8 +1262,7 @@ from pathlib import Path
 
 args = dict(zip(sys.argv[1::2], sys.argv[2::2], strict=True))
 project = Path(args["--project"])
-relative = project.relative_to(os.environ["OSWORLD_GYM_ROOT"])
-assert Path(args["--venv"]) == Path(os.environ["NEMO_GYM_VENV_DIR"]) / relative / ".venv"
+assert Path(args["--venv"]) == Path(os.environ["NEMO_GYM_VENV_DIR"]) / f"resolved-{project.name}"
 assert args["--python"] == os.environ["OSWORLD_COMPONENT_PYTHON"]
 assert args["--constraint"] == "ray==2.58.0"
 requirements = [sys.argv[i + 1] for i, arg in enumerate(sys.argv) if arg == "--requirement"]
@@ -1110,7 +1285,7 @@ if project.name == "vllm_model" and os.environ["TEST_FAILURE"] == "sync":
         component.mkdir(parents=True)
         (component / "pyproject.toml").touch()
         (component / "uv.lock").write_text("current-lock\n")
-        venv = venv_root / relative / ".venv"
+        venv = venv_root / f"resolved-{relative.name}"
         (venv / "bin").mkdir(parents=True)
         (venv / "bin/activate").touch()
         marker = venv / ".nemo-gym-setup-complete"
@@ -1141,6 +1316,7 @@ fi
     _executable(
         agent / "install_optional_runtime_deps.sh",
         """\
+test "$1" = "$NEMO_GYM_VENV_DIR/resolved-osworld_agent"
 test ! -e "$1/.nemo-gym-setup-complete"
 if flock -n "$1.setup.lock" true; then exit 91; fi
 echo "install osworld_agent" >> "$TEST_LOG"
@@ -1256,40 +1432,24 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
     }
     for name, content in sidecars.items():
         (step / name).write_bytes(content)
-    cache = tmp_path / "results/.cache"
-    result = subprocess.run(
-        [
-            "bash",
-            "-c",
-            'set -a; source osworld.env; set +a; exec bash "$1"',
-            "test",
-            str(scripts / driver),
-        ],
-        cwd=tmp_path,
-        env={
-            "PATH": os.defpath,
-            "OSWORLD_RUN_ROOT": str(tmp_path / "run"),
-            "OSWORLD_CACHE_ROOT": str(cache),
-            "OSWORLD_RUNTIME_LIB_DIR": str(cache / "runtime-libs"),
-            "OSWORLD_CHECKPOINT_DIR": str(step.parent),
-            "OSWORLD_DRIVER_VENV": str(tmp_path),
-            "OSWORLD_COMPONENT_PYTHON": sys.executable,
-            "OSWORLD_DISCARD_REPLAY_ON_RESUME": discard,
-            "OSWORLD_WANDB_ENABLED": wandb,
-            "OSWORLD_STORAGE_UNIT_PLACEMENT": placement,
-            "OSWORLD_EVAL_MODE": eval_mode,
-            **({"OSWORLD_GRPO_MAX_STEPS": max_steps} if max_steps else {}),
-            **(
-                {"OSWORLD_EVAL_CHECKPOINT_DIR": str(step.parent)}
-                if eval_mode == "checkpoint"
-                else {}
-            ),
-            "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
-            **({"SLURM_RESTART_COUNT": restart} if restart else {}),
-        },
-        capture_output=True,
-        text=True,
-        timeout=30,
+    result = _run_container_script(
+        checkout,
+        driver,
+        OSWORLD_DISCARD_REPLAY_ON_RESUME=discard,
+        OSWORLD_WANDB_ENABLED=wandb,
+        OSWORLD_STORAGE_UNIT_PLACEMENT=placement,
+        OSWORLD_TEMPERATURE="0.7",
+        OSWORLD_TRAIN_MAX_PHYSICAL_ROWS_PER_DISPATCH="27",
+        OSWORLD_LOGPROB_MAX_PHYSICAL_ROWS_PER_DISPATCH="35",
+        OSWORLD_EVAL_MODE=eval_mode,
+        OSWORLD_GRPO_VAL_DATA=str(tmp_path / "inputs/train.jsonl"),
+        **({"OSWORLD_GRPO_MAX_STEPS": max_steps} if max_steps else {}),
+        **(
+            {"OSWORLD_EVAL_CHECKPOINT_DIR": str(step.parent)}
+            if eval_mode == "checkpoint"
+            else {}
+        ),
+        **({"SLURM_RESTART_COUNT": restart} if restart else {}),
     )
     assert result.returncode == setup_exit, result.stderr
     assert {p.name: p.read_bytes() for p in step.iterdir()} == sidecars
@@ -1316,6 +1476,10 @@ def test_driver_preserves_checkpoint_and_applies_overrides(
                 (
                     "grpo.seed=",
                     "checkpointing.checkpoint_must_save_by=",
+                    "policy.generation.temperature=",
+                    "policy.generation.val_temperature=",
+                    "policy.train_max_physical_rows_per_dispatch=",
+                    "policy.logprob_max_physical_rows_per_dispatch=",
                 )
             )
             for arg in args

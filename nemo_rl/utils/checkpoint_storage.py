@@ -97,6 +97,7 @@ class LocalStorage:
         return str(final_path)
 
     def published_steps(self) -> list[tuple[int, str]]:
+        """Return (step, path) pairs in ascending step order under the literal root."""
         # Only the child names are a pattern; the run directory may contain brackets.
         return sorted(
             (step, str(step_dir))

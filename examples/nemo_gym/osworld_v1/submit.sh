@@ -371,7 +371,8 @@ copy_runtime_lib() {
   fi
 }
 
-for library in libopenblas.so.0 libgfortran.so.5 libquadmath.so.0 libgcc_s.so.1; do
+mapfile -t runtime_libs < "$SCRIPT_DIR/runtime_libs.txt"
+for library in "${runtime_libs[@]}"; do
   copy_runtime_lib "$library"
 done
 
