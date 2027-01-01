@@ -49,10 +49,11 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 
    Use the intended v2 launch overrides and clean up `/tmp/v1.json` afterward. Audit every `Added`, `Removed`, and `Changed` line; investigate any unintended change. (Report as **not run** if `.venv` is unavailable; resolved diffs do not catch omitted-key schema defaults.)
 
-2. **Run SingleController CPU static validation (with v2 CLI overrides):**
+2. **Run SingleController CPU static validation and config minimization check (with v2 CLI overrides):**
 
    ```bash
    uv run python skills/migrate-single-controller/scripts/sc_config.py validate <yaml> [overrides...]
+   uv run python tools/config_cli.py minimize-check <yaml>
    ```
 
    If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to upstream drift or omits checks needed by the recipe, trace `examples/run_single_controller.py` for the current CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to report any helper drift to the repository developers.
