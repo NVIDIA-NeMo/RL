@@ -794,6 +794,80 @@ def test_finalize_group_reports_valid_and_total_row_counts(tq_client, partitions
     assert sample_mask.tolist() == [0.0, 0.0]  # published as placeholders, not dropped
 
 
+def _count_staging_reads(finalizer, monkeypatch) -> list[list[str]]:
+    reads: list[list[str]] = []
+    fetch = finalizer._source.fetch_for_finalization
+
+    def counting_fetch(staging_keys, **kwargs):
+        reads.append(list(staging_keys))
+        return fetch(staging_keys, **kwargs)
+
+    monkeypatch.setattr(finalizer._source, "fetch_for_finalization", counting_fetch)
+    return reads
+
+
+def _stage_group(tq_client, group_id: str, size: int):
+    rollout_ids = [f"{group_id}_g{i}" for i in range(size)]
+    staged = [
+        _stage_fixture(tq_client, "worked_example", rollout_id=rollout_id)
+        for rollout_id in rollout_ids
+    ]
+    receipts = [receipt for receipt, _ in staged]
+    for rollout_id, receipt in zip(rollout_ids, receipts):
+        receipt["capture_key"] = rollout_id
+    return rollout_ids, receipts, [row for _, row in staged]
+
+
+def _finalize_text_group(finalizer, group_id, rollout_ids, receipts):
+    return finalizer.finalize_group(
+        group_id,
+        rollout_ids,
+        receipts,
+        [1.0] * len(rollout_ids),
+        mask_sample=[True] * len(rollout_ids),
+        fallback_weight_version=0,
+        prompt_idx=0,
+    )
+
+
+def test_finalize_group_reads_all_staged_calls_in_one_fetch(
+    tq_client, partitions, monkeypatch
+):
+    rollout_ids, receipts, expected = _stage_group(tq_client, "grp_batch", 3)
+    finalizer = _finalizer(tq_client)
+    reads = _count_staging_reads(finalizer, monkeypatch)
+
+    finalized = _finalize_text_group(finalizer, "grp_batch", rollout_ids, receipts)
+
+    assert reads == [
+        [entry["staging_key"] for receipt in receipts for entry in receipt["manifest"]]
+    ]
+    assert finalized.valid_row_count == 3
+    rows = _fetch_rows(tq_client, rollout_ids)
+    for index, row in enumerate(expected):
+        input_ids = torch.as_tensor(rows["input_ids"][index]).flatten()
+        assert input_ids[: len(row.token_ids)].tolist() == row.token_ids
+
+
+def test_finalize_group_falls_back_to_per_rollout_reads_on_a_missing_row(
+    tq_client, partitions, monkeypatch
+):
+    rollout_ids, receipts, _ = _stage_group(tq_client, "grp_miss", 2)
+    tq_client.clear_samples(
+        sample_ids=[receipts[1]["manifest"][0]["staging_key"]],
+        partition_id=STAGING_PARTITION,
+    )
+    finalizer = _finalizer(tq_client)
+    reads = _count_staging_reads(finalizer, monkeypatch)
+
+    finalized = _finalize_text_group(finalizer, "grp_miss", rollout_ids, receipts)
+
+    assert len(reads) == 3
+    assert finalized.valid_row_count == 1
+    rows = _fetch_rows(tq_client, rollout_ids)
+    assert torch.as_tensor(rows["is_placeholder"]).flatten().tolist() == [False, True]
+
+
 # ---------------------------------------------------------------------------
 # Router replay (R3): routed_experts rebuilt from staged extras and published
 # ---------------------------------------------------------------------------
