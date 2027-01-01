@@ -137,6 +137,11 @@ def create_env(env_name: str, env_config: dict) -> EnvironmentInterface:
             "env_vars": {**driver_env_for_workers(), **extra_env_vars},
         }
     ).remote(env_config)
+    # Dedicated GPU environments (RewardModelEnvironment) reserve placement groups
+    # inside __init__; wait for their reservation to complete before returning so
+    # subsequent NVLink segment selection sees the occupied nodes deterministically.
+    if env_name == "reward_model" and hasattr(env, "wait_until_ready"):
+        ray.get(env.wait_until_ready.remote())
     return env
 
 

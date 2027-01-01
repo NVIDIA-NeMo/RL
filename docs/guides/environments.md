@@ -139,7 +139,13 @@ env_config = {
     "tokenizer": {"name": "Skywork/Skywork-Reward-V2-Qwen3-0.6B"},
     "precision": "bfloat16",
     "batch_size": 32,
-    "resources": {"gpus_per_node": 1, "num_nodes": 1},
+    "resources": {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+        # Optional placement controls (omit or set to None for unconstrained placement):
+        # "segment_size": 1,  # positive int dividing num_nodes; automatic NVLink segment pinning (falls back if topology unavailable)
+        # "node_resource_constraints": [{"nvlink_domain_0": 0.001}],  # explicit per-node Ray custom resources; takes precedence over segment_size and must not override reserved "CPU"/"GPU" keys
+    },
     "reward_model_cfg": {
         "enabled": True,
         "reward_model_type": "bradley_terry",

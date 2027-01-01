@@ -19,6 +19,9 @@ env:
     resources:
       gpus_per_node: 1
       num_nodes: 1
+      # Optional placement controls (null/omitted disables pinning):
+      # segment_size: null  # positive int dividing num_nodes; pins to NVLink domain segments when topology is available
+      # node_resource_constraints: null  # list of per-node custom Ray resource dicts (takes precedence over segment_size; cannot include reserved "CPU"/"GPU" keys)
     # TODO: Mcore path support https://github.com/NVIDIA-NeMo/RL/issues/1154
     automodel_cfg:
       checkpoint:

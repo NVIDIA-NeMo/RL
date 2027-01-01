@@ -17,6 +17,7 @@ import pytest
 
 from nemo_rl.environments.utils import (
     ENV_REGISTRY,
+    create_env,
     register_env,
     shutdown_environments,
 )
@@ -106,8 +107,8 @@ def test_shutdown_environments_continues_after_a_failure():
 
     with patch("nemo_rl.environments.utils.ray") as mock_ray:
         _configure_mock_ray(mock_ray)
-        mock_ray.get.side_effect = (
-            lambda ref, timeout: None
+        mock_ray.get.side_effect = lambda ref, timeout: (
+            None
             if ref == "healthy-ref"
             else (_ for _ in ()).throw(TimeoutError("no response"))
         )
@@ -122,8 +123,8 @@ def test_shutdown_environments_continues_after_a_failed_kill():
 
     with patch("nemo_rl.environments.utils.ray") as mock_ray:
         _configure_mock_ray(mock_ray)
-        mock_ray.get.side_effect = (
-            lambda ref, timeout: None
+        mock_ray.get.side_effect = lambda ref, timeout: (
+            None
             if ref == "healthy-ref"
             else (_ for _ in ()).throw(TimeoutError("no response"))
         )
@@ -198,3 +199,71 @@ def test_shutdown_environments_tolerates_empty_input():
 
     mock_ray.get.assert_not_called()
     mock_ray.kill.assert_not_called()
+
+
+def test_create_env_awaits_reward_model_readiness_before_returning():
+    """create_env('reward_model', ...) blocks on wait_until_ready() and propagates errors."""
+    ready_ref = object()
+    fake_actor = MagicMock()
+    fake_actor.wait_until_ready.remote.return_value = ready_ref
+    fake_cls = MagicMock()
+    fake_cls.options.return_value.remote.return_value = fake_actor
+
+    with (
+        patch("nemo_rl.environments.utils.ray.get") as mock_ray_get,
+        patch(
+            "nemo_rl.environments.utils.import_class_from_path",
+            return_value=fake_cls,
+        ),
+        patch(
+            "nemo_rl.environments.utils.get_actor_python_env",
+            return_value="python3",
+        ),
+    ):
+        env = create_env("reward_model", {"enabled": True})
+
+    assert env is fake_actor
+    fake_actor.wait_until_ready.remote.assert_called_once_with()
+    mock_ray_get.assert_called_once_with(ready_ref)
+
+    # Errors during wait_until_ready must propagate.
+    with (
+        patch(
+            "nemo_rl.environments.utils.ray.get",
+            side_effect=RuntimeError("pg creation failed"),
+        ),
+        patch(
+            "nemo_rl.environments.utils.import_class_from_path",
+            return_value=fake_cls,
+        ),
+        patch(
+            "nemo_rl.environments.utils.get_actor_python_env",
+            return_value="python3",
+        ),
+        pytest.raises(RuntimeError, match="pg creation failed"),
+    ):
+        create_env("reward_model", {"enabled": True})
+
+
+def test_create_env_keeps_non_reward_model_construction_async():
+    """Ordinary environments (e.g. math) are returned without waiting on wait_until_ready."""
+    fake_actor = MagicMock()
+    fake_cls = MagicMock()
+    fake_cls.options.return_value.remote.return_value = fake_actor
+
+    with (
+        patch("nemo_rl.environments.utils.ray.get") as mock_ray_get,
+        patch(
+            "nemo_rl.environments.utils.import_class_from_path",
+            return_value=fake_cls,
+        ),
+        patch(
+            "nemo_rl.environments.utils.get_actor_python_env",
+            return_value="python3",
+        ),
+    ):
+        env = create_env("math", {"num_workers": 1})
+
+    assert env is fake_actor
+    fake_actor.wait_until_ready.remote.assert_not_called()
+    mock_ray_get.assert_not_called()
