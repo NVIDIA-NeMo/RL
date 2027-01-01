@@ -26,8 +26,8 @@ cd $PROJECT_ROOT
 
 validation_enabled=false
 validation_check=
-# The base smoke shares this driver with Dynamo, refit, and recovery tests.
-if [[ "$EXP_NAME" == "grpo_dp_single_controller" && -z "${SC_TEST_ENTRYPOINT:-}" && "$*" != *generation.dynamo=true* ]]; then
+# The base smoke and its Dynamo overlay share this driver with refit and recovery tests.
+if [[ "$EXP_NAME" == "grpo_dp_single_controller" && -z "${SC_TEST_ENTRYPOINT:-}" ]]; then
     validation_enabled=true
     validation_check='set(data["validation/accuracy"]) == {"0", "2"} and all_finite(data["validation/accuracy"])'
 fi

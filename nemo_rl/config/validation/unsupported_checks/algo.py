@@ -704,12 +704,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         or backend not in ("vllm", "sglang")
         or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
         or generation["colocated"]["enabled"]
-        or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
+            condition=(
+                f"using {section.upper()} with backend={backend!r}, "
+                f"colocated={generation['colocated']['enabled']}, "
+                f"Dynamo={bool(generation.get('dynamo'))}, "
+                f"NeMo Gym={bool(config.env.get('should_use_nemo_gym'))}"
+            ),
+            suggestion="use direct non-colocated vLLM with native environments, or for GRPO use non-colocated SGLang with native environments.",
         )
 
     # token capture

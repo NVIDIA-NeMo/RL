@@ -97,6 +97,16 @@ def _logprob(value: float, rank: int = 1):
     return SimpleNamespace(logprob=value, rank=rank, decoded_token=None)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_wire_logprobs_rejects_invalid_candidates(value):
+    with pytest.raises(
+        RuntimeError, match="non-finite log-prob.*position 1 for candidate token 2"
+    ):
+        vllm_adapter._wire_logprobs(
+            [{3: _logprob(-0.1)}, {1: _logprob(-0.5), 2: _logprob(value, rank=2)}]
+        )
+
+
 def _completion(token_ids, finish_reason=None, index=0, routed_experts=None):
     return SimpleNamespace(
         index=index,
@@ -225,6 +235,19 @@ def test_rollouts_are_served_like_generate_async() -> None:
         "rollout": rollout_result_to_wire(expected),
         "gen_leader_worker_idx": 3,
     }
+
+
+def test_validation_sampling_is_scoped_to_one_rollout() -> None:
+    llm = _FakeLLM([_output([1, 2, 3], _completion([10], "stop"))])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+    validation = {"temperature": 0.2, "top_p": 0.8, "top_k": 5}
+
+    _collect(engine, _rollout_request([1, 2, 3], sampling_params=validation))
+    _collect(engine, _rollout_request([1, 2, 3]))
+
+    (_, val, _, _), (_, train, _, _) = llm.calls
+    assert (val.temperature, val.top_p, val.top_k) == (0.2, 0.8, 5)
+    assert (train.temperature, train.top_p, train.top_k) == (0.7, 0.9, -1)
 
 
 def test_a_cancelled_rollout_aborts_the_vllm_request_it_runs() -> None:

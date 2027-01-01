@@ -40,7 +40,10 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.models.generation.vllm.config import (
+    as_float32,
+    parse_nvfp4_pertoken_rollout,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -68,7 +71,6 @@ def _check_validation_sampling(
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and backend in ("vllm", "sglang")
         and not generation["colocated"]["enabled"]
-        and not generation.get("dynamo")
         and not enable_nemo_gym
     ):
         return
@@ -82,7 +84,20 @@ def _check_validation_sampling(
 
     # val_top_k
     # Gym servers use temperature and top_p to select the top_k profile.
-    if not any(
+    if backend == "vllm":
+        if (
+            (generation["temperature"] != 0 or generation["val_temperature"] != 0)
+            and (generation["top_k"] or -1) != (generation["val_top_k"] or -1)
+            and as_float32(generation["temperature"])
+            == as_float32(generation["val_temperature"])
+            and as_float32(generation["top_p"]) == as_float32(generation["val_top_p"])
+        ):
+            raise_unsupported_feature(
+                feature="generation.val_top_k overrides",
+                condition="using NeMo-Gym with vLLM sampling profiles that match at float32 precision",
+                suggestion="match val_top_k to top_k or choose a val_temperature or val_top_p that differs at float32 precision.",
+            )
+    elif not any(
         val_key in generation and generation.get(val_key) != generation.get(key)
         for val_key, key in (
             ("val_temperature", "temperature"),

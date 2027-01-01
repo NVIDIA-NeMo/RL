@@ -79,6 +79,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.score_centering import (
+    VLLM_LOGPROB_FLOOR,
     extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
@@ -101,6 +102,7 @@ from nemo_rl.models.generation.vllm.utils import (
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.interfaces import GenerationSamplingParams
     from nemo_rl.models.generation.vllm.chat_server import FrontendRenderer
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
         VllmAsyncGenerationWorkerImpl,
@@ -281,6 +283,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         *,
         greedy: bool,
         stop_strings: Optional[list[str]],
+        sampling_params: GenerationSamplingParams | None,
         request_id: str,
     ) -> ServedRollout:
         result, final_output = await self._host._serve_rollout(
@@ -288,6 +291,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             prompt_token_ids=prompt_token_ids,
             greedy=greedy,
             stop_strings=stop_strings,
+            sampling_params=sampling_params,
             request_id=request_id,
             device=torch.device("cpu"),
         )
@@ -741,12 +745,29 @@ def _wire_logprobs(logprobs: Any) -> Optional[list[dict[str, list[Any]]]]:
     """Per-position logprobs as JSON, for the frontend's OpenAI ``logprobs``."""
     if logprobs is None:
         return None
+
+    def wire_value(value: float, index: int, token_id: int) -> float:
+        # Processed logprobs mask filtered candidates with -inf. Apply vLLM's
+        # floor before Dynamo's JSON encoder turns these values into null.
+        if value == -math.inf:
+            return VLLM_LOGPROB_FLOOR
+        if not math.isfinite(value):
+            raise RuntimeError(
+                f"Generation produced a non-finite log-prob ({value}) "
+                f"at position {index} for candidate token {token_id}"
+            )
+        return value
+
     return [
         {
-            str(token_id): [entry.logprob, entry.rank, entry.decoded_token]
+            str(token_id): [
+                wire_value(entry.logprob, index, token_id),
+                entry.rank,
+                entry.decoded_token,
+            ]
             for token_id, entry in position.items()
         }
-        for position in logprobs
+        for index, position in enumerate(logprobs)
     ]
 
 

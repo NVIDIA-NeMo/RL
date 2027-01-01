@@ -86,6 +86,7 @@ from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.adapter import (  # noqa: E402
     PROGRESS_INTERVAL_TOKENS,
     DynamoVllmAdapter,
+    _wire_logprobs,
     chat_runtime_data,
 )
 from nemo_rl.models.generation.dynamo.vllm.render_pool import RenderPool  # noqa: E402
@@ -684,6 +685,9 @@ class _KitSpec:
 
 KITS = {
     "qwen3": _KitSpec(GENERATION),
+    "sampled_validation": _KitSpec(
+        {**GENERATION, "val_temperature": 0.25, "val_top_p": 0.75, "val_top_k": 5}
+    ),
     "turn_end_not_eos": _KitSpec(GENERATION, _turn_end_not_eos),
     # The template gets structured content parts instead of strings.
     "structured_content": _KitSpec(_generation(chat_template_content_format="openai")),
@@ -842,6 +846,12 @@ def _off_policy(name: str, value: Any) -> _Case:
 CASES = [
     # A plain call: the render and the reply's reasoning and tool parsers.
     _Case("plain"),
+    _Case("validation", fields={"temperature": 0.0, "top_p": 1.0}),
+    _Case(
+        "sampled_validation",
+        fields={"temperature": 0.25, "top_p": 0.75},
+        kit="sampled_validation",
+    ),
     # No max_tokens: each path fills the budget the way vLLM's server does.
     _Case("no_max_tokens", fields={"max_tokens": None}),
     # Gym's echo of turn 1 without capture: the model's tokens replace the
@@ -1060,6 +1070,42 @@ CASES = [
 ]
 
 
+def test_validation_masked_top_logprobs_survive_dynamo_json(kits) -> None:
+    kit = kits("qwen3")
+    token_id = kit.ids("A")[0]
+    masked_id = kit.ids("B")[0]
+    logprobs = _wire_logprobs(
+        [{token_id: Logprob(-0.5, 1, "A"), masked_id: Logprob(float("-inf"), 2, "B")}]
+    )
+
+    async def serve():
+        rendered = await kit.pool.render(
+            {
+                "model": kit.path,
+                "messages": [{"role": "user", "content": "A or B?"}],
+                "temperature": 0.0,
+                "top_p": 1.0,
+                "max_tokens": 1,
+                "logprobs": True,
+                "top_logprobs": 2,
+            }
+        )
+        return await kit.pool.respond(
+            rendered.request,
+            rendered.template_token_ids,
+            {
+                "text": "A",
+                "token_ids": [token_id],
+                "finish_reason": "stop",
+                "logprobs": json.loads(json.dumps(logprobs, allow_nan=False)),
+            },
+        )
+
+    reply = asyncio.run(serve())
+    token = reply["choices"][0]["logprobs"]["content"][0]
+    assert [entry["logprob"] for entry in token["top_logprobs"]] == [-0.5, -9999.0]
+
+
 @pytest.mark.parametrize("case", CASES, ids=[case.id for case in CASES])
 def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) -> None:
     kit = kits(case.kit)
@@ -1137,6 +1183,14 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
             for item in (block or {"mm_objects": []})["mm_objects"]
         } == {int(key[:16], 16) for key in keys}
     _assert_same_sampling_params(dynamo_params, native_params)
+    if case.id == "validation":
+        assert (dynamo_params.temperature, dynamo_params.top_p) == (0.0, 1.0)
+    if case.id == "sampled_validation":
+        assert (
+            dynamo_params.temperature,
+            dynamo_params.top_p,
+            dynamo_params.top_k,
+        ) == (0.25, 0.75, 5)
     # ...and was told the same of the call's reasoning, read from its template.
     assert dynamo.reasoning_ended == native.reasoning_ended
     if case.reasoning_ended is not None:

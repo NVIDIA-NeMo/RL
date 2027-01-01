@@ -17,7 +17,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import is_dataclass, replace
 from typing import Any, Optional, cast
 
-import numpy as np
 import torch
 
 from nemo_rl.data.multimodal_utils import (
@@ -35,7 +34,7 @@ from nemo_rl.models.generation.score_centering import (
     VLLM_LOGPROB_FLOOR,
     extract_output_score_centering_samples,
 )
-from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.generation.vllm.config import VllmConfig, as_float32
 from nemo_rl.models.generation.vllm.metric_names import (
     FINISHED_REASON_LABEL,
     GENERATION_LENGTH_HISTOGRAMS,
@@ -493,10 +492,6 @@ _FIXED_SAMPLING = {
 }
 
 
-def _f32(value: Optional[float]) -> Optional[float]:
-    return None if value is None else float(np.float32(value))
-
-
 # SamplingParams.extra_args key: a native chat call's reasoning_ended, as
 # NeMo RL read it from the call's template render.
 REASONING_ENDED_ARG = "nemo_rl_reasoning_ended"
@@ -553,15 +548,15 @@ def on_policy_sampling(
     # The profile's floats at f32; top_k and val_top_k as configured.
     profile = ChainMap(
         {
-            key: _f32(generation_config[key])
+            key: as_float32(generation_config[key])
             for key in ("temperature", "top_p", "val_temperature", "val_top_p")
         },
         generation_config,
     )
     try:
         served_top_k = check_sampling_param(
-            temperature=_f32(temperature),
-            top_p=_f32(top_p),
+            temperature=as_float32(temperature),
+            top_p=as_float32(top_p),
             top_k=top_k,
             generation_config=profile,
         )
@@ -580,7 +575,7 @@ def on_policy_sampling(
             )
     if logit_bias:
         raise OffPolicySamplingError("request logit_bias is not supported")
-    is_train = (_f32(temperature), _f32(top_p)) == (
+    is_train = (as_float32(temperature), as_float32(top_p)) == (
         profile["temperature"],
         profile["top_p"],
     )
