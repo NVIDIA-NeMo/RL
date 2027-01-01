@@ -454,6 +454,9 @@ policy:
     # l1_loss_alpha: 0.9
     # confidence_loss_alpha: 1.0
     # loss_decay_gamma: 4.0
+    # lr_warmup_steps: null  # N gives the draft group its own linear warm-up
+    #                        # over its first N optimizer steps, then constant,
+    #                        # instead of policy.scheduler (0: no warm-up).
 
   # See docs/design-docs/sequence-packing-and-dynamic-batching.md 
   # for more details on dynamic batching and sequence packing.

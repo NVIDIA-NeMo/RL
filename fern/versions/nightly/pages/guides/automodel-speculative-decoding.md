@@ -121,7 +121,8 @@ Shared across all three:
 | Field | Default | Description |
 | --- | --- | --- |
 | `num_anchors` | `64` | Anchor blocks sampled per sequence each training forward. Draft-side transient memory scales with `num_anchors * block_size * vocab`; co-training shares the GPU with the full policy, so raise this only after confirming headroom (the shipped Qwen3-8B dspark/dflash recipes use `32`). |
-| `learning_rate` | `1e-4` | Draft param-group learning rate -- needs to be well above the policy's RL learning rate to track policy drift. |
+| `learning_rate` | `1e-4` | Draft param-group learning rate -- needs to be well above the policy's RL learning rate to track policy drift. `policy.scheduler` scales it unless `lr_warmup_steps` is set. |
+| `lr_warmup_steps` | `null` | Give the draft param group its own learning-rate schedule: a linear warm-up over its first `lr_warmup_steps` optimizer steps (the k-th step runs at `learning_rate * k / (lr_warmup_steps + 1)`), then `learning_rate`; `0` runs at `learning_rate` from the first step. `policy.scheduler` (warm-up and decay) then applies to the policy group only. With `null` the draft follows `policy.scheduler`: under the Qwen3-8B recipes' `LinearLR` (`start_factor: 1.0e-08`, `total_iters: 5`) a `learning_rate` of `1e-4` gives the draft's first five steps 1e-12, 2e-5, 4e-5, 6e-5 and 8e-5, so a short run trains the draft mostly below its configured rate. The step count is the draft group's optimizer step, saved with the optimizer state, so a resumed run continues the ramp where it stopped. |
 | `ce_loss_alpha` | `0.1` | Cross-entropy weight against the rollout tokens. |
 | `l1_loss_alpha` | `0.9` | Total-variation distillation weight against the policy's raw logits. |
 | `confidence_loss_alpha` | `1.0` (dspark) / `0.0` (dflash) | Confidence-head BCE weight; `dflash` has no confidence head, so its default is `0.0`. |
