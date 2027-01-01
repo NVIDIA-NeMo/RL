@@ -1292,6 +1292,101 @@ def test_replay_compatibility_is_checked_without_unfinished_groups(
 
 
 @pytest.mark.parametrize(
+    ("fields", "multimodal", "retain", "multiple", "error"),
+    [
+        (
+            ["pixel_values", "imgs_sizes", "num_frames"],
+            True,
+            True,
+            False,
+            "checkpointing.load_replay_buffer=false",
+        ),
+        (
+            ["pixel_values"],
+            True,
+            True,
+            True,
+            "compatible checkpoint or start a fresh run",
+        ),
+        (["pixel_values", "media_token_validity_mask"], True, True, False, None),
+        (["pixel_values"], True, False, False, None),
+        (["input_ids"], False, True, False, None),
+        ([], True, True, False, None),
+    ],
+    ids=[
+        "legacy-media",
+        "multiple-loaders",
+        "current-media",
+        "regenerate",
+        "text",
+        "empty",
+    ],
+)
+def test_forest_media_replay_compatibility(
+    tmp_path: Path,
+    fields: list[str],
+    multimodal: bool,
+    retain: bool,
+    multiple: bool,
+    error: str | None,
+) -> None:
+    config = _actor_master_config(
+        tmp_path,
+        token_capture_enabled=True,
+        buffer_checkpoint=True,
+        load_replay_buffer=retain,
+    )
+    config.token_capture.forest = ForestConfig(enabled=True)
+    groups = []
+    if fields:
+        meta = KVBatchMeta(
+            partition_id=_PARTITION_ID,
+            task_name=None,
+            sample_ids=["g0-0", "g0-1"],
+            fields=fields,
+        )
+        groups.append({"group_id": "g0", "target_step": 1, "meta": meta})
+    torch.save({"groups": groups}, tmp_path / REPLAY_BUFFER_METADATA_FILENAME)
+    metadata = _data_plane_checkpoint_metadata(
+        group_count=len(groups), sampler_name="windowed"
+    )
+    metadata.update(
+        rollout_recovery_schema_version=ROLLOUT_RECOVERY_SCHEMA_VERSION,
+        rollout_recovery_payload_sha256="digest",
+        forest_training=True,
+        forest_execution_row_multiple=1,
+    )
+    args = _make_actor_args(
+        last_checkpoint_path=str(tmp_path),
+        data_plane_checkpoint_metadata=metadata,
+        dataloader=MagicMock(spec=MultipleDataloaderWrapper)
+        if multiple
+        else _FakeDataloader(),
+        tq_buffer=_FakeTQBuffer(load_return=len(groups)),
+        dp_client=_FakeDPClient(sample_ids=["g0-0", "g0-1"] if groups else []),
+    )
+    args.partition_includes_multimodal_fields = multimodal
+    actor = _ACTOR_CLS(config, args, SetupTimingMetrics())
+    try:
+        restore = actor._rollout_restorer._restore_replay_buffer
+        if error:
+            with pytest.raises(
+                ValueError, match="g0.*media_token_validity_mask"
+            ) as exc:
+                asyncio.run(restore())
+            assert error in str(exc.value)
+            if multiple:
+                assert "load_replay_buffer=false" not in str(exc.value)
+        else:
+            assert asyncio.run(restore()) == (len(groups) if retain else 0)
+            assert actor._rollout_restorer._groups_to_regenerate == (
+                [] if retain else groups
+            )
+    finally:
+        actor._checkpointer.shutdown()
+
+
+@pytest.mark.parametrize(
     ("metadata", "mode", "error"),
     [
         ({"rollout_recovery_schema_version": 3}, False, None),

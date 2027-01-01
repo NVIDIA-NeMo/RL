@@ -2353,7 +2353,8 @@ def test_text_only_forest_keeps_pinned_media_columns(dp):
         RolloutSelection,
     )
 
-    record, _ = stage(dp, engine_prompt([10, 11], []))
+    # An image token ID generated as text must not become a media position.
+    record, _ = stage(dp, engine_prompt([10, 11], []), generation_token_ids=(18, 2))
     result = finalizer(dp).finalize_group(
         "g",
         ["r0"],
@@ -2370,6 +2371,10 @@ def test_text_only_forest_keeps_pinned_media_columns(dp):
     assert result.valid_row_count == 1
     assert result.meta.sample_ids == ["g_g0_s0"]
     fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
+    mask = fields["media_token_validity_mask"]
+    assert mask.shape == fields["input_ids"].shape
+    assert mask.dtype == torch.bool
+    assert not mask.any()
     # The in-memory plane stacks equal-length empty wire rows into a rectangle.
     # The shape tags still preserve every row's zero-patch geometry for TQ.
     for field, shape in (

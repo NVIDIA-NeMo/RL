@@ -81,18 +81,17 @@ def task_id(row: dict[str, Any]) -> str:
     value = osworld_task(row).get("id")
     if not isinstance(value, str) or not value.strip():
         raise ValueError("OSWorld row has no non-empty OSWorld task id")
-    # Gym prefers any truthy task_id, including whitespace, over the nested ID.
+    # Gym prefers any truthy task_id, including whitespace, in both export formats.
     metadata = row["verifier_metadata"]
-    if "osworld_task" in metadata:
-        for key in ("task_id", "id"):
-            other = metadata.get(key)
-            if key == "id" and (not isinstance(other, str) or not other.strip()):
-                continue
-            if other and other != value:
-                raise ValueError(
-                    f"Conflicting OSWorld task ids: verifier_metadata.{key}={other!r} "
-                    f"and osworld_task.id={value!r}"
-                )
+    for key in ("task_id", "id"):
+        other = metadata.get(key)
+        if key == "id" and (not isinstance(other, str) or not other.strip()):
+            continue
+        if other and other != value:
+            raise ValueError(
+                f"Conflicting OSWorld task ids: verifier_metadata.{key}={other!r} "
+                f"and task id={value!r}"
+            )
     return value
 
 

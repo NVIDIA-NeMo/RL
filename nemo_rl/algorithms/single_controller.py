@@ -911,6 +911,10 @@ class SingleControllerActor:
         self._rollout_snapshots, self._rollout_restorer = (
             self._build_rollout_checkpointing(
                 bootstrap_identity=actor_args.bootstrap_identity,
+                capture_media=(
+                    master_config.token_capture.enabled
+                    and actor_args.partition_includes_multimodal_fields
+                ),
                 resume=ResumeSource(
                     path=actor_args.last_checkpoint_path,
                     from_rollout_snapshot=actor_args.restored_from_rollout_snapshot,
@@ -1391,6 +1395,7 @@ class SingleControllerActor:
         self,
         *,
         bootstrap_identity: Optional[BootstrapCompatibilityIdentity],
+        capture_media: bool,
         resume: ResumeSource,
     ) -> tuple[RolloutSnapshotter, RolloutRestorer]:
         """Build the rollout snapshotter and restorer, which share the controller's parts."""
@@ -1426,6 +1431,7 @@ class SingleControllerActor:
             rollout_parts,
             algo_cfg=self._algo_cfg,
             buffer_capacity=self._buffer_capacity,
+            capture_media=capture_media,
             resume=resume,
         )
         return snapshots, restorer

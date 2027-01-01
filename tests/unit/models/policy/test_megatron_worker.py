@@ -4204,6 +4204,8 @@ def test_worker_initialization_preserves_only_restored_rng(
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     worker = MagicMock()
     worker._get_model_config.return_value.mtp_num_layers = None
+    require_resume = load_rng and not finetune and optimizer_path is None
+    resume_options = {"require_resume": True} if require_resume else {}
     with torch.random.fork_rng(devices=[]):
         torch.set_rng_state(torch.Generator().manual_seed(123).get_state())
         before = torch.get_rng_state().clone()
@@ -4224,9 +4226,12 @@ def test_worker_initialization_preserves_only_restored_rng(
             optimizer_path=optimizer_path,
             init_reference_model=init_reference_model,
             worker_sharding_annotations=None,
+            **resume_options,
         )
         restored = load_rng and not finetune
         assert torch.equal(torch.get_rng_state(), before if restored else consumed)
+    setup_kwargs = namespace["setup_model_and_optimizer"].call_args.kwargs
+    assert setup_kwargs.get("require_resume", False) is require_resume
     assert preserve_rng.call_count == int(restored)
     assert namespace["setup_reference_model_state"].call_count == int(
         init_reference_model

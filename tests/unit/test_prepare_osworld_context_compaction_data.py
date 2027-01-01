@@ -214,13 +214,21 @@ def test_prepare_rows_preserves_canonical_gym_metadata():
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
-    [("task_id", "different"), ("task_id", "   "), ("task_id", 7), ("id", "different")],
+    ("wrapped", "field", "value"),
+    [
+        (False, "task_id", "different"),
+        (True, "task_id", "different"),
+        (True, "task_id", "   "),
+        (True, "task_id", 7),
+        (True, "id", "different"),
+    ],
 )
 def test_read_jsonl_rejects_conflicting_task_ids(
-    tmp_path: Path, field: str, value: object
+    tmp_path: Path, wrapped: bool, field: str, value: object
 ) -> None:
-    row = _row("task-8", osworld_task={"id": "task-8"})
+    row = _row("task-8")
+    if wrapped:
+        row["verifier_metadata"]["osworld_task"] = {"id": "task-8"}
     row["verifier_metadata"][field] = value
     path = tmp_path / "tasks.jsonl"
     path.write_text(json.dumps(row) + "\n")

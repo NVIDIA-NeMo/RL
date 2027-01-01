@@ -179,6 +179,7 @@ class RolloutRestorer(_UsesRolloutParts):
         *,
         algo_cfg: Any,
         buffer_capacity: asyncio.Semaphore,
+        capture_media: bool,
         resume: ResumeSource,
     ) -> None:
         """Store the parts restore reads and rebuilds.
@@ -188,11 +189,13 @@ class RolloutRestorer(_UsesRolloutParts):
             algo_cfg: The algorithm config; restore reads its prompt-group shape.
             buffer_capacity: Replay-capacity permits; restore takes one per
                 restored group.
+            capture_media: Whether fresh groups publish captured media columns.
             resume: What setup restored from, which restore continues.
         """
         super().__init__(parts)
         self._algo_cfg = algo_cfg
         self._buffer_capacity = buffer_capacity
+        self._capture_media = capture_media
         self._resume = resume
         # Restore fills these: replay groups it discarded and queued for fresh
         # generation, and whether only ledger-recorded dispatch can launch them.
@@ -403,6 +406,25 @@ class RolloutRestorer(_UsesRolloutParts):
                 flush=True,
             )
             return 0
+
+        if self._capture_media and self._master_config.token_capture.forest.enabled:
+            # The sampler may mix replay and fresh rows in one policy read.
+            # Token IDs alone cannot distinguish image positions from generated text.
+            for group in groups:
+                fields = group["meta"].fields or ()
+                if (
+                    "pixel_values" in fields
+                    and "media_token_validity_mask" not in fields
+                ):
+                    recovery = (
+                        "Use a compatible checkpoint or start a fresh run."
+                        if isinstance(self._dataloader, MultipleDataloaderWrapper)
+                        else "Set checkpointing.load_replay_buffer=false to regenerate buffered prompts."
+                    )
+                    raise ValueError(
+                        f"Forest replay group {group['group_id']!r} has packed images "
+                        f"but no media_token_validity_mask. {recovery}"
+                    )
 
         if isinstance(self._sampler, QueueRecycleSampler):
             # Prefetched claims bypass the next live dequeue. Check their saved
