@@ -90,6 +90,9 @@ def test_compute_distributed_selected_logprobs(monkeypatch):
 
 def test_compute_distributed_selected_logprobs_without_output_reduce(monkeypatch):
     """The caller can own the final selected-logprob reduction."""
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
     reduce_ops = []
 
     def fake_all_reduce(tensor, *, op, group):
@@ -122,6 +125,9 @@ def test_compute_distributed_selected_logprobs_without_output_reduce(monkeypatch
 
 def test_compute_distributed_selected_logprobs_tp_shards(monkeypatch):
     """TP-local selected values reduce to full-vocabulary token logprobs."""
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
     torch.manual_seed(123)
     full_logits = torch.randn(2, 5, 12, dtype=torch.float32)
     target = torch.randint(0, full_logits.shape[-1], (2, 5))
@@ -2045,6 +2051,9 @@ def test_student_teacher_reduction_normalizes_both_sides_across_tp(monkeypatch):
     wrong at TP>1, because the teacher's softmax denominator would then only
     span this rank's vocabulary shard. Assert the collective trace instead.
     """
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
     plain_ops: list[object] = []
     autograd_ops: list[object] = []
 
@@ -2089,6 +2098,9 @@ def test_student_teacher_backward_reduces_the_normalizer_across_tp(monkeypatch):
     that forgot the SUM all-reduce on ``L`` would be exact at TP=1 and silently
     wrong at TP>1 -- the same blind spot, one call later.
     """
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group=None: 2)
+
     plain_ops: list[object] = []
     autograd_ops: list[object] = []
 
