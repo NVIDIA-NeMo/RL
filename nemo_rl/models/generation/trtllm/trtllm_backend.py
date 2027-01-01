@@ -337,6 +337,11 @@ class NcclExtension(WorkerExtension):
     # ------------------------------------------------------------------ #
     #  Per-bucket reload shared by the collective and nccl_reshard paths
     # ------------------------------------------------------------------ #
+    def finish_weight_update(self) -> None:
+        super().finish_weight_update()
+        # Off for load_format="dummy"; upstream re-enables it only in update_weights().
+        self.engine.sampler.fail_nonfinite_logits = True
+
     def _finish_refit(self, recompute_kv: bool) -> None:
         """Finalize a refit inside control_action."""
         self.finalize_weight_update()

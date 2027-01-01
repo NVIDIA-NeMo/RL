@@ -41,7 +41,6 @@ from nemo_rl.models.generation.disagg_layout import (
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.interfaces import DisaggConfig
 from nemo_rl.models.generation.trtllm.config import (
-    requires_kv_cache_manager_v1,
     resolve_role_overrides,
     role_engine_config,
 )
@@ -744,35 +743,6 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     f"moe_expert_parallel_size ({moe_ep}) = {product} must equal "
                     f"tensor_parallel_size ({engine_tp})."
                 )
-
-        # in-flight weight updates
-        if requires_kv_cache_manager_v1(engine):
-            kv_cache = kwargs.get("kv_cache_config")
-            if isinstance(kv_cache, dict):
-                use_v2 = kv_cache.get("use_kv_cache_manager_v2")
-                if use_v2 is not None and use_v2 is not False:
-                    raise ValueError(
-                        f"TRT-LLM in-flight weight updates do not support "
-                        f"kv_cache_config.use_kv_cache_manager_v2={use_v2!r} "
-                        f"({label}). KV cache manager V2 asserts zero open KV caches "
-                        f"in clear_reusable_blocks() during weight refit; omit "
-                        f"use_kv_cache_manager_v2 or set it to False."
-                    )
-
-            # disaggregated cache transfer
-            if disagg_enabled:
-                transceiver = kwargs.get("cache_transceiver_config")
-                if isinstance(transceiver, dict):
-                    runtime = transceiver.get("transceiver_runtime")
-                    if runtime is not None and runtime != "CPP":
-                        raise ValueError(
-                            f"TRT-LLM PD disaggregation with in-flight weight updates "
-                            f"does not support "
-                            f"cache_transceiver_config.transceiver_runtime={runtime!r} "
-                            f"({label}). Disaggregated engines use KV cache manager V1, "
-                            f"which requires transceiver_runtime='CPP'; omit "
-                            f"transceiver_runtime or set it to 'CPP'."
-                        )
 
 
 def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
