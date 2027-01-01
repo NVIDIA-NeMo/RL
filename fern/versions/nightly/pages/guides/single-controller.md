@@ -726,7 +726,9 @@ Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchrono
 
 The [LLM performance recipes](https://github.com/NVIDIA-NeMo/RL/tree/main/examples/configs/recipes/llm/performance) with `single-controller-streaming4` in the name use Megatron training and a separate vLLM pool. Each optimizer update splits the prompt batch into four equal chunks. The policy trains while the drafter stays fixed. The `in_order` sampler allows one version of lookahead for `1off` and eight for `8off`.
 
-Start a [Ray cluster](/environment-start/cluster#interactive-launching) on four nodes with four GB200 GPUs each. In the interactive Slurm example, set `NUM_ACTOR_NODES=4` and export `GPUS_PER_NODE=4` before submitting. Request `--gres=gpu:4` where GPU GRES is enabled. On clusters with block topology, use `--segment=2` to match the recipe. Run the control and drafter separately from the repository root on the Ray head node.
+Start a [Ray cluster](/environment-start/cluster#interactive-launching) on four nodes with four GB200 GPUs each. In the interactive Slurm example, set `NUM_ACTOR_NODES=4` and export `GPUS_PER_NODE=4` before submitting. Request `--gres=gpu:4` where GPU GRES is enabled. On clusters with block topology, use `--segment=2` to match the recipe.
+
+Run the control and drafter separately from the repository root on the Ray head node. If you run both commands in one allocation, request `--time=3:00:00` to allow 90 minutes per run.
 
 ```bash
 recipes=examples/configs/recipes/llm/performance
