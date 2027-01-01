@@ -161,6 +161,17 @@ def _refresh_hpc_modules_after_layerwise_reload(model: torch.nn.Module) -> None:
             module.process_weights_after_loading(model)
 
 
+def _refresh_residual_gate_coefficients(model: torch.nn.Module) -> None:
+    """Recompute the residual coefficients vLLM Muse Spark caches from its gate weights.
+
+    vLLM's layerwise finalizer skips the model-level hook that computes them.
+    """
+    for module in model.modules():
+        materialize = getattr(module, "materialize_coefficients", None)
+        if callable(materialize):
+            materialize()
+
+
 def _unquantized_flashinfer_trtllm_modules(
     model: torch.nn.Module,
 ) -> list[torch.nn.Module]:
@@ -1900,6 +1911,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             model, reloaded_module_ids
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
+                    _refresh_residual_gate_coefficients(model)
                     self._maybe_process_draft_after_loading(
                         process_weights_after_loading
                     )
