@@ -25,8 +25,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import create_sampler
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
-    resolve_grpo_chunk_alignment,
-    validate_automodel_grpo_chunk_alignment,
+    resolve_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
@@ -456,10 +455,10 @@ def test_dynamic_requires_logprob_budget_for_either_pass(
 @pytest.mark.parametrize(
     "prompts,generations,min_groups,error",
     [
-        (8, 4, 1, None),
+        (8, 4, 1, "min_groups_for_streaming_train"),
         (8, 4, 4, None),
-        (6, 4, 4, "divisible by 4"),
-        (8, 2, 4, "fills the entire step"),
+        (6, 4, 4, "divisible by .*4"),
+        (8, 2, 4, "min_groups_for_streaming_train"),
         (8, 4, 6, "fills the entire step"),
     ],
 )
@@ -478,11 +477,9 @@ def test_streaming_aligns_whole_prompt_groups(
     master = MasterConfig(**config)
     if error:
         with pytest.raises(ValueError, match=error):
-            resolve_grpo_chunk_alignment(master, policy_dp=16)
-            validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
+            resolve_chunk_alignment(master, policy_dp=16)
     else:
-        assert resolve_grpo_chunk_alignment(master, policy_dp=16) == 4
-        validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
+        assert resolve_chunk_alignment(master, policy_dp=16) == (4, 2)
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])

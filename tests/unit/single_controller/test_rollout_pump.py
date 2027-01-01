@@ -1321,7 +1321,7 @@ class TestALostGroupDoesNotStallTheGate:
         ctrl._async_cfg = SimpleNamespace(
             rollout_failure=SimpleNamespace(min_step_batch_fraction=0.5)
         )
-        ctrl._grpo_group_multiple = 1
+        ctrl._group_multiple = 1
         return ctrl
 
     @pytest.mark.parametrize(
@@ -1394,7 +1394,7 @@ class TestTargetGroupsForStep:
         )
         ctrl._rollout_runtime.batch_shortfall = dict(shortfall)
         ctrl._dynamic_sampling_enabled = False
-        ctrl._grpo_group_multiple = 1
+        ctrl._group_multiple = 1
         return ctrl
 
     def test_an_untouched_step_waits_for_the_configured_batch(self):
@@ -1431,11 +1431,11 @@ class TestTargetGroupsForStep:
     def test_a_shrunk_step_rounds_down_to_whole_group_multiples(self):
         """18 prompts, 1 dropped, multiple 3: close on 15 if the floor allows it."""
         ctrl = self._controller(18, {0: 1}, fraction=0.8)
-        ctrl._grpo_group_multiple = 3
+        ctrl._group_multiple = 3
         assert ctrl._target_groups_for_step(0) == 15
 
         ctrl = self._controller(18, {0: 1}, fraction=0.9)
-        ctrl._grpo_group_multiple = 3
+        ctrl._group_multiple = 3
         with pytest.raises(RuntimeError, match="so 2 more cannot train"):
             ctrl._target_groups_for_step(0)
 
