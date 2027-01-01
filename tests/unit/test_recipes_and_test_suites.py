@@ -77,7 +77,7 @@ SUITE_BUDGETS = {
     ("nightly", "h100"): SuiteBudget(
         manifest_path=nightly_test_suite_path,
         runs_per_week=7,
-        max_gpu_hours_per_week=34_900,
+        max_gpu_hours_per_week=35_300,
         suggested_room=224,
     ),
     ("nightly", "gb200"): SuiteBudget(

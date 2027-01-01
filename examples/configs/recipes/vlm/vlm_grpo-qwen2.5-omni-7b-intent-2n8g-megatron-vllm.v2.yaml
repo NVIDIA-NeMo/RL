@@ -1,16 +1,31 @@
 defaults: ../../grpo_math_1B_megatron.yaml
 grpo:
+  num_prompts_per_step: 4
   num_generations_per_prompt: 8
-  max_num_steps: 1000
+  max_num_steps: 8000
+  val_period: 80
   val_batch_size: 32
+  async_grpo: null
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_val_prompts: 32
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 checkpointing:
   enabled: true
-  checkpoint_dir: results/vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+  checkpoint_dir: results/vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
   keep_top_k: 10
-  save_period: 20
+  save_period: 160
   checkpoint_must_save_by: 00:03:45:00
+  save_data_plane: true
 policy:
   model_name: Qwen/Qwen2.5-Omni-7B
+  is_vlm: true
   train_global_batch_size: 32
   train_micro_batch_size: 1
   generation_batch_size: 32
@@ -23,7 +38,13 @@ policy:
     enabled: false
   generation:
     max_new_tokens: 1024
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 8
     vllm_cfg:
+      async_engine: true
       skip_tokenizer_init: false
       gpu_memory_utilization: 0.4
       limit_mm_per_prompt:
@@ -40,7 +61,7 @@ policy:
       lr: 1.0e-06
       min_lr: 1.0e-07
     scheduler:
-      lr_warmup_iters: 10
+      lr_warmup_iters: 80
       lr_warmup_init: 1.0e-07
     distributed_data_parallel_config:
       overlap_grad_reduce: false
@@ -72,8 +93,9 @@ logger:
   wandb_enabled: true
   tensorboard_enabled: true
   wandb:
-    name: vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+    name: vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
   swanlab:
-    name: vlm_grpo-qwen2.5-omni-7b-intent-1n8g-megatron.v1
+    name: vlm_grpo-qwen2.5-omni-7b-intent-2n8g-megatron-vllm.v2
 cluster:
   gpus_per_node: 8
+  num_nodes: 2

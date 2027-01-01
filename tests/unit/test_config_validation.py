@@ -285,7 +285,7 @@ def _check_tp_size_accuracy(config_file: str, config: DictConfig) -> None:
 
 def _check_automodel_moe_dispatcher(config_file: str, config: DictConfig) -> None:
     skip_config_files = [
-        "grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml",
+        "grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128.yaml",
     ]
     if os.path.basename(config_file) in skip_config_files:
         pytest.skip(

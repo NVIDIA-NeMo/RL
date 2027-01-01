@@ -89,7 +89,7 @@ uv run examples/run_vlm_grpo.py \
 ### 7B (Qwen2.5-Omni-7B) — `vlm_grpo-qwen2.5-omni-7b-audiomcq-1n8g-megatron.v1.yaml`
 
 ```text
-uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-audiomcq-1n8g-megatron.v1.yaml
+uv run examples/run_single_controller.py --config examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-audiomcq-1n8g-megatron.v1.yaml
 ```
 
 Key hyperparameters (sized for 1 × 8 × H100/H200 80 GB):
@@ -110,7 +110,7 @@ Key hyperparameters (sized for 1 × 8 × H100/H200 80 GB):
 For a quick smoke run that exercises the dataset and processor plumbing without committing to a long run:
 
 ```text
-uv run --no-sync examples/run_vlm_grpo.py \
+uv run --no-sync examples/run_single_controller.py \
     --config examples/configs/recipes/vlm/vlm_grpo-qwen2.5-omni-7b-audiomcq-1n8g-megatron.v1.yaml \
     grpo.max_num_steps=2 \
     checkpointing.enabled=false \

@@ -6,7 +6,7 @@ source "$SCRIPT_DIR/common.env"
 # ===== BEGIN CONFIG =====
 NUM_NODES=4
 GPUS_PER_NODE=4
-SEGMENT_SIZE=4  # Keep the 16 HybridEP ranks within one NVLink domain.
+SEGMENT_SIZE=2  # Keep the 8 HybridEP ranks within one NVLink domain.
 STEPS_PER_RUN=2
 MAX_STEPS=2
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))
@@ -17,7 +17,7 @@ SNAPSHOT_MEGATRON_BRIDGE=1
 exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
-uv run --no-sync examples/run_grpo.py \
+uv run --no-sync examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
     grpo.val_at_start=true \
@@ -34,6 +34,8 @@ uv run --no-sync examples/run_grpo.py \
     logger.tensorboard_enabled=True \
     checkpointing.enabled=True \
     checkpointing.checkpoint_dir="$CKPT_DIR" \
+    ++async_rl.log_full_train_data=true \
+    ++async_rl.debug_writer.target=json \
     "$@" \
     2>&1 | tee "$RUN_LOG"
 

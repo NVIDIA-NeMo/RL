@@ -1,6 +1,7 @@
 defaults: ../../grpo_math_1B.yaml
 grpo:
-  batch_multiplier: 4
+  async_grpo: null
+  num_prompts_per_step: 16
   max_num_epochs: 100
   max_num_steps: 1000
   normalize_rewards: false
@@ -27,10 +28,11 @@ loss_fn:
   ratio_clip_max: 0.28
   ratio_clip_c: 10
 checkpointing:
-  checkpoint_dir: results/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128
+  checkpoint_dir: results/grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128
   keep_top_k: 1
   save_period: 2
   checkpoint_must_save_by: 00:03:45:00
+  save_data_plane: true
 policy:
   model_name: deepseek-ai/DeepSeek-V4-Flash-0731
   refit_buffer_size_gb: 1
@@ -42,6 +44,7 @@ policy:
   hf_config_overrides:
     num_nextn_predict_layers: 0
     expert_dtype: fp8
+  train_global_batch_size: 256
   train_micro_batch_size: 1
   logprob_batch_size: 1
   max_total_sequence_length: 3072
@@ -68,6 +71,10 @@ policy:
     context_parallel_size: 8
     expert_parallel_size: 128
     activation_checkpointing: true
+    env_vars:
+      NRL_REFIT_NUM_BUFFERS: '1'
+      NRL_REFIT_BUFFER_MEMORY_RATIO: '0.01'
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
     moe_parallelizer:
       ignore_router_for_ac: true
       reshard_after_forward: false
@@ -85,15 +92,15 @@ policy:
         enable_fsdp_optimizations: true
   sequence_packing:
     enabled: false
-  dynamic_batching:
-    enabled: true
   generation:
     max_new_tokens: 2048
     vllm_cfg:
+      async_engine: true
       precision: fp8
       kv_cache_dtype: fp8_ds_mla
       env_vars:
         VLLM_USE_DEEP_GEMM_E8M0: '1'
+        NRL_REFIT_BUFFER_MEMORY_RATIO: '0.01'
       use_deep_gemm: true
       pow2_weight_scaling_factors: true
       tensor_parallel_size: 8
@@ -103,6 +110,11 @@ policy:
       tokenizer_mode: deepseek_v4
       attention_config:
         backend: FLASHMLA_SPARSE_DSV4
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 4
+        gpus_per_node: 8
 data:
   max_input_seq_length: 1024
   train:
@@ -122,7 +134,18 @@ logger:
   num_train_samples_to_print: 2
   wandb:
     project: nemo-rl
-    name: grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128
+    name: grpo-deepseek-v4-flash-0731-20n8g-automodel-vllm-cp8ep128
 cluster:
   gpus_per_node: 8
-  num_nodes: 16
+  num_nodes: 20
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_inflight_val_prompts: 32
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
