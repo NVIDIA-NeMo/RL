@@ -1,0 +1,20 @@
+defaults: grpo-qwen3-8b-2n4g-megatron-swe1.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-8b-2n4g-megatron-swe1-dflash
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: z-lab/Qwen3-8B-DFlash-b16
+        revision: 9b41424b7109f9c5413454f481b09a82b85333f4  # pragma: allowlist secret
+        num_speculative_tokens: 5
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-qwen3-8b-2n4g-megatron-swe1-dflash
+  wandb:
+    name: grpo-qwen3-8b-2n4g-megatron-swe1-dflash
