@@ -123,7 +123,7 @@ dependencies = [
   # libcudart.so.12), which breaks on cu13 containers. Upstream now also
   # publishes a cu13 variant as a separate distribution name
   # `mooncake-transfer-engine-cuda13` (same `mooncake/` import namespace,
-  # store.so linked against libcudart.so.13). Resolve from PyPI rather
+  # store extension linked against libcudart.so.13). Resolve from PyPI rather
   # than the GitHub release URL — the wheel is byte-identical (verified
   # sha256), and PyPI's CDN is far more reliable than github releases
   # from compute nodes.
@@ -131,12 +131,9 @@ dependencies = [
   # build-container runner is aarch64 (uv reports aarch64-unknown-linux-gnu),
   # so the marker must include aarch64 — otherwise mooncake is silently
   # excluded from the resolution during the Docker build.
-  # NOTE: 0.3.13.post1 is the latest release on PyPI as of this bump, but still
-  # vendors golang.org/x/net v0.55.0 (confirmed via strings on libetcd_wrapper.so) --
-  # one version behind the fix for a known dependency vulnerability. This bump
-  # narrows the gap (v0.48.0 -> v0.55.0) but does not fully close it; re-check
-  # when a newer release ships.
-  "mooncake-transfer-engine-cuda13==0.3.13.post1 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  # NOTE: the 0.3.14 wheel bundles its own OpenSSL 1.1.1k, zeromq, libsodium,
+  # openpgm and libunwind; docker/install_mooncake.sh does not rebuild them.
+  "mooncake-transfer-engine-cuda13==0.3.14 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 # NeMo RL's vLLM plugin. vLLM calls register() in every process it starts, including the
@@ -325,11 +322,11 @@ mcore = [
 # without compiling (prepare_metadata_for_build_wheel returns static metadata).
 # The actual ~60-min wheel build is triggered by `uv sync --extra trtllm`.
 trtllm = [
-  # v1.4.0rc6's requirements.txt needs torch>=2.15.0a0,<=2.15.0 (cu132) and triton==3.9.0.
+  # v1.4.0rc8's requirements.txt needs torch>=2.15.0a0,<=2.15.0 (cu132) and triton==3.9.0.
   "torch==2.15.0",
   "torchvision==0.29.1",
   "triton==3.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-  "tensorrt-llm==1.4.0rc6",
+  "tensorrt-llm==1.4.0rc8",
   "transformers==5.5.4",
   "tilelang==0.1.13; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
@@ -409,7 +406,7 @@ nemo_run = { git = "https://github.com/NVIDIA-NeMo/Run", rev = "414f0077c648fde2
 nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "4d045c03186b90afdc815db46b671f6a21bc7e98" }
 sglang = { git = "https://github.com/sgl-project/sglang.git", rev = "3003d70f680d41c59d1b7acbf65cb47795dfd19e", subdirectory = "python" }
 # torch/torchvision/triton come from pytorch-cu130 for existing backends (2.11-2.14).
-# TRT-LLM 1.4.0rc6 requires torch 2.15.0+cu132 / triton 3.9.0; direct wheel URLs are
+# TRT-LLM 1.4.0rc8 requires torch 2.15.0+cu132 / triton 3.9.0; direct wheel URLs are
 # used for the trtllm extra because Automodel pins torch to pytorch-cu130 globally.
 torch = [
   { url = "https://download-r2.pytorch.org/whl/cu132/torch-2.15.0%2Bcu132-cp313-cp313-manylinux_2_28_aarch64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },

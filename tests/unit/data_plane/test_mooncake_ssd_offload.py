@@ -509,7 +509,8 @@ def test_copied_mooncake_names_exist_in_the_installed_mooncake() -> None:
     spec = importlib.util.find_spec("mooncake")
     assert spec is not None, "mooncake is a core dependency on Linux"
     root = Path(spec.submodule_search_locations[0])
-    store = (root / "store.so").read_bytes()  # the client reads the env vars
+    (store_path,) = root.glob("_store.*.so")
+    store = store_path.read_bytes()  # the client reads the env vars
     master = (root / "mooncake_master").read_bytes()  # flags and /metrics
 
     for name in offload.REQUIRED_ENV:

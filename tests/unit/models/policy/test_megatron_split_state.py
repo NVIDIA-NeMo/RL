@@ -2225,6 +2225,12 @@ class TestPauseTrainStepWithOffloading:
             for buffer in buffers:
                 buffer.param_data = None
         expected = [buffer.grad_data.clone() for buffer in buffers]
+
+        def assert_nothing_moved(**_kwargs: Any) -> None:
+            assert all(buffer.calls == [] for buffer in buffers)
+            w.move_optimizer.assert_not_called()
+
+        w.finalize_async_save.side_effect = assert_nothing_moved
         with patch(f"{WORKER_MOD}.DistributedDataParallel", type(w.model)):
             if expected_error is not None:
                 with pytest.raises(ValueError, match=expected_error):
@@ -2242,7 +2248,7 @@ class TestPauseTrainStepWithOffloading:
             w.model.eval.assert_not_called()
             w.move_optimizer.assert_not_called()
         else:
-            w.finalize_async_save.assert_called_once()
+            w.finalize_async_save.assert_called_once_with(release_cuda_cache=True)
             w.model.eval.assert_called_once()
             w.move_optimizer.assert_called_once_with("cpu")
 
