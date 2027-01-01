@@ -27,6 +27,7 @@ from torch.distributed._tensor import Shard
 
 from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.config.utils import is_speculator_type
+from nemo_rl.models.generation.vllm import spec_decode_cudagraphs
 from nemo_rl.models.generation.vllm.checkpoint_engine import (
     VllmCheckpointEngineMixin,
     preinit_nixl_from_vllm_config,
@@ -1027,6 +1028,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def report_node_hostname(self) -> str:
         """Return the host shared by worker processes on this node."""
         return socket.gethostname()
+
+    def report_cudagraph_modes(self) -> dict[str, str]:
+        """Return the CUDA-graph modes of this worker's target and drafter."""
+        return spec_decode_cudagraphs.report_cudagraph_modes(self.model_runner)
 
     def get_zmq_address(self):
         """Get the ZMQ address for the current device."""

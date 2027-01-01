@@ -56,6 +56,10 @@ from nemo_rl.models.generation.vllm.output_limits import (
     per_request_output_limits,
 )
 from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
+from nemo_rl.models.generation.vllm.spec_decode_cudagraphs import (
+    log_spec_decode_cudagraph_modes,
+    speculative_decoding_configured,
+)
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
@@ -1108,6 +1112,10 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                         "generation.nvfp4_pertoken_rollout selected no "
                         "RoutedExperts targets across the vLLM model"
                     )
+            if speculative_decoding_configured(self.cfg.get("vllm_kwargs")):
+                log_spec_decode_cudagraph_modes(
+                    self.llm.collective_rpc("report_cudagraph_modes", args=tuple())
+                )
         self.vllm_device_ids = self.report_device_id()
         if self._mtp_speculative_enabled:
             self.llm.collective_rpc(
