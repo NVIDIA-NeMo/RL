@@ -2210,8 +2210,10 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
             self.finalize = SimpleNamespace(remote=self._remote)
 
         async def _remote(self, request: Any) -> FinalizedGroup:
-            del request
-            return next(results)
+            result = next(results)
+            # Like RolloutReassemblerActor.finalize.
+            result.cleanup = request.cleanup
+            return result
 
     actor = _ResultActor()
 

@@ -202,6 +202,14 @@ class _LogicalRows:
     owner_truncated: dict[int, bool] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class FinalizationCleanup:
+    """Canonical rows and staging keys a group owns until its commit."""
+
+    sample_ids: tuple[str, ...]
+    staging_keys: tuple[str, ...]
+
+
 @dataclass
 class FinalizedGroup:
     """What ``finalize_group`` hands back for ``commit_finalized``."""
@@ -243,6 +251,9 @@ class FinalizedGroup:
     # Each trained call's (model call ID, weight version it began on, tokens it
     # generated), across the group's verified rollouts; empty when dropped.
     call_versions: list[tuple[str, int, int]] = field(default_factory=list)
+    # What the controller clears if it does not commit the group. The finalizer
+    # actor sets it, because planning Forest rows needs Gym.
+    cleanup: Optional[FinalizationCleanup] = None
     # The controller-set zero-variance verdict. The reassembler ships the raw
     # reward flags above; the controller classifies the group once (via
     # RolloutManager, which owns the voting settings) and fills this in before

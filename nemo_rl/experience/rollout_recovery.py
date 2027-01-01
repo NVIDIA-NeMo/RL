@@ -608,6 +608,22 @@ def _new_attempt() -> RolloutAttemptRecord:
     )
 
 
+def _capture_staging_key(capture_key: str, model_call_id: str) -> str:
+    """Gym's default staging key for one captured call.
+
+    The controller venv may not install the nemo_gym extra. Without Gym this
+    builds the same key, with the same check for empty values.
+    """
+    try:
+        # Deferred: nemo_gym is an optional extra.
+        from nemo_gym.token_id_capture.staging.records import staging_key
+    except ModuleNotFoundError:
+        if not capture_key or not model_call_id:
+            raise ValueError("capture_key and model_call_id must be non-empty")
+        return f"{capture_key}/{model_call_id}"
+    return staging_key(capture_key, model_call_id)
+
+
 def _receipt_staging_keys(receipt: Optional[dict[str, Any]]) -> list[str]:
     """Validate a terminal Gate receipt and return its ordered staging keys."""
     if receipt is None:
@@ -629,7 +645,7 @@ def _receipt_staging_keys(receipt: Optional[dict[str, Any]]) -> list[str]:
                 "staging_key values"
             )
         staging_keys.append(entry["staging_key"])
-    owner = receipt.get("capture_key")
+    owner = receipt.get("capture_key", "")
     if not pending.issubset(receipt.get("attempted_call_ids", [])) or any(
         entry.get("model_call_id") in pending for entry in manifest
     ):
@@ -641,10 +657,7 @@ def _receipt_staging_keys(receipt: Optional[dict[str, Any]]) -> list[str]:
         # still write them; leave those rows for staging-partition teardown,
         # as on the existing abandoned-dispatch path.
         if call_id not in pending:
-            # Gym is optional for legacy receipts without attempted call IDs.
-            from nemo_gym.token_id_capture.staging.records import staging_key
-
-            staging_keys.append(staging_key(owner, call_id))
+            staging_keys.append(_capture_staging_key(owner, call_id))
     return list(dict.fromkeys(staging_keys))
 
 
@@ -660,6 +673,8 @@ def _owned_staging_key(
     ledger checks raw dicts, so plain namespaces stand in for Gym's models.
     Returns None when Gym refuses the stamp.
     """
+    if source_capture_key is None:
+        return _capture_staging_key(owner, model_call_id)
     from types import SimpleNamespace
 
     from nemo_gym.token_id_capture.staging.rebuild import (
