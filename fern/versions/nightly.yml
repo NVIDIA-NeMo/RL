@@ -90,219 +90,237 @@ navigation:
     slug: e2e-examples
   - section: Guides
     contents:
-    - page: Add New Models
-      path: ./nightly/pages/adding-new-models.md
-      slug: adding-new-models
-    - page: Supervised Fine-Tuning in NeMo RL
-      path: ./nightly/pages/guides/sft.md
-      slug: sft
-    - page: Direct Preference Optimization in NeMo RL
-      path: ./nightly/pages/guides/dpo.md
-      slug: dpo
-    - page: Nemotron Omni MPO
-      path: ./nightly/pages/guides/nemotron-omni-mpo.md
-      slug: nemotron-omni-mpo
-    - page: An in-depth Walkthrough of DAPO in NeMo RL
-      path: ./nightly/pages/guides/dapo.md
-      slug: dapo
-    - page: LoRA (Low-Rank Adaptation)
-      path: ./nightly/pages/guides/lora.md
-      slug: lora
-    - page: An in-depth Walkthrough of CISPO in NeMo RL
-      path: ./nightly/pages/guides/cispo.md
-      slug: cispo
-    - page: An In-Depth Walkthrough of ProRLv2 in NeMo RL
-      path: ./nightly/pages/guides/prorlv2.md
-      slug: prorlv2
-    - page: Two-Stage SWE RL for Qwen3-30B-A3B-Thinking
-      path: ./nightly/pages/guides/swe-rl-qwen3.md
-      slug: swe-rl-qwen3
-    - page: An In-depth Walkthrough of GRPO in NeMo RL
-      path: ./nightly/pages/guides/grpo.md
-      slug: grpo
-    - page: Score Centering
-      path: ./nightly/pages/guides/score-centering.md
-      slug: score-centering
-    - page: Length Penalties for GRPO (NeMo-Gym)
-      path: ./nightly/pages/guides/length-penalty.md
-      slug: length-penalty
-    - page: An In-Depth Walkthrough of PPO in NeMo RL
-      path: ./nightly/pages/guides/ppo.md
-      slug: ppo
-    - page: GRPO on DeepScaler
-      path: ./nightly/pages/guides/grpo-deepscaler.md
-      slug: grpo-deepscaler
-    - page: Solve a Sliding Puzzle Using GRPO
-      path: ./nightly/pages/guides/grpo-sliding-puzzle.md
-      slug: grpo-sliding-puzzle
-    - page: Audio Post-training with NeMo RL
-      path: ./nightly/pages/guides/grpo-audio.md
-      slug: grpo-audio
-    - page: Audio-Visual GRPO with Qwen2.5-Omni-7B
-      path: ./nightly/pages/guides/grpo-audio-visual.md
-      slug: grpo-audio-visual
-    - page: Reward Model Training in NeMo RL
-      path: ./nightly/pages/guides/rm.md
-      slug: rm
-    - page: Environments for GRPO Training
-      path: ./nightly/pages/guides/environments.md
-      slug: environments
-    - page: Multimodal coding with NeMo Gym and Megatron
-      path: ./nightly/pages/guides/mm-coding.md
-      slug: mm-coding
-    - page: DeepSeek-V3
-      path: ./nightly/pages/guides/deepseek.md
-      slug: deepseek
-    - section: Model Guides
-      path: ./nightly/pages/guides/models/index.md
+    - section: GRPO and PPO
+      skip-slug: true
       contents:
-      - section: DeepSeek
-        path: ./nightly/pages/guides/models/deepseek/index.md
+      - page: An In-depth Walkthrough of GRPO in NeMo RL
+        path: ./nightly/pages/guides/grpo.md
+        slug: grpo
+      - page: Score Centering
+        path: ./nightly/pages/guides/score-centering.md
+        slug: score-centering
+      - page: Length Penalties for GRPO (NeMo-Gym)
+        path: ./nightly/pages/guides/length-penalty.md
+        slug: length-penalty
+      - page: GRPO on DeepScaler
+        path: ./nightly/pages/guides/grpo-deepscaler.md
+        slug: grpo-deepscaler
+      - page: Solve a Sliding Puzzle Using GRPO
+        path: ./nightly/pages/guides/grpo-sliding-puzzle.md
+        slug: grpo-sliding-puzzle
+      - page: Audio Post-training with NeMo RL
+        path: ./nightly/pages/guides/grpo-audio.md
+        slug: grpo-audio
+      - page: Audio-Visual GRPO with Qwen2.5-Omni-7B
+        path: ./nightly/pages/guides/grpo-audio-visual.md
+        slug: grpo-audio-visual
+      - page: Two-Stage SWE RL for Qwen3-30B-A3B-Thinking
+        path: ./nightly/pages/guides/swe-rl-qwen3.md
+        slug: swe-rl-qwen3
+      - page: Train with Async GRPO
+        path: ./nightly/pages/guides/async-grpo.md
+        slug: async-grpo
+      - page: An in-depth Walkthrough of DAPO in NeMo RL
+        path: ./nightly/pages/guides/dapo.md
+        slug: dapo
+      - page: An in-depth Walkthrough of CISPO in NeMo RL
+        path: ./nightly/pages/guides/cispo.md
+        slug: cispo
+      - page: An In-Depth Walkthrough of ProRLv2 in NeMo RL
+        path: ./nightly/pages/guides/prorlv2.md
+        slug: prorlv2
+      - page: An In-Depth Walkthrough of PPO in NeMo RL
+        path: ./nightly/pages/guides/ppo.md
+        slug: ppo
+    - section: SFT, DPO, and RM
+      skip-slug: true
+      contents:
+      - page: Supervised Fine-Tuning in NeMo RL
+        path: ./nightly/pages/guides/sft.md
+        slug: sft
+      - page: Direct Preference Optimization in NeMo RL
+        path: ./nightly/pages/guides/dpo.md
+        slug: dpo
+      - page: Nemotron Omni MPO
+        path: ./nightly/pages/guides/nemotron-omni-mpo.md
+        slug: nemotron-omni-mpo
+      - page: Reward Model Training in NeMo RL
+        path: ./nightly/pages/guides/rm.md
+        slug: rm
+    - section: Models
+      skip-slug: true
+      contents:
+      - section: Model Guides
+        path: ./nightly/pages/guides/models/index.md
         contents:
-        - page: DeepSeek V4 Flash
-          path: ./nightly/pages/guides/models/deepseek/deepseek-v4-flash.md
-          slug: deepseek-v4-flash
-        slug: deepseek
-      - section: Flint
-        path: ./nightly/pages/guides/models/flint/index.md
-        contents:
-        - page: Flint 4K GRPO
-          path: ./nightly/pages/guides/models/flint/flint.md
+        - section: DeepSeek
+          path: ./nightly/pages/guides/models/deepseek/index.md
+          contents:
+          - page: DeepSeek V4 Flash
+            path: ./nightly/pages/guides/models/deepseek/deepseek-v4-flash.md
+            slug: deepseek-v4-flash
+          slug: deepseek
+        - section: Flint
+          path: ./nightly/pages/guides/models/flint/index.md
+          contents:
+          - page: Flint 4K GRPO
+            path: ./nightly/pages/guides/models/flint/flint.md
+            slug: flint
           slug: flint
-        slug: flint
-      - section: GLM
-        path: ./nightly/pages/guides/models/glm/index.md
-        contents:
-        - page: GLM-5.1 and GLM-5.2
-          path: ./nightly/pages/guides/models/glm/glm5.md
-          slug: glm5
-        - page: GLM-5.3-Flash
-          path: ./nightly/pages/guides/models/glm/glm5-3-flash.md
-          slug: glm5-3-flash
-        slug: glm
-      - section: Gemma
-        path: ./nightly/pages/guides/models/gemma/index.md
-        contents:
-        - page: Gemma 4
-          path: ./nightly/pages/guides/models/gemma/gemma4.md
-          slug: gemma4
-        slug: gemma
-      - section: MiniMax
-        path: ./nightly/pages/guides/models/minimax/index.md
-        contents:
-        - page: MiniMax-M3
-          path: ./nightly/pages/guides/models/minimax/minimax-m3.md
-          slug: minimax-m3
-        - page: MiniMax-M3.1-Flash
-          path: ./nightly/pages/guides/models/minimax/minimax-m3-1-flash.md
-          slug: minimax-m3-1-flash
-        slug: minimax
-      - section: Muse
-        path: ./nightly/pages/guides/models/muse/index.md
-        contents:
-        - page: Muse Glimmer
-          path: ./nightly/pages/guides/models/muse/muse-glimmer.md
-          slug: muse-glimmer
-        - page: Muse Spark
-          path: ./nightly/pages/guides/models/muse/muse-spark.md
-          slug: muse-spark
-        slug: muse
-      - section: Nemotron
-        path: ./nightly/pages/guides/models/nemotron/index.md
-        contents:
-        - page: Nemotron 3 Nano
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3-nano.md
-          slug: nemotron-3-nano
-        - page: Nemotron 3 Nano Omni
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3-nano-omni.md
-          slug: nemotron-3-nano-omni
-        - page: Nemotron 3.5 Lightning
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3.5-lightning.md
-          slug: nemotron-3.5-lightning
-        - page: Nemotron 3.5 Super VL
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3.5-super-vl.md
-          slug: nemotron-3.5-super-vl
-        - page: Nemotron 3 Super
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3-super.md
-          slug: nemotron-3-super
-        - page: Nemotron 3 Super Omni Image MOPD
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3-super-omni-mopd.md
-          slug: nemotron-3-super-omni-mopd
-        - page: Nemotron 3 Ultra
-          path: ./nightly/pages/guides/models/nemotron/nemotron-3-ultra.md
-          slug: nemotron-3-ultra
-        slug: nemotron
-      - section: Qwen
-        path: ./nightly/pages/guides/models/qwen/index.md
-        contents:
-        - page: Qwen3.8-Flash-Next
-          path: ./nightly/pages/guides/models/qwen/qwen3-8-flash-next.md
-          slug: qwen3-8-flash-next
-        - page: Qwen3.5
-          path: ./nightly/pages/guides/models/qwen/qwen3-5.md
-          slug: qwen3-5
-        - page: Qwen3.8
-          path: ./nightly/pages/guides/models/qwen/qwen3-8.md
-          slug: qwen3-8
-        slug: qwen
-      slug: models
-    - page: Model Quirks
-      path: ./nightly/pages/model-quirks.md
-      slug: model-quirks
-    - page: Train with Async GRPO
-      path: ./nightly/pages/guides/async-grpo.md
-      slug: async-grpo
-    - page: Train with Single-Controller (Async GRPO and PPO)
-      path: ./nightly/pages/guides/single-controller.md
-      slug: single-controller
-    - page: Single-Controller Simulator
-      path: ./nightly/pages/guides/single-controller-simulator.md
-      slug: single-controller-simulator
-    - page: Context compaction with framework-owned training rows
-      path: ./nightly/pages/guides/context-compaction.md
-      slug: context-compaction
-    - page: Quantization-Aware RL (QARL)
-      path: ./nightly/pages/guides/quantization-aware-rl.md
-      slug: quantization-aware-rl
-    - page: Train with Eagle3 Speculative Decoding
-      path: ./nightly/pages/guides/eagle3-speculative-decoding.md
-      slug: eagle3-speculative-decoding
-    - page: Speculative Decoding Draft Co-Training on Automodel Backend
-      path: ./nightly/pages/guides/automodel-speculative-decoding.md
-      slug: automodel-speculative-decoding
-    - page: YaRN Long-Context Training
-      path: ./nightly/pages/guides/yarn-long-context.md
-      slug: yarn-long-context
-    - page: Cross-Tokenizer Off-Policy Distillation
-      path: ./nightly/pages/guides/cross-tokenizer-distillation.md
-      slug: cross-tokenizer-distillation
-    - page: 'Weight Refit: Choosing a Transport'
-      path: ./nightly/pages/guides/refit.md
-      slug: refit
-    - page: Checkpoint-Engine Refit
-      path: ./nightly/pages/guides/checkpoint-engine-refit.md
-      slug: checkpoint-engine-refit
-    - page: Persistent JIT Compile Caches
-      path: ./nightly/pages/guides/persistent-jit-caches.md
-      slug: persistent-jit-caches
-    - page: Dynamo serving for vLLM generation
-      path: ./nightly/pages/guides/dynamo-generation.md
-      slug: dynamo-generation
-    - page: Router Replay
-      path: ./nightly/pages/guides/router-replay.md
-      slug: router-replay
-    - page: Sampler Replay
-      path: ./nightly/pages/guides/sampler-replay.md
-      slug: sampler-replay
-    - page: Muon Optimizer
-      path: ./nightly/pages/guides/muon-optimizer.md
-      slug: muon-optimizer
-    - page: Automodel Tensor Parallel Accuracy Issue
-      path: ./nightly/pages/guides/automodel-tp-accuracy.md
-      slug: automodel-tp-accuracy
-    - page: Fault Tolerance Launcher Guide
-      path: ./nightly/pages/guides/ft-launcher-guide.md
-      slug: ft-launcher-guide
+        - section: GLM
+          path: ./nightly/pages/guides/models/glm/index.md
+          contents:
+          - page: GLM-5.1 and GLM-5.2
+            path: ./nightly/pages/guides/models/glm/glm5.md
+            slug: glm5
+          - page: GLM-5.3-Flash
+            path: ./nightly/pages/guides/models/glm/glm5-3-flash.md
+            slug: glm5-3-flash
+          slug: glm
+        - section: Gemma
+          path: ./nightly/pages/guides/models/gemma/index.md
+          contents:
+          - page: Gemma 4
+            path: ./nightly/pages/guides/models/gemma/gemma4.md
+            slug: gemma4
+          slug: gemma
+        - section: MiniMax
+          path: ./nightly/pages/guides/models/minimax/index.md
+          contents:
+          - page: MiniMax-M3
+            path: ./nightly/pages/guides/models/minimax/minimax-m3.md
+            slug: minimax-m3
+          - page: MiniMax-M3.1-Flash
+            path: ./nightly/pages/guides/models/minimax/minimax-m3-1-flash.md
+            slug: minimax-m3-1-flash
+          slug: minimax
+        - section: Muse
+          path: ./nightly/pages/guides/models/muse/index.md
+          contents:
+          - page: Muse Glimmer
+            path: ./nightly/pages/guides/models/muse/muse-glimmer.md
+            slug: muse-glimmer
+          - page: Muse Spark
+            path: ./nightly/pages/guides/models/muse/muse-spark.md
+            slug: muse-spark
+          slug: muse
+        - section: Nemotron
+          path: ./nightly/pages/guides/models/nemotron/index.md
+          contents:
+          - page: Nemotron 3 Nano
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3-nano.md
+            slug: nemotron-3-nano
+          - page: Nemotron 3 Nano Omni
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3-nano-omni.md
+            slug: nemotron-3-nano-omni
+          - page: Nemotron 3.5 Lightning
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3.5-lightning.md
+            slug: nemotron-3.5-lightning
+          - page: Nemotron 3.5 Super VL
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3.5-super-vl.md
+            slug: nemotron-3.5-super-vl
+          - page: Nemotron 3 Super
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3-super.md
+            slug: nemotron-3-super
+          - page: Nemotron 3 Super Omni Image MOPD
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3-super-omni-mopd.md
+            slug: nemotron-3-super-omni-mopd
+          - page: Nemotron 3 Ultra
+            path: ./nightly/pages/guides/models/nemotron/nemotron-3-ultra.md
+            slug: nemotron-3-ultra
+          slug: nemotron
+        - section: Qwen
+          path: ./nightly/pages/guides/models/qwen/index.md
+          contents:
+          - page: Qwen3.8-Flash-Next
+            path: ./nightly/pages/guides/models/qwen/qwen3-8-flash-next.md
+            slug: qwen3-8-flash-next
+          - page: Qwen3.5
+            path: ./nightly/pages/guides/models/qwen/qwen3-5.md
+            slug: qwen3-5
+          - page: Qwen3.8
+            path: ./nightly/pages/guides/models/qwen/qwen3-8.md
+            slug: qwen3-8
+          slug: qwen
+        slug: models
+      - page: DeepSeek-V3
+        path: ./nightly/pages/guides/deepseek.md
+        slug: deepseek
+      - page: Add New Models
+        path: ./nightly/pages/adding-new-models.md
+        slug: adding-new-models
+      - page: Model Quirks
+        path: ./nightly/pages/model-quirks.md
+        slug: model-quirks
+    - section: Environments
+      skip-slug: true
+      contents:
+      - page: Environments for GRPO Training
+        path: ./nightly/pages/guides/environments.md
+        slug: environments
+      - page: Multimodal coding with NeMo Gym and Megatron
+        path: ./nightly/pages/guides/mm-coding.md
+        slug: mm-coding
+    - section: Advanced Training
+      skip-slug: true
+      contents:
+      - page: Quantization-Aware RL (QARL)
+        path: ./nightly/pages/guides/quantization-aware-rl.md
+        slug: quantization-aware-rl
+      - page: Train with Eagle3 Speculative Decoding
+        path: ./nightly/pages/guides/eagle3-speculative-decoding.md
+        slug: eagle3-speculative-decoding
+      - page: Speculative Decoding Draft Co-Training on Automodel Backend
+        path: ./nightly/pages/guides/automodel-speculative-decoding.md
+        slug: automodel-speculative-decoding
+      - page: YaRN Long-Context Training
+        path: ./nightly/pages/guides/yarn-long-context.md
+        slug: yarn-long-context
+      - page: Cross-Tokenizer Off-Policy Distillation
+        path: ./nightly/pages/guides/cross-tokenizer-distillation.md
+        slug: cross-tokenizer-distillation
+      - page: LoRA (Low-Rank Adaptation)
+        path: ./nightly/pages/guides/lora.md
+        slug: lora
+      - page: Muon Optimizer
+        path: ./nightly/pages/guides/muon-optimizer.md
+        slug: muon-optimizer
+      - page: Train with Single-Controller (Async GRPO and PPO)
+        path: ./nightly/pages/guides/single-controller.md
+        slug: single-controller
+      - page: Single-Controller Simulator
+        path: ./nightly/pages/guides/single-controller-simulator.md
+        slug: single-controller-simulator
+      - page: Context compaction with framework-owned training rows
+        path: ./nightly/pages/guides/context-compaction.md
+        slug: context-compaction
+      - page: 'Weight Refit: Choosing a Transport'
+        path: ./nightly/pages/guides/refit.md
+        slug: refit
+      - page: Checkpoint-Engine Refit
+        path: ./nightly/pages/guides/checkpoint-engine-refit.md
+        slug: checkpoint-engine-refit
+      - page: Dynamo serving for vLLM generation
+        path: ./nightly/pages/guides/dynamo-generation.md
+        slug: dynamo-generation
+      - page: Persistent JIT Compile Caches
+        path: ./nightly/pages/guides/persistent-jit-caches.md
+        slug: persistent-jit-caches
+    - section: Troubleshooting and Reliability
+      skip-slug: true
+      contents:
+      - page: Automodel Tensor Parallel Accuracy Issue
+        path: ./nightly/pages/guides/automodel-tp-accuracy.md
+        slug: automodel-tp-accuracy
+      - page: Router Replay
+        path: ./nightly/pages/guides/router-replay.md
+        slug: router-replay
+      - page: Sampler Replay
+        path: ./nightly/pages/guides/sampler-replay.md
+        slug: sampler-replay
+      - page: Fault Tolerance Launcher Guide
+        path: ./nightly/pages/guides/ft-launcher-guide.md
+        slug: ft-launcher-guide
     - page: Nemotron 3 Ultra
       path: ./nightly/pages/guides/nemotron-3-ultra.md
       hidden: true
