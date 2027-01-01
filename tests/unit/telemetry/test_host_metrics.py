@@ -13,8 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import nemo_rl.telemetry.host_memory as host_memory
-from nemo_rl.telemetry.host_memory import (
+import nemo_rl.telemetry.host_metrics as host_metrics
+from nemo_rl.telemetry.host_metrics import (
     HOST_NAME_ATTR,
     NO_WORKER_GROUPS,
     RL_HOST_MEMORY_TOTAL_METRIC,
@@ -56,12 +56,14 @@ ray_node_mem_used_percent{{SessionName="s"}} 3.0
 @pytest.fixture(autouse=True)
 def _reset_host_memory_state():
     """Placement map, snapshot and monitor are process-global; none leaks."""
-    host_memory._WORKER_GROUP_NODES.clear()
-    host_memory._SNAPSHOT.clear()
+    host_metrics._WORKER_GROUP_NODES.clear()
+    host_metrics._SNAPSHOT.clear()
+    host_metrics._GPU_SNAPSHOT.clear()
     stop_host_memory_monitoring()
     yield
-    host_memory._WORKER_GROUP_NODES.clear()
-    host_memory._SNAPSHOT.clear()
+    host_metrics._WORKER_GROUP_NODES.clear()
+    host_metrics._SNAPSHOT.clear()
+    host_metrics._GPU_SNAPSHOT.clear()
     stop_host_memory_monitoring()
 
 
@@ -88,7 +90,7 @@ def _fake_scrape(monkeypatch, by_url):
     """Serve *by_url* from ``requests.get``; a missing URL raises like a dead node."""
     import requests
 
-    import nemo_rl.telemetry.host_memory as host_memory
+    import nemo_rl.telemetry.host_metrics as host_metrics
 
     class _Response:
         def __init__(self, text):
@@ -102,7 +104,7 @@ def _fake_scrape(monkeypatch, by_url):
             raise requests.ConnectionError(url)
         return _Response(by_url[url])
 
-    monkeypatch.setattr(host_memory.requests, "get", _get)
+    monkeypatch.setattr(host_metrics.requests, "get", _get)
 
 
 def _gauge_points(data, name):
@@ -387,14 +389,14 @@ def test_two_raylets_on_one_host_are_one_point_scraped_once(monkeypatch):
         ],
     )
     _fake_scrape(monkeypatch, {"http://10.0.0.1:8080/metrics": _SCRAPE})
-    served = host_memory.requests.get
+    served = host_metrics.requests.get
     scraped: list[str] = []
 
     def _counting(url, timeout=None):
         scraped.append(url)
         return served(url, timeout=timeout)
 
-    monkeypatch.setattr(host_memory.requests, "get", _counting)
+    monkeypatch.setattr(host_metrics.requests, "get", _counting)
     register_worker_group_nodes("lm_policy", ["n0"])
     register_worker_group_nodes("vllm_policy", ["n1"])
 
@@ -437,12 +439,12 @@ def test_stopping_abandons_the_sweep_instead_of_finishing_it(monkeypatch):
         monitor._stop.set()
         return _Response()
 
-    monkeypatch.setattr(host_memory.requests, "get", _get)
+    monkeypatch.setattr(host_metrics.requests, "get", _get)
 
     monitor.collect_once()
 
     assert len(scraped) == 1
-    assert host_memory._SNAPSHOT == {}
+    assert host_metrics._SNAPSHOT == {}
 
 
 def test_a_stopped_monitor_leaves_nothing_behind_to_export(monkeypatch):
@@ -519,12 +521,12 @@ def test_an_unreachable_node_costs_only_its_own_point(monkeypatch):
 
 def test_collection_never_raises(monkeypatch):
     """It runs on a timer beside a training run and must not be able to end it."""
-    import nemo_rl.telemetry.host_memory as host_memory
+    import nemo_rl.telemetry.host_metrics as host_metrics
 
     def _explode():
         raise RuntimeError("GCS is unreachable")
 
-    monkeypatch.setattr(host_memory, "ray_nodes", _explode)
+    monkeypatch.setattr(host_metrics, "ray_nodes", _explode)
     _start_exporting_telemetry()
 
     HostMemoryMonitor(collection_interval=10.0).collect_once()
@@ -557,10 +559,10 @@ def test_a_process_runs_at_most_one_monitor(monkeypatch):
     _fake_ray(monkeypatch, [])
 
     start_host_memory_monitoring(collection_interval=60.0)
-    first = host_memory._MONITOR
+    first = host_metrics._MONITOR
     start_host_memory_monitoring(collection_interval=60.0)
 
-    assert host_memory._MONITOR is first
+    assert host_metrics._MONITOR is first
 
 
 @pytest.mark.parametrize("interval", [0.0, -5.0])
@@ -572,7 +574,7 @@ def test_a_nonpositive_interval_starts_nothing_rather_than_spinning(
 
     start_host_memory_monitoring(collection_interval=interval)
 
-    assert host_memory._MONITOR is None
+    assert host_metrics._MONITOR is None
 
 
 def test_stopping_releases_the_monitor_so_a_later_run_can_start_one(monkeypatch):
@@ -581,14 +583,27 @@ def test_stopping_releases_the_monitor_so_a_later_run_can_start_one(monkeypatch)
     start_host_memory_monitoring(collection_interval=60.0)
     stop_host_memory_monitoring()
 
-    assert host_memory._MONITOR is None
+    assert host_metrics._MONITOR is None
+
+
+def test_stopping_clears_the_gpu_snapshot_so_its_gauges_stop_exporting(monkeypatch):
+    """The callbacks outlive the monitor, so a stale GPU point would keep exporting."""
+    _fake_ray(monkeypatch, [])
+    start_host_memory_monitoring(collection_interval=60.0)
+    host_metrics._GPU_SNAPSHOT[("host-a", "none", "0", "NVIDIA H100")] = {
+        host_metrics._GPU_UTIL_KEY: 42.0
+    }
+
+    stop_host_memory_monitoring()
+
+    assert host_metrics._GPU_SNAPSHOT == {}
 
 
 def test_stopping_without_a_monitor_is_a_no_op():
     """Every worker calls ``shutdown_telemetry``, and none of them started one."""
     stop_host_memory_monitoring()
 
-    assert host_memory._MONITOR is None
+    assert host_metrics._MONITOR is None
 
 
 def test_the_driver_starts_the_monitor_that_the_worker_groups_register_with(
@@ -620,10 +635,66 @@ def test_the_driver_starts_the_monitor_that_the_worker_groups_register_with(
     # exporting is the regression this test exists to catch.
     assert handle is not None and handle.is_exporting
 
-    assert host_memory._MONITOR is not None
+    assert host_metrics._MONITOR is not None
     # Taken from the logger's GPU cadence rather than restated, so the two
     # families land on the same points of a dashboard.
-    assert host_memory._MONITOR.collection_interval == 60.0
+    assert host_metrics._MONITOR.collection_interval == 60.0
 
     shutdown_telemetry(timeout_ms=100)
-    assert host_memory._MONITOR is None
+    assert host_metrics._MONITOR is None
+
+
+_GPU_SCRAPE = """\
+# HELP ray_node_gpus_utilization GPU utilization
+# TYPE ray_node_gpus_utilization gauge
+ray_node_gpus_utilization{GpuIndex="0",GpuDeviceName="NVIDIA H100 80GB HBM3"} 87.5
+ray_node_gpus_utilization{GpuIndex="1",GpuDeviceName="NVIDIA H100 80GB HBM3"} 42.0
+# HELP ray_node_gram_used GPU memory used in MiB
+# TYPE ray_node_gram_used gauge
+ray_node_gram_used{GpuIndex="0",GpuDeviceName="NVIDIA H100 80GB HBM3"} 1024.0
+ray_node_gram_used{GpuIndex="1",GpuDeviceName="NVIDIA H100 80GB HBM3"} 512.0
+"""
+
+
+def test_parse_gpu_samples_extracts_utilization_and_memory_in_bytes():
+    parsed = host_metrics.parse_gpu_samples(_GPU_SCRAPE)
+    assert parsed == {
+        ("0", "NVIDIA H100 80GB HBM3"): {
+            host_metrics.registry_key(host_metrics.RL_GPU_UTILIZATION_METRIC): 87.5,
+            host_metrics.registry_key(host_metrics.RL_GPU_MEMORY_USED_METRIC): 1024.0
+            * 1024
+            * 1024,
+        },
+        ("1", "NVIDIA H100 80GB HBM3"): {
+            host_metrics.registry_key(host_metrics.RL_GPU_UTILIZATION_METRIC): 42.0,
+            host_metrics.registry_key(host_metrics.RL_GPU_MEMORY_USED_METRIC): 512.0
+            * 1024
+            * 1024,
+        },
+    }
+
+
+def test_collect_once_publishes_gpu_metrics_for_export(monkeypatch):
+    _fake_ray(monkeypatch, [_node("n0", hostname="gpu-node-0", address="10.0.0.1")])
+    _fake_scrape(monkeypatch, {"http://10.0.0.1:8080/metrics": _GPU_SCRAPE})
+    monkeypatch.setattr(
+        host_metrics, "get_telemetry_handle", lambda: SimpleNamespace(is_exporting=True)
+    )
+    host_metrics.register_worker_group_nodes("lm_policy", ["n0"])
+
+    HostMemoryMonitor(10.0).collect_once()
+
+    util_obs = host_metrics._observe_gpu_utilization(None)
+    mem_obs = host_metrics._observe_gpu_memory_used(None)
+    assert len(util_obs) == 2
+    assert len(mem_obs) == 2
+    by_idx = {obs.attributes[host_metrics.GPU_INDEX_ATTR]: obs for obs in util_obs}
+    assert by_idx["0"].value == 87.5
+    assert by_idx["0"].attributes == {
+        host_metrics.HOST_NAME_ATTR: "gpu-node-0",
+        host_metrics.RL_WORKER_GROUPS_ATTR: "lm_policy",
+        host_metrics.GPU_INDEX_ATTR: "0",
+        host_metrics.GPU_MODEL_ATTR: "NVIDIA H100 80GB HBM3",
+    }
+    mem_by_idx = {obs.attributes[host_metrics.GPU_INDEX_ATTR]: obs for obs in mem_obs}
+    assert mem_by_idx["1"].value == 512.0 * 1024 * 1024

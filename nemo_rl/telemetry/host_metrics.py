@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Host memory per node, scraped from Ray and exported through lens.
+"""Host memory and per-GPU utilization and memory, scraped from Ray and exported through lens.
 
-Same source as the W&B path: every raylet publishes ``ray_node_mem_used`` and
-``ray_node_mem_total`` on its own Prometheus endpoint, and
-``RayGpuMonitorLogger`` in :mod:`nemo_rl.utils.logger` already reads them.
+Same source as the W&B path: every raylet publishes ``ray_node_mem_used``,
+``ray_node_mem_total``, ``ray_node_gpus_utilization`` and ``ray_node_gram_used``
+on its own Prometheus endpoint, and ``RayGpuMonitorLogger`` in
+:mod:`nemo_rl.utils.logger` already reads them.
 Nothing else in NeMo-RL reports host memory -- ``utils/memory_tracker.py``
 samples the driver's own RSS, prints it, and is wired only into PPO -- so
 without this a run's OTel stream has GPU-side numbers and no host-side ones.
@@ -64,6 +65,14 @@ logger = logging.getLogger(__name__)
 RL_HOST_MEMORY_USED_METRIC = "rl.host.memory.used"
 RL_HOST_MEMORY_TOTAL_METRIC = "rl.host.memory.total"
 
+#: Per-GPU utilization (0-100%) and memory used (bytes), scraped from the same
+#: raylet Prometheus endpoint.
+RL_GPU_UTILIZATION_METRIC = "rl.gpu.utilization"
+RL_GPU_MEMORY_USED_METRIC = "rl.gpu.memory.used"
+
+GPU_INDEX_ATTR = "nv.gpu.index"
+GPU_MODEL_ATTR = "nv.gpu.model"
+
 #: Which host a point describes. OTel's ``host.name`` is normally a *resource*
 #: attribute naming the host a process runs on, and lens already sets it that
 #: way. Here it is a metric attribute instead, because the driver is reporting
@@ -93,6 +102,8 @@ NO_WORKER_GROUPS = "none"
 #: this module matching nothing and its series silently empty.
 RAY_NODE_MEM_USED = "ray_node_mem_used"
 RAY_NODE_MEM_TOTAL = "ray_node_mem_total"
+RAY_NODE_GPUS_UTILIZATION = "ray_node_gpus_utilization"
+RAY_NODE_GRAM_USED = "ray_node_gram_used"
 
 #: Prometheus series published by each raylet, and the key each is recorded
 #: against. Bytes already, despite the GB the W&B path reports: that divides by
@@ -102,8 +113,17 @@ _SERIES_BY_RAY_NAME = {
     RAY_NODE_MEM_TOTAL: RL_HOST_MEMORY_TOTAL_METRIC,
 }
 
+#: GPU series published by each raylet, with unit multiplier to OTel units.
+#: Ray publishes ``ray_node_gram_used`` in MiB; multiply by 1024**2 for bytes.
+_GPU_SERIES_BY_RAY_NAME = {
+    RAY_NODE_GPUS_UTILIZATION: (RL_GPU_UTILIZATION_METRIC, 1.0),
+    RAY_NODE_GRAM_USED: (RL_GPU_MEMORY_USED_METRIC, 1024.0 * 1024.0),
+}
+
 _USED_KEY = registry_key(RL_HOST_MEMORY_USED_METRIC)
 _TOTAL_KEY = registry_key(RL_HOST_MEMORY_TOTAL_METRIC)
+_GPU_UTIL_KEY = registry_key(RL_GPU_UTILIZATION_METRIC)
+_GPU_MEM_USED_KEY = registry_key(RL_GPU_MEMORY_USED_METRIC)
 
 #: The most recent scrape, keyed by the attributes the points carry.
 #:
@@ -113,6 +133,7 @@ _TOTAL_KEY = registry_key(RL_HOST_MEMORY_TOTAL_METRIC)
 #: is a series that ends. Read under :data:`_SNAPSHOT_LOCK` from the exporter's
 #: thread and written from the monitor's.
 _SNAPSHOT: dict[tuple[str, str], dict[str, float]] = {}
+_GPU_SNAPSHOT: dict[tuple[str, str, str, str], dict[str, float]] = {}
 _SNAPSHOT_LOCK = threading.Lock()
 
 
@@ -134,14 +155,43 @@ def _observations(key: str) -> list[Observation]:
     ]
 
 
-# Two callbacks rather than one parameterised closure: lens holds the function
-# for the life of the process, so each has to be a stable module-level object.
+def _gpu_observations(key: str) -> list[Observation]:
+    """One observation per GPU in the latest scrape, for registry *key*."""
+    from opentelemetry.metrics import Observation
+
+    with _SNAPSHOT_LOCK:
+        latest = list(_GPU_SNAPSHOT.items())
+    observations = []
+    for (host, groups, gpu_index, gpu_model), values in latest:
+        if key not in values:
+            continue
+        attrs: dict[str, Any] = {
+            HOST_NAME_ATTR: host,
+            RL_WORKER_GROUPS_ATTR: groups,
+            GPU_INDEX_ATTR: gpu_index,
+        }
+        if gpu_model:
+            attrs[GPU_MODEL_ATTR] = gpu_model
+        observations.append(Observation(values[key], attrs))
+    return observations
+
+
+# Separate callbacks rather than a parameterised closure: lens holds the
+# function for the life of the process, so each has to be a stable module-level object.
 def _observe_used(options: CallbackOptions) -> list[Observation]:
     return _observations(_USED_KEY)
 
 
 def _observe_total(options: CallbackOptions) -> list[Observation]:
     return _observations(_TOTAL_KEY)
+
+
+def _observe_gpu_utilization(options: CallbackOptions) -> list[Observation]:
+    return _gpu_observations(_GPU_UTIL_KEY)
+
+
+def _observe_gpu_memory_used(options: CallbackOptions) -> list[Observation]:
+    return _gpu_observations(_GPU_MEM_USED_KEY)
 
 
 #: Observable rather than pushed, because this samples once per collection
@@ -170,6 +220,20 @@ HOST_MEMORY_RECORDED_METRICS = (
         unit="By",
         description="Memory installed on one host.",
         callback=_observe_total,
+    ),
+    RecordedMetric(
+        RL_GPU_UTILIZATION_METRIC,
+        kind="observable_gauge",
+        unit="%",
+        description="GPU compute utilization per device, scraped from Ray.",
+        callback=_observe_gpu_utilization,
+    ),
+    RecordedMetric(
+        RL_GPU_MEMORY_USED_METRIC,
+        kind="observable_gauge",
+        unit="By",
+        description="GPU memory in use per device, scraped from Ray.",
+        callback=_observe_gpu_memory_used,
     ),
 )
 
@@ -362,6 +426,33 @@ def parse_memory_samples(metrics_text: str) -> dict[str, float]:
     return values
 
 
+def parse_gpu_samples(
+    metrics_text: str,
+) -> dict[tuple[str, str], dict[str, float]]:
+    """Extract ``{(gpu_index, gpu_model): {registry_key: value}}`` from a node's Prometheus payload."""
+    per_gpu: dict[tuple[str, str], dict[str, float]] = {}
+    wanted = tuple(_GPU_SERIES_BY_RAY_NAME)
+    kept = "\n".join(
+        line
+        for line in metrics_text.splitlines()
+        if line.removeprefix("# HELP ").removeprefix("# TYPE ").startswith(wanted)
+    )
+    for family in text_string_to_metric_families(kept):
+        for sample in family.samples:
+            spec = _GPU_SERIES_BY_RAY_NAME.get(sample.name)
+            if spec is None:
+                continue
+            gpu_index = sample.labels.get("GpuIndex")
+            if gpu_index is None:
+                continue
+            gpu_model = sample.labels.get("GpuDeviceName", "")
+            metric_name, scale = spec
+            per_gpu.setdefault((str(gpu_index), str(gpu_model)), {})[
+                registry_key(metric_name)
+            ] = float(sample.value) * scale
+    return per_gpu
+
+
 class HostMemoryMonitor:
     """Samples every Ray node's host memory on a timer, for lens to export.
 
@@ -432,8 +523,9 @@ class HostMemoryMonitor:
         if handle is None or not handle.is_exporting:
             return
         # Scraped here, not in the callbacks, so the exporter never waits on HTTP.
-        # Keyed by host, not node: raylets on one box all report the same memory.
+        # Keyed by host, not node: raylets on one box all report the same memory/GPUs.
         values_by_host: dict[str, dict[str, float]] = {}
+        gpu_by_host: dict[str, dict[tuple[str, str], dict[str, float]]] = {}
         groups_by_host: dict[str, set[str]] = {}
         for node in ray_nodes():
             # Checked between nodes; return without publishing, or unreached
@@ -443,23 +535,34 @@ class HostMemoryMonitor:
             groups_by_host.setdefault(node.host, set()).update(
                 worker_group_names_on_node(node.node_id)
             )
-            if node.host in values_by_host:
+            if node.host in values_by_host or node.host in gpu_by_host:
                 continue
-            values = self._scrape(node)
-            if values:
-                values_by_host[node.host] = values
+            mem_values, gpu_values = self._scrape(node)
+            if mem_values:
+                values_by_host[node.host] = mem_values
+            if gpu_values:
+                gpu_by_host[node.host] = gpu_values
         sampled = {
             (host, format_worker_groups(groups_by_host[host])): values
             for host, values in values_by_host.items()
+        }
+        gpu_sampled = {
+            (host, format_worker_groups(groups_by_host[host]), gpu_idx, gpu_model): vals
+            for host, per_gpu in gpu_by_host.items()
+            for (gpu_idx, gpu_model), vals in per_gpu.items()
         }
         with _SNAPSHOT_LOCK:
             # Replaced, not merged, so a host that left or changed label stops
             # reporting.
             _SNAPSHOT.clear()
             _SNAPSHOT.update(sampled)
+            _GPU_SNAPSHOT.clear()
+            _GPU_SNAPSHOT.update(gpu_sampled)
 
-    def _scrape(self, node: RayNode) -> dict[str, float]:
-        """Fetch and parse one node's memory series, or ``{}`` if unusable.
+    def _scrape(
+        self, node: RayNode
+    ) -> tuple[dict[str, float], dict[tuple[str, str], dict[str, float]]]:
+        """Fetch and parse one node's memory and GPU series, or ``({}, {})`` if unusable.
 
         A node that cannot be scraped is skipped rather than retried: the next
         interval is the retry, and a node that is down or overloaded is exactly
@@ -473,9 +576,9 @@ class HostMemoryMonitor:
                 f"host_memory_scrape:{node.host}",
                 f"could not scrape host memory from {node.metrics_url}",
             )
-            return {}
+            return {}, {}
         try:
-            return parse_memory_samples(response.text)
+            return parse_memory_samples(response.text), parse_gpu_samples(response.text)
         except ValueError:
             # Caught here so one bad page (an HTML error page, a truncated
             # body) costs only this node's point, not the whole sweep.
@@ -483,7 +586,7 @@ class HostMemoryMonitor:
                 f"host_memory_parse:{node.host}",
                 f"could not parse host memory from {node.metrics_url}",
             )
-            return {}
+            return {}, {}
 
     def _collection_loop(self) -> None:
         """Sample until stopped, on :attr:`collection_interval`."""
@@ -562,3 +665,4 @@ def stop_host_memory_monitoring() -> None:
     # Outside the guard: the callbacks outlive the monitor and would export this.
     with _SNAPSHOT_LOCK:
         _SNAPSHOT.clear()
+        _GPU_SNAPSHOT.clear()

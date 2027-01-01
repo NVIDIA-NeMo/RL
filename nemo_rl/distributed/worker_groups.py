@@ -31,7 +31,7 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
 )
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_group_utils import recursive_merge_options
-from nemo_rl.telemetry.host_memory import (
+from nemo_rl.telemetry.host_metrics import (
     forget_worker_group_nodes,
     register_worker_group_placement,
 )

@@ -112,6 +112,13 @@ class RLSpanGroup:
     DATA_PROCESSING = "data_processing"
     """Data processing / batching spans."""
 
+    DATA_PROCESSING_FINE = "data_processing_fine"
+    """Sub-millisecond data-processing steps (read, prepare, select, pack).
+
+    Kept out of ``per_step`` like ``PER_PROMPT``; opt in with
+    ``per_step,data_processing_fine`` or ``all``.
+    """
+
     DATA_PLANE = "data_plane"
     """Transfer-queue / data-plane operations (put, claim, get, clear).
 

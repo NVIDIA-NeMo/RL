@@ -72,6 +72,14 @@ The SingleController path differs in where the spans come from. Its driver only 
 
 Each span belongs to a **span group** that controls whether it is emitted at runtime. See [Span Groups](/observability/span-groups) for the full per-algorithm span table.
 
+### The run's configuration
+
+`init_telemetry_driver` also records the resolved `MasterConfig` once, as one or more chunked `nv.dl.job.config` span events on a single span, so a reader comparing two runs has the configuration beside the spans instead of having to find the YAML that launched each. Every entry is keyed by its path in the config — `nv.dl.job.config.policy.model_name`, `nv.dl.job.config.grpo.num_prompts_per_step` — and credential-shaped keys (`wandb_api_key`, `hf_token`) are replaced with `[REDACTED]`.
+
+Two parts of the config are deliberately left out. The **disabled backend block** goes, because every example config populates both `policy.megatron_cfg` and `policy.automodel_cfg` while only the enabled one describes the run (`dpo.yaml` ships a disabled `megatron_cfg` saying tp 2 beside the Automodel tp 1 it uses), and a capture carrying both reads as a run configured two contradictory ways. The **`telemetry:` block** goes because it describes the capture rather than the run.
+
+This is driver-only: a worker is handed the propagated environment rather than a `MasterConfig`, so the driver is the one process that has a config to report. To stay under OpenTelemetry's default 128-attribute-per-event limit without requiring `OTEL_EVENT_ATTRIBUTE_COUNT_LIMIT` overrides, lens splits the flattened entries across multiple `nv.dl.job.config` events on the same span.
+
 ## What gets exported
 
 - **Traces**: any OTLP-compatible backend (Jaeger, Grafana Tempo, an OpenTelemetry Collector, ...) via OTLP.
