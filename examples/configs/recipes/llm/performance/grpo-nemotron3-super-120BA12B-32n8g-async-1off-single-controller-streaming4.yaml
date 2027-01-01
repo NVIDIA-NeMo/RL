@@ -1,0 +1,35 @@
+defaults: ./grpo-nemotron3-super-120BA12B-32n8g-async-1off.yaml
+
+grpo:
+  async_grpo: null
+  max_num_steps: 20
+  val_period: 0
+
+data_plane:
+  enabled: true
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: 8
+  max_groups_for_streaming_train: ${async_rl.min_groups_for_streaming_train}
+  max_inflight_prompts: 64
+  max_buffered_rollouts: ${async_rl.max_inflight_prompts}
+  recompute_kv_cache_after_weight_updates: false
+
+rollout_checkpointing:
+  telemetry_interval_s: 15.0
+
+policy:
+  generation:
+    refit_transport: null
+
+checkpointing:
+  enabled: false
+  checkpoint_dir: results/grpo-nemotron3-super-120BA12B-32n8g-async-1off-single-controller-streaming4
+
+logger:
+  log_dir: logs/grpo-nemotron3-super-120BA12B-32n8g-async-1off-single-controller-streaming4
+  wandb:
+    name: grpo-nemotron3-super-120BA12B-32n8g-async-1off-single-controller-streaming4

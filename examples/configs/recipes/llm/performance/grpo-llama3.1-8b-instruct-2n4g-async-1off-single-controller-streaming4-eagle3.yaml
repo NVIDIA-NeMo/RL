@@ -1,0 +1,19 @@
+defaults: ./grpo-llama3.1-8b-instruct-2n4g-async-1off-single-controller-streaming4.yaml
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: eagle3
+        model: RedHatAI/Llama-3.1-8B-Instruct-speculator.eagle3
+        revision: e888bb8aeacf3f5bd831d4ad44c73a01888b0b4c  # pragma: allowlist secret
+        num_speculative_tokens: 3
+        draft_sample_method: greedy
+
+checkpointing:
+  checkpoint_dir: results/grpo-llama3.1-8b-instruct-2n4g-async-1off-single-controller-streaming4-eagle3
+
+logger:
+  log_dir: logs/grpo-llama3.1-8b-instruct-2n4g-async-1off-single-controller-streaming4-eagle3
+  wandb:
+    name: grpo-llama3.1-8b-instruct-2n4g-async-1off-single-controller-streaming4-eagle3

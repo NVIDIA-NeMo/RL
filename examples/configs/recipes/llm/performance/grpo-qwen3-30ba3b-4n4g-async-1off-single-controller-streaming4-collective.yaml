@@ -1,0 +1,23 @@
+defaults: ./grpo-qwen3-30ba3b-4n4g-async-1off-single-controller-streaming4.yaml
+
+policy:
+  generation:
+    # Match the refit transport and decode graphs used by all frozen drafters.
+    refit_transport: null
+    vllm_kwargs:
+      compilation_config:
+        cudagraph_mode: FULL_AND_PIECEWISE
+        decode_cudagraph_capture_request_sizes: [
+          1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+          17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+          40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128,
+          144, 160, 176, 192, 208, 224, 240, 256
+        ]
+
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-30ba3b-4n4g-async-1off-single-controller-streaming4-collective
+
+logger:
+  log_dir: logs/grpo-qwen3-30ba3b-4n4g-async-1off-single-controller-streaming4-collective
+  wandb:
+    name: grpo-qwen3-30ba3b-4n4g-async-1off-single-controller-streaming4-collective
