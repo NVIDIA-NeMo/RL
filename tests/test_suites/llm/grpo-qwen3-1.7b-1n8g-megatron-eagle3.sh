@@ -17,7 +17,7 @@ POLICY_MODEL=${NRL_EAGLE3_POLICY_MODEL:-Qwen/Qwen3-1.7B}
 DRAFT_MODEL=${NRL_EAGLE3_DRAFT_MODEL:-AngelSlim/Qwen3-1.7B_eagle3}
 
 cd $PROJECT_ROOT
-uv run examples/run_grpo.py \
+uv run examples/run_single_controller.py \
     --config $CONFIG_PATH \
     policy.model_name="$POLICY_MODEL" \
     policy.tokenizer.name="$POLICY_MODEL" \
@@ -40,9 +40,8 @@ if grep -q "Speculative decoding is enabled without draft refit sync" "$RUN_LOG"
     exit 1
 fi
 
-grep -q "Draft Loss:" "$RUN_LOG"
-
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
+jq -e '.["train/draft_loss"] | length > 0' "$JSON_METRICS" > /dev/null
 
 if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | map(tonumber) | max' $JSON_METRICS) -ge $MAX_STEPS ]]; then
     uv run tests/check_metrics.py $JSON_METRICS \

@@ -4,6 +4,20 @@ grpo:
   num_generations_per_prompt: 4
   max_num_steps: 20
   val_period: 0
+  async_grpo: null
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+checkpointing:
+  metric_name: null
+  save_data_plane: true
 loss_fn:
   use_importance_sampling_correction: true
 policy:
@@ -23,11 +37,17 @@ policy:
     max_new_tokens: 128
     ignore_eos: true
     vllm_cfg:
+      async_engine: true
       precision: fp8
       kv_cache_dtype: fp8_per_token_head
       gpu_memory_utilization: 0.4
     vllm_kwargs:
       attention_backend: TRITON_ATTN
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 2
 data:
   max_input_seq_length: 256
   train:

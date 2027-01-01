@@ -1,9 +1,21 @@
 defaults: ../../grpo_math_1B.yaml
 grpo:
   val_at_start: true
+  async_grpo: null
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  recompute_kv_cache_after_weight_updates: true
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
 checkpointing:
   enabled: false
   checkpoint_dir: results/grpo-qwen3-8b-base-1n8g-megatron-lora
+  save_data_plane: true
 policy:
   model_name: Qwen/Qwen3-8B-Base
   max_total_sequence_length: 2048
@@ -22,6 +34,13 @@ policy:
     enabled: false
   generation:
     lora_refit_mode: merged
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 1
+        gpus_per_node: 4
 logger:
   log_dir: logs/grpo-qwen3-8b-base-1n8g-megatron-lora
   wandb_enabled: true
