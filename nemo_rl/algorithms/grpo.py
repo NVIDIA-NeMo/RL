@@ -2379,6 +2379,11 @@ def _baseline_valid_mask(
     the pre-logprob statistics of these loops.
     """
     valid_mask = torch.ones_like(rewards)
+    if "training_eligible" in repeated_batch:
+        training_eligible = repeated_batch["training_eligible"]
+        if isinstance(training_eligible, list):
+            training_eligible = torch.tensor(training_eligible, dtype=torch.bool)
+        valid_mask[~training_eligible.bool().to(valid_mask.device)] = 0
     if "mask_sample" in repeated_batch:
         mask_sample = repeated_batch["mask_sample"]
         if isinstance(mask_sample, list):
@@ -2461,6 +2466,7 @@ def _apply_async_sample_masks(
         "num_masked_seqs_by_loss_multiplier": int((~eligible).sum().item()),
         "num_masked_seqs_by_overlong_filtering": 0,
         "num_masked_seqs_by_rollout": 0,
+        "num_masked_seqs_by_training_ineligible": 0,
     }
     num_mask_sample_filtered = 0
 
@@ -2477,6 +2483,13 @@ def _apply_async_sample_masks(
     # and single-controller paths also mask the placeholder rows.
     # (field, metric, timer label, required, enabled)
     mask_reasons = [
+        (
+            "training_eligible",
+            "num_masked_seqs_by_training_ineligible",
+            "training_eligible_filter",
+            False,
+            True,
+        ),
         (
             "truncated",
             "num_masked_seqs_by_overlong_filtering",
@@ -2512,6 +2525,8 @@ def _apply_async_sample_masks(
                     f"expected {batch_size}"
                 )
             candidate_mask = candidate_mask.to(device=eligible.device, dtype=torch.bool)
+            if field_name == "training_eligible":
+                candidate_mask = ~candidate_mask
             if field_name == "truncated" and overlong_rows is not None:
                 candidate_mask = candidate_mask & overlong_rows
             if field_name == "mask_sample":
