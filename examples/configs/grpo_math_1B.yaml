@@ -454,6 +454,9 @@ policy:
     # l1_loss_alpha: 0.9
     # confidence_loss_alpha: 1.0
     # loss_decay_gamma: 4.0
+    # share_embed_and_head_with_policy: false  # true serves and trains the draft
+    #                                          # with the policy's embed/head
+    #                                          # (needs train_embed_and_head: false).
 
   # See docs/design-docs/sequence-packing-and-dynamic-batching.md 
   # for more details on dynamic batching and sequence packing.

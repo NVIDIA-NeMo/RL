@@ -124,6 +124,11 @@ class _BlockDraftConfig(_DraftConfigBase):
     # Train the draft's embed_tokens/lm_head (streamed on every refit) instead
     # of keeping the checkpoint copies frozen.
     train_embed_and_head: bool = True
+    # Serve and train the draft with the policy's embed_tokens/lm_head: vLLM
+    # aliases the target's, the refit omits the draft's copies, and the trainer
+    # copies the policy's values into them before each global batch. Requires
+    # train_embed_and_head=false and a draft vocabulary equal to the policy's.
+    share_embed_and_head_with_policy: bool = False
 
 
 class DSparkDraftConfig(_BlockDraftConfig):
@@ -190,3 +195,15 @@ def draft_refit_enabled(
     """Return whether generation must accept refitted draft weights."""
     coerced = coerce_draft_config(config)
     return coerced is not None and coerced.enabled
+
+
+def draft_shares_embed_and_head(
+    config: "Eagle3DraftConfig | DSparkDraftConfig | DFlashDraftConfig | Mapping[str, Any] | None",
+) -> bool:
+    """Return whether an enabled block draft uses the policy's embed_tokens/lm_head."""
+    coerced = coerce_draft_config(config)
+    return (
+        isinstance(coerced, _BlockDraftConfig)
+        and coerced.enabled
+        and coerced.share_embed_and_head_with_policy
+    )
