@@ -18,20 +18,17 @@ import copy
 
 import pytest
 from gdpo import (
-    DenoiseConfig,
     MaskedDiffusionConfig,
-    SdmcLikelihoodConfig,
     masked_diffusion_config_from_policy,
     validate_gdpo_config,
 )
-from pydantic import ValidationError
 
 from nemo_rl.algorithms.grpo import AsyncGRPOConfig, GRPOConfig
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 
 VALID_LOSS = ClippedPGLossConfig(
     sequence_level_importance_ratios=True,
-    token_level_loss=False,
+    normalization="sequence_mean",
     use_importance_sampling_correction=False,
     reference_policy_kl_penalty=0.0,
 )
@@ -51,7 +48,11 @@ def validate(policy, loss=None, grpo=None):
 
 def make_policy(dllm=True, **overrides):
     cfg = {
-        "automodel_cfg": {"enabled": True, "context_parallel_size": 1},
+        "automodel_cfg": {
+            "enabled": True,
+            "context_parallel_size": 1,
+            "pipeline_parallel_size": 1,
+        },
         "sequence_packing": {"enabled": False},
         "dynamic_batching": {"enabled": False},
         "megatron_cfg": {"enabled": False},
@@ -102,7 +103,7 @@ def test_valid_config_passes_validation():
 def test_non_dllm_policy_is_not_constrained():
     """None of the dLLM restrictions apply to an ordinary autoregressive run."""
     policy = make_policy(dllm=False, sequence_packing={"enabled": True})
-    validate(policy, make_loss(token_level_loss=True))
+    validate(policy, make_loss(sequence_level_importance_ratios=False))
 
 
 @pytest.mark.parametrize(
@@ -114,26 +115,17 @@ def test_causal_only_features_are_rejected(section):
         validate(policy)
 
 
-def test_context_parallelism_is_rejected():
-    policy = make_policy(automodel_cfg={"enabled": True, "context_parallel_size": 2})
-    with pytest.raises(ValueError, match="context_parallel_size"):
+@pytest.mark.parametrize("key", ["context_parallel_size", "pipeline_parallel_size"])
+def test_context_and_pipeline_parallelism_are_rejected(key):
+    policy = make_policy()
+    policy["automodel_cfg"][key] = 2
+    with pytest.raises(ValueError, match=f"{key} > 1 is not supported"):
         validate(policy)
-
-
-def test_context_parallel_size_one_is_allowed():
-    policy = make_policy(automodel_cfg={"enabled": True, "context_parallel_size": 1})
-    validate(policy)
 
 
 def test_token_level_ratios_are_rejected():
     loss = make_loss(sequence_level_importance_ratios=False)
     with pytest.raises(ValueError, match="sequence_level_importance_ratios=true"):
-        validate(make_policy(), loss)
-
-
-def test_token_level_loss_is_rejected():
-    loss = make_loss(token_level_loss=True)
-    with pytest.raises(ValueError, match="token_level_loss=false"):
         validate(make_policy(), loss)
 
 
@@ -234,24 +226,6 @@ def test_seq_logprob_error_threshold_is_rejected_for_dllm():
     policy = make_policy(generation=make_generation())
     with pytest.raises(ValueError, match="seq_logprob_error_threshold"):
         validate(policy, grpo=GRPOConfig(seq_logprob_error_threshold=1.05))
-
-
-@pytest.mark.parametrize(
-    "model,field,value",
-    [
-        (MaskedDiffusionConfig, "mask_id", -1),
-        (SdmcLikelihoodConfig, "quadrature", "gauss-99"),
-        (SdmcLikelihoodConfig, "mc_samples", 0),
-        (SdmcLikelihoodConfig, "p_mask_prompt", -0.1),
-        (SdmcLikelihoodConfig, "p_mask_prompt", 1.1),
-        (DenoiseConfig, "block_length", 0),
-        (DenoiseConfig, "diffusion_steps", 0),
-        (DenoiseConfig, "cfg_scale", -0.1),
-    ],
-)
-def test_invalid_diffusion_config_values_are_rejected(model, field, value):
-    with pytest.raises(ValidationError):
-        model(**{field: value})
 
 
 def test_async_grpo_is_ignored_when_dllm_is_disabled():

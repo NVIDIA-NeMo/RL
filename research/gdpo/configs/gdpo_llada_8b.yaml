@@ -28,7 +28,7 @@ loss_fn:
   # GSPO-shaped objective: one importance ratio per sequence, from the
   # length-normalized ELBO difference, rather than one ratio per token.
   sequence_level_importance_ratios: true
-  token_level_loss: false
+  normalization: sequence_mean
   # A dLLM's rollouts are produced by the denoising sampler on the training
   # weights, so there is no inference-engine likelihood gap to correct for.
   use_importance_sampling_correction: false
@@ -40,6 +40,7 @@ loss_fn:
   ratio_clip_max: 0.5
 
 policy:
+  worker_extension_cls_fqn: gdpo.worker.AutomodelGDPOPolicyWorker
   model_name: "GSAI-ML/LLaDA-8B-Instruct"
   tokenizer:
     name: ${policy.model_name}

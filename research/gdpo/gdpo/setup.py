@@ -115,6 +115,16 @@ def validate_gdpo_config(
             "but the ELBO masks positions across the whole sequence. Set it to 1."
         )
 
+    if (
+        _enabled("automodel_cfg")
+        and policy_cfg["automodel_cfg"]["pipeline_parallel_size"] > 1
+    ):
+        raise ValueError(
+            "policy.automodel_cfg.pipeline_parallel_size > 1 is not supported with "
+            "policy.masked_diffusion.enabled=true: the pipeline schedule scores one "
+            "forward per microbatch and would skip the ELBO. Set it to 1."
+        )
+
     # The Automodel backend has no async engine, so
     # nemo_rl.models.generation.interfaces.should_use_async_rollouts returns
     # False for it. Asking for async_grpo would therefore run plain synchronous
@@ -198,12 +208,6 @@ def _validate_loss(loss_cfg: "ClippedPGLossConfig") -> None:
             "loss_fn.sequence_level_importance_ratios=true: the ELBO is a "
             "sequence-level likelihood, so per-token importance ratios are not "
             "well defined for it."
-        )
-    if loss_cfg.token_level_loss:
-        raise ValueError(
-            "policy.masked_diffusion.enabled=true requires loss_fn.token_level_loss=false, "
-            "to match the sequence-level ratio (the GSPO-style objective GDPO "
-            "builds on)."
         )
     # The correction divides by the generation-time token logprobs, which
     # iterative denoising does not produce. They are zero-filled, so leaving

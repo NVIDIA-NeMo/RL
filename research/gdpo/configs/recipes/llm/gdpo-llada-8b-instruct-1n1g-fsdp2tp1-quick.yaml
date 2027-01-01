@@ -3,10 +3,8 @@ defaults: ../../gdpo_llada_8b.yaml
 # 2 prompts x 6 generations, 12 policy updates per rollout batch.
 grpo:
   num_prompts_per_step: 2
-  num_generations_per_prompt: 6
   max_num_steps: 10
   val_period: 0
-  val_at_start: false
 checkpointing:
   checkpoint_dir: results/gdpo-llada-8b-instruct-1n1g-fsdp2tp1-quick
 policy:
@@ -17,7 +15,6 @@ data:
   train:
     dataset_name: gsm8k
     split: train
-  validation: null
 logger:
   log_dir: logs/gdpo-llada-8b-instruct-1n1g-fsdp2tp1-quick
   wandb_enabled: true

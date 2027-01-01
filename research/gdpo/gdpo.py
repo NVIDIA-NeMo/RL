@@ -16,6 +16,7 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from gdpo.generation import AutomodelGeneration
 from gdpo.setup import validate_gdpo_config
@@ -23,6 +24,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
@@ -30,7 +32,6 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
 from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES, init_ray
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import configure_generation_config
-from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -39,20 +40,11 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
-WORKER_FQN = "gdpo.worker.AutomodelGDPOPolicyWorker"
-ACTOR_ENVIRONMENT_REGISTRY[WORKER_FQN] = PY_EXECUTABLES.AUTOMODEL
-
-
-def _make_policy(**kwargs):
-    """Construct a policy using the GDPO worker extension."""
-    return Policy(**kwargs, worker_extension_cls_fqn=WORKER_FQN)
-
-
-def _make_generation(policy_config, policy):
-    """Wrap the live Automodel policy as a generation interface."""
-    return AutomodelGeneration(policy_config, policy)
+# Selected by policy.worker_extension_cls_fqn in the project configs.
+ACTOR_ENVIRONMENT_REGISTRY["gdpo.worker.AutomodelGDPOPolicyWorker"] = (
+    PY_EXECUTABLES.AUTOMODEL
+)
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -74,14 +66,13 @@ def main() -> None:
     config = load_config(args.config)
     if overrides:
         config = parse_hydra_overrides(config, overrides)
-    config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(config)
-    config = MasterConfig(**config)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(
+        config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+    )
     pprint.pprint(config)
 
     validate_gdpo_config(config.policy, config.loss_fn, config.grpo)
-    if config.data_plane is not None and config.data_plane["enabled"]:
-        raise ValueError("GDPO does not support data_plane.enabled=true")
 
     config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
     init_telemetry_driver(config, algorithm="grpo")
@@ -120,8 +111,7 @@ def main() -> None:
                     tokenizer,
                     dataset,
                     val_dataset,
-                    policy_factory=_make_policy,
-                    generation_factory=_make_generation,
+                    generation_factory=AutomodelGeneration,
                     generation_logprobs_available=False,
                 )
         assert policy_generation is not None

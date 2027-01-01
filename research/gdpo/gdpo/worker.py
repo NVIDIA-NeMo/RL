@@ -14,8 +14,9 @@
 """Automodel policy-worker extension for GDPO."""
 
 import warnings
+from collections.abc import Callable, Iterator
 from functools import partial
-from typing import Any
+from typing import Any, Optional
 
 import ray
 import torch
@@ -33,11 +34,16 @@ from gdpo.denoise import (
     block_denoise,
     build_canvas,
     context_capped_generation_lengths,
+    sync_generation_width,
     unpack_generations,
 )
 from gdpo.train_gdpo import gdpo_forward_backward
+from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel.data import ProcessedMicrobatch
 from nemo_rl.models.automodel.train import (
+    LogprobsPostProcessor,
+    LossPostProcessor,
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
@@ -88,40 +94,65 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
             resolve_mask_id(self.diffusion_cfg, self.model_config),
         )
 
-    def _make_loss_post_processor(self, **kwargs: Any):
-        kwargs["prepare_fn"] = partial(
-            _elbo_loss_input, shift_labels=self.diffusion_cfg.shift_labels
+    def _make_loss_post_processor(
+        self, loss_fn: LossFunction, *, draft_runtime: Optional[Any]
+    ) -> LossPostProcessor:
+        return super()._make_loss_post_processor(
+            loss_fn,
+            draft_runtime=draft_runtime,
+            prepare_fn=partial(
+                _elbo_loss_input, shift_labels=self.diffusion_cfg.shift_labels
+            ),
         )
-        return super()._make_loss_post_processor(**kwargs)
 
-    def _make_logprobs_post_processor(self, **kwargs: Any):
-        kwargs["shift_labels"] = self.diffusion_cfg.shift_labels
-        return super()._make_logprobs_post_processor(**kwargs)
+    def _make_logprobs_post_processor(self) -> LogprobsPostProcessor:
+        return LogprobsPostProcessor(
+            cfg=self.cfg,
+            enable_seq_packing=self.enable_seq_packing,
+            sampling_params=self.sampling_params,
+            shift_labels=self.diffusion_cfg.shift_labels,
+        )
 
-    def _forward_backward(self, **kwargs: Any) -> list[tuple[Any, dict[str, Any]]]:
-        sequence_dim = kwargs["sequence_dim"]
+    def _forward_backward(
+        self,
+        data_iterator: Iterator[ProcessedMicrobatch],
+        loss_post_processor: LossPostProcessor,
+        *,
+        forward_only: bool,
+        global_valid_seqs: torch.Tensor,
+        global_valid_toks: torch.Tensor,
+        sequence_dim: int,
+        num_global_batches: int,
+        num_valid_microbatches: int,
+        on_microbatch_start: Callable[[int], None],
+    ) -> list[tuple[Any, dict[str, Any]]]:
         return gdpo_forward_backward(
-            data_iterator=kwargs["data_iterator"],
-            post_processing_fn=kwargs["post_processing_fn"],
-            elbo_scorer=self._gdpo_train_elbo_scorer(sequence_dim),
-            forward_only=kwargs["forward_only"],
-            global_valid_seqs=kwargs["global_valid_seqs"],
-            global_valid_toks=kwargs["global_valid_toks"],
+            data_iterator=data_iterator,
+            post_processing_fn=loss_post_processor,
+            elbo_scorer=partial(
+                self._gdpo_elbo_logprobs,
+                post_processing_fn=self._make_logprobs_post_processor(),
+                sequence_dim=sequence_dim,
+            ),
+            forward_only=forward_only,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
             sequence_dim=sequence_dim,
-            dp_size=kwargs["dp_size"],
-            cp_size=kwargs["cp_size"],
-            num_global_batches=kwargs["num_global_batches"],
-            num_valid_microbatches=kwargs["num_valid_microbatches"],
-            on_microbatch_start=kwargs["on_microbatch_start"],
+            dp_size=self.dp_size,
+            cp_size=self.cp_size,
+            num_global_batches=num_global_batches,
+            num_valid_microbatches=num_valid_microbatches,
+            on_microbatch_start=on_microbatch_start,
         )
 
     def _gdpo_elbo_logprobs(
         self,
+        processed_mb: ProcessedMicrobatch,
         *,
-        processed_mb: Any,
-        post_processing_fn: Any,
+        post_processing_fn: LogprobsPostProcessor,
         sequence_dim: int,
     ) -> torch.Tensor:
+        """Score one microbatch by its SDMC ELBO, one forward per mask point."""
         processed_inputs = processed_mb.processed_inputs
         clean_input_ids = processed_inputs.input_ids
         completion_mask = (
@@ -169,31 +200,17 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
             score_fn=score_fn,
         )
 
-    def _gdpo_train_elbo_scorer(self, sequence_dim: int):
-        post_processor = self._make_logprobs_post_processor(
-            cfg=self.cfg,
-            enable_seq_packing=self.enable_seq_packing,
-            sampling_params=self.sampling_params,
-        )
-
-        def score(processed_mb: Any) -> torch.Tensor:
-            return self._gdpo_elbo_logprobs(
-                processed_mb=processed_mb,
-                post_processing_fn=post_processor,
-                sequence_dim=sequence_dim,
-            )
-
-        return score
-
     def _logprobs_for_microbatch(
         self,
+        processed_mb: ProcessedMicrobatch,
+        post_processing_fn: LogprobsPostProcessor,
         *,
-        processed_mb: Any,
-        post_processing_fn: Any,
         sequence_dim: int,
+        router_replay_gates: Optional[list[Any]],
     ) -> torch.Tensor:
+        # validate_gdpo_config rejects router replay, so there are no gates to replay.
         return self._gdpo_elbo_logprobs(
-            processed_mb=processed_mb,
+            processed_mb,
             post_processing_fn=post_processing_fn,
             sequence_dim=sequence_dim,
         )
@@ -245,6 +262,9 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
             gen_length=generation_lengths,
             mask_id=self.elbo_estimator.mask_id,
             pad_id=pad_id,
+            generation_width=sync_generation_width(
+                generation_lengths, dp_group=self.dp_mesh.get_group()
+            ),
         )
 
         generator = torch.Generator(device=canvas.device)

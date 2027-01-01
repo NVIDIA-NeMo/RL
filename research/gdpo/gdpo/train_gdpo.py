@@ -18,7 +18,11 @@ from typing import Any, Callable, Iterator, Optional
 import torch
 
 from nemo_rl.models.automodel.data import ProcessedMicrobatch
-from nemo_rl.models.automodel.train import LossPostProcessor
+from nemo_rl.models.automodel.train import (
+    LossPostProcessor,
+    backward_loss_scale,
+    scale_metrics_for_global_batches,
+)
 
 
 def gdpo_forward_backward(
@@ -68,12 +72,12 @@ def gdpo_forward_backward(
         if is_dummy:
             result = result * 0
         else:
-            for key in metrics:
-                if "_min" not in key and "_max" not in key:
-                    metrics[key] /= num_global_batches
+            scale_metrics_for_global_batches(metrics, num_global_batches)
 
         if not forward_only:
-            loss = result * dp_size * cp_size
+            loss = result * backward_loss_scale(
+                post_processing_fn, dp_size=dp_size, cp_size=cp_size
+            )
             loss.backward()
 
         results.append((result, metrics))
