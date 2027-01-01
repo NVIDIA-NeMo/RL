@@ -33,8 +33,9 @@ from nemo_rl.config.utils import (
     is_automodel_enabled,
     is_lora_enabled,
     is_megatron_enabled,
-    is_speculator_type,
     is_validation_sampling_overridden,
+    is_vllm_checkpoint_engine_transport,
+    unsupported_vllm_reshard_cp_sizes,
     uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -107,11 +108,23 @@ def _check_draft_refit(config: BaseModel) -> None:
         generation = policy.get("generation")
         refit_transport = generation.get("refit_transport") if generation else None
 
-        # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
-        # weights, leaving the serving draft stale
+        if generation is not None and generation.get("backend") == "sglang":
+            raise_unsupported_feature(
+                feature=f"{path}.generation.backend=sglang",
+                condition="co-training a draft model",
+                suggestion=f"set {path}.generation.backend=vllm to refit draft weights.",
+            )
+
+        # The vLLM checkpoint engine skips draft finalization and coverage checks.
+        checkpoint_engine = (
+            generation is not None
+            and generation.get("backend") == "vllm"
+            and is_vllm_checkpoint_engine_transport(refit_transport)
+        )
         if (
             refit_transport == "nccl_reshard"
             or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+            or checkpoint_engine
         ):
             raise_unsupported_feature(
                 feature=f"{path}.generation.refit_transport={refit_transport}",
@@ -299,7 +312,6 @@ def _check_nccl_reshard_refit(
     backend = generation.get("backend")
     colocated = generation.get("colocated")
     vllm_kwargs = cast("VllmConfig", generation).get("vllm_kwargs") or {}
-    speculative = vllm_kwargs.get("speculative_config")
 
     # legacy ppo
     if entrypoint == EntryPoint.PPO:
@@ -365,21 +377,6 @@ def _check_nccl_reshard_refit(
             suggestion="set policy.generation.vllm_kwargs.enable_eplb=false.",
         )
 
-    # refit finalizes only the target model
-    if isinstance(speculative, dict):
-        # vLLM can infer the method from the draft checkpoint
-        method = speculative.get("method")
-        num_tokens = speculative.get("num_speculative_tokens")
-        carries_draft_weights = is_speculator_type(method) or (
-            method is None and speculative.get("model") is not None
-        )
-        if carries_draft_weights and (num_tokens is None or num_tokens > 0):
-            raise_unsupported_feature(
-                feature="co-trained draft weights",
-                condition="using nccl_reshard refit",
-                suggestion="set policy.generation.vllm_kwargs.speculative_config.num_speculative_tokens=0 or use collective refit.",
-            )
-
     # bulk transfers bypass the modelopt weight loaders
     if generation.get("real_quant"):
         raise_unsupported_feature(
@@ -444,6 +441,16 @@ def _check_nccl_reshard_refit(
         # resolve config
         vllm = cast("VllmConfig", generation).get("vllm_cfg") or {}
         precision = vllm.get("precision")
+
+        for key, size in unsupported_vllm_reshard_cp_sizes(generation):
+            raise_unsupported_feature(
+                feature=f"{key}={size}",
+                condition="using nccl_reshard refit",
+                suggestion=(
+                    f"remove {key} and leave the context parallel sizes unset "
+                    "or set them to 1 under policy.generation.vllm_kwargs."
+                ),
+            )
 
         # weight precision
         if precision not in (

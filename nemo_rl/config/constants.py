@@ -12,7 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Automodel block drafters
+# Tokens per FP32 vocabulary tile in the streaming Eagle3 loss.
+DEFAULT_DRAFT_TOKEN_CHUNK_SIZE = 4096
+
+# Block drafters
+BLOCK_DRAFT_CP_SIZES = (1, 2, 4)
 BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 
 # vLLM draft speculators

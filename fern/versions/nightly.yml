@@ -267,6 +267,9 @@ navigation:
     - page: Train with Eagle3 Speculative Decoding
       path: ./nightly/pages/guides/eagle3-speculative-decoding.md
       slug: eagle3-speculative-decoding
+    - page: Train DFlash and DSpark Online
+      path: ./nightly/pages/guides/dflash-dspark-speculative-decoding.md
+      slug: dflash-dspark-speculative-decoding
     - page: Speculative Decoding Draft Co-Training on Automodel Backend
       path: ./nightly/pages/guides/automodel-speculative-decoding.md
       slug: automodel-speculative-decoding

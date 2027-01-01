@@ -28,18 +28,21 @@ def _load_objective_without_poisoning_packages() -> ModuleType:
     repository_root = Path(__file__).parents[3]
     module_names = (
         "nemo_rl",
+        "nemo_rl.config",
         "nemo_rl.algorithms",
         "nemo_rl.algorithms.loss",
+        "nemo_rl.config.constants",
         "nemo_rl.algorithms.loss.draft",
         "nemo_rl.algorithms.loss.dspark",
     )
     previous_modules = {name: sys.modules.get(name) for name in module_names}
     try:
-        for package_name in module_names[:3]:
+        for package_name in module_names[:4]:
             package = ModuleType(package_name)
             package.__path__ = []  # type: ignore[attr-defined]
             sys.modules[package_name] = package
         for module_name, relative_path in (
+            ("nemo_rl.config.constants", "nemo_rl/config/constants.py"),
             ("nemo_rl.algorithms.loss.draft", "nemo_rl/algorithms/loss/draft.py"),
             ("nemo_rl.algorithms.loss.dspark", "nemo_rl/algorithms/loss/dspark.py"),
         ):

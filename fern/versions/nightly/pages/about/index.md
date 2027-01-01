@@ -106,6 +106,11 @@ Create custom reward environments and integrate them with NeMo RL training pipel
 Configure offline and online Eagle3 draft-model workflows to accelerate rollout generation with vLLM.
 </Card>
 
+<Card title="Train DFlash and DSpark Online" href="/guides/dflash-dspark-speculative-decoding">
+
+Train block-parallel draft models with packed, context-parallel Megatron policies.
+</Card>
+
 <Card title="Automodel Speculative Decoding" href="/guides/automodel-speculative-decoding">
 
 Co-train DSpark, DFlash, and EAGLE3 drafters alongside the policy on the Automodel backend.

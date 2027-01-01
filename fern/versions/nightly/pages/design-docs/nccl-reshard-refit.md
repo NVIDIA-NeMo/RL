@@ -31,6 +31,7 @@ At startup, validation raises `ValueError` on the first violation of the followi
 * vLLM expert parallelism is supported with the NeMo RL convention `expert_parallel_size == tensor_parallel_size`.
 * Megatron generation supports expert parallelism; generation-side expert tensor parallelism is available only when `transformer_impl` is not `inference_optimized`.
 * Megatron generation uses the same top-level selector as other backends: `refit_transport=null` selects NeMo-RL's packed collective, `refit_transport=mcore` selects Megatron Core's native refit, and `refit_transport=nccl_reshard` selects M-to-N. `refit_backend` is consulted only for `refit_transport=mcore`. Colocated Megatron generation requires `refit_transport=mcore`, because its refit is carried by the in-place wake-reshard; the other transports are rejected rather than silently ignored.
+* vLLM generation requires both `decode_context_parallel_size` and `prefill_context_parallel_size` to be 1. Training can use context parallelism.
 * **Generation-side PP > 1 is not supported by this refit transport yet.**
   Megatron-Core and vLLM can run generation with PP, and training-side Megatron PP is supported here; the missing piece is generation-stage-aware destination routing in `nccl_reshard`.
 * **No ModelOpt real quantization** — `policy.generation.real_quant=false`. Real-quant rollouts refit through vLLM's layerwise-reload weight loaders, which the bulk `xferdtensor` writes bypass.
@@ -112,7 +113,7 @@ The derived metadata (`nccl_reshard_refit_info`) contains, per parameter:
 
 * `name` — the HF parameter name (per-expert MoE weights are grouped into a single `...experts.{gate,up,down}_proj.weight` entry of shape `[num_experts, ...]`, tagged with `grouped_expert_proj`);
 * `global_shape` in canonical HF layout and the transfer `dtype`: BF16 for quantized sources, otherwise the original source dtype;
-* `src_mesh_info` / `src_placements` — the training-side rank mesh (`MeshInfo`) and DTensor-style `Shard`/`Replicate` placements, derived from the training parallelism (TP/EP/PP; experts live on an EP mesh, everything else on a TP mesh);
+* `src_mesh_info` / `src_placements` — the training-side rank mesh (`MeshInfo`) and DTensor-style `Shard`/`Replicate` placements, derived from training TP, EP, PP and CP. Dense weights replicate across CP ranks. Megatron builds a separate expert mesh with CP set to one. Dense CP peers can own different experts.
 * `dst_mesh_info` / `dst_placements` — the same for the generation side (TP mesh, or an EP mesh for experts when vLLM expert parallelism is enabled);
 * `pp_stage` — which training PP stage owns the parameter (present when `pp_size > 1`), used to route it to the right per-stage communicator.
 

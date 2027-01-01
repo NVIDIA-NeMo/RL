@@ -54,6 +54,24 @@ if TYPE_CHECKING:
     from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 
+def sum_metric_values(
+    values: np.ndarray | list[Any] | torch.Tensor | int | float,
+) -> float:
+    """Sum scalar or batched metrics without materializing CUDA tensors in NumPy."""
+    if isinstance(values, torch.Tensor):
+        return float(values.detach().sum().item())
+    if not isinstance(values, list):
+        return float(np.sum(values).item())
+
+    total = 0.0
+    for value in values:
+        if isinstance(value, torch.Tensor):
+            total += float(value.detach().sum().item())
+        else:
+            total += float(np.sum(value).item())
+    return total
+
+
 def get_gdpo_reward_component_keys(batch) -> list[str]:
     """Return batch keys that are named reward components (e.g. reward/correctness) in sorted order."""
     return sorted(

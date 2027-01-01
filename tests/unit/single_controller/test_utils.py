@@ -109,6 +109,10 @@ class TestAggregateStepMetrics:
 
         assert out["draft_grad_norm"] == pytest.approx(0.25)
 
+    def test_scalar_moe_metric(self) -> None:
+        metrics = aggregate_step_metrics({"moe_metrics": {"aux_loss": 0.25}})
+        assert metrics["moe/aux_loss"] == pytest.approx(0.25)
+
     def test_mb_metric_reduction_rules(self) -> None:
         result = {
             "all_mb_metrics": {

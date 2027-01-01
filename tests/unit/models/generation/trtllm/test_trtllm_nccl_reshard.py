@@ -704,6 +704,7 @@ def test_synchronizer_builds_one_bulk_group_and_plan_per_trtllm_layout(monkeypat
         policy = SimpleNamespace(
             cfg={
                 "megatron_cfg": {
+                    "context_parallel_size": 1,
                     "tensor_model_parallel_size": 2,
                     "expert_model_parallel_size": 4,
                     "expert_tensor_parallel_size": 1,

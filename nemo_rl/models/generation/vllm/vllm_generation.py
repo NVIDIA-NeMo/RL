@@ -64,7 +64,7 @@ from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
-    draft_module_sharing_disable_required,
+    draft_module_sharing_disable_mode,
 )
 from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
 from nemo_rl.models.generation.vllm.request_pipeline import rollout_output
@@ -403,8 +403,9 @@ class VllmGeneration(GenerationInterface):
         # parent actor's runtime os.environ changes are invisible to those
         # child actors, but runtime_env.env_vars set here (via
         # RayWorkerGroup(env_vars=...) below) is inherited by them.
-        if draft_module_sharing_disable_required(self.cfg):
-            env_vars[DRAFT_DISABLE_MODULE_SHARING_ENV] = "1"
+        sharing_mode = draft_module_sharing_disable_mode(self.cfg)
+        if sharing_mode is not None:
+            env_vars[DRAFT_DISABLE_MODULE_SHARING_ENV] = sharing_mode
         if dynamo_enabled(self.cfg):
             # dynamo._core fixes its log format and its trace context when the engine
             # first imports it, before engine_env is applied: both go in the actor's env.
