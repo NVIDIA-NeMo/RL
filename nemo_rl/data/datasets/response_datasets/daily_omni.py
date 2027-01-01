@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from functools import partial
 from typing import Any
 
 from huggingface_hub import snapshot_download
@@ -48,14 +49,15 @@ class DailyOmniDataset(RawDataset):
         if split not in SPLIT_TO_HF_NAME:
             raise ValueError(f"Invalid split: {split}. Please use 'train'.")
 
-        self.hf_cache_dir = get_huggingface_cache_path(SPLIT_TO_HF_NAME[split])
-        if not self.hf_cache_dir:
+        media_root = get_huggingface_cache_path(SPLIT_TO_HF_NAME[split])
+        if not media_root:
             # download the dataset
-            self.hf_cache_dir = snapshot_download(
+            media_root = snapshot_download(
                 repo_id=SPLIT_TO_HF_NAME[split], repo_type="dataset"
             )
-        if not self.hf_cache_dir:
+        if not media_root:
             raise ValueError("Cannot download DailyOmniDataset.")
+        self.hf_cache_dir = media_root
 
         json_file = os.path.join(self.hf_cache_dir, "qa.json")
 
@@ -97,7 +99,9 @@ class DailyOmniDataset(RawDataset):
             "task_name", [self.task_name] * len(self.dataset)
         )
 
-        self.preprocessor = self.format_data
+        self.preprocessor = partial(
+            self._format_row, media_root=self.hf_cache_dir, task_name=self.task_name
+        )
 
         # `self.val_dataset` is used (not None) only when current dataset is used for both training and validation
         self.val_dataset = None
@@ -117,7 +121,15 @@ class DailyOmniDataset(RawDataset):
         return prompt
 
     def format_data(self, data: dict[str, Any]) -> dict[str, Any]:
-        video_dir = os.path.join(self.hf_cache_dir, "Videos", data["video_id"])
+        return self._format_row(
+            data, media_root=self.hf_cache_dir, task_name=self.task_name
+        )
+
+    @classmethod
+    def _format_row(
+        cls, data: dict[str, Any], *, media_root: str, task_name: str
+    ) -> dict[str, Any]:
+        video_dir = os.path.join(media_root, "Videos", data["video_id"])
         video_path = os.path.join(video_dir, data["video_id"] + "_video.mp4")
         audio_path = os.path.join(video_dir, data["video_id"] + "_audio.wav")
         # Audio + video flow as two independent content items so the
@@ -126,12 +138,12 @@ class DailyOmniDataset(RawDataset):
         user_content = [
             {"type": "video", "video": video_path},
             {"type": "audio", "audio": load_audio_from_file(audio_path)},
-            {"type": "text", "text": self.get_prompt(data)},
+            {"type": "text", "text": cls.get_prompt(data)},
         ]
         return {
             "messages": [
                 {"role": "user", "content": user_content},
                 {"role": "assistant", "content": data["Answer"]},
             ],
-            "task_name": self.task_name,
+            "task_name": task_name,
         }

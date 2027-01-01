@@ -86,7 +86,7 @@ from nemo_rl.config.utils import (
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
-from nemo_rl.data.dataloader import CyclingDataLoader, MultipleDataloaderWrapper
+from nemo_rl.data.dataloader import AsyncGRPODataloaderSpec, MultipleDataloaderWrapper
 from nemo_rl.data.datasets import AllTaskProcessedDataset
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.llm_message_utils import (
@@ -730,7 +730,10 @@ def setup(
             drop_last=True,
             num_workers=data_config["num_workers"],
         )
-        if last_checkpoint_path is not None:
+        if (
+            last_checkpoint_path is not None
+            and not master_config.grpo.async_grpo.enabled
+        ):
             load_dataloader_state(dataloader, last_checkpoint_path, data_config, suffix)
         return dataloader
 
@@ -4920,6 +4923,9 @@ def async_grpo_train(
     """
     max_generation_failures = master_config.grpo.async_grpo.max_generation_failures
 
+    if not isinstance(dataloader, StatefulDataLoader):
+        raise NotImplementedError("Async GRPO requires a single StatefulDataLoader.")
+
     if master_config.grpo.async_grpo.max_trajectory_age_steps > 1:
         if not master_config.grpo.async_grpo.in_flight_weight_updates:
             print(
@@ -4992,6 +4998,12 @@ def async_grpo_train(
     print(f"   - train_global_batch_size: {train_gbs}")
     print(f"   - min_trajectories_needed: {min_trajectories_needed} (async mode)")
 
+    last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
+    dataloader_spec = AsyncGRPODataloaderSpec.from_dataloader(
+        dataloader,
+        shuffle=master_config.data["shuffle"],
+        checkpoint_path=last_checkpoint_path,
+    )
     _replay_runtime_env = make_actor_runtime_env(
         "nemo_rl.algorithms.async_utils.ReplayBuffer"
     )
@@ -5010,7 +5022,6 @@ def async_grpo_train(
         drop_incomplete_targets_on_restore=False,
     )
 
-    last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
     replay_buffer_restore_metadata: dict[str, Any] | None = None
     rollouts_state = None
     if last_checkpoint_path is not None:
@@ -5194,7 +5205,7 @@ def async_grpo_train(
     # collecting. In particular, vLLM starts with dummy weights when
     # the first refit supplies model parameters.
     ray.get(trajectory_collector.set_weight_version.remote(weight_version))
-    ray.get(trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader)))
+    ray.get(trajectory_collector.start_collection.remote(dataloader_spec))
     print("📦 Started continuous background trajectory collection")
 
     print("✅ Policy generation setup complete, proceeding to validation...")

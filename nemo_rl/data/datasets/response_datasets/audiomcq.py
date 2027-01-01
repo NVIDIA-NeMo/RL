@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import os
+from functools import partial
 from math import gcd
 from typing import Any
 
@@ -125,7 +126,9 @@ class AudioMCQDataset(RawDataset):
 
         self.dataset = ds.add_column("task_name", [self.task_name] * len(ds))
 
-        self.preprocessor = self.format_data
+        self.preprocessor = partial(
+            self._format_row, snapshot_root=self.snapshot_root, task_name=self.task_name
+        )
 
         # `self.val_dataset` is used (not None) only when this dataset provides
         # both training and the held-out validation slice. split_validation_size
@@ -156,8 +159,16 @@ class AudioMCQDataset(RawDataset):
             )
 
     def format_data(self, data: dict[str, Any]) -> dict[str, Any]:
+        return self._format_row(
+            data, snapshot_root=self.snapshot_root, task_name=self.task_name
+        )
+
+    @staticmethod
+    def _format_row(
+        data: dict[str, Any], *, snapshot_root: str, task_name: str
+    ) -> dict[str, Any]:
         audio_path = data["audio_path"]
-        absolute_path = os.path.join(self.snapshot_root, audio_path)
+        absolute_path = os.path.join(snapshot_root, audio_path)
         if not os.path.isfile(absolute_path):
             source = data.get("source_dataset", "<unknown>")
             raise FileNotFoundError(
@@ -189,6 +200,6 @@ class AudioMCQDataset(RawDataset):
                 {"role": "user", "content": user_content},
                 {"role": "assistant", "content": data["answer"]},
             ],
-            "task_name": self.task_name,
+            "task_name": task_name,
             "choices": data["choices"],
         }

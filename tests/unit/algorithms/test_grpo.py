@@ -109,7 +109,7 @@ from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
-from nemo_rl.data.dataloader import CyclingDataLoader
+from nemo_rl.data.dataloader import AsyncGRPODataloaderSpec
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1071,6 +1071,12 @@ def mock_grpo_components():
 
     # Create mock dataloader with 10 batches
     train_dataloader = MagicMock(spec=StatefulDataLoader)
+    train_dataloader.dataset = []
+    train_dataloader.batch_size = 1
+    train_dataloader.drop_last = True
+    train_dataloader.num_workers = 0
+    train_dataloader.collate_fn = None
+    train_dataloader.generator = None
 
     def train_iter(self):
         return iter([mock_batch] * 10)
@@ -1095,6 +1101,7 @@ def mock_grpo_components():
     loss_fn = ClippedPGLossFn(loss_config)
     logger = MagicMock()
     checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = None
 
     # Create mock environment
     task_to_env = {"math": MagicMock()}
@@ -1184,6 +1191,7 @@ def mock_grpo_components():
             "logger": LoggerConfig.model_construct(num_val_samples_to_print=5),
             "data": {
                 "use_multiple_dataloader": False,
+                "shuffle": False,
             },
             "env": {},
         }
@@ -6288,6 +6296,12 @@ def _run_grpo_train_step_on_batch(
             batch.size // group_size
         )
         train_dataloader = MagicMock(spec=StatefulDataLoader)
+        train_dataloader.dataset = []
+        train_dataloader.batch_size = 1
+        train_dataloader.drop_last = True
+        train_dataloader.num_workers = 0
+        train_dataloader.collate_fn = None
+        train_dataloader.generator = None
         train_dataloader.__iter__ = lambda _self: iter([prompts] * 10)
         train_dataloader.__len__ = MagicMock(return_value=10)
     rollout_metrics = {"mean_gen_tokens_per_sample": 2.0}
@@ -7207,9 +7221,9 @@ def test_async_grpo_exit_on_max_epochs(mock_grpo_components, tmp_path):
     with (
         mock_async_grpo_infrastructure(mock_batch, mock_rollout_metrics),
         patch(
-            "nemo_rl.algorithms.grpo.CyclingDataLoader",
-            wraps=CyclingDataLoader,
-        ) as cycling_dataloader_cls,
+            "nemo_rl.algorithms.grpo.AsyncGRPODataloaderSpec.from_dataloader",
+            wraps=AsyncGRPODataloaderSpec.from_dataloader,
+        ) as build_dataloader_spec,
         patch("nemo_rl.algorithms.grpo.torch.save"),
     ):
         async_grpo_train(
@@ -7234,8 +7248,10 @@ def test_async_grpo_exit_on_max_epochs(mock_grpo_components, tmp_path):
     assert grpo_save_state.current_step == 20
     assert grpo_save_state.total_steps == 20
     assert master_config.grpo.max_num_steps == 20
-    cycling_dataloader_cls.assert_called_once_with(
-        mock_grpo_components["train_dataloader"]
+    build_dataloader_spec.assert_called_once_with(
+        mock_grpo_components["train_dataloader"],
+        shuffle=master_config.data["shuffle"],
+        checkpoint_path=None,
     )
 
 
