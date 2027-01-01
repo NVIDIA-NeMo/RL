@@ -19,9 +19,12 @@ import threading
 import time
 import warnings
 from contextlib import contextmanager
-from typing import Callable, Generator, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Callable, Generator, Optional, Sequence, Union
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import torch
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +424,56 @@ class ThreadSafeTimer(Timer):
     def reset(self, label: Optional[str] = None) -> None:
         with self._lock:
             super().reset(label)
+
+
+class CudaEventTimer:
+    """Sums the device time of code segments without synchronizing the device.
+
+    Each segment records a pair of CUDA timing events on the current stream;
+    ``drain`` reads them, so call it after the step's own host synchronization.
+    Without an initialized CUDA context the work runs on the host, so host time
+    is measured instead.
+    """
+
+    def __init__(self) -> None:
+        self._event_pairs: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
+        self._host_seconds = 0.0
+
+    @contextmanager
+    def time(self) -> Generator[None, None, None]:
+        """Time one segment."""
+        # torch is heavy and most Timer users never time device work.
+        import torch
+
+        if not torch.cuda.is_initialized():
+            start_time = time.perf_counter()
+            try:
+                yield
+            finally:
+                self._host_seconds += time.perf_counter() - start_time
+            return
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        try:
+            yield
+        finally:
+            end.record()
+            self._event_pairs.append((start, end))
+
+    def drain(self) -> float:
+        """Sum and clear the segments timed so far, in seconds."""
+        seconds = self._host_seconds
+        if self._event_pairs:
+            # The step's host sync has already passed this event, so the wait is free.
+            self._event_pairs[-1][1].synchronize()
+            seconds += (
+                sum(start.elapsed_time(end) for start, end in self._event_pairs)
+                / 1000.0
+            )
+        self._event_pairs = []
+        self._host_seconds = 0.0
+        return seconds
 
 
 def convert_to_seconds(time_string: str) -> int:

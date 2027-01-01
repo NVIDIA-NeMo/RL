@@ -6880,6 +6880,48 @@ def test_early_stop_saves_final_checkpoint(mock_grpo_components, train_func, tmp
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+def test_draft_train_time_is_logged_under_policy_training(
+    mock_grpo_components, train_func
+):
+    """The workers' drafter training time is logged as a policy_training timing."""
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 1
+    mock_grpo_components["policy"].train.return_value["draft_train_seconds"] = 0.75
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+
+    with ExitStack() as stack:
+        _enter_stop_test_mocks(
+            stack,
+            train_func,
+            master_config,
+            mock_grpo_components,
+            mock_batch,
+            {"mean_gen_tokens_per_sample": 2.0},
+        )
+        train_func(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    logged = [
+        call.args[0].get("policy_training/draft_train")
+        for call in mock_grpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "timing/train"
+    ]
+    assert logged == [0.75]
+
+
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 def test_adaptive_ppo_clip_state_advances_and_is_checkpointed(
     mock_grpo_components, train_func, tmp_path
 ):

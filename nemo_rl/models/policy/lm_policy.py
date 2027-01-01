@@ -907,6 +907,10 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             aggregated_results["mtp_metrics"] = results[0]["mtp_metrics"]
         if "draft_grad_norm" in results[0]:
             aggregated_results["draft_grad_norm"] = results[0]["draft_grad_norm"]
+        if "draft_train_seconds" in results[0]:
+            aggregated_results["draft_train_seconds"] = results[0][
+                "draft_train_seconds"
+            ]
 
         if self.flops_tracker is not None:
             aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
