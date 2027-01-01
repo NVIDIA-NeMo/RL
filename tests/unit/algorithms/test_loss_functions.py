@@ -2296,8 +2296,11 @@ def test_score_centering_only_rejects_active_actor_is_bounds(
     if reject:
         with pytest.raises(
             ValueError, match="score_centering.*actor importance-sampling"
-        ):
+        ) as exc:
             _check_importance_sampling_config(cfg)
+        assert f"min={ratio_min!r}, max={ratio_max!r}" in str(exc.value)
+        assert "loss_fn.actor_importance_sampling_ratio_min=0" in str(exc.value)
+        assert "loss_fn.actor_importance_sampling_ratio_max=null" in str(exc.value)
     else:
         _check_importance_sampling_config(cfg)
 

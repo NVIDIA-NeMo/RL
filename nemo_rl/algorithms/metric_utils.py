@@ -72,6 +72,10 @@ GRAD_NORM_KEY = "grad_norm"
 LEARNING_RATE_KEY = "lr"
 MEAN_GEN_TOKENS_PER_SAMPLE_KEY = "mean_gen_tokens_per_sample"
 
+# Gym reward diagnostics can also be used to rank training checkpoints.
+ZERO_ADVANTAGE_GROUP_PCT_KEY = "zero_advantage_group_pct"
+UNIFORM_REWARD_GROUP_PCT_KEY = "uniform_reward_group_pct"
+
 VALIDATION_ACCURACY_KEY = "accuracy"
 VALIDATION_AVG_LENGTH_KEY = "avg_length"
 VALIDATION_NUM_SAMPLES_KEY = "num_samples"

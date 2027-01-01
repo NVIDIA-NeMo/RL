@@ -19,6 +19,10 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nemo_rl.algorithms.metric_utils import (
+    UNIFORM_REWARD_GROUP_PCT_KEY,
+    ZERO_ADVANTAGE_GROUP_PCT_KEY,
+)
 from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
@@ -244,6 +248,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ):
             raise ValueError(
                 "loss_fn.score_centering does not support actor importance-sampling bounds. "
+                f"Got actor bounds min={actor_min!r}, max={actor_max!r}. "
                 "Set loss_fn.actor_importance_sampling_ratio_min=0 and "
                 "loss_fn.actor_importance_sampling_ratio_max=null."
             )
@@ -435,9 +440,35 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "the filtered batch; include retains real loss-masked response tokens."
                 )
 
-        # flashreinforce cannot use reward kl even with a separate logprob pass
+        # flashreinforce
         if grpo is not None and grpo.adv_estimator.name == "flash_reinforce":
+            # reward kl is incompatible even with a separate logprob pass
             grpo.adv_estimator.check_flash_reinforce_loss(loss_fn)
+
+            # training checkpoint ranking
+            checkpointing = config.checkpointing
+            rank_metric = checkpointing.metric_name if checkpointing.enabled else None
+            if rank_metric == f"train:{ZERO_ADVANTAGE_GROUP_PCT_KEY}":
+                raise ValueError(
+                    f"checkpointing.metric_name={rank_metric!r} is incompatible with "
+                    "grpo.adv_estimator.name='flash_reinforce'. For NeMo-Gym without "
+                    f"token capture, set checkpointing.metric_name='train:{UNIFORM_REWARD_GROUP_PCT_KEY}' "
+                    "to rank by groups with equal rewards. Otherwise use 'train:reward'."
+                )
+
+            # receipt-based rollouts do not emit the Gym group diagnostic
+            if rank_metric == f"train:{UNIFORM_REWARD_GROUP_PCT_KEY}" and (
+                not enable_nemo_gym
+                or (
+                    entrypoint == EntryPoint.SINGLE_CONTROLLER
+                    and config.token_capture.enabled
+                )
+            ):
+                raise ValueError(
+                    f"checkpointing.metric_name={rank_metric!r} requires "
+                    "env.should_use_nemo_gym=true without token capture. "
+                    "Set checkpointing.metric_name='train:reward' instead."
+                )
 
         # reward kl requires policy logprobs
         if (

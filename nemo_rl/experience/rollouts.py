@@ -34,6 +34,7 @@ from pydantic import BaseModel, model_validator
 from transformers import PreTrainedTokenizerBase
 from wandb import Table
 
+from nemo_rl.algorithms.metric_utils import ZERO_ADVANTAGE_GROUP_PCT_KEY
 from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data.interfaces import (
     DatumSpec,
@@ -3201,7 +3202,7 @@ def _single_group_reward_diagnostics(results: list[dict]) -> dict[str, float]:
     metrics: dict[str, float] = {}
     total_rewards = [float(result["full_result"]["reward"]) for result in results]
     if total_rewards:
-        metrics["zero_advantage_group_pct"] = (
+        metrics[ZERO_ADVANTAGE_GROUP_PCT_KEY] = (
             100.0 if len(set(total_rewards)) == 1 else 0.0
         )
         if len(total_rewards) > 1:

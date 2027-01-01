@@ -1996,7 +1996,7 @@ class StubAsyncTrajectoryCollector:
 def mock_async_grpo_infrastructure(
     mock_batch,
     mock_rollout_metrics,
-    seq_logprob_error_result=None,
+    mock_seq_logprob_masking: bool = True,
     collector_health_side_effect=None,
     collector_events=None,
     refit_side_effect=None,
@@ -2106,16 +2106,13 @@ def mock_async_grpo_infrastructure(
         patch("nemo_rl.algorithms.grpo.print_performance_metrics", return_value={})
     )
 
-    # Mock compute_and_apply_seq_logprob_error_masking to avoid needing real logprob data
-    seq_logprob_error_result = (
-        seq_logprob_error_result or _mock_seq_logprob_error_result()
-    )
-    stack.enter_context(
-        patch(
-            "nemo_rl.algorithms.grpo.compute_and_apply_seq_logprob_error_masking",
-            return_value=seq_logprob_error_result,
+    if mock_seq_logprob_masking:
+        stack.enter_context(
+            patch(
+                "nemo_rl.algorithms.grpo.compute_and_apply_seq_logprob_error_masking",
+                return_value=_mock_seq_logprob_error_result(),
+            )
         )
-    )
 
     return stack
 
@@ -2689,6 +2686,7 @@ def test_async_grpo_logs_per_reason_sample_mask_metrics(
     master_config.grpo.val_at_end = False
     master_config.grpo.use_dynamic_sampling = False
     master_config.grpo.overlong_filtering = True
+    master_config.loss_fn.force_on_policy_ratio = True
     master_config.env["should_log_nemo_gym_responses"] = True
 
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
@@ -2724,6 +2722,7 @@ def test_async_grpo_logs_per_reason_sample_mask_metrics(
     assert metrics["num_masked_seqs_by_loss_multiplier"] == 0
     assert metrics["num_masked_seqs_by_overlong_filtering"] == 1
     assert metrics["num_masked_seqs_by_rollout"] == 0
+    assert metrics["num_masked_seqs_by_no_response_tokens"] == 0
     assert metrics["num_masked_seqs_by_logprob_error"] == 0
     assert metrics["num_masked_seqs_total"] == 1
     # Legacy metric is retained with its overlap-inclusive meaning: the row is
@@ -2732,8 +2731,10 @@ def test_async_grpo_logs_per_reason_sample_mask_metrics(
     assert "num_masked_seqs_by_empty_response_output" not in metrics
 
 
+@pytest.mark.parametrize("prompt_only", [False, True])
 def test_async_grpo_folds_logprob_error_masks_into_sample_mask_total(
     mock_grpo_components,
+    prompt_only: bool,
 ) -> None:
     master_config = mock_grpo_components["master_config"]
     master_config.policy["generation"]["colocated"]["enabled"] = False
@@ -2743,22 +2744,28 @@ def test_async_grpo_folds_logprob_error_masks_into_sample_mask_total(
     master_config.grpo.val_at_end = False
     master_config.grpo.use_dynamic_sampling = False
     master_config.grpo.overlong_filtering = True
+    master_config.grpo.num_generations_per_prompt = 2
+    master_config.grpo.seq_logprob_error_threshold = 1.5
     master_config.env["should_log_nemo_gym_responses"] = True
 
-    # The row survives every pre-training reason and is then masked for
-    # logprob error.
-    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
-    mock_batch["truncated"] = torch.tensor([False])
-    mock_batch["mask_sample"] = torch.tensor([False])
-    seq_logprob_error_result = {
-        **_mock_seq_logprob_error_result(),
-        "num_masked_seqs": 1,
+    # The first reply fails the logprob threshold; the second is valid or absent.
+    mock_batch = _two_row_rollout_batch(
+        mock_grpo_components,
+        truncated=[False, False],
+        mask_sample=[False, False],
+        loss_multiplier=[1.0, 0.75],
+    )
+    mock_batch["message_log"][0][-1]["generation_logprobs"] = torch.full((2,), -2.0)
+    if prompt_only:
+        mock_batch["message_log"][1].pop()
+    mock_grpo_components["policy"].get_logprobs.side_effect = lambda data, **_: {
+        "logprobs": torch.zeros_like(data["token_mask"], dtype=torch.float32)
     }
 
     with mock_async_grpo_infrastructure(
         mock_batch,
         {"mean_gen_tokens_per_sample": 2.0},
-        seq_logprob_error_result=seq_logprob_error_result,
+        mock_seq_logprob_masking=False,
     ):
         async_grpo_train(
             mock_grpo_components["policy"],
@@ -2780,8 +2787,9 @@ def test_async_grpo_folds_logprob_error_masks_into_sample_mask_total(
     )
     assert metrics["num_masked_seqs_by_overlong_filtering"] == 0
     assert metrics["num_masked_seqs_by_rollout"] == 0
+    assert metrics["num_masked_seqs_by_no_response_tokens"] == int(prompt_only)
     assert metrics["num_masked_seqs_by_logprob_error"] == 1
-    assert metrics["num_masked_seqs_total"] == 1
+    assert metrics["num_masked_seqs_total"] == 1 + int(prompt_only)
 
 
 def test_async_grpo_awaits_resume_after_refit_failure(mock_grpo_components) -> None:
@@ -6257,7 +6265,12 @@ def _two_row_rollout_batch(mock_grpo_components, **columns):
 
 
 def _run_grpo_train_step_on_batch(
-    mock_grpo_components, train_func, batch, *, num_generations_per_prompt=None
+    mock_grpo_components,
+    train_func,
+    batch,
+    *,
+    num_generations_per_prompt=None,
+    rollout_metrics: dict[str, Any] | None = None,
 ):
     """Run one step whose rollout returns ``batch``; the policy's logprob calls are the caller's.
 
@@ -6290,7 +6303,8 @@ def _run_grpo_train_step_on_batch(
         train_dataloader = MagicMock(spec=StatefulDataLoader)
         train_dataloader.__iter__ = lambda _self: iter([prompts] * 10)
         train_dataloader.__len__ = MagicMock(return_value=10)
-    rollout_metrics = {"mean_gen_tokens_per_sample": 2.0}
+    if rollout_metrics is None:
+        rollout_metrics = {"mean_gen_tokens_per_sample": 2.0}
     args = (
         policy,
         _mock_policy_generation(),
@@ -6333,6 +6347,69 @@ def _run_grpo_train_step_on_batch(
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
 @pytest.mark.parametrize(
+    "estimator_name,metric",
+    [
+        ("grpo", "zero_advantage_group_pct"),
+        ("flash_reinforce", "uniform_reward_group_pct"),
+    ],
+)
+def test_gym_group_metric_used_for_training_and_checkpoint_ranking(
+    mock_grpo_components: dict[str, Any],
+    train_func: Any,
+    estimator_name: str,
+    metric: str,
+    tmp_path: Path,
+) -> None:
+    cfg = mock_grpo_components["master_config"]
+    cfg.grpo.adv_estimator = AdvEstimatorConfig(name=estimator_name)
+    cfg.env["should_use_nemo_gym"] = True
+    cfg.policy["generation"]["vllm_cfg"]["expose_http_server"] = True
+    cfg.policy["train_global_batch_size"] = 2
+    cfg.logger.wandb_enabled = False
+    cfg.logger.wandb = WandbConfig.model_construct()
+    cfg.loss_fn.force_on_policy_ratio = True
+    cfg.loss_fn.reference_policy_kl_penalty = 0.0
+    cfg.grpo.skip_reference_policy_logprobs_calculation = True
+    cfg.checkpointing.enabled = True
+    cfg.checkpointing.metric_name = f"train:{metric}"
+    checkpointer = mock_grpo_components["checkpointer"]
+    checkpointer.get_latest_checkpoint_path.return_value = None
+    checkpointer.init_tmp_checkpoint.return_value = str(tmp_path)
+    checkpointer.checkpoint_dir = tmp_path
+
+    batch = _two_row_rollout_batch(mock_grpo_components, total_reward=[0.0, 1.0])
+    metrics = rollouts_mod._group_reward_diagnostics(
+        [{"full_result": {"reward": r}} for r in (0.0, 1.0)], group_size=1
+    )
+    metrics["mean_gen_tokens_per_sample"] = 2.0
+    with (
+        patch.object(
+            grpo_mod,
+            "run_nemo_gym_rollout_sync",
+            return_value=SimpleNamespace(final_batch=batch, rollout_metrics=metrics),
+        ),
+        patch.object(grpo_mod, "save_dataloader_state"),
+    ):
+        _run_grpo_train_step_on_batch(
+            mock_grpo_components,
+            train_func,
+            batch,
+            num_generations_per_prompt=1,
+            rollout_metrics=metrics,
+        )
+
+    logged = _logged_train_metrics_with_key(
+        mock_grpo_components["logger"], "mean_gen_tokens_per_sample"
+    )
+    group_keys = {"zero_advantage_group_pct", "uniform_reward_group_pct"}
+    assert group_keys & logged.keys() == {metric}
+    assert logged[metric] == 100.0
+    saved = checkpointer.init_tmp_checkpoint.call_args.args[1]
+    assert saved[f"train:{metric}"] == 100.0
+
+
+@pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
+@pytest.mark.parametrize(
     "policy,expected", [("exclude", 0.0), ("include", 0.5), ("exclude_infra", 0.5)]
 )
 def test_flash_reinforce_empty_response_without_logprob_pass(
@@ -6360,6 +6437,13 @@ def test_flash_reinforce_empty_response_without_logprob_pass(
         torch.full((2,), expected),
     )
     torch.testing.assert_close(trained["sample_mask"], torch.tensor([0.25, 0.0]))
+    if train_func is async_grpo_train:
+        metrics = _logged_train_metrics_with_key(
+            mock_grpo_components["logger"], "num_masked_seqs_total"
+        )
+        assert metrics["num_masked_seqs_by_no_response_tokens"] == 1
+        assert metrics["num_masked_seqs_by_logprob_error"] == 0
+        assert metrics["num_masked_seqs_total"] == 1
 
 
 @pytest.mark.parametrize("train_func", [grpo_train, async_grpo_train])
@@ -9217,6 +9301,45 @@ class TestFlashReinforceValidation:
                 ),
             )
         return config, entrypoint
+
+    def test_gym_checkpoint_metric_matches_estimator(
+        self,
+        flash_config: tuple[MasterConfig | SingleControllerMasterConfig, EntryPoint],
+    ) -> None:
+        config, entrypoint = flash_config
+        config.env["should_use_nemo_gym"] = True
+        config.checkpointing.metric_name = "train:zero_advantage_group_pct"
+        config.checkpointing.enabled = False
+        check_incompatible_config(config, entrypoint=entrypoint)
+        config.checkpointing.enabled = True
+        with pytest.raises(
+            ValueError,
+            match="train:zero_advantage_group_pct.*flash_reinforce.*train:uniform_reward_group_pct",
+        ):
+            check_incompatible_config(config, entrypoint=entrypoint)
+
+        config.checkpointing.metric_name = "train:uniform_reward_group_pct"
+        check_incompatible_config(config, entrypoint=entrypoint)
+        config.checkpointing.metric_name = "val:accuracy"
+        check_incompatible_config(config, entrypoint=entrypoint)
+        config.grpo.adv_estimator = AdvEstimatorConfig(name="grpo")
+        config.checkpointing.metric_name = "train:zero_advantage_group_pct"
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+    def test_flash_group_ranking_requires_gym_group_diagnostics(
+        self,
+        flash_config: tuple[MasterConfig | SingleControllerMasterConfig, EntryPoint],
+    ) -> None:
+        config, entrypoint = flash_config
+        config.checkpointing.enabled = True
+        config.checkpointing.metric_name = "train:uniform_reward_group_pct"
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            config.env["should_use_nemo_gym"] = True
+            config.token_capture.enabled = True
+        with pytest.raises(
+            ValueError, match="train:uniform_reward_group_pct.*train:reward"
+        ):
+            check_incompatible_config(config, entrypoint=entrypoint)
 
     @pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
     def test_flash_reinforce_rejects_dynamic_sampling(

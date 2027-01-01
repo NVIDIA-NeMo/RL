@@ -14,8 +14,7 @@
 """Per-step rollout distribution metrics for the SingleController.
 
 Everything here is derived from tensors the advantage stage already holds for
-each streaming chunk (``token_mask``, ``sample_mask``, rewards, prompt ids,
-the ``truncated`` flag and ``input_lengths``), reduced once per training step.
+each streaming chunk and reduced once per training step.
 The inputs are a few hundred rows, so the cost is a handful of CPU ops.
 
 Metrics (logged under the ``train/`` prefix):
@@ -32,11 +31,13 @@ Metrics (logged under the ``train/`` prefix):
   more than 90 % of ``max_total_sequence_length`` (context pressure).
 * ``groups/count``: GRPO groups with >= 2 baseline samples;
   ``groups/mixed_frac`` / ``mixed_count``: groups whose rewards are not all
-  equal (for 0/1 rewards: neither all-pass nor all-fail), the only groups that
-  produce non-zero advantages; ``groups/all_pass_frac``, ``groups/all_fail_frac``
+  equal (for 0/1 rewards: neither all-pass nor all-fail);
+  ``groups/all_pass_frac``, ``groups/all_fail_frac``
   (every baseline reward >= 0.5, resp. < 0.5); ``groups/reward_std_mean``: mean
-  within-group reward std; ``groups/zero_advantage_sample_frac``: trained samples
-  sitting in a non-mixed group (they contribute no gradient).
+  within-group reward std.
+* ``groups/zero_advantage_sample_frac``: fraction of trained rows with zero
+  clipped advantage on every response target for FlashREINFORCE. Other estimators
+  use the group-relative proxy: the fraction of trained rows in non-mixed groups.
 * ``reward/std`` over valid samples and ``reward/pass_frac`` (reward >= 0.5).
 * ``truncated_frac``: valid samples flagged ``truncated``. On the token-capture
   path that flag is set when the rebuilt sequence reaches the max sequence
@@ -47,11 +48,9 @@ Metrics (logged under the ``train/`` prefix):
 
 Rows with ``sample_mask == 0`` (token-capture placeholders, environment
 mask_sample, overlong filter, sequence-logprob-error masking) are excluded
-from every per-sample statistic, matching what the advantage estimator trains
-on. The ``groups/*`` block is computed over the rows the estimator's
-baseline/std saw instead (``baseline_mask``), which ``grpo.masked_reward_policy``
-selects: under ``include`` masked rows with a nonzero dataset
-weight vote too.
+from every per-sample statistic, including ``groups/zero_advantage_sample_frac``.
+Group reward statistics use ``baseline_mask``, which ``grpo.masked_reward_policy``
+selects: under ``include`` masked rows with a nonzero dataset weight vote too.
 
 Statistics are per physical row, so these metrics are not emitted under Forest
 training (``token_capture.forest.enabled``), where a row is one segment of a
@@ -73,6 +72,7 @@ ROLLOUT_STATS_KEYS: tuple[str, ...] = (
     "truncated",
     "seq_lens",
     "baseline_masks",
+    "zero_advantage",
 )
 
 _PERCENTILES = (0.5, 0.75, 0.9)
@@ -302,10 +302,10 @@ def reduce_rollout_stats(
         out["groups/all_pass_frac"] = 0.0
         out["groups/all_fail_frac"] = 0.0
         out["groups/reward_std_mean"] = 0.0
-    # A trained sample only carries a gradient if its baseline group has
-    # reward spread.
-    trained_group_index = group_index[valid[in_baseline]]
-    out["groups/zero_advantage_sample_frac"] = float(
-        (~mixed[trained_group_index]).float().mean()
-    )
+    if acc["zero_advantage"]:
+        zero_advantage = torch.cat(acc["zero_advantage"])[valid]
+    else:
+        trained_group_index = group_index[valid[in_baseline]]
+        zero_advantage = ~mixed[trained_group_index]
+    out["groups/zero_advantage_sample_frac"] = float(zero_advantage.float().mean())
     return out
