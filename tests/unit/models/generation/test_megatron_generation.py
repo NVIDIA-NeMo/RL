@@ -1862,3 +1862,56 @@ def test_finish_generation_clears_router_replay_record_state(monkeypatch):
         assert RouterReplay.global_router_replay_instances == [replay]
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("cache_active", [True, False])
+def test_reshard_into_inference_model_releases_nvrx_cuda_cache_before_offload(
+    monkeypatch, cache_active
+):
+    """Colocated reshard must release active NVRx CUDA IPC handles before moving model to CPU."""
+    from nemo_rl.models.generation.megatron import megatron_worker as worker_module
+
+    events = []
+    worker = object.__new__(worker_module.MegatronGenerationRefitMixin)
+    worker.inference_model = object()
+    worker.model = object()
+    worker.cfg = {
+        "generation": {
+            "mcore_generation_config": {
+                "refit_execution_batch_bytes": None,
+                "refit_backend": "nccl",
+            }
+        }
+    }
+    worker.should_disable_forward_pre_hook = False
+    worker._swap_weights_plan_prepared = True
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker._onload_inference_model = lambda: events.append(("onload_inference", None))
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
+
+    def _move_model(model, device, *, move_params, move_grads):
+        events.append(("move_model", device, move_params, move_grads))
+        return model
+
+    worker.move_model = _move_model
+    monkeypatch.setattr(
+        worker_module,
+        "swap_model_weights",
+        lambda *args, **kwargs: events.append(("swap_model_weights", None)),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    worker._reshard_into_inference_model()
+
+    expected = [
+        ("onload_inference", None),
+        ("move_model", "cuda", True, False),
+        ("swap_model_weights", None),
+    ]
+    if cache_active:
+        expected.append(("finalize_async_save", True))
+    expected.append(("move_model", "cpu", True, False))
+    assert events == expected

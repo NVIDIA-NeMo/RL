@@ -52,6 +52,9 @@ run_test      uv run --no-sync bash ./tests/functional/sft_automodel_lora.sh
 run_test      uv run --no-sync bash ./tests/functional/test_automodel_extra_installed_correctly.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_full_batch_smoke.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_dynamic_batching_smoke.sh
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_samplers.sh ready_first
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_samplers.sh weight_fifo
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_samplers.sh windowed
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_smoke.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_smoke.sh \
     policy.dynamic_batching.enabled=true \
