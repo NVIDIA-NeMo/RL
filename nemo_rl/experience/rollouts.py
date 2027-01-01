@@ -3641,6 +3641,11 @@ def _postprocess_single_nemo_gym_group(
             ),
         }
     )
+    if any("training_eligible" in r["full_result"] for r in results):
+        final_batch["training_eligible"] = torch.tensor(
+            [bool(r["full_result"].get("training_eligible", True)) for r in results],
+            dtype=torch.bool,
+        )
     # Carry the raw env/agent flag downstream; the advantage stage composes it
     # into sample_mask. env.should_mask_flagged_samples=false skips this.
     if mask_env_flagged_samples:

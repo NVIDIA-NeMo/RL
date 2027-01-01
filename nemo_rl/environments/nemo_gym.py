@@ -3060,23 +3060,49 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
                 )
                 prompt_len_str = f"{len(prompt_token_ids)} tokens"
             except Exception as e:
+                prompt_token_ids = [tokenizer.bos_token_id or tokenizer.eos_token_id or 0]
                 prompt_len_str = (
                     f"<unknown — apply_chat_template failed: {type(e).__name__}: {e}>"
                 )
             output_item_types = [
                 o.get("type") for o in nemo_gym_result["response"]["output"]
             ]
-            raise ValueError(
-                f"NeMo Gym returned a result with no generation data. "
-                f"Possible causes: (1) the prompt for the first turn already exceeds the vLLM max_model_len, "
-                f"so vLLM rejected the request before any tokens could be generated; "
-                f"(2) all response output items were reasoning/tool-call items with no assistant generation.\n"
-                f"  Prompt length: {prompt_len_str}.\n"
-                f"  response.output item types ({len(output_item_types)} items): {output_item_types}.\n"
-                f"  → If (1): increase `policy.max_total_sequence_length` and `policy.generation.vllm_cfg.max_model_len` "
-                f"above the prompt length above.\n"
-                f"  → If (2): inspect why no assistant content was produced for this rollout."
+            print(
+                "[nemo_gym] WARNING: no generation data; returning masked placeholder. "
+                f"Prompt length: {prompt_len_str}. "
+                f"response.output item types ({len(output_item_types)} items): {output_item_types}. "
+                "Possible causes: (1) prompt exceeded max_model_len so generation was rejected before the first token; "
+                "(2) no trainable assistant generation was produced.",
+                flush=True,
             )
+            placeholder_token = tokenizer.eos_token_id
+            if placeholder_token is None:
+                placeholder_token = tokenizer.pad_token_id
+            if placeholder_token is None:
+                placeholder_token = 0
+            nemo_rl_message_log = [
+                {
+                    "role": "user",
+                    "content": "",
+                    "token_ids": torch.tensor(prompt_token_ids),
+                },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "token_ids": torch.tensor([placeholder_token]),
+                    "generation_logprobs": torch.tensor([0.0]),
+                },
+            ]
+            instance_config = nemo_gym_result.get("instance_config")
+            if not isinstance(instance_config, dict):
+                instance_config = {}
+                nemo_gym_result["instance_config"] = instance_config
+            instance_config["mask_sample"] = True
+            instance_config.setdefault("failure_kind", "no_generation_before_first_token")
+            nemo_gym_result["mask_sample"] = True
+            nemo_gym_result.setdefault("failure_kind", "no_generation_before_first_token")
+            nemo_gym_result["training_eligible"] = False
+            nemo_gym_result["no_generation_placeholder"] = True
 
         if initial_multimodal_data_omitted:
             for container, key in (

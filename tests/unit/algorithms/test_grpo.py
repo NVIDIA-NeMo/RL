@@ -972,6 +972,19 @@ class TestBaselineValidMask:
 
         assert torch.equal(valid_mask, torch.ones(3))
 
+    def test_training_eligible_false_excludes_row_from_group_stats(self):
+        repeated_batch = BatchedDataDict(
+            {
+                "training_eligible": torch.tensor([True, False, True]),
+                "mask_sample": torch.tensor([False, False, False]),
+                "loss_multiplier": torch.ones(3),
+            }
+        )
+
+        valid_mask = _baseline_valid_mask(repeated_batch, torch.zeros(3))
+
+        assert torch.equal(valid_mask, torch.tensor([1.0, 0.0, 1.0]))
+
     def test_masked_row_does_not_count_as_group_variance(self):
         # One prompt group: three real failures and one masked row whose
         # (synthetic) reward happens to be 1.
