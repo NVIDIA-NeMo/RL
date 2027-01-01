@@ -2141,6 +2141,54 @@ def test_sparse_delta_refit_rejected_for_native_trtllm_backend():
         ext.update_weights_from_decoded_sparse_payload(b"")
 
 
+def _make_sparse_refit_extension(moe_backend: str):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(
+        model=_make_unquantized_moe_model(moe_backend),
+        vllm_config=SimpleNamespace(quant_config=None),
+    )
+    ext.device = torch.device("cpu")
+    ext._model_update_manifest = None
+    return ext
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    "moe_backend",
+    # vLLM 0.35's SM90 default (interleaves up/gate), explicit flashinfer_cutlass
+    # (swaps to [up; gate]) and ROCm AITER (shuffles) all re-lay w13 in
+    # process_weights_after_loading, which sparse deltas never re-run.
+    ["FlashInfer CuTeDSL", "FlashInfer CUTLASS", "ROCm AITER"],
+)
+def test_sparse_delta_refit_rejected_for_relaid_moe_backends(moe_backend):
+    ext = _make_sparse_refit_extension(moe_backend)
+
+    with pytest.raises(RuntimeError, match="moe_backend=triton"):
+        ext.prepare_sparse_delta_refit_info({})
+    with pytest.raises(RuntimeError, match="moe_backend=triton"):
+        ext.update_weights_from_decoded_sparse_payload(b"")
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("moe_backend", ["TRITON", "BATCHED_TRITON"])
+def test_sparse_delta_refit_allows_loader_layout_moe_backends(moe_backend):
+    ext = _make_sparse_refit_extension(moe_backend)
+
+    ext._reject_unsupported_native_refit("sparse_delta")
+
+
+@pytest.mark.vllm
+def test_checkpoint_engine_refit_allows_relaid_moe_backends():
+    """Full loads finalize with process_weights_after_loading, so no re-layout risk."""
+    ext = _make_sparse_refit_extension("FlashInfer CuTeDSL")
+
+    ext._reject_unsupported_native_refit("checkpoint_engine")
+
+
 @pytest.mark.vllm
 def test_sparse_delta_refit_rejected_for_native_mxfp8_linear(
     monkeypatch: pytest.MonkeyPatch,

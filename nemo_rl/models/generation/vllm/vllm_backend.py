@@ -190,6 +190,34 @@ def _unquantized_flashinfer_trtllm_modules(
     ]
 
 
+# Unquantized MoE backends whose runtime expert storage keeps the layout vLLM's
+# weight loaders write. The others re-lay it in process_weights_after_loading
+# (FlashInfer CuTe-DSL interleaves up/gate, FlashInfer CUTLASS swaps to
+# [up; gate], TRTLLM repacks, AITER shuffles).
+_LOADER_LAYOUT_UNQUANTIZED_MOE_BACKENDS = frozenset({"TRITON", "BATCHED_TRITON"})
+
+
+def _relaid_unquantized_moe_backends(model: torch.nn.Module) -> list[str]:
+    """Return realized unquantized MoE backends that do not keep the loader layout."""
+    try:
+        from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
+            UnquantizedFusedMoEMethod,
+        )
+    except ImportError:
+        return []
+
+    relaid: set[str] = set()
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if not isinstance(quant_method, UnquantizedFusedMoEMethod):
+            continue
+        backend = getattr(quant_method, "unquantized_backend", None)
+        backend_name = getattr(backend, "name", None)
+        if backend_name not in _LOADER_LAYOUT_UNQUANTIZED_MOE_BACKENDS:
+            relaid.add(str(backend_name))
+    return sorted(relaid)
+
+
 def _reload_target_module_ids(
     reload_targets: Sequence[torch.nn.Module],
 ) -> set[int]:
@@ -1801,6 +1829,19 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "TRTLLM MoE backend yet because it bypasses vLLM's native "
                 "layerwise reload lifecycle"
             )
+        if transport == "sparse_delta":
+            # Sparse deltas write loader-layout weights in place and never
+            # re-run process_weights_after_loading. Checkpoint-engine loads full
+            # weights and finalizes with that pass, so it is exempt.
+            model = getattr(getattr(self, "model_runner", None), "model", None)
+            relaid = [] if model is None else _relaid_unquantized_moe_backends(model)
+            if relaid:
+                raise RuntimeError(
+                    f"{label} refit requires MoE expert weights in vLLM's "
+                    f"loader layout, but the realized MoE backend(s) {relaid} "
+                    "may re-lay them after loading. Set "
+                    "policy.generation.vllm_kwargs.moe_backend=triton."
+                )
         if self._uses_deepseek_v4_fp8_refit():
             raise RuntimeError(
                 f"{label} refit does not support DeepSeek V4 FP8 because it "
