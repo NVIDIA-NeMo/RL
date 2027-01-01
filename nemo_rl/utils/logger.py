@@ -1989,14 +1989,18 @@ def get_next_experiment_dir(base_log_dir: str) -> str:
     pattern = re.compile(r"exp_(\d+)")
     next_exp_id = 1
 
-    # Check for existing experiment directories
-    existing_dirs = glob.glob(os.path.join(base_log_dir, "exp_*"))
+    # Check for existing experiment directories. Escape the base directory so a
+    # log dir containing glob metacharacters (e.g. ``run[1]/logs``) is matched
+    # literally instead of being treated as a glob pattern.
+    existing_dirs = glob.glob(os.path.join(glob.escape(base_log_dir), "exp_*"))
 
     if existing_dirs:
         # Extract experiment IDs and find the maximum
         exp_ids = []
         for dir_path in existing_dirs:
-            match = pattern.search(dir_path)
+            # Match the final path component only. A parent directory such as
+            # ``results/exp_5/logs`` must not be read as an existing run.
+            match = pattern.search(os.path.basename(dir_path))
             if match:
                 exp_ids.append(int(match.group(1)))
 
