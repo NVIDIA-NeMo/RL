@@ -35,7 +35,7 @@ def mask_sample_flagged(extra: dict[str, Any] | None) -> bool:
 
 
 def rewards_carry_no_signal(rewards: Sequence[float]) -> bool:
-    """Whether a group's voting rewards leave every row zero advantage.
+    """Whether the voting rewards have no spread before reward shaping.
 
     True for at most one voting reward, or when they are all exactly equal.
     Exact equality rather than a std threshold because float roundoff can give a

@@ -1284,15 +1284,28 @@ def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
     mc = _make_master_config(
         megatron_enabled=True,
         loss_cfg=ClippedPGLossConfig(
-            use_kl_in_reward=use_kl_in_reward, reference_policy_kl_penalty=coefficient
+            use_kl_in_reward=use_kl_in_reward,
+            reference_policy_kl_penalty=coefficient,
+            reference_policy_kl_type="k1",
         ),
     )
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
-    if use_kl_in_reward and coefficient:
-        with pytest.raises(ValueError, match="use_kl_in_reward=false"):
-            check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    else:
-        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_single_controller(mc)
+    validate_single_controller_config(mc)
+
+
+def test_gdpo_reward_side_kl_rejects_loss_side_default():
+    mc = _make_master_config(
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(
+            use_kl_in_reward=True, reference_policy_kl_penalty=0.01
+        ),
+    )
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    with pytest.raises(ValueError, match="reference_policy_kl_type=k1"):
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_gdpo_rejects_reward_shaping():
@@ -1897,6 +1910,7 @@ class TestSetup:
             loss_cfg=ClippedPGLossConfig(
                 reference_policy_kl_penalty=0.01,
                 use_kl_in_reward=True,
+                reference_policy_kl_type="k1",
                 force_on_policy_ratio=True,
             )
         )

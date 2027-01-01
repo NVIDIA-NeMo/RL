@@ -32,11 +32,11 @@ Metrics (logged under the ``train/`` prefix):
   more than 90 % of ``max_total_sequence_length`` (context pressure).
 * ``groups/count``: GRPO groups with >= 2 baseline samples;
   ``groups/mixed_frac`` / ``mixed_count``: groups whose rewards are not all
-  equal (for 0/1 rewards: neither all-pass nor all-fail), the only groups that
-  produce non-zero advantages; ``groups/all_pass_frac``, ``groups/all_fail_frac``
+  equal (for 0/1 rewards: neither all-pass nor all-fail).
+  ``groups/all_pass_frac``, ``groups/all_fail_frac``
   (every baseline reward >= 0.5, resp. < 0.5); ``groups/reward_std_mean``: mean
-  within-group reward std; ``groups/zero_advantage_sample_frac``: trained samples
-  sitting in a non-mixed group (they contribute no gradient).
+  within-group reward std. ``groups/zero_advantage_sample_frac`` is the fraction
+  of trained rows with no scalar reward spread in their baseline group.
 * ``reward/std`` over valid samples and ``reward/pass_frac`` (reward >= 0.5).
 * ``truncated_frac``: valid samples flagged ``truncated``. On the token-capture
   path that flag is set when the rebuilt sequence reaches the max sequence
@@ -302,8 +302,7 @@ def reduce_rollout_stats(
         out["groups/all_pass_frac"] = 0.0
         out["groups/all_fail_frac"] = 0.0
         out["groups/reward_std_mean"] = 0.0
-    # A trained sample only carries a gradient if its baseline group has
-    # reward spread.
+    # Count trained rows only. Reward-side KL can still vary within a uniform group.
     trained_group_index = group_index[valid[in_baseline]]
     out["groups/zero_advantage_sample_frac"] = float(
         (~mixed[trained_group_index]).float().mean()

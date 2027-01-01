@@ -165,19 +165,8 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint == EntryPoint.GRPO or (
         entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
     ):
-        # resolve config
-        loss_fn = config.loss_fn
-
         # gdpo uses per-objective rewards
         if grpo.adv_estimator.name == "gdpo":
-            # reward-side kl
-            if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
-                raise_unsupported_feature(
-                    feature="reward-side KL",
-                    condition="using GDPO",
-                    suggestion="set loss_fn.use_kl_in_reward=false to apply the KL penalty in the loss.",
-                )
-
             # reward shaping
             if grpo.reward_shaping.enabled:
                 raise_unsupported_feature(

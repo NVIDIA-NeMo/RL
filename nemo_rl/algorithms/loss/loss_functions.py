@@ -175,7 +175,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     reference_policy_kl_type: Literal["k1", "k2", "k3"] = "k3"
     kl_input_clamp_value: Optional[float] = 20.0
     kl_output_clamp_value: Optional[float] = 10.0
-    # If True, add KL penalty to reward instead of loss (used by Reinforce++)
+    # Transfer reference KL to the advantage estimator. GRPO and GDPO require
+    # reference_policy_kl_type=k1 for a positive reward-side penalty.
     use_kl_in_reward: bool = False
 
     # --- Importance sampling correction ---
