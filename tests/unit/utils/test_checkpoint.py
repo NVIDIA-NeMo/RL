@@ -254,7 +254,7 @@ def test_get_best_checkpoint_path(checkpoint_manager, checkpoint_dir):
 
 
 def test_get_best_checkpoint_path_bias_recent_if_equal(
-    checkpoint_manager, checkpoint_dir, monkeypatch
+    checkpoint_manager, checkpoint_dir
 ):
     # Checkpoints that tie for the best (lowest) metric value at different steps.
     # The most recent tied checkpoint should be returned, matching the tie-breaking
@@ -267,20 +267,7 @@ def test_get_best_checkpoint_path_bias_recent_if_equal(
         tmp_dir = checkpoint_manager.init_tmp_checkpoint(step, training_info)
         checkpoint_manager.finalize_checkpoint(tmp_dir)
 
-    # Force the checkpoint history into the adversarial (older-first) order so the
-    # test fails deterministically without the recency tie-break, regardless of the
-    # underlying filesystem's glob ordering.
-    import glob
-
-    orig_glob = glob.glob
-    monkeypatch.setattr(
-        glob,
-        "glob",
-        lambda pattern: sorted(
-            orig_glob(pattern), key=lambda p: int(Path(p).name.split("_")[1])
-        ),
-    )
-
+    # Published steps are sorted oldest first, so the recency tie-break matters.
     best_path = checkpoint_manager.get_best_checkpoint_path()
     # Among the tied-best checkpoints (steps 1 and 10), the most recent (step 10) wins.
     assert Path(best_path).name == "step_10"
@@ -300,6 +287,17 @@ def test_get_latest_checkpoint_path(checkpoint_manager, checkpoint_dir):
 
     # Verify it's the checkpoint with highest step number
     assert Path(latest_path).name == f"step_{max(steps)}"
+
+
+def test_latest_checkpoint_uses_literal_run_directory(
+    tmp_path: Path, checkpoint_config: CheckpointingConfig
+) -> None:
+    root = tmp_path / "run[1]" / "checkpoints"
+    (root / "step_4").mkdir(parents=True)
+    (tmp_path / "run1/checkpoints/step_7").mkdir(parents=True)
+    checkpoint_config.checkpoint_dir = str(root)
+    with CheckpointManager(checkpoint_config) as manager:
+        assert manager.get_latest_checkpoint_path() == str(root / "step_4")
 
 
 def test_get_latest_checkpoint_path_with_suffixes(checkpoint_manager, checkpoint_dir):
