@@ -17,6 +17,7 @@ import os
 import sys
 import tempfile
 from collections import defaultdict
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -50,6 +51,7 @@ from nemo_rl.data.processors import (
     math_hf_data_processor,
     multichoice_qa_processor,
     nemo_gym_data_processor,
+    preference_preprocessor,
 )
 from nemo_rl.models.policy import TokenizerConfig
 
@@ -839,3 +841,36 @@ class TestKdDataProcessor:
         assert out["message_log"][0]["content"] == long_text
         # length is a fake placeholder for the kd pipeline.
         assert out["length"] == 0
+
+
+def test_preference_preprocessor_applies_prompt_once_to_text_parts():
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        chat_template=(
+            "{% for message in messages %}{% for part in message['content'] %}"
+            "{{ part['text'] }}{% endfor %}{% endfor %}"
+        ),
+    )
+    task_data_spec = TaskDataSpec(task_name="test")
+    task_data_spec.prompt = "Question: {} Answer:"
+
+    def message(role, text):
+        return {"role": role, "content": [{"type": "text", "text": text}]}
+
+    datum = {
+        "context": [message("user", "2+2?")],
+        "completions": [
+            {"rank": 0, "completion": [message("assistant", "4")]},
+            {"rank": 1, "completion": [message("assistant", "5")]},
+        ],
+    }
+    original = deepcopy(datum)
+
+    output = preference_preprocessor(
+        datum, task_data_spec, tokenizer, max_seq_length=128, idx=0
+    )
+
+    expected = [{"type": "text", "text": "Question: 2+2? Answer:"}]
+    assert output["message_log_chosen"][0]["content"] == expected
+    assert output["message_log_rejected"][0]["content"] == expected
+    assert datum == original
