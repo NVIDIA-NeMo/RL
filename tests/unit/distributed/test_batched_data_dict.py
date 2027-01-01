@@ -1593,3 +1593,207 @@ def test_multimodal_sharing_tolerates_dict_valued_type_key():
     }
     shared = _prepare_multimodal_sharing(tool_schema_row)
     assert isinstance(shared, dict)
+
+
+def test_sequence_packing_balanced_lpt_reduces_skew_and_preserves_roundtrip():
+    """Opt-in balanced_lpt reduces quadratic DP skew while keeping round_robin default."""
+    import random
+
+    from nemo_rl.data.packing import calculate_shard_balance_stats
+
+    rng = random.Random(42)
+    cap = 8192
+    shards = 8
+    cot_lengths = [
+        (
+            (
+                rng.randint(6144, 8192)
+                if rng.random() < 0.12
+                else (
+                    rng.randint(2048, 6143)
+                    if rng.random() < 0.30
+                    else rng.randint(256, 1024)
+                )
+            )
+            // 16
+        )
+        * 16
+        for _ in range(128)
+    ]
+    batch_data = BatchedDataDict(
+        {
+            "input_ids": torch.arange(len(cot_lengths), dtype=torch.long)
+            .unsqueeze(1)
+            .expand(-1, 16)
+            .clone(),
+            "sequence_lengths": torch.tensor(cot_lengths, dtype=torch.long),
+            "problem_ids": torch.arange(len(cot_lengths)),
+        }
+    )
+
+    default_args = SequencePackingArgs(
+        max_tokens_per_microbatch=cap,
+        input_key="input_ids",
+        input_lengths_key="sequence_lengths",
+        algorithm="modified_first_fit_decreasing",
+        sequence_length_pad_multiple=1,
+    )
+    rr_args = SequencePackingArgs(**default_args, shard_assignment="round_robin")
+    lpt_args = SequencePackingArgs(**default_args, shard_assignment="balanced_lpt")
+
+    default_shards, default_idx = batch_data.shard_by_batch_size(
+        shards=shards, sequence_packing_args=default_args
+    )
+    rr_shards, rr_idx = batch_data.shard_by_batch_size(
+        shards=shards, sequence_packing_args=rr_args
+    )
+    lpt_shards, lpt_idx = batch_data.shard_by_batch_size(
+        shards=shards, sequence_packing_args=lpt_args
+    )
+
+    # Omitted shard_assignment must match explicit round_robin exactly.
+    assert default_idx == rr_idx
+    assert [s.micro_batch_lengths for s in default_shards] == [
+        s.micro_batch_lengths for s in rr_shards
+    ]
+
+    # Exact equal microbatch counts per shard.
+    mb_counts = [len(s.micro_batch_lengths[0]) for s in lpt_shards]
+    assert len(set(mb_counts)) == 1
+
+    # Convert shard microbatches into global problem-id bin lists to measure stats.
+    def _extract_bins(sharded_list):
+        return [
+            [
+                mb["problem_ids"].tolist()
+                for mb in shard.make_microbatch_iterator_for_packable_sequences()
+            ]
+            for shard in sharded_list
+        ]
+
+    rr_stats = calculate_shard_balance_stats(cot_lengths, _extract_bins(rr_shards), cap)
+    lpt_stats = calculate_shard_balance_stats(
+        cot_lengths, _extract_bins(lpt_shards), cap
+    )
+    assert lpt_stats["quadratic_max_to_mean"] < rr_stats["quadratic_max_to_mean"]
+    assert lpt_stats["work_max_to_mean"] < rr_stats["work_max_to_mean"]
+    assert lpt_stats["work_max_to_mean"] < 1.03
+
+    # Exact round-trip reconstruction via sorted_indices.
+    reconstructed = BatchedDataDict.from_batches(lpt_shards)
+    reconstructed.reorder_data(lpt_idx)
+    assert torch.equal(reconstructed["problem_ids"], batch_data["problem_ids"])
+    assert torch.equal(
+        reconstructed["sequence_lengths"], batch_data["sequence_lengths"]
+    )
+    assert torch.equal(reconstructed["input_ids"], batch_data["input_ids"])
+
+
+def test_sequence_packing_balanced_lpt_with_largest_first_and_chunks():
+    """balanced_lpt respects chunk boundaries and composes with largest_first."""
+    sequence_lengths = torch.tensor(
+        [46, 24, 55, 88, 11, 14, 73, 17, 31, 67, 19, 82, 12, 43, 58, 21]
+    )
+    batch_data = BatchedDataDict(
+        {
+            "input_ids": torch.ones((len(sequence_lengths), 100), dtype=torch.long),
+            "sequence_lengths": sequence_lengths,
+            "problem_ids": torch.arange(len(sequence_lengths)),
+        }
+    )
+    packing_args = SequencePackingArgs(
+        max_tokens_per_microbatch=100,
+        input_key="input_ids",
+        input_lengths_key="sequence_lengths",
+        algorithm="modified_first_fit_decreasing",
+        microbatch_order="largest_first",
+        shard_assignment="balanced_lpt",
+        sequence_length_pad_multiple=1,
+    )
+
+    sharded_batches, sorted_indices = batch_data.shard_by_batch_size(
+        shards=2,
+        batch_size=8,
+        sequence_packing_args=packing_args,
+    )
+
+    for shard in sharded_batches:
+        assert len(shard.micro_batch_lengths) == 2
+        for chunk_lengths in shard.micro_batch_lengths:
+            assert chunk_lengths == sorted(chunk_lengths, reverse=True)
+        first_chunk_size, second_chunk_size = shard.elem_counts_per_gb
+        assert torch.all(shard["problem_ids"][:first_chunk_size] < 8)
+        assert torch.all(
+            shard["problem_ids"][
+                first_chunk_size : first_chunk_size + second_chunk_size
+            ]
+            >= 8
+        )
+
+    reconstructed = BatchedDataDict.from_batches(sharded_batches)
+    reconstructed.reorder_data(sorted_indices)
+    assert torch.equal(reconstructed["problem_ids"], batch_data["problem_ids"])
+
+
+def test_sequence_packing_balanced_lpt_keeps_preference_pairs_atomic():
+    """balanced_lpt assigns whole bins so preference pairs never split across ranks."""
+    sequence_lengths = torch.tensor([50, 60, 55, 65, 45, 70, 40, 75])
+    batch = BatchedDataDict(
+        {
+            "input_ids": torch.zeros(8, 128, dtype=torch.long),
+            "sequence_lengths": sequence_lengths,
+            "pair_index": torch.tensor([0, 0, 1, 1, 2, 2, 3, 3]),
+            "is_chosen": torch.tensor(
+                [True, False, True, False, True, False, True, False]
+            ),
+        }
+    )
+    packing_args = SequencePackingArgs(
+        max_tokens_per_microbatch=1024,
+        input_key="input_ids",
+        input_lengths_key="sequence_lengths",
+        algorithm="modified_first_fit_decreasing",
+        sequence_length_pad_multiple=1,
+        pair_grouping_key="pair_index",
+        max_sequences_per_bin=1,
+        shard_assignment="balanced_lpt",
+    )
+
+    shards, sorted_indices = batch.shard_by_batch_size(
+        shards=2, sequence_packing_args=packing_args
+    )
+    assert [len(s.micro_batch_lengths[0]) for s in shards] == [2, 2]
+    seen_pairs = set()
+    for shard in shards:
+        for microbatch in shard.make_microbatch_iterator_for_packable_sequences():
+            pair_ids = torch.unique(microbatch["pair_index"]).tolist()
+            assert len(pair_ids) == 1
+            seen_pairs.add(pair_ids[0])
+    assert seen_pairs == {0, 1, 2, 3}
+    reconstructed = BatchedDataDict.from_batches(shards)
+    reconstructed.reorder_data(sorted_indices)
+    assert torch.equal(reconstructed["pair_index"], batch["pair_index"])
+
+
+@pytest.mark.parametrize("bad_assignment", ["unknown", "", [], {}])
+def test_sequence_packing_rejects_unknown_shard_assignment(bad_assignment):
+    batch_data = BatchedDataDict(
+        {
+            "input_ids": torch.ones((2, 8), dtype=torch.long),
+            "sequence_lengths": torch.tensor([4, 5]),
+        }
+    )
+    sequence_packing_args = SequencePackingArgs(
+        max_tokens_per_microbatch=8,
+        input_key="input_ids",
+        input_lengths_key="sequence_lengths",
+        algorithm="modified_first_fit_decreasing",
+        shard_assignment=bad_assignment,  # type: ignore[typeddict-item]
+        sequence_length_pad_multiple=1,
+    )
+
+    with pytest.raises(ValueError, match="shard_assignment"):
+        batch_data.shard_by_batch_size(
+            shards=1,
+            sequence_packing_args=sequence_packing_args,
+        )

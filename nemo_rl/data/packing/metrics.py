@@ -16,7 +16,84 @@
 
 import math
 import statistics
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+from nemo_rl.data.packing.algorithms import (
+    _sum_bin_tokens_and_quad,
+    _validate_positive_int,
+)
+
+
+def _imbalance_ratios(loads: List[float]) -> Tuple[float, float]:
+    """Return ``(max/mean, max/min)`` ratios for a list of non-negative loads."""
+    if not loads:
+        return 1.0, 1.0
+    if any(load < 0.0 for load in loads):
+        raise ValueError("loads must be non-negative")
+    max_load = max(loads)
+    if max_load == 0.0:
+        return 1.0, 1.0
+    mean_load = sum(loads) / len(loads)
+    min_load = min(loads)
+    max_to_mean = max_load / mean_load
+    max_to_min = max_load / min_load if min_load > 0.0 else math.inf
+    return max_to_mean, max_to_min
+
+
+def calculate_shard_balance_stats(
+    sequence_lengths: List[int],
+    sharded_bins: List[List[List[int]]],
+    bin_capacity: int,
+) -> Dict[str, float]:
+    """Calculate DP shard balance ratios across token, quadratic, and hybrid costs.
+
+    Args:
+        sequence_lengths: List of sequence lengths indexed by sequence ID.
+        sharded_bins: Per-shard lists of packed bins (each bin is a list of
+            sequence indices).
+        bin_capacity: Maximum token capacity per bin, used to scale the
+            quadratic attention term in the hybrid work cost.
+
+    Returns:
+        Dictionary containing ``max/mean`` and ``max/min`` imbalance ratios for
+        linear token load, quadratic attention load (``sum(L_i**2)``), and
+        hybrid work cost (``sum(L_i) + sum(L_i**2) / bin_capacity``).
+
+    Raises:
+        ValueError: If ``bin_capacity`` is not a positive integer, if any index
+            is invalid/duplicated, or if any referenced length is negative.
+    """
+    _validate_positive_int(bin_capacity, "bin_capacity")
+
+    seen: set[int] = set()
+    token_loads: List[float] = []
+    quad_loads: List[float] = []
+    work_loads: List[float] = []
+    for shard_bins in sharded_bins:
+        token_sum = 0
+        quad_sum = 0
+        for bin_indices in shard_bins:
+            bin_tokens, bin_quad = _sum_bin_tokens_and_quad(
+                bin_indices, sequence_lengths, seen=seen
+            )
+            token_sum += bin_tokens
+            quad_sum += bin_quad
+        token_loads.append(float(token_sum))
+        quad_loads.append(float(quad_sum))
+        work_loads.append(token_sum + quad_sum / bin_capacity)
+
+    token_max_to_mean, token_max_to_min = _imbalance_ratios(token_loads)
+    quad_max_to_mean, quad_max_to_min = _imbalance_ratios(quad_loads)
+    work_max_to_mean, work_max_to_min = _imbalance_ratios(work_loads)
+
+    return {
+        "token_max_to_mean": token_max_to_mean,
+        "token_max_to_min": token_max_to_min,
+        "quadratic_max_to_mean": quad_max_to_mean,
+        "quadratic_max_to_min": quad_max_to_min,
+        "work_max_to_mean": work_max_to_mean,
+        "work_max_to_min": work_max_to_min,
+    }
 
 
 class PackingMetrics:
