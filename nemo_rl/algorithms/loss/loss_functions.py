@@ -839,7 +839,7 @@ class ClippedPGLossFn(LossFunction):
             seq_lp_diff = ((prev_logprobs - generation_logprobs) * mask).sum(dim=-1)
             actor_importance_weights = torch.exp(seq_lp_diff).detach()
             actor_importance_weights = torch.nan_to_num(
-                actor_importance_weights, nan=0.0, posinf=0.0, neginf=0.0
+                actor_importance_weights, nan=0.0, posinf=float("inf"), neginf=0.0
             )
             # Broadcast to token dimension so we can reuse existing reduction
             actor_importance_weights_expanded = actor_importance_weights.unsqueeze(-1)
@@ -849,7 +849,10 @@ class ClippedPGLossFn(LossFunction):
                 prev_logprobs - generation_logprobs
             )
             actor_importance_weights_expanded = torch.nan_to_num(
-                actor_importance_weights_expanded, nan=0.0, posinf=0.0, neginf=0.0
+                actor_importance_weights_expanded,
+                nan=0.0,
+                posinf=float("inf"),
+                neginf=0.0,
             )
         # ---- Truncated Importance Sampling ----
         # "tis"          – clamp IS weights to [min, max], where min defaults to 0
@@ -963,6 +966,10 @@ class ClippedPGLossFn(LossFunction):
                     f"Invalid truncated importance sampling type: {self.truncated_importance_sampling_type}"
                 )
 
+        if actor_importance_weights_expanded is not None:
+            actor_importance_weights_expanded = torch.nan_to_num(
+                actor_importance_weights_expanded, nan=0.0, posinf=0.0, neginf=0.0
+            )
         actor_importance_weights = actor_importance_weights_expanded
         del actor_importance_weights_expanded
         if self.use_importance_sampling_correction:
