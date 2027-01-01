@@ -153,18 +153,6 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def requires_kv_cache_manager_v1(engine_cfg: dict[str, Any]) -> bool:
-    """Whether TRT-LLM's KV cache manager V1 is required to avoid KVCM2 refit crashes.
-
-    TRT-LLM v1.4.0rc6 defaults ``KvCacheConfig.use_kv_cache_manager_v2=True``,
-    whose ``clear_reusable_blocks()`` asserts zero open KV caches. During
-    in-flight weight updates (both aggregated and PD-disaggregated),
-    ``reset_prefix_cache()`` is called while KV caches remain open, tripping
-    that assertion until upstream TRT-LLM PR #20095 lands in a release.
-    """
-    return bool(engine_cfg.get("in_flight_weight_updates", False))
-
-
 def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:
     """Resolve ``trtllm_cfg.{prefill,decode}_engine`` into complete engine configs.
 

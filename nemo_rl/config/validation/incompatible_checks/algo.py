@@ -985,6 +985,34 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "the ready_first sampler requires loss_fn.use_importance_sampling_correction=true"
         )
 
+    # weight_fifo concurrency
+    if (
+        sampler.name == "weight_fifo"
+        and min_groups > 1
+        and sampler.max_staleness_versions > 0
+    ):
+        # All lookahead prompts must be able to start before refit. FIFO
+        # cannot fill a split batch with groups from newer weights.
+        colocated = generation.get("colocated")
+        colocated_enabled = bool(colocated and colocated["enabled"])
+        # Colocated training pauses rollouts at selection, before the
+        # finishing prompt releases its slot. Allow the current batch too.
+        required_batches = sampler.max_staleness_versions + (
+            1 if colocated_enabled else 0
+        )
+        lookahead_prompts = algo.num_prompts_per_step * required_batches
+        if async_rl.max_inflight_prompts < lookahead_prompts:
+            raise ValueError(
+                "weight_fifo requires async_rl.max_inflight_prompts "
+                f"({async_rl.max_inflight_prompts}) to be at least {lookahead_prompts} "
+                f"({required_batches} batches of {algo.num_prompts_per_step} prompts) "
+                f"when async_rl.min_groups_for_streaming_train={min_groups}, "
+                f"async_rl.sampler.max_staleness_versions={sampler.max_staleness_versions} "
+                f"and policy.generation.colocated.enabled={colocated_enabled}. "
+                "Increase concurrency or reduce lookahead to avoid splitting a "
+                "prompt batch across weight versions at refit."
+            )
+
     # queue recycling concurrency
     if sampler.name == "queue_recycle":
         validate_queue_recycle_concurrency(

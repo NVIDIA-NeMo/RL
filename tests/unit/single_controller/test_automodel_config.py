@@ -12,14 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Early guards for supported AutoModel single-controller configurations."""
+"""AutoModel single-controller configuration and full-batch selection."""
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 from omegaconf import OmegaConf
 
+from nemo_rl.algorithms.async_utils.staleness_sampler import create_sampler
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
@@ -32,6 +34,7 @@ from nemo_rl.config.validation.incompatible_checks.algo import check_single_cont
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 
 
 @pytest.fixture
@@ -62,6 +65,93 @@ def test_lookahead_supported(
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_single_controller(master)
+
+
+@pytest.mark.parametrize(
+    "name,versions,selected",
+    [
+        # A late ready group remains eligible beyond the admission window.
+        ("ready_first", [0, 2, 1, 2], [0, 1]),
+        ("weight_fifo", [1, 2, 1, 2], [0, 2]),
+        ("windowed", [1, 2, 1, 2], [1, 3]),
+    ],
+)
+def test_full_batch_sampler_selection(
+    config: dict[str, Any], name: str, versions: list[int], selected: list[int]
+) -> None:
+    config["grpo"].update(num_prompts_per_step=2, num_generations_per_prompt=2)
+    config["policy"].update(
+        train_global_batch_size=4, train_micro_batch_size=1, logprob_batch_size=1
+    )
+    config["async_rl"].update(
+        min_groups_for_streaming_train=2,
+        max_inflight_prompts=4,
+        max_buffered_rollouts=4,
+    )
+    config["async_rl"]["sampler"].update(name=name, max_staleness_versions=1)
+    if name == "windowed":
+        config["async_rl"]["sampler"]["sample_freshest_first"] = True
+    config["loss_fn"]["use_importance_sampling_correction"] = True
+    master = MasterConfig(**config)
+    check_single_controller(master)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+    buffer = _ReadyGroupBuffer(generations=master.grpo.num_generations_per_prompt)
+    for version in versions:
+        buffer.add_groups(1, weight_version=version)
+    floor = master.async_rl.min_groups_for_streaming_train
+    sampler = create_sampler(
+        buffer, master.async_rl.sampler, min_groups_for_streaming_train=floor
+    )
+    meta, count = asyncio.run(
+        sampler.select(
+            current_train_weight=2,
+            min_prompt_groups=floor,
+            max_prompt_groups=master.grpo.num_prompts_per_step,
+            group_multiple=resolve_grpo_chunk_alignment(master, policy_dp=4),
+        )
+    )
+    assert count == 2
+    assert meta.sample_ids == [f"group-{i}_g{j}" for i in selected for j in range(2)]
+    assert [tag["weight_version"] for tag in meta.tags] == [
+        versions[i] for i in selected for _ in range(2)
+    ]
+    assert len(buffer) == 2
+
+
+@pytest.mark.parametrize("name", ["ready_first", "weight_fifo", "windowed"])
+def test_streaming_requires_in_order(config: dict[str, Any], name: str) -> None:
+    config["async_rl"]["sampler"]["name"] = name
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(
+        ValueError,
+        match=rf"async_rl\.sampler\.name='{name}'.*streaming.*in_order.*min_groups_for_streaming_train.*num_prompts_per_step",
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("max_num_epochs", [1, None])
+def test_windowed_pipeline_parallelism_requires_cycling_data(
+    config: dict[str, Any], max_num_epochs: int | None
+) -> None:
+    config["async_rl"]["sampler"]["name"] = "windowed"
+    config["grpo"]["max_num_epochs"] = max_num_epochs
+    config["policy"]["automodel_cfg"].update(
+        pipeline_parallel_size=2,
+        defer_fsdp_grad_sync=False,
+        pipeline={"microbatches_per_step": 2},
+    )
+    master = MasterConfig(**config)
+    if max_num_epochs is None:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        with pytest.raises(
+            ValueError, match=r"pipeline_parallel_size.*max_num_epochs=null"
+        ):
+            check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
@@ -109,7 +199,8 @@ def test_rejects_unsupported_lora_refit(
     [
         ("on_policy_distillation.enabled", True),
         ("token_capture.enabled", True),
-        ("async_rl.sampler.name", "ready_first"),
+        ("async_rl.sampler", {"name": "queue_recycle"}),
+        ("async_rl.sampler", {"name": "custom", "target": "example:Sampler"}),
         ("async_rl.rollout_failure.max_skipped_prompts", 1),
         ("async_rl.rollout_failure.max_consecutive_dropped_prompts", 1),
         ("policy.generation.backend", "megatron"),
@@ -121,8 +212,8 @@ def test_rejects_unsupported_lora_refit(
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
+        ("grpo.deduplicate_multimodal_data", True),
         ("policy.draft.enabled", True),
         ("policy.quant_cfg", "fp8"),
         ("policy.precision", "float16"),
@@ -142,10 +233,63 @@ def test_invalid_streaming_minimum(config):
         check_single_controller(MasterConfig(**config))
 
 
-def test_ppo_unsupported(config):
+def test_rejects_vlm_with_lora(config: dict[str, Any]) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    config["policy"]["generation"]["lora_refit_mode"] = "merged"
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
+    with pytest.raises(ValueError, match=r"policy\.is_vlm with LoRA"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_vlm_full_batch_with_processor(config):
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["async_rl"]["min_groups_for_streaming_train"] = config["grpo"][
+        "num_prompts_per_step"
+    ]
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="policy.is_vlm with context_parallel_size"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 1
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(
+        ValueError,
+        match=r"policy\.is_vlm with streaming.*set async_rl\.min_groups_for_streaming_train to grpo\.num_prompts_per_step",
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("name", ["ready_first", "weight_fifo", "windowed"])
+def test_vlm_full_batch_requires_in_order(config: dict[str, Any], name: str) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    config["async_rl"]["sampler"]["name"] = name
+    with pytest.raises(ValueError, match=r"async_rl\.sampler\.name.*in_order"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize("name,minimum", [("in_order", 2), ("ready_first", 1)])
+def test_ppo_unsupported(config: dict[str, Any], name: str, minimum: int) -> None:
     config.pop("grpo")
-    config["ppo"] = PPOConfig()
-    with pytest.raises(ValueError, match="ppo.*SingleController"):
+    config["ppo"] = PPOConfig(num_prompts_per_step=2)
+    config["async_rl"]["sampler"]["name"] = name
+    config["async_rl"]["min_groups_for_streaming_train"] = minimum
+    with pytest.raises(ValueError, match=r"\bppo\b.*SingleController"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
@@ -172,6 +316,20 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(
 
     generation["colocated"]["enabled"] = True
     with pytest.raises(ValueError, match=r"policy\.generation\.colocated\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+def test_vlm_requires_vllm(config: dict[str, Any]) -> None:
+    config["policy"]["is_vlm"] = True
+    config["policy"]["tokenizer"]["use_processor"] = True
+    generation = config["policy"]["generation"]
+    generation.update(backend="sglang", sglang_cfg={"quantization": {"scheme": "bf16"}})
+    del generation["vllm_cfg"]
+    fleet_health = config["async_rl"].setdefault("generation_fleet_health", {})
+    fleet_health["refit_timeout_s"] = None
+    with pytest.raises(ValueError, match=r"policy\.is_vlm with non-vLLM generation"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )

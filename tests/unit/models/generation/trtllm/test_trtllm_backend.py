@@ -46,6 +46,7 @@ def _extension(backend):
     )
     engine = MagicMock()
     engine.model_engine = model_engine
+    engine.sampler = SimpleNamespace(fail_nonfinite_logits=False)
     engine.control_action.side_effect = lambda **_: contextlib.nullcontext()
     extension.engine = engine
     extension.device_id = 0
@@ -182,6 +183,7 @@ def test_collective_refit_runs_at_async_engine_boundary(
     model_loader.abort_update_weights.assert_not_called()
     assert engine.recompute_active_requests.call_count == int(recompute_kv)
     engine.reset_prefix_cache.assert_called_once_with()
+    assert engine.sampler.fail_nonfinite_logits is True
 
 
 def test_collective_refit_requires_metadata():
@@ -213,6 +215,7 @@ def test_collective_refit_aborts_and_raises_when_reload_fails(monkeypatch):
     model_loader.abort_update_weights.assert_called_once_with()
     engine.recompute_active_requests.assert_not_called()
     engine.reset_prefix_cache.assert_not_called()
+    assert engine.sampler.fail_nonfinite_logits is False
 
 
 def test_failed_refit_keeps_original_error_when_abort_fails(monkeypatch):
@@ -271,6 +274,7 @@ def test_ipc_zmq_streams_chunk_and_reloads_with_aligned_offsets(monkeypatch, fp8
     assert convert.call_count == int(fp8)
     engine.recompute_active_requests.assert_not_called()
     engine.reset_prefix_cache.assert_called_once_with()
+    assert engine.sampler.fail_nonfinite_logits is True
     # COMPLETE is ACKed after the final chunk.
     assert extension.zmq_socket.send.call_count == 2
 
@@ -342,6 +346,7 @@ def test_ipc_zmq_offset_mismatch_aborts_and_raises_without_reload(monkeypatch):
     model_loader.abort_update_weights.assert_called_once_with()
     engine.recompute_active_requests.assert_not_called()
     engine.reset_prefix_cache.assert_not_called()
+    assert engine.sampler.fail_nonfinite_logits is False
 
 
 def test_zmq_address_and_cleanup_are_per_gpu_and_idempotent():
