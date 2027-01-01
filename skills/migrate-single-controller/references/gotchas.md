@@ -26,10 +26,10 @@ High-leverage silent traps that static schema parsing may not catch. When adding
 - **Trap:** Setting `grpo.async_grpo: null` (or `ppo.async_ppo: null`) breaks OmegaConf resolution on those interpolated fields.
 - **Fix:** Audit resolved interpolations before nulling and override every affected field explicitly (e.g., under `trtllm_cfg`, replace both `in_flight_weight_updates` and `recompute_kv_cache_after_weight_updates`; if interpolating `${async_rl.recompute_kv_cache_after_weight_updates}`, also define that key explicitly in YAML because OmegaConf resolves interpolations before schema defaults).
 
-### 4. VLM Multimodal Processor Flag (`policy.is_vlm: true`)
+### 4. VLM Multimodal Processor Flag (`policy.is_vlm: true`) & `limit_mm_per_prompt`
 - **Applies to:** Multimodal / VLM configs migrated from `examples/run_vlm_grpo.py`.
-- **Trap:** Legacy `run_vlm_grpo.py` loads the multimodal processor unconditionally, whereas SingleController takes the text-only tokenizer branch unless `policy.is_vlm` is truthy.
-- **Fix:** Set `policy.is_vlm: true` based on the original entrypoint / VLM intent — never infer it from model architecture fields (text-only runs of hybrid models should keep it unset/`false`).
+- **Trap:** Legacy `run_vlm_grpo.py` loads the multimodal processor unconditionally, whereas SingleController takes the text-only tokenizer branch unless `policy.is_vlm` is truthy. Also, `limit_mm_per_prompt` is rejected under `policy.generation.vllm_cfg` and must be passed via `vllm_kwargs`.
+- **Fix:** Set `policy.is_vlm: true` based on the original entrypoint / VLM intent — never infer it from model architecture fields (text-only runs of hybrid models should keep it unset/`false`). Place `limit_mm_per_prompt` under `policy.generation.vllm_kwargs`, not `vllm_cfg`.
 
 ### 5. Inherited `val_period > 0` on Validation-Unsupported Backends
 - **Applies to:** Configs using backends/algorithms where SingleController forbids validation (e.g., Megatron generation, TRT-LLM, Dynamo, PPO, colocated mode).

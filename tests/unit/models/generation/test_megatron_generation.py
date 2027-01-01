@@ -53,23 +53,12 @@ from nemo_rl.weight_sync.membership import RefitMembership
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     check_generation,
+    check_single_controller_generation,
+    single_controller_config,
 )
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
-
-
-def _master_config_for_megatron_validation(
-    policy_config: PolicyConfig, data: dict
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        policy=policy_config,
-        data=data,
-        async_rl=SimpleNamespace(
-            recompute_kv_cache_after_weight_updates=False,
-            generation_fleet_health=SimpleNamespace(enabled=False),
-        ),
-    )
 
 
 @pytest.mark.mcore
@@ -79,7 +68,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"model_token": "<video>"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {"video_sampling_style": "nemotron_vl"},
@@ -88,7 +77,7 @@ def test_nemotron_video_style_does_not_materialize_megatron_prompt_contract() ->
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "model_token": "<video>",
@@ -101,11 +90,11 @@ def test_nemotron_video_style_accepts_explicit_megatron_prompt_contract() -> Non
     config["generation"]["mcore_generation_config"]["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config, {"default": {"video_sampling_style": "nemotron_vl"}}
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert config["generation"]["mcore_generation_config"]["multimodal_prompt_config"][
         "video_spec"
@@ -140,7 +129,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
     mcore_config["multimodal_prompt_config"] = {
         "video_spec": {"expansion_mode": "single"}
     }
-    master_config = _master_config_for_megatron_validation(
+    master_config = single_controller_config(
         config,
         {
             "default": {},
@@ -149,7 +138,7 @@ def test_split_video_styles_do_not_override_explicit_inference_prompt_config() -
         },
     )
 
-    MegatronGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
     assert mcore_config["multimodal_prompt_config"]["video_spec"] == {
         "expansion_mode": "single"
@@ -187,6 +176,29 @@ def test_sample_vision_tensors_preserves_patchified_shape(
 
 
 @pytest.mark.mcore
+def test_sample_vision_tensors_groups_omni_images_per_prompt():
+    image = torch.arange(3 * 16 * 32).reshape(1, 3, 16, 32)
+    rows = [
+        PackedTensor(
+            parts, 0, preprocess_mode="patchify", preprocess_kwargs={"patch_dim": 16}
+        )
+        for parts in ([image, image + 1], [image + 2])
+    ]
+    sizes = [[torch.tensor([[16, 32]])] * count for count in (2, 1)]
+    data = {
+        "pixel_values": PackedTensor.flattened_concat(rows),
+        "imgs_sizes": PackedTensor.flattened_concat(
+            [PackedTensor(parts, 0) for parts in sizes], preserve_segments=True
+        ),
+    }
+    for index, row in enumerate(rows):
+        pixels, geometry, frames = sample_vision_tensors(data, index)
+        assert torch.equal(pixels, row.as_tensor())
+        assert torch.equal(geometry, torch.cat(sizes[index]))
+        assert frames is None
+
+
+@pytest.mark.mcore
 def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -218,13 +230,28 @@ def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
 
 
 @pytest.mark.mcore
+def test_megatron_eval_reports_unsupported_backend() -> None:
+    with pytest.raises(
+        ValueError, match=r"running evaluation.*generation\.backend=vllm"
+    ):
+        check_generation(
+            {"backend": "megatron", "mcore_generation_config": {}}, is_eval=True
+        )
+
+
+@pytest.mark.mcore
 def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["colocated"]["enabled"] = True
     config["generation"]["refit_transport"] = "mcore"
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
-    master = GenerationTestConfig(policy={"generation": config["generation"]})
+    master = GenerationTestConfig(
+        policy={
+            "generation": config["generation"],
+            "megatron_cfg": config["megatron_cfg"],
+        }
+    )
     incompatible.check_generation(master, entrypoint=EntryPoint.NONE)
 
     with pytest.raises(
@@ -254,7 +281,7 @@ def test_native_refit_requires_explicit_backend() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
     with pytest.raises(ValueError, match="got None"):
-        check_generation(config["generation"])
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -265,7 +292,7 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl"
 
     with pytest.raises(ValueError, match="only read by the native MCore refit"):
-        check_generation(config["generation"])
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
 
 
 @pytest.mark.mcore
@@ -345,6 +372,7 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
 
 def test_megatron_generation_inherits_tp_but_not_cp_or_etp():
     training = {
+        "enabled": True,
         "transformer_impl": "inference_optimized",
         "tensor_model_parallel_size": 2,
         "context_parallel_size": 2,
@@ -550,7 +578,8 @@ def test_native_refit_batch_bytes_use_collective_default(monkeypatch) -> None:
             {
                 "backend": "megatron",
                 "mcore_generation_config": {"refit_execution_batch_bytes": 0},
-            }
+            },
+            megatron_cfg={"enabled": True},
         )
 
 
@@ -1833,3 +1862,56 @@ def test_finish_generation_clears_router_replay_record_state(monkeypatch):
         assert RouterReplay.global_router_replay_instances == [replay]
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize("cache_active", [True, False])
+def test_reshard_into_inference_model_releases_nvrx_cuda_cache_before_offload(
+    monkeypatch, cache_active
+):
+    """Colocated reshard must release active NVRx CUDA IPC handles before moving model to CPU."""
+    from nemo_rl.models.generation.megatron import megatron_worker as worker_module
+
+    events = []
+    worker = object.__new__(worker_module.MegatronGenerationRefitMixin)
+    worker.inference_model = object()
+    worker.model = object()
+    worker.cfg = {
+        "generation": {
+            "mcore_generation_config": {
+                "refit_execution_batch_bytes": None,
+                "refit_backend": "nccl",
+            }
+        }
+    }
+    worker.should_disable_forward_pre_hook = False
+    worker._swap_weights_plan_prepared = True
+    worker._async_checkpoint_cuda_cache_active = cache_active
+    worker._onload_inference_model = lambda: events.append(("onload_inference", None))
+    worker.finalize_async_save = lambda *, release_cuda_cache=False: events.append(
+        ("finalize_async_save", release_cuda_cache)
+    )
+
+    def _move_model(model, device, *, move_params, move_grads):
+        events.append(("move_model", device, move_params, move_grads))
+        return model
+
+    worker.move_model = _move_model
+    monkeypatch.setattr(
+        worker_module,
+        "swap_model_weights",
+        lambda *args, **kwargs: events.append(("swap_model_weights", None)),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+
+    worker._reshard_into_inference_model()
+
+    expected = [
+        ("onload_inference", None),
+        ("move_model", "cuda", True, False),
+        ("swap_model_weights", None),
+    ]
+    if cache_active:
+        expected.append(("finalize_async_save", True))
+    expected.append(("move_model", "cpu", True, False))
+    assert events == expected

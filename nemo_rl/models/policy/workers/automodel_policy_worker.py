@@ -216,7 +216,8 @@ def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
     for gate in gates:
         if gate.aux_loss_coeff != 0:
             raise ValueError(
-                "AutoModel streaming, DAPO or dynamic batching requires MoE auxiliary loss "
+                "AutoModel SC with streaming, DAPO, finite-epoch windowed sampling "
+                "or dynamic batching requires MoE auxiliary loss "
                 f"coefficient=0, got gate.aux_loss_coeff={gate.aux_loss_coeff}. "
                 "For Qwen3.5, set "
                 "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
@@ -877,7 +878,7 @@ class AutomodelPolicyWorkerImpl(
         ) = runtime_config
 
     def validate_sc_moe_gates(self) -> None:
-        """Check loaded MoE gates for streaming, DAPO and dynamic batching."""
+        """Check loaded MoE gates for dynamic batching or steps that can be short."""
         _validate_sc_moe_gates(
             (module for module in self.model.modules() if isinstance(module, Gate)),
             dynamic=self.cfg["dynamic_batching"]["enabled"],

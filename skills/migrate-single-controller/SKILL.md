@@ -58,7 +58,7 @@ Follow `fern/versions/nightly/pages/guides/single-controller.md`:
 
    If you edited a shared parent YAML, also validate affected child configs with their own entrypoints and overrides. If `sc_config.py validate` fails due to upstream drift or omits checks needed by the recipe, trace `examples/run_single_controller.py` for the current CPU checks; do not edit `sc_config.py` during a recipe migration, and remind the user to report any helper drift to the repository developers.
 
-3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement, post-tokenizer derived generation checks, filesystem `save_data_plane` setup checks, weight-synchronizer construction (e.g., native MCore refit timeout), or unwired sparse refit transports (`vllm_zmq_sparse` / `vllm_s3_sparse`), so a local pass is not runtime or convergence proof.
+3. **Coverage boundary:** CPU checks do **not** cover runtime resource placement, post-tokenizer derived generation checks, runtime `save_data_plane` setup checks, weight-synchronizer construction (e.g., native MCore refit timeout), or unwired sparse refit transports (`vllm_zmq_sparse` / `vllm_s3_sparse`), so a local pass is not runtime or convergence proof.
 
 ### Step 4: Switch Launcher & Offer Smoke Comparison
 
@@ -67,7 +67,8 @@ uv run examples/run_single_controller.py --config <yaml> [overrides...]
 ```
 
 - If also updating a companion `.sh` launch/test script, switch the launcher, check for delegated wrapper `.sh` scripts that call it, and preserve existing metric assertions and `checkpointing.metric_name` unless verified absent in SC emitters (e.g., legacy sync `timing/train/prepare_for_generation/transfer_and_update_weights` → `timing/train/weight_sync`). Also audit `--require-tag-prefix` flags and `RUN_LOG` `grep` assertions against actual SC output so checks neither fail on renamed prefixes nor pass vacuously (`0 == 0`).
+- When migrating an in-repo recipe, grep `fern/versions/nightly/` and `tests/` for references to the recipe YAML/script so launch commands and guide prose stay in sync (leave frozen `docs/` untouched on `main`).
 
 - Summarize the resolved config diff and any semantic caveats.
 - Offer a short v1 vs. v2 smoke comparison (e.g., scaled-down batch size, nodes, or steps).
-- For W&B comparisons, align runs on `nemo_rl/step` and inspect full metric trajectories, not just averages or endpoints. Never claim convergence without E2E runs.
+- For W&B comparisons, align runs on `nemo_rl/step` (or cumulative samples / optimizer updates if step count or GBS changed) and inspect full metric trajectories, not just averages or endpoints. Never claim convergence without E2E runs.

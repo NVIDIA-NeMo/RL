@@ -28,6 +28,7 @@ def test_collective_refit_recomputes_active_requests_only_when_requested(
         restore_compiled_model_after_refit=MagicMock(),
     )
     engine.control_action.return_value = nullcontext()
+    engine.sampler = SimpleNamespace(fail_nonfinite_logits=False)
 
     extension.engine = engine
     extension.device_id = 0
@@ -62,3 +63,4 @@ def test_collective_refit_recomputes_active_requests_only_when_requested(
         *(["recompute_active_requests"] if recompute_kv else []),
         "reset_prefix_cache",
     ]
+    assert engine.sampler.fail_nonfinite_logits is True

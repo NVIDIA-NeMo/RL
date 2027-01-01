@@ -9,7 +9,7 @@
 # Declared as no-build-isolation-package in the root pyproject.toml so the
 # build runs in the main venv context and has access to torch / CUDA headers.
 #
-# Sourced from requirements.txt on github.com/NVIDIA/TensorRT-LLM@v1.4.0rc6.
+# Sourced from requirements.txt on github.com/NVIDIA/TensorRT-LLM@v1.4.0rc8.
 # Upstream also dropped tensorrt, onnx, onnx_graphsurgeon, opencv-python-headless,
 # nvidia-modelopt, and smg-grpc-proto as direct requirements (no longer listed
 # below as a result — not a nemorl-side omission).
@@ -20,7 +20,7 @@
 #   - build / ninja / meson / patchelf  → build-time only, not runtime deps
 #   - cuda-core              → included in cuda-python>=13
 #   - graphviz / polygraphy / mcp  → optional dev/test tools
-#   - mooncake-transfer-engine-cuda13==0.3.14 → nemorl base pins 0.3.13.post1
+#   - mooncake-transfer-engine-cuda13==0.3.14 → pinned by the nemorl base
 #   - PyNvVideoCodec>=2.2.0  → royalty-sensitive FFmpeg codecs; stripped from
 #                              requirements.txt by tools/build-custom-trtllm.sh
 #                              and excluded via root override-dependencies.
@@ -37,7 +37,7 @@
 
 [project]
 name = "tensorrt-llm"
-version = "1.4.0rc6"
+version = "1.4.0rc8"
 requires-python = ">=3.13"
 dependencies = [
   "datasets",
@@ -64,18 +64,17 @@ dependencies = [
   "sentencepiece>=0.1.99,<0.2.3",
   "mistral-common>=1.13.0",
   "tiktoken",
-  "diffusers>=0.40.0,<0.41",
+  "diffusers>=0.41.0,<0.42",
   "peft>=0.18.1,<0.19.0",
-  "optimum",
   "ftfy",
   "xgrammar==0.2.8",
-  "lark",
   "partial_json_parser",
   "fastapi>=0.136.3,<0.140.0",
   "starlette>=1.10.0",
-  "uvicorn",
+  "uvicorn>=0.41.0",
+  "backports.zstd>=1.0.0; python_version < '3.14'",
   "pydantic>=2.9.1",
-  "pydantic-settings[yaml]",
+  "pyyaml>=6.0.1",
   "python-multipart",
   "prometheus_client",
   "prometheus-fastapi-instrumentator>=8.1.0",
@@ -85,7 +84,7 @@ dependencies = [
   "grpcio-health-checking>=1.73.1,<1.82",
   "cache-dit>=1.3.5",
   "pillow",
-  "soundfile",
+  "soundfile>=0.11",
   "librosa",
   "h5py==3.12.1",
   "pandas",
@@ -93,7 +92,6 @@ dependencies = [
   "mpmath>=1.3.0",
   "colored",
   "psutil",
-  "omegaconf",
   "pyzmq",
   "einops",
   "aenum",
@@ -106,12 +104,11 @@ dependencies = [
   "ordered-set",
   "msgpack",
   "blake3",
-  "llist",
   "blobfile",
   "nvtx",
   "plotly",
   "matplotlib",
-  "openai",
+  "openai>=1.108.1",
   "lazy_loader~=0.5",
   "msgspec",
   "nccl4py>=0.4,<=0.5",
@@ -150,4 +147,4 @@ cache-keys = [
 # be reused across ref and uv-version changes. When bumping `ref`, also re-sync
 # [project].dependencies against the new requirements.txt.
 url = "https://github.com/NVIDIA/TensorRT-LLM.git"
-ref = "1921d69f852a4cae110b7414739a24e1d5f8d818"   # pragma: allowlist secret
+ref = "6ba5e9afb4141286f446130a23bc160ba1f149e5"   # pragma: allowlist secret
