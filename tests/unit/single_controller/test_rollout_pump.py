@@ -32,10 +32,13 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
     DataPlaneMutationCut,
+    GroupState,
+    ReplaySlot,
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSampler,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     WeightFifoSampler,
     WindowedSampler,
@@ -180,15 +183,19 @@ class _RecordingBuffer:
         ready_list: list[bool] | None = None,
     ) -> None:
         self.target_step_list: list[int | None] = list(target_step_list or [])
-        self.ready_list: list[bool] = (
-            list(ready_list)
-            if ready_list is not None
-            else [True] * len(self.target_step_list)
-        )
+        self.train_data_prep_enabled = False
+        self.slots = [
+            ReplaySlot(GroupState.READY_FOR_TRAIN if ready else GroupState.RESERVED)
+            for ready in (
+                ready_list
+                if ready_list is not None
+                else [True] * len(self.target_step_list)
+            )
+        ]
 
     def reserve(self, *, target_step: int | None) -> None:
         self.target_step_list.append(target_step)
-        self.ready_list.append(False)
+        self.slots.append(ReplaySlot())
 
     def count_for_target_step(self, target_step: int) -> int:
         return sum(1 for target in self.target_step_list if target == target_step)
@@ -265,6 +272,56 @@ def test_rollout_pump_stamps_target_steps(
 
     assert buffer.target_step_list == expected_target_steps
     assert ctrl._rollout_exhausted.is_set()
+
+
+def test_rollout_pump_defers_exhaustion_when_prep_processors_registered() -> None:
+    async def noop_processor(meta: Any, _env_info: Any) -> Any:
+        return meta
+
+    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
+
+    buffer = _RecordingBuffer()
+    ctrl = object.__new__(controller_cls)
+    ctrl._rollout_runtime = RolloutRuntimeState()
+    ctrl._buffer = buffer
+    ctrl._async_cfg = SimpleNamespace(
+        max_inflight_prompts=2,
+        diagnostics=False,
+        rollout_failure=_failure_cfg(),
+    )
+    ctrl._master_config = SimpleNamespace(
+        grpo=GRPOConfig.model_construct(max_num_epochs=1)
+    )
+    ctrl._algo_cfg = ctrl._master_config.grpo
+    ctrl._rollout_manager = _RecordingRolloutManager(buffer)
+    ctrl._finalizer_actors = []
+    ctrl._sampler = WeightFifoSampler(buffer, max_staleness_versions=1)
+    ctrl._dataloader = []
+    ctrl._rollout_permitted = asyncio.Event()
+    ctrl._rollout_permitted.set()
+    ctrl._rollout_exhausted = asyncio.Event()
+    ctrl._buffer_capacity = asyncio.Semaphore(2)
+    ctrl._inflight_rollouts = 0
+    ctrl._inflight_by_group_id = {}
+    ctrl._dispatched_rollouts = set()
+    ctrl._trainer_version = 0
+    ctrl._current_epoch = 0
+    _init_pump_ledgers(ctrl)
+    ctrl._train_data_prep_processors = [noop_processor]
+
+    asyncio.run(ctrl._rollout_pump())
+    assert not ctrl._rollout_exhausted.is_set()
+
+    ctrl_qr = object.__new__(controller_cls)
+    ctrl_qr._sampler = object.__new__(QueueRecycleSampler)
+    ctrl_qr._queue_recycle_rollout_pump = AsyncMock()
+    ctrl_qr._train_data_prep_processors = [noop_processor]
+    ctrl_qr._rollout_exhausted = asyncio.Event()
+    ctrl_qr._current_epoch = 0
+
+    asyncio.run(ctrl_qr._rollout_pump())
+    ctrl_qr._queue_recycle_rollout_pump.assert_awaited_once()
+    assert not ctrl_qr._rollout_exhausted.is_set()
 
 
 @pytest.mark.parametrize(

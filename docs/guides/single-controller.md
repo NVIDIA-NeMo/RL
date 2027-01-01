@@ -536,7 +536,7 @@ With cached autotune results, a kernel runs the config of whichever job tuned it
 
 ## Implementation Structure
 
-The SC path splits the async-GRPO loop across a rollout pump and a train pump that share a `TQReplayBuffer` and are orchestrated by the `SingleControllerActor`.
+The SC path splits the async-GRPO loop across a rollout pump, an optional train-data-prep pump, and a train pump that share a `TQReplayBuffer` and are orchestrated by the `SingleControllerActor`.
 
 ![SC ownership and call model: driver, SingleControllerActor, and remote worker groups](../assets/sc-ownership.png)
 
@@ -546,15 +546,15 @@ The SC path splits the async-GRPO loop across a rollout pump and a train pump th
 
 #### 1. `SingleControllerActor` (`nemo_rl/algorithms/single_controller.py`)
 
-- Single Ray actor that runs `_rollout_pump` and `_train_pump` concurrently as asyncio tasks.
+- A single Ray actor starts `_rollout_pump`, optional `_train_data_prep_pump`, and `_train_pump` as peer asyncio tasks in `_run_pumps`. Training sees exhaustion only after rollout and any pending preparation finish.
 - Receives a fully-constructed `SingleControllerActorArgs` (cloudpickled by the driver) — the actor does no construction work of its own, because running setup inside a nested Ray actor breaks `runtime_env` resolution. Exception: `Logger` is built inside the actor, because wandb/TB backends hold a `_thread.lock` that cloudpickle can't serialize.
 - On startup, rebinds `self._rollout_manager._tq_buffer = self._buffer`. `rollout_manager` and `tq_buffer` are separate fields on the args dataclass, so Ray deserializes them as two independent buffers; without the rebind, the writer and the sampler would see different copies and the sampler would never observe committed groups.
 - Pump crashes propagate to the driver; in-flight rollouts drain on exit.
 
 #### 2. `TQReplayBuffer` (`nemo_rl/algorithms/async_utils/replay_buffer.py`)
 
-- Group-granular replay buffer with reserve/commit slot accounting.
-- `start_weight` is stamped on the slot at `reserve` (dispatch); `commit` tensorizes the group into N training-shaped rows, records `end_weight`, and flips the slot ready. Because slots are appended at reserve, buffer index order equals dispatch order and `start_weight` only ever increases down the buffer — which is why `windowed` and `weight_fifo` usually pick the same groups and diverge only when rollouts finish out of order.
+- Replay slots follow `RESERVED` → `READY_FOR_TRAIN_DATA_PREP` → `IN_TRAIN_DATA_PREP` → `READY_FOR_TRAIN`. The prep pump scans slots in reservation order and skips groups that are still rolling out or already claimed. Without post-write processors, slots go directly from `RESERVED` to `READY_FOR_TRAIN`.
+- `start_weight` is stamped on the slot at `reserve` (dispatch); `commit` tensorizes the group into N training-shaped rows, records `end_weight`, and either marks the slot `READY_FOR_TRAIN` immediately or hands it off to `_train_data_prep_pump` when post-write processors (such as MOPD teacher logprob enrichment or privileged critic prefix stamping) are registered. Because slots are appended at reserve, buffer index order equals dispatch order and `start_weight` only ever increases down the buffer — which is why `windowed` and `weight_fifo` usually pick the same groups and diverge only when rollouts finish out of order.
 - Tracks `target_step` per group when the sampler assigns one at admit time (used by `in_order`).
 
 #### 3. `RolloutManager.generate_and_push` (`nemo_rl/experience/rollout_manager.py`)
@@ -567,9 +567,10 @@ The SC path splits the async-GRPO loop across a rollout pump and a train pump th
 - Filter-only prompt-group selector over `TQReplayBuffer`. The base `PromptGroupSampler` protocol defines `admit`, `select`, and `evict`.
 - `WindowedSampler`, `ReadyFirstSampler`, `WeightFifoSampler`, `QueueRecycleSampler`, and `InOrderSampler` are the built-in policies (one per row in the [Sampler modes](#sampler-modes) table). The `custom` mode (`CustomSamplerConfig.target`) makes `create_sampler` import a user-supplied class by FQN and type-check it against `PromptGroupSampler`.
 
-#### 5. `_rollout_pump` and `_train_pump`
+#### 5. `_rollout_pump`, `_train_data_prep_pump`, and `_train_pump`
 
 - `_rollout_pump`: pulls prompts from the dataloader, calls `sampler.admit`, dispatches `RolloutManager.generate_and_push`, and honours `max_inflight_prompts` as a backpressure cap.
+- `_train_data_prep_pump` (started when processors are registered): claims queued groups, runs registered post-write processors (e.g., teacher logprobs, privileged value prefixes) concurrently off the rollout path, and publishes each enriched group via `complete_train_data_prep` before releasing its checkpoint-barrier handoff.
 - `_train_pump`: for each chunk, `sampler.evict → sampler.select → _value_stage (PPO only) → policy/reference logprobs → _advantage_stage → TQPolicy backward`. Streaming PPO accumulates gradients with `begin_train_step / train_microbatches_from_meta` across chunks, then runs `finish_train_step → policy refit → _value_train_epochs (assembled or split) → dp_client.clear_samples`.
 
 #### 6. TransferQueue controller overrides (`nemo_rl/data_plane/adapters/tq_controller_patch.py`)
@@ -584,7 +585,7 @@ Only `nemo_rl/data_plane` may import `transfer_queue`, so no other code can read
 ### Coordination Flow
 
 1. **Driver setup**: `setup_single_controller` builds the worker groups, virtual cluster, dp client, dataloader, `TQReplayBuffer`, `RolloutManager`, and weight synchronizer, and packs them into a `SingleControllerActorArgs` that the entrypoint cloudpickles into the actor.
-2. **Actor startup**: `SingleControllerActor` launches `_rollout_pump` and `_train_pump` concurrently as asyncio tasks; both share the same `TQReplayBuffer` and `StalenessSampler`.
+2. **Actor startup**: `SingleControllerActor` launches `_rollout_pump`, optional `_train_data_prep_pump` (when post-write processors are registered), and `_train_pump` concurrently as asyncio tasks; they share the same `TQReplayBuffer` and `StalenessSampler`.
 3. **Rollout pump loop**: `sampler.admit` gates dispatch against the current trainer version (returning a `target_step` for `in_order`); the pump then reserves a buffer slot, drives `RolloutManager.generate_and_push`, and commits with the observed `start_weight` / `end_weight`.
 4. **Train pump loop**: `sampler.evict` removes out-of-window groups, and `sampler.select` chooses the next chunk. For PPO, `_value_stage` computes critic values and `_advantage_stage` computes advantages. TQPolicy then updates the policy: full-batch PPO uses `ppo.ppo_epochs` updates, while streaming PPO accumulates gradients across chunks for one update. Streaming PPO refits the updated policy before `_value_train_epochs` performs `ppo.critic_ppo_epochs` critic updates, using the assembled batch in `whole_batch` mode or replaying chunks in `split` mode. GRPO uses one TQPolicy optimizer step per RL step.
 5. **Weight sync**: after each optimizer step the pump bumps the trainer version, clears rollout permission, asks the generation backend to pause in-flight work, calls the weight synchronizer, resumes generation, and re-opens the rollout pump for the next version. vLLM's native pause preserves active request state; backends without pause support warn and retain their existing refit behavior. In streaming PPO, it does the weight sync as soon as the policy training is finished, which is before the critic model training starts. This allows new batch generation with the updated policy weight overlapping with the critic training epochs.
