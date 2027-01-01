@@ -19,6 +19,7 @@ builds the composite policy+draft optimizer used for checkpoint I/O.
 """
 
 import os
+import warnings
 from typing import Any, Optional
 
 import torch
@@ -32,6 +33,10 @@ from nemo_rl.models.automodel.draft.hidden_capture import _resolve_layers
 from nemo_rl.models.policy import Eagle3DraftConfig
 
 DSPARK_REQUIRED_CONFIG_FIELDS = ("block_size", "target_layer_ids", "mask_token_id")
+
+# Block-draft tensors a checkpoint may leave to the target model; vLLM then
+# serves the target's modules in their place.
+DSPARK_TARGET_SHARED_KEYS = ("embed_tokens.weight", "lm_head.weight")
 
 # eagle3 checkpoints exported by SGLang SpecForge (e.g.
 # lmsys/SGLang-EAGLE3-*): a plain HF-style flat config (no speculators
@@ -49,13 +54,16 @@ def load_draft_hf_config(
 ) -> Any:
     """Load a draft config for ``algo``, adapting speculators-format checkpoints.
 
-    Two checkpoint families exist:
+    Three checkpoint families exist:
     - Flat qwen3-style configs (e.g. deepseek-ai/dspark_qwen3_8b_block7 and
       its dflash sibling): loadable via AutoConfig, drafter fields at the top
       level. Their ``target_layer_ids`` already use the trainer's
       output-of-layer convention and their blocks use the next-token
       supervision layout (they were produced by the trainer this code is
       vendored from), so no convention shifts apply.
+    - z-lab DFlash configs (e.g. z-lab/Qwen3.5-9B-DFlash): flat qwen3
+      configs whose drafter fields nest under ``dflash_config``; see
+      ``_adapt_zlab_dflash_config``.
     - Speculators-format configs (e.g. RedHatAI/*-speculator.*): no top-level
       model_type (AutoConfig fails), the draft transformer fields nest under
       ``transformer_layer_config``, and layer/block conventions follow
@@ -94,10 +102,71 @@ def load_draft_hf_config(
             config_dict, model_name, target_num_hidden_layers
         )
     flat_config = AutoConfig.from_pretrained(model_name)
+    if "dflash_config" in config_dict:
+        return _adapt_zlab_dflash_config(
+            flat_config, config_dict["dflash_config"], model_name
+        )
     if not hasattr(flat_config, "sample_from_anchor"):
         # Flat checkpoints come from the vendored trainer itself, whose blocks
         # always use the next-token supervision layout.
         flat_config.sample_from_anchor = True
+    return flat_config
+
+
+def _adapt_zlab_dflash_config(
+    flat_config: Any, dflash_config: dict[str, Any], model_name: str
+) -> Any:
+    """Lift a z-lab DFlash config's nested ``dflash_config`` fields to the top level.
+
+    Values pass through unchanged: z-lab ``target_layer_ids`` already mean
+    "output of decoder layer i" (vLLM adds 1 for its aux capture indexing).
+    """
+    # z-lab's loader reads each field from dflash_config, else the top level; older
+    # exports (e.g. z-lab/Qwen3-8B-DFlash-b16) keep block_size at the top level.
+    for field in DSPARK_REQUIRED_CONFIG_FIELDS:
+        nested = dflash_config.get(field)
+        top_level = getattr(flat_config, field, None)
+        if nested is not None and top_level is not None and top_level != nested:
+            raise ValueError(
+                f"z-lab DFlash checkpoint {model_name}: top-level {field}="
+                f"{top_level!r} conflicts with dflash_config.{field}={nested!r}."
+            )
+        if nested is None and top_level is None:
+            raise ValueError(
+                f"z-lab DFlash checkpoint {model_name}: {field} is missing from "
+                "both dflash_config and the top level."
+            )
+        setattr(flat_config, field, nested if nested is not None else top_level)
+    # speculator_type=dflash trains only the bonus-anchor layout: the anchor slot
+    # is unsupervised and each mask slot predicts the token at its own position.
+    if dflash_config.get("sample_from_anchor") or getattr(
+        flat_config, "sample_from_anchor", False
+    ):
+        raise ValueError(
+            f"z-lab DFlash checkpoint {model_name} declares sample_from_anchor=true "
+            "(anchor-first layout), but speculator_type=dflash trains only the "
+            "bonus-anchor layout."
+        )
+    flat_config.sample_from_anchor = False
+    # Qwen3DSparkModel requires both fields; a DFlash draft has neither head.
+    if not hasattr(flat_config, "markov_rank"):
+        flat_config.markov_rank = 0
+    if not hasattr(flat_config, "enable_confidence_head"):
+        flat_config.enable_confidence_head = False
+    # vLLM serves sliding_attention layers causally inside the block, with their window;
+    # is_causal (else dflash_config.causal) overrides causality; use_swa windows every layer when none is sliding.
+    causal = getattr(flat_config, "is_causal", None)
+    if causal is None:
+        causal = dflash_config.get("causal")
+    layer_types = getattr(flat_config, "layer_types", None) or ()
+    if "sliding_attention" in layer_types or dflash_config.get("use_swa") or causal:
+        warnings.warn(
+            f"z-lab DFlash checkpoint {model_name}: vLLM serves some draft layers "
+            "causally inside the block or with a sliding window (sliding_attention "
+            "layers get both), but the DFlash trainer applies one bidirectional "
+            "mask without a window to every layer, so those layers train a "
+            "different attention pattern."
+        )
     return flat_config
 
 
@@ -377,14 +446,94 @@ def validate_dspark_draft_config(
         )
 
 
+def load_dspark_draft_model(
+    model_name: str,
+    *,
+    draft_hf_config: Any,
+    torch_dtype: torch.dtype,
+    device: torch.device | str,
+    policy_model: nn.Module,
+) -> Qwen3DSparkModel:
+    """Load a dspark/dflash draft, copying any embed/head it lacks from the policy.
+
+    Value copies, not aliases: the draft and policy are FSDP2-sharded on
+    different meshes (as in ``_load_eagle3_weights``).
+    """
+    draft_model, loading_info = Qwen3DSparkModel.from_pretrained(
+        model_name,
+        config=draft_hf_config,
+        torch_dtype=torch_dtype,
+        output_loading_info=True,
+    )
+    draft_model = draft_model.to(device)
+    # Fixed key order keeps the policy's DTensor gathers in step across ranks.
+    missing = [
+        key for key in DSPARK_TARGET_SHARED_KEYS if key in loading_info["missing_keys"]
+    ]
+    if missing:
+        _copy_policy_values_into_draft(
+            draft_model, policy_model, keys=missing, model_name=model_name
+        )
+        print(
+            f"Draft checkpoint {model_name} ships no {missing}; copied the "
+            "policy's values into the draft."
+        )
+    return draft_model
+
+
+@torch.no_grad()
+def _copy_policy_values_into_draft(
+    draft_model: Qwen3DSparkModel,
+    policy_model: nn.Module,
+    *,
+    keys: list[str],
+    model_name: str,
+) -> None:
+    """Copy the policy's embed_tokens/lm_head values into the draft's ``keys``."""
+    policy_base, _ = _resolve_layers(policy_model)
+    policy_head = getattr(policy_model, "lm_head", None)
+    if policy_head is None:
+        policy_head = getattr(policy_base, "lm_head", None)
+    policy_modules = {
+        "embed_tokens.weight": getattr(policy_base, "embed_tokens", None),
+        "lm_head.weight": policy_head,
+    }
+    for key in keys:
+        policy_module = policy_modules[key]
+        if policy_module is None:
+            raise ValueError(
+                f"Draft checkpoint {model_name} ships no {key}, and the policy "
+                "model has no module to copy it from."
+            )
+        draft_weight = draft_model.get_parameter(key)
+        if policy_module.weight.shape != draft_weight.shape:
+            raise ValueError(
+                f"Draft checkpoint {model_name} ships no {key}, and the policy's "
+                f"{tuple(policy_module.weight.shape)} does not match the draft's "
+                f"{tuple(draft_weight.shape)}: the draft's vocabulary and hidden "
+                "size must equal the policy's."
+            )
+        value = policy_module.weight.detach()
+        if isinstance(value, DTensor):
+            value = value.full_tensor()
+        draft_weight.copy_(
+            value.to(device=draft_weight.device, dtype=draft_weight.dtype)
+        )
+
+
 def build_dspark_draft_model(
     model_name: str,
     dspark_options: dict[str, Any],
     torch_dtype: torch.dtype,
     mesh: Any,
     algo: str = "dspark",
+    *,
+    policy_model: nn.Module,
 ) -> Qwen3DSparkModel:
-    """Build, validate, and FSDP2-shard a dspark/dflash draft from a checkpoint."""
+    """Build, validate, and FSDP2-shard a dspark/dflash draft from a checkpoint.
+
+    ``policy_model`` supplies any embed_tokens/lm_head the checkpoint does not ship.
+    """
     draft_hf_config = load_draft_hf_config(model_name, algo=algo)
     validate_dspark_draft_config(draft_hf_config, dspark_options, algo=algo)
     # num_anchors is a training-time knob, not checkpoint architecture; the
@@ -392,12 +541,13 @@ def build_dspark_draft_model(
     draft_hf_config.num_anchors = int(dspark_options["num_anchors"])
     draft_hf_config._attn_implementation = "flex_attention"
 
-    draft_model = Qwen3DSparkModel.from_pretrained(
+    draft_model = load_dspark_draft_model(
         model_name,
-        config=draft_hf_config,
+        draft_hf_config=draft_hf_config,
         torch_dtype=torch_dtype,
+        device="cuda",
+        policy_model=policy_model,
     )
-    draft_model = draft_model.to("cuda")
 
     draft_model.requires_grad_(True)
     train_embed_and_head = bool(dspark_options["train_embed_and_head"])
