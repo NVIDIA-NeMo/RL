@@ -136,12 +136,10 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     data failures are deterministic, so their budget is small and exhausting it is
     reported rather than absorbed. Nothing here ever discards a prompt silently.
 
-    Each class also has a budget for how many prompts may be given up on entirely, and
-    the two differ because the question they answer differs. Data exhaustion is a
-    property of the dataset, so ``max_skipped_prompts`` counts them for the run's
-    lifetime. Infra exhaustion is a property of the fleet at a moment in time, so
-    ``max_consecutive_dropped_prompts`` resets on every success: an outage that ends is
-    absorbed, one that does not stops the run.
+    ``max_skipped_prompts`` limits how many prompts the run can skip after
+    they exhaust their data retries.
+    ``max_consecutive_dropped_prompts`` limits a streak that ends when a group
+    commits or dynamic sampling filters out a healthy zero-variance group.
 
     Once a prompt has been given up on, ``on_dropped_prompt`` decides what happens to
     the training step it is charged to (the step it was stamped for, or the step being
@@ -176,18 +174,10 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     # never actually skip anything", which meant a validator existed purely to reject
     # that one combination. At 0 the name reads as its own documentation.
     max_skipped_prompts: NonNegativeInt = 0
-    # Consecutive prompts that may exhaust their infra budget and be dropped before the
-    # run fails. Any committed rollout resets the count, so this bounds an outage rather
-    # than the run's lifetime: a fleet losing the occasional shard keeps going, a fleet
-    # that has stopped answering stops the run instead of retrying into a stall.
-    #
-    # 0 (the default) fails on the first exhaustion, which is both the behaviour before
-    # this knob existed and the default the v1 stack ships for the same idea
-    # (``async_grpo.max_generation_failures``).
-    #
-    # Counted separately from max_skipped_prompts rather than sharing one budget: a
-    # shared counter would let a bad dataset consume the allowance that exists to ride
-    # out a shard outage, which is the one distinction the failure taxonomy draws.
+    # Each exhausted infra retry budget adds one drop, then checks the limit.
+    # Zero fails on the first exhaustion. With token capture, a group below
+    # min_valid_fraction_per_group without a replacement also adds one drop.
+    # That drop counts toward the next check. Capture alone never resets the count.
     max_consecutive_dropped_prompts: NonNegativeInt = 0
     # Smallest batch a training step may close on, as a fraction of
     # num_prompts_per_step. Below it the run fails instead of training the step.

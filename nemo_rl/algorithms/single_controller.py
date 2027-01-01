@@ -1945,6 +1945,7 @@ class SingleControllerActor:
                         reward_observations=list(finalized.reward_observations),
                         zero_variance=True,
                     )
+                    self._rollout_manager.reset_consecutive_infra_drops()
                     committed = False
                 else:
                     try:

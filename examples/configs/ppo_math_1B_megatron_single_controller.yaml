@@ -104,13 +104,11 @@ async_rl:
     # on the first one, propagating the original error. The two budgets above are
     # INDEPENDENT counters, so one prompt can consume up to their sum minus one.
     max_skipped_prompts: 0
-    # CONSECUTIVE prompts allowed to exhaust their infra budget and be dropped; any
-    # committed rollout resets the count. Must stay 0 on a PPO run without
-    # token_capture.forest.enabled: a drop shortens the step, and the critic shards it
-    # against the configured value.train_global_batch_size rather than its actual size,
-    # so _validate_algo_settings rejects a non-zero budget. A Forest PPO critic trains on
-    # the step's actual row count.
-    # (On GRPO you may raise it on a large fleet where losing the odd shard is expected.)
+    # Each prompt that exhausts its infra retries adds a drop and checks the limit.
+    # With token capture, an unreplaced group below min_valid_fraction_per_group
+    # also counts toward the next check. A commit resets the count.
+    # Keep this at 0 unless token_capture.forest.enabled is true. Only the Forest
+    # PPO critic can train on the actual row count of a shortened step.
     max_consecutive_dropped_prompts: 0
     # Smallest batch a step may train on, as a fraction of num_prompts_per_step.
     # The budgets above are run-scoped and cannot bound how short one step gets, so

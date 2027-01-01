@@ -544,6 +544,8 @@ def test_below_threshold_group_never_becomes_selectable() -> None:
         ctrl._finalize_with_actor(_request(), {}, target_step=3, replacements_used=0)
     )
 
+    ctrl._rollout_manager.reset_consecutive_infra_drops.assert_not_called()
+    ctrl._rollout_manager.record_canonical_publication.assert_not_called()
     assert outcome == BelowValidFractionGroup(
         replacement=None,
         lineage_group_id=None,
@@ -1103,6 +1105,8 @@ def test_dropped_actor_group_cleans_ownership_and_returns_uncommitted() -> None:
         ctrl._finalize_with_actor(_request(), {}, target_step=None, replacements_used=0)
     )
 
+    ctrl._rollout_manager.reset_consecutive_infra_drops.assert_not_called()
+    ctrl._rollout_manager.record_canonical_publication.assert_not_called()
     assert committed is None
     assert ctrl._dp_client.clear_calls == [
         {"sample_ids": ["group_g0"], "partition_id": "canonical"},
