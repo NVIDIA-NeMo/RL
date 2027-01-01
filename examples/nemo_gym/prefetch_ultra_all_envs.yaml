@@ -18,46 +18,6 @@ env:
         code_gen:
           sandbox_config:
             image: prefetch-placeholder
-    swe_pivot_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: swe_pivot_tool_simulation_agent
-    terminal_multi_harness_stirrup_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: terminal_multi_harness_stirrup_agent
-    terminal_multi_harness_agent006_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: terminal_multi_harness_agent006_agent
-    terminal_multi_harness_opencode_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: terminal_multi_harness_opencode_agent
-    terminal_multi_harness_codex_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: terminal_multi_harness_codex_agent
     swe_agents_train_environment_server:
       environment_servers:
         legacy_agent:
