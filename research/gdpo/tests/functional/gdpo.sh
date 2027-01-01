@@ -12,7 +12,7 @@ uv run gdpo.py \
     grpo.max_num_steps=1 \
     grpo.num_prompts_per_step=4 \
     grpo.num_generations_per_prompt=2 \
-    grpo.num_iterations=1 \
+    policy.masked_diffusion.num_iterations=2 \
     grpo.val_period=0 \
     grpo.val_at_start=true \
     grpo.max_val_samples=8 \

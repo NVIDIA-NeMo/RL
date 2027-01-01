@@ -159,14 +159,13 @@ def test_mask_seeds_are_stable_per_sequence():
     input_ids, _ = make_batch(batch=3)
     input_ids[1] = input_ids[0]
 
-    mask_seed = torch.full((3,), 5)
-    first = make_dllm_mask_seeds(input_ids, mask_seed)
-    second = make_dllm_mask_seeds(input_ids.clone(), mask_seed)
+    first = make_dllm_mask_seeds(input_ids, 0)
+    second = make_dllm_mask_seeds(input_ids.clone(), 0)
 
     torch.testing.assert_close(first, second)
     assert first.dtype == torch.int64
     assert first[0] == first[1]
-    assert not torch.equal(first, make_dllm_mask_seeds(input_ids, mask_seed + 1))
+    assert not torch.equal(first, make_dllm_mask_seeds(input_ids, 1))
 
 
 @pytest.mark.parametrize("quadrature", ["gauss-3", "mc"])

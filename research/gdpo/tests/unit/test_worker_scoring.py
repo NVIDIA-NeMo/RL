@@ -24,11 +24,14 @@ import types
 
 import pytest
 import torch
-from gdpo import SdmcElboEstimator, SdmcLikelihoodConfig
+from gdpo import MaskedDiffusionConfig, SdmcElboEstimator, SdmcLikelihoodConfig
 from gdpo.worker import AutomodelGDPOPolicyWorker
 
 from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
 from nemo_rl.models.automodel.train import LogprobsPostProcessor
+from nemo_rl.models.policy.workers.automodel_policy_worker import (
+    AutomodelPolicyWorkerImpl,
+)
 
 # The worker is a Ray actor class; the plain class carrying the methods sits
 # behind __ray_metadata__ and is what we bind the method under test from.
@@ -51,10 +54,7 @@ class FakeProcessedInputs:
 class FakeMicrobatch:
     def __init__(self, input_ids, token_mask):
         self.processed_inputs = FakeProcessedInputs(input_ids)
-        self.data_dict = {
-            "token_mask": token_mask,
-            "mask_seed": torch.zeros(input_ids.shape[0], dtype=torch.int64),
-        }
+        self.data_dict = {"token_mask": token_mask}
 
 
 def make_worker(quadrature="gauss-3", mc_samples=1):
@@ -71,6 +71,7 @@ def make_worker(quadrature="gauss-3", mc_samples=1):
             MASK_ID,
         ),
         _autocast_context=lambda: contextlib.nullcontext(),
+        _iteration=0,
     )
     worker._gdpo_elbo_logprobs = types.MethodType(
         _WORKER_CLS._gdpo_elbo_logprobs, worker
@@ -142,11 +143,11 @@ class TestQuadratureIsolation:
         for prepared_ids in spy:
             assert (prepared_ids[:, :2] != MASK_ID).all()
 
-    def test_the_mask_seed_selects_the_masks(self, batch, spy):
+    def test_each_policy_update_has_its_own_masks(self, batch, spy):
         """Old and current ELBOs share masks within an update, not across updates."""
         worker = make_worker("gauss-3")
-        for mask_seed in (0, 0, 1):
-            batch.data_dict["mask_seed"] = torch.full((2,), mask_seed)
+        for iteration in (0, 0, 1):
+            worker._iteration = iteration
             worker._gdpo_elbo_logprobs(
                 processed_mb=batch, post_processing_fn=None, sequence_dim=1
             )
@@ -249,3 +250,44 @@ class TestOutput:
         assert worker.model.logits.grad[MASK_ID] < 0
         assert worker.model.logits.grad[input_ids[:, 2:]].sum() > 0
         assert microbatch.processed_inputs.input_ids is input_ids
+
+
+class TestPolicyUpdates:
+    """Each update needs its own masks and an old ELBO scored on those masks."""
+
+    def run_train(self, monkeypatch, num_iterations, **train_kwargs):
+        """Train on fakes whose logprobs encode the update index and the weights."""
+        worker = object.__new__(_WORKER_CLS)
+        worker.diffusion_cfg = MaskedDiffusionConfig(
+            enabled=True, num_iterations=num_iterations
+        )
+        worker._iteration = 0
+        weights = 0
+        updates = []
+
+        def fake_get_logprobs(self, data):
+            return {"logprobs": torch.tensor([[self._iteration, weights]])}
+
+        def fake_train(self, data, **kwargs):
+            nonlocal weights
+            weights += 1
+            updates.append((self._iteration, data["prev_logprobs"].tolist()))
+            return {"update": weights}
+
+        # Ray copies inherited methods onto the actor class, so patch it there.
+        monkeypatch.setattr(_WORKER_CLS, "get_logprobs", fake_get_logprobs)
+        monkeypatch.setattr(AutomodelPolicyWorkerImpl, "train", fake_train)
+        data = {"prev_logprobs": torch.tensor([[0, 0]])}
+        metrics = worker.train(data, loss_fn=None, **train_kwargs)
+        assert worker._iteration == 0
+        return updates, metrics
+
+    def test_old_elbos_match_each_updates_masks_and_predate_training(self, monkeypatch):
+        updates, metrics = self.run_train(monkeypatch, num_iterations=3)
+        # [update whose masks were scored, weight updates applied before scoring]
+        assert updates == [(0, [[0, 0]]), (1, [[1, 0]]), (2, [[2, 0]])]
+        assert metrics == {"update": 3}
+
+    def test_evaluation_runs_a_single_pass(self, monkeypatch):
+        updates, _ = self.run_train(monkeypatch, num_iterations=3, eval_mode=True)
+        assert updates == [(0, [[0, 0]])]

@@ -79,7 +79,8 @@ def validate_gdpo_config(
             causal attention, or with a loss configuration that is not the
             sequence-level objective the ELBO is meaningful under.
     """
-    if masked_diffusion_config_from_policy(policy_cfg) is None:
+    diffusion_cfg = masked_diffusion_config_from_policy(policy_cfg)
+    if diffusion_cfg is None:
         return
 
     def _enabled(section: str) -> bool:
@@ -135,6 +136,12 @@ def validate_gdpo_config(
             "policy.masked_diffusion.enabled=true: Automodel generation has no "
             "async engine, so rollouts would silently run synchronously. "
             "Set grpo.async_grpo.enabled=false."
+        )
+    if diffusion_cfg.num_iterations > 1 and loss_cfg.force_on_policy_ratio:
+        raise ValueError(
+            "loss_fn.force_on_policy_ratio=true requires "
+            "policy.masked_diffusion.num_iterations=1, got "
+            f"{diffusion_cfg.num_iterations}: later updates are off-policy."
         )
     if grpo_cfg.seq_logprob_error_threshold is not None:
         raise ValueError(

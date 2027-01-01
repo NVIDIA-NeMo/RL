@@ -156,6 +156,13 @@ VALID_GENERATION = {
 }
 
 
+def test_forced_on_policy_ratio_requires_one_update_per_rollout():
+    policy = make_policy()
+    policy["masked_diffusion"]["num_iterations"] = 2
+    with pytest.raises(ValueError, match="num_iterations=1"):
+        validate(policy, make_loss(force_on_policy_ratio=True))
+
+
 def make_generation(**overrides):
     cfg = copy.deepcopy(VALID_GENERATION)
     cfg.update(overrides)

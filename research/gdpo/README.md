@@ -70,7 +70,7 @@ The exemplar trains LoRA adapters (`policy.automodel_cfg.lora_cfg`, r=128, alpha
 
 ### Policy updates per rollout
 
-`grpo.num_iterations` sets how many policy updates reuse one rollout batch. Every update draws new masks, so the batch is not fitted to a single mask pattern. The importance ratio compares two ELBOs and is only meaningful when both use the same masks, so the old policy is scored once per update, before the first update. This adds `num_iterations` no-grad likelihood evaluations per rollout batch.
+`policy.masked_diffusion.num_iterations` sets how many policy updates reuse one rollout batch. Every update draws new masks, so the batch is not fitted to a single mask pattern. The importance ratio compares two ELBOs and is only meaningful when both use the same masks, so the old policy is scored once per update, before the first update. Each rollout batch therefore costs `num_iterations` no-grad likelihood evaluations. All updates run inside one worker `train` call, and the logged training metrics are those of the last update.
 
 The reference trainer also draws a seed per update, but it scores all old log probabilities under one seed, so most of its old and new masks differ and the ratio includes mask noise. This implementation pairs them instead.
 

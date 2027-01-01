@@ -368,8 +368,6 @@ class AgentOverrideConfig(BaseModel, extra="forbid"):
 class GRPOConfig(BaseModel, extra="allow"):
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
-    # Number of policy updates performed on each rollout batch.
-    num_iterations: int = Field(default=1, ge=1)
     # None trains until max_num_steps, cycling the dataset as needed.
     max_num_epochs: int | None = 1
     max_num_steps: PositiveInt = 1000000
@@ -1209,7 +1207,6 @@ def setup(
             total_train_iters = min(
                 total_train_iters, grpo_config.max_num_epochs * train_sample_count
             )
-        total_train_iters *= grpo_config.num_iterations
         policy_config["megatron_cfg"]["train_iters"] = total_train_iters
 
     # Define initialization functions that will be used in all paths
@@ -4005,7 +4002,7 @@ def _grpo_train_impl(
                     policy.prepare_for_training()  # set model train and reload optim to GPU
                     POLICY_GENERATION_STALE = True
 
-                num_iterations = master_config.grpo.num_iterations
+                print("▶ Training policy...", flush=True)
                 with (
                     timer.time("policy_training"),
                     managed_span(
@@ -4014,20 +4011,11 @@ def _grpo_train_impl(
                         tracer=_tracer,
                     ),
                 ):
-                    for iteration in range(num_iterations):
-                        print(
-                            f"▶ Training policy iteration {iteration + 1}/{num_iterations}...",
-                            flush=True,
-                        )
-                        train_results = policy.train(
-                            train_data,
-                            loss_fn,
-                            timer=timer,
-                        )
-                        print(
-                            f"    • Policy loss: {train_results['loss'].mean().item():.4f}",
-                            flush=True,
-                        )
+                    train_results = policy.train(
+                        train_data,
+                        loss_fn,
+                        timer=timer,
+                    )
 
                 # Recompute KV scales after policy training if needed
                 if sync_kv_scales:
@@ -5858,7 +5846,7 @@ def async_grpo_train(
                     policy.prepare_for_training()
                     POLICY_GENERATION_STALE = True
 
-                num_iterations = master_config.grpo.num_iterations
+                print("▶ Training policy...")
                 with (
                     timer.time("policy_training"),
                     managed_span(
@@ -5867,20 +5855,11 @@ def async_grpo_train(
                         tracer=_tracer,
                     ),
                 ):
-                    for iteration in range(num_iterations):
-                        print(
-                            f"▶ Training policy iteration {iteration + 1}/{num_iterations}...",
-                            flush=True,
-                        )
-                        train_results = policy.train(
-                            train_data,
-                            loss_fn,
-                            timer=timer,
-                        )
-                        print(
-                            f"    • Policy loss: {train_results['loss'].mean().item():.4f}",
-                            flush=True,
-                        )
+                    train_results = policy.train(
+                        train_data,
+                        loss_fn,
+                        timer=timer,
+                    )
 
                 is_last_step = step + 1 == max_num_steps
                 should_save_by_step = (

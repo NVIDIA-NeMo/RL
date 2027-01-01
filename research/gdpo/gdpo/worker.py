@@ -14,7 +14,7 @@
 """Automodel policy-worker extension for GDPO."""
 
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import partial
 from typing import Any, Optional
 
@@ -94,6 +94,50 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
             resolve_mask_id(self.diffusion_cfg, self.model_config),
         )
 
+        # Which policy update's masks to score with. The trainer's own
+        # get_logprobs call scores the first update.
+        self._iteration = 0
+
+    def train(
+        self,
+        data: BatchedDataDict[Any],
+        loss_fn: LossFunction,
+        eval_mode: bool = False,
+        gbs: Optional[int] = None,
+        mbs: Optional[int] = None,
+        check_dim_skip_keys: Optional[Iterable[str]] = None,
+    ) -> dict[str, Any]:
+        """Run every policy update on one rollout batch; return the last one's metrics.
+
+        The importance ratio compares two ELBOs, so both must use the same masks.
+        The old policy is therefore scored under each update's masks up front,
+        while its weights are still in place.
+        """
+        base_train = partial(
+            super().train,
+            loss_fn=loss_fn,
+            eval_mode=eval_mode,
+            gbs=gbs,
+            mbs=mbs,
+            check_dim_skip_keys=check_dim_skip_keys,
+        )
+        num_iterations = self.diffusion_cfg.num_iterations
+        if eval_mode or num_iterations == 1:
+            return base_train(data)
+
+        prev_logprobs = [data["prev_logprobs"]]
+        try:
+            for iteration in range(1, num_iterations):
+                self._iteration = iteration
+                prev_logprobs.append(self.get_logprobs(data)["logprobs"])
+            for iteration in range(num_iterations):
+                self._iteration = iteration
+                data["prev_logprobs"] = prev_logprobs[iteration]
+                metrics = base_train(data)
+        finally:
+            self._iteration = 0
+        return metrics
+
     def _make_loss_post_processor(
         self, loss_fn: LossFunction, *, draft_runtime: Optional[Any]
     ) -> LossPostProcessor:
@@ -158,10 +202,7 @@ class AutomodelGDPOPolicyWorker(AutomodelPolicyWorkerImpl):
         completion_mask = (
             processed_mb.data_dict["token_mask"].to(clean_input_ids.device).bool()
         )
-        seed = make_dllm_mask_seeds(
-            clean_input_ids,
-            processed_mb.data_dict["mask_seed"].to(clean_input_ids.device),
-        )
+        seed = make_dllm_mask_seeds(clean_input_ids, self._iteration)
 
         def score_fn(
             masked_input_ids: torch.Tensor, target_ids: torch.Tensor

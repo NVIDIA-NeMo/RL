@@ -19,7 +19,6 @@ import pprint
 from typing import Any, cast
 
 from gdpo.generation import AutomodelGeneration
-from gdpo.policy import GDPOPolicy
 from gdpo.setup import validate_gdpo_config
 from omegaconf import OmegaConf
 
@@ -33,7 +32,6 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
 from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES, init_ray
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import configure_generation_config
-from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
@@ -124,10 +122,7 @@ def main() -> None:
             with checkpointer:
                 trainer_owns_environment_shutdown = True
                 grpo_train(
-                    cast(
-                        ColocatablePolicyInterface,
-                        GDPOPolicy(policy, master_config.grpo.num_iterations),
-                    ),
+                    policy,
                     policy_generation,
                     dataloader,
                     val_dataloader,

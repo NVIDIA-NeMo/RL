@@ -73,6 +73,9 @@ class MaskedDiffusionConfig(BaseModel, extra="allow"):
     shift_labels: bool = False
     """Whether position ``i`` scores token ``i+1`` rather than token ``i``."""
 
+    num_iterations: _PositiveInt = 1
+    """Policy updates per rollout batch, each with its own ELBO masks."""
+
     likelihood: SdmcLikelihoodConfig = Field(default_factory=SdmcLikelihoodConfig)
     """Sequence-likelihood estimator configuration."""
 
