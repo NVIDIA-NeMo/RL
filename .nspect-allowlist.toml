@@ -1,0 +1,13 @@
+version = "1.0.0"
+
+[oss]
+[oss.excluded]
+
+# npm lockfiles for the sandbox images of two NeMo Gym environments. NeMo-RL does not
+# build those images, install those packages or reference those environments.
+[[oss.excluded.directories]]
+paths = [
+  '3rdparty/Gym-workspace/Gym/resources_servers/ui_generation_agentic/docker/',
+  '3rdparty/Gym-workspace/Gym/responses_api_agents/prime_agent/runtime/',
+]
+comment = 'npm lockfiles of NeMo Gym sandbox images that NeMo-RL neither builds nor uses'

@@ -375,7 +375,8 @@ fi
 UV_LINK_MODE=hardlink uv sync --frozen --extra mcore --no-install-project
 UV_LINK_MODE=hardlink uv sync --frozen --extra automodel --no-install-project
 UV_LINK_MODE=hardlink uv sync --frozen --extra modelopt --no-install-project
-UV_LINK_MODE=hardlink uv sync --frozen --all-groups --no-install-project
+# The docs group is a build-time tool set (Sphinx); it is not shipped.
+UV_LINK_MODE=hardlink uv sync --frozen --all-groups --no-group docs --no-install-project
 
 # Worker-venv prefetch, phase 1: third-party packages only.
 #

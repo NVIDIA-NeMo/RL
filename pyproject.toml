@@ -60,7 +60,6 @@ dependencies = [
   # Keep the base range compatible with every backend-specific pin (5.5.4 through
   # 5.21.1). Environments without a backend extra resolve to the upper bound.
   "transformers>=5.5.0,<=5.21.1",
-  "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
   "mlflow>=3.18.0",
@@ -191,7 +190,6 @@ vllm = [
   # PyPI publishes the default cu130 wheels for both supported architectures.
   # https://github.com/vllm-project/vllm/releases/tag/v0.35.0
   "vllm==0.35.0",
-  "num2words>=0.5.14",
   "flashinfer-python==0.7.6.post1",
   "flashinfer-cubin==0.7.6.post1",
   "flashinfer-jit-cache==0.7.6.post1",
@@ -600,6 +598,13 @@ override-dependencies = [
   # decord2 is pulled transitively by sglang → qwen-vl-utils[decord] on aarch64 Linux.
   # NeMo-RL no longer calls any decord API (replaced by torchvision/torchaudio).
   "decord2; sys_platform == 'never'",
+  # LGPL-licensed packages are not shipped; tools/install_excluded_deps.sh installs them
+  # (and num2words) on demand. sglang needs easydict only for remote model code.
+  "pycountry; sys_platform == 'never'",
+  "soxr; sys_platform == 'never'",
+  "easydict; sys_platform == 'never'",
+  # megatron-bridge imports comet-ml only when logger.comet_project is set; NeMo-RL never sets it.
+  "comet-ml; sys_platform == 'never'",
   # megatron-bridge[ssm] pins mamba-ssm==2.3.1 for its patched Docker sdist build; we build
   # mamba-ssm from the git rev in [tool.uv.sources] instead.
   "mamba-ssm==2.3.2.post1",

@@ -39,26 +39,26 @@ def test_create_local_venv():
         # Mock os.environ to set NEMO_RL_VENV_DIR for this test
         with patch.dict(os.environ, {"NEMO_RL_VENV_DIR": tempdir}):
             venv_python = create_local_venv(
-                py_executable="uv run --group docs", venv_name="test_venv"
+                py_executable="uv run --group test", venv_name="test_venv"
             )
             assert os.path.exists(venv_python)
             assert venv_python == f"{tempdir}/test_venv/bin/python"
-            # Check if sphinx package is installed in the created venv
+            # Check if a package from the requested group is installed in the created venv
 
-            # Run a Python command to check if sphinx can be imported
+            # Run a Python command to check if pytest can be imported
             result = subprocess.run(
                 [
                     venv_python,
                     "-c",
-                    "import sphinx; print('Sphinx package is installed')",
+                    "import pytest; print('pytest package is installed')",
                 ],
                 capture_output=True,
                 text=True,
             )
 
             # Verify the command executed successfully (return code 0)
-            assert result.returncode == 0, f"Failed to import sphinx: {result.stderr}"
-            assert "Sphinx package is installed" in result.stdout
+            assert result.returncode == 0, f"Failed to import pytest: {result.stderr}"
+            assert "pytest package is installed" in result.stdout
 
 
 @pytest.mark.parametrize(
