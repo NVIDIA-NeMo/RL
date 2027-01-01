@@ -30,6 +30,20 @@ uv run examples/converters/convert_dcp_to_hf.py --config=$CKPT_DIR/config.yaml -
 rsync -ahP $CKPT_DIR/policy/tokenizer ${CKPT_DIR}-hf/
 ```
 
+## Converting Automodel Draft Checkpoints to Hugging Face Format
+
+With draft co-training on the Automodel backend (`policy.draft.enabled: true`), each checkpoint saves the drafter as a Torch distributed checkpoint in `policy/draft`, beside `policy/weights`. To serve the trained drafter from a file, for example as a frozen drafter in vLLM's `speculative_config.model`, convert it with:
+
+```sh
+CKPT_DIR=results/grpo/step_10
+
+uv run --extra automodel examples/converters/convert_draft_dcp_to_hf.py --dcp-ckpt-path=$CKPT_DIR/policy/weights --hf-ckpt-path=${CKPT_DIR}-draft-hf
+```
+
+The output holds `model.safetensors` and the `config.json` of the draft checkpoint the run started from (`policy.draft.model_name`, recorded with the draft checkpoint; pass `--draft-model-name` if it has moved). The converter refuses a drafter whose tensor names or shapes differ from that checkpoint's, casts each tensor to that checkpoint's dtype, and reads the written file back before the output directory appears.
+
+A co-trained drafter also carries its own `embed_tokens.weight` and `lm_head.weight`, which the converter keeps by default. Pass `--omit-embed-and-head` to leave them out: vLLM then serves the drafter with the target model's embedding and head, and the checkpoint carries no target-owned keys. With `train_embed_and_head: true` (the default) the drafter trained its own copies, and leaving them out serves it with the target's instead. A drafter with a reduced vocabulary (a `d2t` map, as in EAGLE-3) always keeps its own, and the converter refuses the option for it.
+
 ## Converting Megatron Checkpoints to Hugging Face Format
 
 For models that were originally trained using the Megatron-LM backend, a separate converter is available to convert Megatron checkpoints to Hugging Face format. This script requires Megatron-Core, so make sure to launch the conversion with the `mcore` extra. 
