@@ -197,8 +197,17 @@ class PretrainedCheckpointConfig(TypedDict):
               supported.
 
         format: Checkpoint format.  Use ``"megatron_bridge"`` for checkpoints
-            saved by megatron-bridge (e.g. produced by a prior NeMo-RL run) and
-            ``"megatron_lm"`` for checkpoints saved by upstream Megatron-LM.
+            saved by megatron-bridge (e.g. produced by a prior NeMo-RL run or
+            the Megatron-Bridge model builder) and ``"megatron_lm"`` for
+            checkpoints saved by upstream Megatron-LM.  Provider-based
+            ``"megatron_bridge"`` checkpoints start from the saved provider
+            configuration in ``run_config.yaml``. Builder-format
+            ``"megatron_bridge"`` and ``"megatron_lm"`` checkpoints require
+            a model family for which Bridge can construct a provider from
+            ``policy.model_name`` plus ``hf_config_overrides`` and
+            ``megatron_cfg.model_overrides`` (so builder-only architecture
+            edits must be repeated in the policy config) while still loading
+            weights from ``path``.
 
     """
 
