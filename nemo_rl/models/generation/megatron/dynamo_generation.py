@@ -28,6 +28,7 @@ import copy
 import dataclasses
 import functools
 import logging
+import random
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -41,6 +42,7 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, _get_node_ip_local
+from nemo_rl.experience.failures import GenerationUnavailable
 from nemo_rl.models.generation.disagg_layout import ROLES, Role
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.dynamo.managed_runtime import (
@@ -58,6 +60,9 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
     role_overrides,
+)
+from nemo_rl.models.generation.megatron.dynamo_rollouts import (
+    generate_through_frontend,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.policy import PolicyConfig
@@ -445,8 +450,8 @@ class MegatronDynamoGeneration(GenerationInterface):
     copy drives refits and starts the engines' endpoints without being able to
     shut an engine or a service down.
 
-    Rollouts are still not posted to the frontend, so configuration validation
-    refuses the switch and ``generate_async`` raises.
+    ``generate_async`` posts native rollouts to the frontend as token-ID
+    completions, one request per prompt.
     """
 
     def __init__(
@@ -1170,21 +1175,31 @@ class MegatronDynamoGeneration(GenerationInterface):
     def generate(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
-        """Not served yet: nothing posts requests to the frontend."""
+        """Not used: the SingleController drives generate_async(), one prompt per request."""
         raise NotImplementedError(
-            "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
-            "posts requests to the frontend."
+            "Megatron engines behind Dynamo serve rollouts through generate_async() only."
         )
 
     async def generate_async(
         self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
-        """Not served yet: nothing posts requests to the frontend."""
-        raise NotImplementedError(
-            "Megatron engines behind Dynamo do not serve rollouts yet; nothing "
-            "posts requests to the frontend."
-        )
-        yield  # pragma: no cover  (makes this an async generator)
+        """Post the one prompt to a frontend and yield its output (the SingleController sends one prompt per call)."""
+        if len(data["input_ids"]) == 0:
+            return
+        try:
+            output = await generate_through_frontend(
+                self.cfg,
+                # Every frontend routes to the whole fleet; spread the batches.
+                frontend_url=random.choice(self._dynamo_frontend_urls),
+                data=data,
+                greedy=greedy,
+                request_timeout_s=self._dynamo_cfg.request_timeout_s,
+            )
+        except RuntimeError as error:
+            # Frontend/transport failures are infrastructure, not a bad prompt.
+            raise GenerationUnavailable(str(error)) from error
+        output["gen_leader_worker_idx"] = [0]
+        yield 0, output
 
     # ------------------------------------------------------------------
     # Engine lifecycle

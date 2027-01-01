@@ -80,7 +80,7 @@ def test_post_json_reports_failures_as_error_dicts(
 
     assert (response.get("status") == "error") is (error is not None)
     if error is not None:
-        assert error in rollout_client._format_error(response)
+        assert error in rollout_client.format_error(response)
     assert rollout_client._is_retryable(response) is retryable
 
 

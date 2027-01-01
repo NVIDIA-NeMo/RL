@@ -71,7 +71,8 @@ async def _post_json(
     return decoded
 
 
-def _format_error(response: dict[str, Any]) -> str:
+def format_error(response: dict[str, Any]) -> str:
+    """Format an error dict returned by a failed POST."""
     if "http_status" in response:
         return f"HTTP {response['http_status']}: {response.get('raw', '')}"
     for key in ("transport_error", "timeout_error", "raw"):
@@ -125,7 +126,7 @@ def parse_rollout_response(response: dict[str, Any], *, url: str) -> dict[str, A
     """
     if response.get("status") == "error":
         raise RuntimeError(
-            f"Dynamo rollout request to {url} failed: {_format_error(response)}"
+            f"Dynamo rollout request to {url} failed: {format_error(response)}"
         )
     engine_data = (response.get("nvext") or {}).get("engine_data")
     if not isinstance(engine_data, dict) or "rollout" not in engine_data:
@@ -136,28 +137,43 @@ def parse_rollout_response(response: dict[str, Any], *, url: str) -> dict[str, A
     return engine_data
 
 
-async def post_rollout(
-    url: str, payload: dict[str, Any], timeout_s: float | None
+async def post_json_with_retries(
+    url: str, payload: dict[str, Any], timeout_s: float | None, *, request_kind: str
 ) -> dict[str, Any]:
-    """POST one rollout, retrying transient errors; returns its ``engine_data``."""
+    """POST JSON to the frontend, retrying transient errors; return the last response.
+
+    A timeout is not retried: it raises, naming the setting that bounds it.
+    Any other failure comes back as a dict with ``"status": "error"``.
+    """
     response: dict[str, Any] = {}
     for attempt in range(1, _HTTP_MAX_ATTEMPTS + 1):
         response = await _post_json(url, payload, timeout_s)
         if not _is_retryable(response) or attempt == _HTTP_MAX_ATTEMPTS:
             break
         LOGGER.warning(
-            "Dynamo rollout attempt %d/%d failed; retrying in %.1fs: %s",
+            "Dynamo %s attempt %d/%d failed; retrying in %.1fs: %s",
+            request_kind,
             attempt,
             _HTTP_MAX_ATTEMPTS,
             _HTTP_RETRY_DELAY_S,
-            _format_error(response),
+            format_error(response),
         )
         await asyncio.sleep(_HTTP_RETRY_DELAY_S)
     if "timeout_error" in response:
         # Name the setting, as the native path's timeout message names its own.
         raise RuntimeError(
-            f"Dynamo rollout request to {url} failed: {response['timeout_error']}. "
-            "For longer sequences, increase "
+            f"Dynamo {request_kind} request to {url} failed: "
+            f"{response['timeout_error']}. For longer sequences, increase "
             "policy.generation.dynamo_cfg.request_timeout_s, or set it to null."
         )
+    return response
+
+
+async def post_rollout(
+    url: str, payload: dict[str, Any], timeout_s: float | None
+) -> dict[str, Any]:
+    """POST one rollout, retrying transient errors; returns its ``engine_data``."""
+    response = await post_json_with_retries(
+        url, payload, timeout_s, request_kind="rollout"
+    )
     return parse_rollout_response(response, url=url)

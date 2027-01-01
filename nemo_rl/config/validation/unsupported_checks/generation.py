@@ -38,6 +38,7 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.data_plane.interfaces import storage_unit_placement
 from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
@@ -615,12 +616,44 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     suggestion="remove policy.quant_cfg.",
                 )
 
-            # rollout serving
-            raise_unsupported_feature(
-                feature="policy.generation.dynamo=true",
-                condition="using Megatron generation for SingleController rollouts",
-                suggestion="disable Dynamo until rollouts can be sent to the frontend.",
-            )
+            # nemo_gym
+            env = get_env_config(config)
+            if env and env.get("should_use_nemo_gym"):
+                raise_unsupported_feature(
+                    feature="NeMo-Gym rollouts",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="set env.should_use_nemo_gym=false or disable Dynamo; Gym needs a server URL before generation is built, and the frontend's is known only once the runtime is up.",
+                )
+
+            # ignore_eos
+            if generation.get("ignore_eos"):
+                raise_unsupported_feature(
+                    feature="policy.generation.ignore_eos=true",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="set ignore_eos=false because the Dynamo frontend's ignore_eos also drops stop strings, unlike the direct Megatron path.",
+                )
+
+            # vlm
+            if policy and policy.get("is_vlm"):
+                raise_unsupported_feature(
+                    feature="policy.is_vlm=true",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="disable Dynamo because the frontend serves text prompts only.",
+                )
+
+            # data plane storage placement
+            data_plane = getattr(config, "data_plane", None)
+            placement = storage_unit_placement(data_plane) if data_plane else None
+            if (
+                data_plane
+                and placement is not None
+                and (placement == "all" or "inference" in placement)
+            ):
+                raise_unsupported_feature(
+                    feature=f"data_plane.{data_plane['backend']}.storage_unit_placement={placement!r}",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="place storage units on 'train'; the Megatron engines reserve the inference GPUs through their own clusters, so placing units on 'inference' would book them a second time.",
+                )
 
     # megatron generation
     if backend == "megatron" and entrypoint in (
