@@ -31,6 +31,7 @@ from nemo_rl.data_plane.prefix_writer_actor import (
     PrefixWriterService,
     RayPrefixWriterClient,
 )
+from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
 from nemo_rl.data_plane.tq_token_sink import MEDIA_IMGS_FIELD, TQTokenSink
 from nemo_rl.models.generation.prefix_recovery import PrefixRecovery
 from nemo_rl.models.generation.prefix_recovery import recovery as recovery_module
@@ -276,6 +277,26 @@ def test_cross_inventory_merge_duplicates_and_overlap_barrier() -> None:
     finally:
         release.set()
         pipeline.close(wait=True)
+
+
+def test_write_span_sizes_a_coalesced_write_from_the_pipeline_counts() -> None:
+    """Rows carrying only delta_len and attachments are enough to size a write."""
+    routes = torch.zeros((5, 4), dtype=torch.int16)
+    first = (
+        SimpleNamespace(delta_len=3, attachments={ROUTED_EXPERTS_FIELD: routes}),
+        SimpleNamespace(delta_len=2, attachments=None),
+    )
+    second = (SimpleNamespace(delta_len=4, attachments={}),)
+    requests = [
+        PrefixWrite("cut", first, 100, lambda error: []),
+        PrefixWrite("cut", second, 50, lambda error: []),
+    ]
+    assert write_pipeline_module._write_size_attributes(requests) == {
+        "rl.checkpoint.rows": 3,
+        "rl.checkpoint.delta_positions": 9,
+        "rl.checkpoint.estimated_payload_bytes": 150,
+        "rl.checkpoint.route_bytes": 40,
+    }
 
 
 @pytest.mark.parametrize("failure", ["batch", "all", "deadline"])

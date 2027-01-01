@@ -26,6 +26,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
@@ -41,6 +42,7 @@ from nemo_rl.data_plane.generation_cut_rows import (
 )
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.observability import is_metrics_client
+from nemo_rl.telemetry.checkpoint import record_writer_seconds
 
 G_LOGGER = logging.getLogger(__name__)
 # A writer hard-pinned to a node with no free CPU would otherwise wait forever.
@@ -116,13 +118,18 @@ class PrefixWriterService:
         *,
         checkpoint_id: str,
         attachments: list[dict[str, tuple[Any, ...]] | None],
-    ) -> list[StagedGenerationCut]:
+    ) -> tuple[list[StagedGenerationCut], dict[str, float]]:
         """Build and write one batch; returns once TQ acknowledges it.
 
         ``attachments`` are the rows' attachments as ``to_bytes`` columns.
+
+        Returns:
+            The written rows, and the seconds spent rebuilding the attachments
+            (``reconstruct``) and building and writing the rows (``write``).
         """
         if self._sink is None:
             raise RuntimeError("The generation-cut sink is not configured")
+        started = time.perf_counter()
         rows = [
             replace(
                 row,
@@ -132,7 +139,12 @@ class PrefixWriterService:
             )
             for row, columns in zip(rows, attachments, strict=True)
         ]
-        return self._sink.stage_generation_cut_rows(rows, checkpoint_id=checkpoint_id)
+        rebuilt = time.perf_counter()
+        staged = self._sink.stage_generation_cut_rows(rows, checkpoint_id=checkpoint_id)
+        return staged, {
+            "reconstruct": rebuilt - started,
+            "write": time.perf_counter() - rebuilt,
+        }
 
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
         if not is_metrics_client(self._client):
@@ -240,8 +252,10 @@ class RayPrefixWriterClient:
             attachments=attachments,
         )
 
-    def result(self, reference: Any) -> list[StagedGenerationCut]:
-        """The written rows of a batch ``submit_generation_cut_rows`` started."""
+    def result(
+        self, reference: Any
+    ) -> tuple[list[StagedGenerationCut], dict[str, float]]:
+        """The written rows and step seconds of a batch ``submit_generation_cut_rows`` started."""
         return self._get(reference)
 
     async def get_data_plane_snapshot(self) -> dict[str, Any] | None:
@@ -373,15 +387,21 @@ class PrefixWriterPool:
             else:
                 started.append((writer, share, reference))
         staged: list[Any] = [None] * len(rows)
+        slowest: dict[str, float] = {}
         for writer, share, reference in started:
             try:
-                for index, row in zip(share, writer.result(reference), strict=True):
+                written, seconds = writer.result(reference)
+                for index, row in zip(share, written, strict=True):
                     staged[index] = row
+                for step, value in seconds.items():
+                    slowest[step] = max(value, slowest.get(step, 0.0))
             except PrefixWriterDiedError as error:
                 died.append(error)
                 self._drop(writer)
             except Exception as error:
                 errors.append(error)
+        # Shares run in parallel, so the cut waited on the slowest writer.
+        record_writer_seconds(slowest)
         if died and not self._live:
             raise died[0]
         if died:

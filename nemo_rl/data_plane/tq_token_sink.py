@@ -86,6 +86,8 @@ from nemo_rl.data_plane.schema import (
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
 )
 from nemo_rl.experience.route_assembly import RouteFragment, boundary_route_rows
+from nemo_rl.telemetry.instrumentation import umbrella_span
+from nemo_rl.telemetry.span_groups import RLSpanGroup
 
 # These names come from nemo_gym.token_id_capture.staging.records.StagedCallRecord,
 # transformed by stage() below. Adding a field means editing both this list and
@@ -834,12 +836,18 @@ class TQTokenSink:
             )
             for record, sequence in zip(records, chunk_sequences, strict=True)
         ]
-        encoded = self._encode_prefix_batch(records, attachments)
+        with umbrella_span(
+            RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.prefix.encode"
+        ):
+            encoded = self._encode_prefix_batch(records, attachments)
         try:
             for indices, fields, tags in encoded:
-                self._store.put_many(
-                    [keys[index] for index in indices], fields, tags=tags
-                )
+                with umbrella_span(
+                    RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.prefix.put"
+                ):
+                    self._store.put_many(
+                        [keys[index] for index in indices], fields, tags=tags
+                    )
         except Exception:
             self._discard_failed_writes(keys)
             raise

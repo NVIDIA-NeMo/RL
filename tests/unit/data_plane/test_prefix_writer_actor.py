@@ -172,7 +172,9 @@ def test_service_returns_only_after_tq_acknowledges_the_rows() -> None:
         release.set()
         thread.join(5)
     assert not thread.is_alive()
-    [staged] = replies
+    [(staged, seconds)] = replies
+    assert set(seconds) == {"reconstruct", "write"}
+    assert all(value >= 0 for value in seconds.values())
     local = TQTokenSink(
         SimpleNamespace(put_samples=MagicMock(spec=lambda **kwargs: None)),
         staging_partition="staging",
@@ -633,7 +635,11 @@ def test_split_balances_build_cost_and_keeps_row_order() -> None:
 
 
 def _recording_writer(
-    name: str, events: list[str], *, fails: Exception | None = None
+    name: str,
+    events: list[str],
+    *,
+    fails: Exception | None = None,
+    seconds: dict[str, float] | None = None,
 ) -> SimpleNamespace:
     """A writer that answers its share with ``<name>/<chunk_sequence>`` per row."""
 
@@ -641,11 +647,11 @@ def _recording_writer(
         events.append(f"submit {name}")
         return rows
 
-    def result(rows: list[GenerationCutRow]) -> list[Any]:
+    def result(rows: list[GenerationCutRow]) -> tuple[list[Any], dict[str, float]]:
         events.append(f"result {name}")
         if fails is not None:
             raise fails
-        return [f"{name}/{row.chunk_sequence}" for row in rows]
+        return [f"{name}/{row.chunk_sequence}" for row in rows], seconds or {}
 
     return SimpleNamespace(submit_generation_cut_rows=submit, result=result)
 
@@ -689,6 +695,26 @@ def _dead_writer(name: str, events: list[str]) -> SimpleNamespace:
         raise PrefixWriterDiedError("gone")
 
     return SimpleNamespace(submit_generation_cut_rows=refuse)
+
+
+def test_pool_records_the_slowest_writer_per_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shares run in parallel, so each step costs the cut its slowest writer."""
+    recorded: list[dict[str, float]] = []
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.prefix_writer_actor.record_writer_seconds",
+        lambda seconds: recorded.append(dict(seconds)),
+    )
+    events: list[str] = []
+    pool = PrefixWriterPool(
+        [
+            _recording_writer("a", events, seconds={"reconstruct": 0.3, "write": 1.0}),
+            _recording_writer("b", events, seconds={"reconstruct": 0.5, "write": 0.2}),
+        ]
+    )
+    pool.stage_generation_cut_rows(_sized_rows([10, 20]), checkpoint_id="cut")
+    assert recorded == [{"reconstruct": 0.5, "write": 1.0}]
 
 
 def test_pool_waits_for_started_shares_when_a_writer_is_already_dead() -> None:

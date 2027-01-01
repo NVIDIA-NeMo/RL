@@ -71,6 +71,9 @@ from nemo_rl.models.generation.prefix_recovery.write_pipeline import (
     WriteSettled,
 )
 from nemo_rl.models.generation.score_centering import extract_score_centering_slice
+from nemo_rl.telemetry.checkpoint import CHECKPOINT_ID_ATTR, record_uncut_reasons
+from nemo_rl.telemetry.instrumentation import umbrella_span
+from nemo_rl.telemetry.span_groups import RLSpanGroup
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
@@ -396,10 +399,17 @@ class PrefixRecovery:
             # Measured from arrival so time queued behind a stale cut counts.
             timeout_s = self._parts.control_timeout_s
             deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        future = self._pipeline.submit(
-            inventory, deadline=deadline, held_only=held_only
-        )
-        return await asyncio.shield(asyncio.wrap_future(future))
+        # The parent the pipeline threads attach this cut's phases to; nothing
+        # upstream has a span open here.
+        with umbrella_span(
+            RLSpanGroup.U_CHECKPOINT_DETAIL,
+            "rl.checkpoint.detail.prefix.cut",
+            **{CHECKPOINT_ID_ATTR: inventory.checkpoint_id},
+        ):
+            future = self._pipeline.submit(
+                inventory, deadline=deadline, held_only=held_only
+            )
+            return await asyncio.shield(asyncio.wrap_future(future))
 
     def _record_progress(
         self, states: list[_RequestCaptureState], *, deadline: float | None
@@ -859,6 +869,7 @@ class PrefixRecovery:
         acknowledgements = yield from self._cut_batched(
             inventory, prefixes, uncut, route_pieces=route_pieces, deadline=deadline
         )
+        record_uncut_reasons(uncut)
         if uncut:
             LOGGER.info(
                 "generation cut %s left %d of %d model calls uncut: %s",
