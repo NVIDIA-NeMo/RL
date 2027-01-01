@@ -28,7 +28,7 @@ from nemo_rl.data.datasets import AllTaskProcessedDataset, load_eval_dataset
 from nemo_rl.data.datasets.eval_datasets import _is_multimodal_dataset
 from nemo_rl.data.datasets.response_datasets import load_response_dataset
 from nemo_rl.distributed.virtual_cluster import init_ray
-from nemo_rl.environments.utils import create_env
+from nemo_rl.environments.utils import create_env, resolve_env_name
 from nemo_rl.evals.eval import MasterConfig, run_env_eval, setup
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.utils.config import load_config
@@ -66,12 +66,13 @@ def setup_data(tokenizer, data_config, env_configs, is_multimodal=False):
         base_dataset = load_eval_dataset(data_config)
         rekeyed_ds = base_dataset.rekeyed_ds
 
-    # Mirrors nemo_rl/data/utils.py: use data.env_name to look up the env
-    # config block and determine the registered environment class.
+    # data.env_name selects the env config block; without it, the first block is used.
     env_key = next(iter(env_configs))
     env_name = data_config.get("env_name", env_key)
-    registered_env_name = "vlm" if is_multimodal else env_name
-    env = create_env(env_name=registered_env_name, env_config=env_configs[env_name])
+    env = create_env(
+        env_name=resolve_env_name(env_name, is_multimodal),
+        env_config=env_configs[env_name],
+    )
 
     dataset = AllTaskProcessedDataset(
         dataset=rekeyed_ds,
