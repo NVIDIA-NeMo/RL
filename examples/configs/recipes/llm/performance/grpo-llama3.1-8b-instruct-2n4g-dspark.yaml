@@ -1,0 +1,20 @@
+defaults: grpo-llama3.1-8b-instruct-2n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-llama3.1-8b-instruct-2n4g-dspark
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dspark
+        model: weifanjiang/llama3.1-8b-it.speculators.dspark
+        revision: 110d99b89501e3007a893da937d9560e087243c0  # pragma: allowlist secret
+        num_speculative_tokens: 7
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-llama3.1-8b-instruct-2n4g-dspark
+  wandb:
+    name: grpo-llama3.1-8b-instruct-2n4g-dspark

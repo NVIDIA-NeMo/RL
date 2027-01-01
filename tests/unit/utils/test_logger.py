@@ -72,6 +72,20 @@ class TestFlattenDict:
         expected = {"a": 1, "b_c": 2, "b_d": 3}
         assert flatten_dict(d, sep="_") == expected
 
+    def test_nested_list_hparams(self) -> None:
+        schedule = [[1, 64, 5], [65, 256, 4]]
+        params = {
+            "speculative_config": {"num_speculative_tokens_per_batch_size": schedule}
+        }
+        assert flatten_dict(params) == {
+            f"speculative_config.num_speculative_tokens_per_batch_size.{i}.{j}": value
+            for i, row in enumerate(schedule)
+            for j, value in enumerate(row)
+        }
+        assert flatten_dict(params, expand_lists=False) == {
+            "speculative_config.num_speculative_tokens_per_batch_size": schedule
+        }
+
     def test_expand_lists_false_keeps_lists_intact(self):
         """expand_lists=False keeps each list under a single stable key.
 

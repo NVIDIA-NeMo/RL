@@ -128,6 +128,13 @@ Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController G
 Create custom reward environments and integrate them with NeMo RL training pipelines.
 :::
 
+:::{grid-item-card} {octicon}`rocket` DFlash and DSpark Performance Recipes
+:link: guides/speculative-decoding-performance
+:link-type: doc
+
+Compare vLLM rollouts with and without a fixed public drafter for Nemotron, Llama, and Qwen.
+:::
+
 :::{grid-item-card} {octicon}`rocket` Eagle3 Speculative Decoding
 :link: guides/eagle3-speculative-decoding
 :link-type: doc
@@ -351,6 +358,7 @@ guides/single-controller.md
 guides/single-controller-simulator.md
 guides/context-compaction.md
 guides/quantization-aware-rl.md
+guides/speculative-decoding-performance.md
 guides/eagle3-speculative-decoding.md
 guides/automodel-speculative-decoding.md
 guides/yarn-long-context.md

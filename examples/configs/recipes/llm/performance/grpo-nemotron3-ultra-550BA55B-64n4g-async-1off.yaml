@@ -1,0 +1,41 @@
+defaults: grpo-nemotron3-super-120BA12B-32n4g-async-1off.yaml
+
+# Use the Super math workload with Ultra's expert layout and a separate vLLM pool.
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron3-ultra-550BA55B-64n4g-async-1off
+
+policy:
+  model_name: nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16
+  tokenizer:
+    name: ${policy.model_name}
+  make_sequence_length_divisible_by: 16
+  megatron_cfg:
+    tensor_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    expert_model_parallel_size: 64
+    env_vars:
+      NUM_OF_HYBRID_EP_RANKS_PER_NVLINK_DOMAIN: "64"
+  generation:
+    refit_transport: null
+    colocated:
+      resources:
+        num_nodes: 32
+    vllm_cfg:
+      tensor_parallel_size: 8
+      expert_parallel_size: 8
+      gpu_memory_utilization: 0.85
+    vllm_kwargs:
+      moe_backend: flashinfer_cutlass
+      attention_backend: FLASH_ATTN
+      mamba_ssm_cache_dtype: float32
+      # Limit concurrent requests to bound Mamba state memory.
+      max_num_seqs: 256
+
+logger:
+  log_dir: logs/grpo-nemotron3-ultra-550BA55B-64n4g-async-1off
+  wandb:
+    name: grpo-nemotron3-ultra-550BA55B-64n4g-async-1off
+
+cluster:
+  num_nodes: 64
+  segment_size: 16

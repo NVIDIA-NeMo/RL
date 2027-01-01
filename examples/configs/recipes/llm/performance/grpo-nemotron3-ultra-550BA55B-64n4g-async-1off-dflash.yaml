@@ -1,0 +1,20 @@
+defaults: grpo-nemotron3-ultra-550BA55B-64n4g-async-1off.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron3-ultra-550BA55B-64n4g-async-1off-dflash
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: RedHatAI/NVIDIA-Nemotron-3-Ultra-550B-A55B-speculator.dflash
+        revision: e431e6cb3ccbac6a0b1e3fa7d34557b6153ac4ec  # pragma: allowlist secret
+        num_speculative_tokens: 7
+        attention_backend: FLASH_ATTN
+        draft_sample_method: greedy
+
+logger:
+  log_dir: logs/grpo-nemotron3-ultra-550BA55B-64n4g-async-1off-dflash
+  wandb:
+    name: grpo-nemotron3-ultra-550BA55B-64n4g-async-1off-dflash

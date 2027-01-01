@@ -1,0 +1,20 @@
+defaults: grpo-llama3.1-8b-instruct-2n4g.yaml
+
+checkpointing:
+  checkpoint_dir: results/grpo-llama3.1-8b-instruct-2n4g-dflash
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dflash
+        model: z-lab/LLaMA3.1-8B-Instruct-DFlash-UltraChat
+        revision: d3af30def9601abdd10810aba220d692f0e803f0  # pragma: allowlist secret
+        num_speculative_tokens: 9
+        attention_backend: FLASH_ATTN
+        draft_sample_method: probabilistic
+
+logger:
+  log_dir: logs/grpo-llama3.1-8b-instruct-2n4g-dflash
+  wandb:
+    name: grpo-llama3.1-8b-instruct-2n4g-dflash

@@ -1,0 +1,21 @@
+defaults: ../dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel.yaml
+
+checkpointing:
+  checkpoint_dir: results/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel-dspark
+
+policy:
+  generation:
+    vllm_kwargs:
+      speculative_config:
+        method: dspark
+        model: RedHatAI/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B.dspark
+        revision: 93eee2b4085162e6d69a9da504f409ae462e5b17  # pragma: allowlist secret
+        num_speculative_tokens: 8
+        attention_backend: FLASH_ATTN
+        draft_tensor_parallel_size: 1
+        draft_sample_method: greedy
+
+logger:
+  log_dir: logs/dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel-dspark
+  wandb:
+    name: dapo-nemotron3.5-super-vl-120BA12B-16n4g-automodel-dspark
