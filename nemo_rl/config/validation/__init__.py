@@ -29,7 +29,7 @@ def validate_config(
     config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
 ) -> ConfigT:
     """Validate a resolved configuration and return the model used by the entrypoint."""
-    # Eval datasets do not use the training data.train layout.
+    # Outdated config checks apply only to training YAML files.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)
     validated = config_type.model_validate(config)

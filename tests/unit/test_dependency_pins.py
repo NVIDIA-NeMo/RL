@@ -192,16 +192,15 @@ def test_torch_split_shims_are_still_needed() -> None:
 
 
 def test_trtllm_rl_workarounds_are_still_needed() -> None:
-    """Trip-wire: these workarounds were written against TensorRT-LLM v1.4.0rc6."""
+    """Trip-wire: these workarounds were written against TensorRT-LLM v1.4.0rc8."""
     with open(REPO_ROOT / "3rdparty/TensorRT-LLM-workspace/pyproject.toml", "rb") as f:
         ref = tomllib.load(f)["tool"]["trtllm"]["ref"]
     expected_ref = (
-        "1921d69f852a4cae110b7414739a24e1d5f8d818"  # pragma: allowlist secret
+        "6ba5e9afb4141286f446130a23bc160ba1f149e5"  # pragma: allowlist secret
     )
     assert ref == expected_ref, (
         "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
-        "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
-        "(nemo_rl/models/generation/trtllm/config.py): drop once "
-        "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
-        "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
+        "1. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh\n"
+        "2. the build_nccl_extensions_enabled=False patch in tools/build-custom-trtllm.sh "
+        "(drop once BASE_IMAGE and nvidia-nccl-cu13 ship NCCL >= 2.31.2)"
     )

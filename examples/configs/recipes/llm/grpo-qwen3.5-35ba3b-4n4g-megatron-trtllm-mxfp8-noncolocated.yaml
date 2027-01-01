@@ -47,8 +47,12 @@ policy:
     trtllm_kwargs:
       kv_cache_config:
         mamba_ssm_cache_dtype: bfloat16
-        # TODO: migrate to KVCM V2
-        use_kv_cache_manager_v2: false
+        use_kv_cache_manager_v2: true
+        enable_block_reuse: true
+        avg_seq_len: 2048
+        mamba_state_config:
+          # 32 lets a prompt's other generations reuse its prefix; 0 (prompt end) only helps longer prompts.
+          additional_snapshot_offsets_from_end: [0, 32]
       disable_mm_encoder: true
 logger:
   log_dir: logs/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated

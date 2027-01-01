@@ -34,6 +34,9 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
 from nemo_rl.models.automodel.router_replay import (
@@ -43,7 +46,6 @@ from nemo_rl.models.automodel.router_replay import (
     replay_routes,
     require_automodel_moe_model,
     router_replay_gates,
-    validate_automodel_router_replay_config,
 )
 
 NUM_EXPERTS = 32
@@ -103,42 +105,41 @@ def _config(**overrides):
 
 @pytest.mark.automodel
 @pytest.mark.parametrize(
-    "overrides, error",
+    "overrides",
     [
-        ({"generation": {"backend": "megatron"}}, ValueError),
-        (
-            {"sequence_packing": {"enabled": True, "train_mb_tokens": 1024}},
-            NotImplementedError,
-        ),
-        (
-            {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 1,
-                    "sequence_parallel": True,
-                }
-            },
-            NotImplementedError,
-        ),
-        ({"automodel_cfg": {"enabled": False}}, ValueError),
+        {"generation": {"backend": "megatron"}},
+        {"sequence_packing": {"enabled": True, "train_mb_tokens": 1024}},
+        {
+            "automodel_cfg": {
+                "enabled": True,
+                "context_parallel_size": 1,
+                "sequence_parallel": True,
+            }
+        },
     ],
 )
-def test_validate_rejects_unsupported_setups(overrides, error):
-    with pytest.raises(error):
-        validate_automodel_router_replay_config(_config(**overrides))
+def test_validate_rejects_unsupported_setups(overrides):
+    with pytest.raises(ValueError, match="router_replay.enabled"):
+        check_policy(
+            MasterConfig.model_construct(policy=_config(**overrides)),
+            entrypoint=EntryPoint.GRPO,
+        )
 
 
 @pytest.mark.automodel
 def test_validate_accepts_supported_layout_and_disabled_replay():
     config = _config()
     config["automodel_cfg"]["context_parallel_size"] = 2
-    validate_automodel_router_replay_config(config)
-    validate_automodel_router_replay_config(
-        _config(
-            router_replay={"enabled": False},
-            generation={"backend": "megatron"},
-            sequence_packing={"enabled": True, "train_mb_tokens": 1024},
-        )
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
+    policy = _config(
+        router_replay={"enabled": False},
+        generation={"backend": "megatron"},
+        sequence_packing={"enabled": True, "train_mb_tokens": 1024},
+    )
+    check_policy(
+        MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
     )
 
 

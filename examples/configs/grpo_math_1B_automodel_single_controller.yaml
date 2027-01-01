@@ -43,12 +43,16 @@ async_rl:
   # Add detailed per-lag counts to the prompt-group staleness summaries.
   log_staleness_buckets: false
   sampler:
+    # Full batches also support ready_first, weight_fifo and windowed.
+    # These use max_staleness_versions instead of max_lookahead_versions.
     name: in_order
     max_lookahead_versions: 0
   recompute_kv_cache_after_weight_updates: true
   # Default to full-batch dispatch. A smaller value enables streaming.
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
+  # Concurrent validation prompts across batches. Null inherits max_inflight_prompts.
+  max_inflight_val_prompts: null
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 checkpointing:

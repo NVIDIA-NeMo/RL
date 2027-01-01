@@ -969,8 +969,8 @@ def test_postprocess_passes_the_scored_response_to_attribution() -> None:
 def test_setup_nemo_gym_config_megatron_keeps_async_rollout_check_satisfied() -> None:
     """setup_nemo_gym_config must not set mcore_generation_config.async_engine.
 
-    should_use_async_rollouts asserts that key is absent for the megatron
-    backend, and should_use_nemo_gym calls it after setup_nemo_gym_config has run.
+    Megatron inference is always async. Startup validation rejects an explicit
+    async_engine setting in mcore_generation_config.
     """
     from nemo_rl.algorithms.grpo import MasterConfig
     from nemo_rl.environments.nemo_gym import (
