@@ -495,6 +495,14 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             suggestion="set grpo.deduplicate_multimodal_data=false.",
         )
 
+    # rollout reuse
+    if grpo is not None and grpo.num_iterations > 1:
+        raise_unsupported_feature(
+            feature="grpo.num_iterations > 1",
+            condition="using SingleController, which trains once per rollout batch",
+            suggestion="set grpo.num_iterations=1.",
+        )
+
     # dedicated critic
     if value and value.get("dedicated") and not megatron_enabled:
         raise_unsupported_feature(

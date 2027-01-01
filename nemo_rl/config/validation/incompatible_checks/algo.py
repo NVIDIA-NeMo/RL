@@ -312,6 +312,17 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"{path}.batch_multiplier must be 1 when {path}.use_dynamic_sampling=false."
             )
 
+        # rollout reuse
+        if (
+            grpo is not None
+            and grpo.num_iterations > 1
+            and loss_fn.force_on_policy_ratio
+        ):
+            raise ValueError(
+                "loss_fn.force_on_policy_ratio=true requires grpo.num_iterations=1, "
+                f"got {grpo.num_iterations}: later updates are off-policy."
+            )
+
         # on-policy batch size
         if (
             loss_fn.force_on_policy_ratio

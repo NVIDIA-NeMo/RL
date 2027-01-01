@@ -8256,6 +8256,11 @@ class TestValidateFunction:
         check_incompatible_config(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+        sc.grpo.num_iterations = 2
+        with pytest.raises(ValueError, match="grpo.num_iterations > 1"):
+            check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        sc.grpo.num_iterations = 1
+
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
         with pytest.raises(ValueError, match="validation sampling overrides.*NeMo-Gym"):
             check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
@@ -9252,6 +9257,14 @@ def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):
     config.loss_fn.force_on_policy_ratio = True
     config.grpo.num_generations_per_prompt = 2
     with pytest.raises(ValueError, match="train_global_batch_size"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_grpo_forced_ratio_requires_one_update_per_rollout(grpo_validation_config):
+    config = grpo_validation_config
+    config.loss_fn.force_on_policy_ratio = True
+    config.grpo.num_iterations = 2
+    with pytest.raises(ValueError, match="grpo.num_iterations=1"):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
