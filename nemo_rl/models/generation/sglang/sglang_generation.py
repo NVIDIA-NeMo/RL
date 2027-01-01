@@ -37,6 +37,10 @@ from nemo_rl.models.generation.interfaces import (
     reject_unenforceable_refit_deadline,
     verify_right_padding,
 )
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
+    boundary_layer_indices,
+    parse_nvfp4_pertoken_rollout,
+)
 from nemo_rl.models.generation.sglang.config import (
     SGLangConfig,
     SGLangFaultToleranceConfig,
@@ -220,6 +224,19 @@ class SGLangGeneration(GenerationInterface):
         sglang_runtime_env_base.update(
             get_nsight_config_if_pattern_matches("sglang_generation_worker")
         )
+
+        rollout = parse_nvfp4_pertoken_rollout(self.sglang_cfg)
+        if rollout is not None:
+            # SGLang matches dotted path components, not the vLLM globs.
+            # Clear inherited exclusions even when all layers use NVFP4.
+            indices = sorted(boundary_layer_indices(rollout.additional_ignore))
+            sglang_runtime_env_base["env_vars"].update(
+                SGLANG_FP4_IGNORED_LAYERS=",".join(f"layers.{i}" for i in indices),
+                # Match the exact math used by SGLang's initial checkpoint load
+                # on every later online refit as well.
+                FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH="1",
+                TRTLLM_DISABLE_FP4_QUANT_FAST_MATH="1",
+            )
 
         local_all_engines = []
         for i in range(len(self.all_engines)):

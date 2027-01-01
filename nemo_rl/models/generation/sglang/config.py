@@ -23,10 +23,11 @@ from pydantic import (
 )
 
 from nemo_rl.models.generation.interfaces import GenerationConfig
+from nemo_rl.models.generation.nvfp4_pertoken_config import NvFp4PerTokenRolloutConfig
 
 
 class SglangQuantizationConfig(TypedDict):
-    """SGLang weight precision. Only BF16 on this layer."""
+    """Precision of the weights transferred to SGLang before online quantization."""
 
     scheme: Literal["bf16"]
 
@@ -272,5 +273,6 @@ class SglangSpecificArgs(TypedDict):
 class SGLangConfig(GenerationConfig):
     """Configuration for SGLang runtime."""
 
+    nvfp4_pertoken_rollout: NotRequired[NvFp4PerTokenRolloutConfig]
     sglang_cfg: SglangSpecificArgs
     sglang_kwargs: NotRequired[dict[str, Any]]

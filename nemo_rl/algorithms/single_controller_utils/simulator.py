@@ -49,10 +49,7 @@ from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
 from nemo_rl.data_plane.observability import reduce_step_snapshots
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationConfig
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-    parse_nvfp4_pertoken_rollout,
-)
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.vllm.worker_utils import (
     find_dummy_weights_only_checkpoint,
 )
@@ -193,17 +190,13 @@ def reject_dummy_weights_only_checkpoint(model_name: str) -> None:
 
 
 def reject_online_quantization(generation_config: GenerationConfig) -> None:
-    """Refuse engines that quantize from the weights a refit sends.
+    """Rollout-only simulation requires vLLM with online quantization disabled.
 
-    fp8 precision, vLLM NVFP4 per-token rollout and ModelOpt quant_cfg /
-    real_quant all quantize at refit time. A simulator run has no refit, so
-    such an engine would serve whatever the checkpoint holds, which is not what
-    the recipe trains with. Point a quantized recipe at a pre-quantized
-    checkpoint instead.
+    For quantized vLLM inference, use a pre-quantized checkpoint.
     """
     config = cast(dict[str, Any], generation_config)
     backend = config["backend"]
-    if backend not in ("vllm", "trtllm"):
+    if backend not in ("vllm", "sglang", "trtllm"):
         return
     name = f"{backend}_cfg"
     backend_cfg = config.get(name)
@@ -211,18 +204,23 @@ def reject_online_quantization(generation_config: GenerationConfig) -> None:
     online: list[str] = []
     if precision is not None and str(precision).lower() == "fp8":
         online.append(f"{name}.precision=fp8")
+    if parse_nvfp4_pertoken_rollout(generation_config) is not None:
+        online.append("generation.nvfp4_pertoken_rollout")
     if backend == "vllm":
-        if parse_nvfp4_pertoken_rollout(cast(VllmConfig, config)) is not None:
-            online.append("generation.nvfp4_pertoken_rollout")
         if config.get("quant_cfg") is not None:
             online.append("generation.quant_cfg")
         if config.get("real_quant"):
             online.append("generation.real_quant")
     if online:
+        if backend != "vllm":
+            raise ValueError(
+                "The rollout-only simulator requires policy.generation.backend='vllm' "
+                f"with online quantization disabled. Got {backend!r} with {', '.join(online)}."
+            )
         raise ValueError(
-            f"{', '.join(online)} quantizes the engine online from the weights a "
-            "trainer refit sends; a simulator run has no refit. Use an "
-            "unquantized engine, or point the model at a pre-quantized checkpoint."
+            f"{', '.join(online)} requires online quantization. The rollout-only "
+            "simulator has no trainer refit. Disable online quantization and use "
+            "an unquantized or pre-quantized vLLM checkpoint."
         )
 
 

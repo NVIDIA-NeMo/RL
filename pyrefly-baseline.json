@@ -5072,13 +5072,6 @@
     {
       "column": 31,
       "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `Any | None` is not assignable to parameter `num_hidden_layers` with type `int` in function `nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config.resolve_boundary_ignore_patterns`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `activation_checkpointing`",
       "severity": "error"

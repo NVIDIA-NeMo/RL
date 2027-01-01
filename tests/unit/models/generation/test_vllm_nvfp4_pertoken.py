@@ -13,11 +13,8 @@
 # limitations under the License.
 """vLLM-side quantizer tests for the NVFP4 per-token W4A4 rollout.
 
-``nvfp4_pertoken.py`` imports vLLM at module scope (it is the vLLM-side
-quantizer, a sibling of ``quantization/fp8.py``), so every test goes through
-the ``nvfp4_module`` fixture rather than a bare top-of-file import — the same
-pattern ``test_vllm_fp8_quantization.py`` uses — so the file still collects
-cleanly outside the vllm extra.
+The quantizer tests load vLLM through the nvfp4_module fixture. Shared
+boundary checks can also run in the CPU environment.
 """
 
 import contextlib
@@ -316,8 +313,8 @@ def test_boundary_verification_skips_a_stage_with_no_local_target(nvfp4_module):
     )
 
 
-def test_unreadable_boundary_pattern_is_rejected(nvfp4_module):
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+def test_unreadable_boundary_pattern_is_rejected() -> None:
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         boundary_layer_indices,
     )
 
@@ -335,8 +332,8 @@ def test_unreadable_boundary_pattern_is_rejected(nvfp4_module):
         boundary_layer_indices(["*.mlp.experts*"])
 
 
-def test_module_path_without_a_layer_index_is_rejected(nvfp4_module):
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+def test_module_path_without_a_layer_index_is_rejected() -> None:
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         module_layer_index,
     )
 
@@ -536,10 +533,8 @@ def test_rollout_config_rejects_partial_expert_ignore(nvfp4_module, pattern):
         )
 
 
-def test_boundary_ignores_are_derived_and_supplied_patterns_require_parity(
-    nvfp4_module,
-):
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+def test_boundary_ignores_are_derived_and_supplied_patterns_require_parity() -> None:
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         resolve_boundary_ignore_patterns,
     )
 
@@ -582,8 +577,8 @@ def test_boundary_ignores_are_derived_and_supplied_patterns_require_parity(
         )
 
 
-def test_boundary_ignores_ignore_inactive_mcore_count_defaults(nvfp4_module):
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+def test_boundary_ignores_ignore_inactive_mcore_count_defaults() -> None:
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         resolve_boundary_ignore_patterns,
     )
 

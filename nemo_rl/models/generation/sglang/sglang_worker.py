@@ -27,6 +27,7 @@ from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_LOW,
     _get_free_consecutive_ports_local,
 )
+from nemo_rl.models.generation.nvfp4_pertoken_config import parse_nvfp4_pertoken_rollout
 from nemo_rl.models.generation.sglang.config import SGLangOutlinesCachePolicy
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import _format_v6_uri
 from nemo_rl.models.generation.sglang.utils.patches import _apply_sglang_compat_patches
@@ -69,6 +70,7 @@ class SGLangGenerationWorker:
         _apply_sglang_compat_patches()
         self.gpus_per_node = gpus_per_node
         self.sglang_cfg = sglang_cfg
+        self.nvfp4_rollout = parse_nvfp4_pertoken_rollout(sglang_cfg)
         self.rank = rank
         self.base_gpu_id = base_gpu_id
         self.num_gpus_per_engine = num_gpus_per_engine
@@ -236,6 +238,19 @@ class SGLangGenerationWorker:
         """
         return self.process.is_alive()
 
+    def _weight_update_request(self, endpoint: str, payload: dict) -> dict | None:
+        """Require the engine to acknowledge each stage of an online refit."""
+        response = self._make_request(endpoint, payload)
+        if (
+            self.nvfp4_rollout is not None
+            and self.node_rank == 0
+            and (not isinstance(response, dict) or response.get("success") is not True)
+        ):
+            raise RuntimeError(
+                f"SGLang {endpoint} failed during NVFP4 refit: {response!r}"
+            )
+        return response
+
     def update_weights_from_tensor(
         self,
         serialized_named_tensors: list[str],
@@ -248,6 +263,10 @@ class SGLangGenerationWorker:
         Note: The model should be on GPUs rather than CPU for this functionality to work properly.
         If you encounter issues, ensure your model is loaded on GPU devices rather than CPU.
         """
+        if self.nvfp4_rollout is not None and load_format == "direct":
+            raise ValueError(
+                "SGLang direct loading bypasses the nvfp4_online weight loader"
+            )
         payload = {
             "serialized_named_tensors": serialized_named_tensors,
             "load_format": load_format,
@@ -255,7 +274,7 @@ class SGLangGenerationWorker:
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
-        return self._make_request(
+        return self._weight_update_request(
             "update_weights_from_tensor",
             payload,
         )
@@ -372,7 +391,15 @@ class SGLangGenerationWorker:
         group_name,
         flush_cache=False,
         weight_version: str | None = None,
-    ):
+    ) -> dict | None:
+        """Send one distributed refit bucket.
+
+        Returns:
+            The SGLang response on node zero, or None on other nodes.
+
+        Raises:
+            RuntimeError: An online NVFP4 update lacks an explicit success acknowledgement.
+        """
         payload = {
             "names": names,
             "dtypes": [str(dtype).replace("torch.", "") for dtype in dtypes],
@@ -382,7 +409,7 @@ class SGLangGenerationWorker:
         }
         if weight_version is not None:
             payload["weight_version"] = weight_version
-        return self._make_request(
+        return self._weight_update_request(
             "update_weights_from_distributed",
             payload,
         )
@@ -395,11 +422,11 @@ class SGLangGenerationWorker:
 
     def begin_weight_update(self):
         """Open one engine-side session before the first refit bucket."""
-        return self._make_request("begin_weight_update", {})
+        return self._weight_update_request("begin_weight_update", {})
 
     def end_weight_update(self):
         """Finalize quantized layouts after the last refit bucket."""
-        return self._make_request("end_weight_update", {})
+        return self._weight_update_request("end_weight_update", {})
 
     def start_profile(
         self,
@@ -547,6 +574,23 @@ class SGLangGenerationWorker:
         ]:
             if key in sglang_cfg_inner:
                 kwargs[key] = sglang_cfg_inner[key]
+
+        if self.nvfp4_rollout is not None:
+            # NvFp4OnlineConfig enables per-token activation scaling internally.
+            # The transport stays BF16 and the engine owns all weight scales.
+            # At the pinned SGLang revision, only the routed variant restores
+            # the canonical shape of BF16 experts before loading new weights.
+            routed = bool(self.nvfp4_rollout.additional_ignore) or (
+                sglang_cfg_inner.get("moe_runner_backend") == "flashinfer_trtllm_routed"
+            )
+            kwargs.update(
+                quantization="nvfp4_online",
+                moe_runner_backend="flashinfer_trtllm_routed"
+                if routed
+                else "flashinfer_trtllm",
+                dtype="bfloat16",
+                kv_cache_dtype="auto",
+            )
 
         return kwargs
 

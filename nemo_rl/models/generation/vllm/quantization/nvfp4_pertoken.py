@@ -47,7 +47,7 @@ from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.model_executor.utils import replace_parameter
 
-from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+from nemo_rl.models.generation.nvfp4_pertoken_config import (
     DEFAULT_NVFP4_PERTOKEN_IGNORE,
     NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
     NvFp4PerTokenRolloutConfig,

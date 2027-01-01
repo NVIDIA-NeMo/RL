@@ -23,7 +23,7 @@ Weight refit copies updated policy weights into the rollout model. Choose the to
 For generic non-colocated vLLM refit using the default NCCL transport, set `policy.generation.vllm_cfg.refit_with_reload_api: true` to install refitted weights through vLLM's native `reload_weights` API. The flag is off by default.
 Use this path when vLLM's post-load processing is required after every refit, for example `flashinfer_trtllm` MoE models where `process_weights_after_loading` reshapes expert weight buffers.
 
-Per-token NVFP4 rollout (`policy.generation.nvfp4_pertoken_rollout.enabled: true`) uses vLLM's native `reload_weights` API automatically over the default transport (`refit_transport: null`) regardless of `refit_with_reload_api` — over CUDA IPC when colocated and over NCCL when non-colocated.
+On vLLM, per-token NVFP4 rollout (`policy.generation.nvfp4_pertoken_rollout.enabled: true`) uses vLLM's native `reload_weights` API automatically over the default transport (`refit_transport: null`) regardless of `refit_with_reload_api` — over CUDA IPC when colocated and over NCCL when non-colocated.
 
 Early measurements from this PR show that reload refit can be faster for Llama 8B and Qwen3 32B, while Qwen3 30B-A3B was about 44% slower. MXFP8 reload refit was about 2x slower in the measured run and used higher peak memory. Leave additional KV-cache headroom for MXFP8, for example by lowering `policy.generation.vllm_cfg.gpu_memory_utilization`.
 
@@ -35,11 +35,11 @@ ModelOpt real-quant rollout (`policy.generation.real_quant: true`) passes canoni
 
 | Transport | Generation backend | Policy backend | Quantization and MoE |
 |---|---|---|---|
-| Colocated CUDA IPC | vLLM, TensorRT-LLM, or SGLang | Automodel or Megatron | Uses the generation backend's standard loader. Per-token NVFP4 rollout (`nvfp4_pertoken_rollout`) automatically uses vLLM's native `reload_weights` API over CUDA IPC. |
+| Colocated CUDA IPC | vLLM, TensorRT-LLM, or SGLang | Automodel or Megatron | Uses the generation backend's standard loader. Colocated per-token NVFP4 rollout is vLLM-only and uses its native `reload_weights` API. |
 | NCCL | vLLM, TensorRT-LLM, or Megatron | Automodel or Megatron | Uses the standard full-weight loader. |
 | NCCL + reload API | vLLM | Automodel or Megatron | Default non-colocated NCCL only. Per-token NVFP4 rollout (`nvfp4_pertoken_rollout`) enables this path automatically; generic `refit_with_reload_api: true` rejects colocated refit, `nccl_reshard`, sparse delta, NIXL/checkpoint-engine transports, ModelOpt fake quantization (`quant_cfg`), and Eagle/MTP trainer-refit draft weights. ModelOpt real quant uses canonical policy-exported tensors and requires Megatron. |
 | MCore native refit | Megatron | Megatron | Supports MCore's configured copy-service backend. |
-| SGLang NCCL weight-update group | SGLang | Automodel or Megatron | Trainer rank 0 broadcasts finalized HF tensors to the engine leaders. |
+| SGLang NCCL weight-update group | SGLang | Automodel or Megatron | Trainer rank 0 broadcasts finalized HF tensors to the engine leaders. [Experimental per-token NVFP4](/design-docs/te-nvfp4-per-token-rollout#experimental-sglang-rollout) requires Megatron, non-colocated SingleController and BF16 transport. SGLang quantizes the expert weights online and finalizes scales once per full refit. |
 | NCCL reshard | vLLM, Megatron or TensorRT-LLM | Megatron | Supports BF16 and the documented FP8/MXFP8 combinations; see the [NCCL Reshard Refit design](/design-docs/nccl-reshard-refit). TensorRT-LLM moves only routed MoE experts shard-to-shard and needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, generation PP 1) on every engine role, with no expert load balancer; models with dense MLP layers or expert TP use the default NCCL transport (generation-side expert TP support is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131)). Example: [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml). |
 | Sparse delta | vLLM | Megatron | BF16/FP16, unquantized rollout only. |
 | NIXL, full weights | vLLM | Automodel or Megatron | Supports the standard full-weight FP8 loader. Automodel FP8 KV-cache scale transfer is not yet supported. |

@@ -640,6 +640,64 @@ class TestSGLangColocatedWeightSynchronizer:
 
 @patch(_SGLANG_RAY)
 class TestSGLangDisaggregatedWeightSynchronizer:
+    def test_nvfp4_refit_finalizes_once_after_all_bf16_buckets(
+        self, mock_ray: MagicMock
+    ) -> None:
+        policy = _megatron_policy()
+        gen = _mock_sglang_generation()
+        gen.sglang_cfg["nvfp4_pertoken_rollout"] = {"enabled": True}
+        events = MagicMock()
+        for method in (
+            "pause_generation",
+            "invalidate_kv_cache",
+            "begin_weight_update",
+            "end_weight_update",
+            "continue_generation",
+        ):
+            events.attach_mock(getattr(gen, method), method)
+        transfer = policy.update_weights_to_sglang_distributed
+        transfer.return_value = ["rank0", "rank1"]
+        events.attach_mock(transfer, "transfer")
+        events.attach_mock(mock_ray.get, "wait")
+        sync = SGLangDisaggregatedWeightSynchronizer(policy, gen)
+        sync.sync_weights()
+        assert [event[0] for event in events.mock_calls] == [
+            "pause_generation",
+            "invalidate_kv_cache",
+            "begin_weight_update",
+            "transfer",
+            "wait",
+            "end_weight_update",
+            "continue_generation",
+        ]
+        mock_ray.get.assert_called_once_with(["rank0", "rank1"])
+        assert transfer.call_args.kwargs["target_precision"] == "bf16"
+        assert transfer.call_args.kwargs["sglang_quantization_cfg"] == {
+            "scheme": "bf16"
+        }
+        assert not sync.is_stale
+
+    @pytest.mark.parametrize("failure", ["begin", "transfer", "end"])
+    def test_nvfp4_failed_update_never_serves_partial_weights(
+        self, mock_ray: MagicMock, failure: str
+    ) -> None:
+        gen = _mock_sglang_generation()
+        gen.sglang_cfg["nvfp4_pertoken_rollout"] = {"enabled": True}
+        sync = SGLangDisaggregatedWeightSynchronizer(_megatron_policy(), gen)
+        sync.sync_weights()
+        gen.reset_mock()
+        stage = {
+            "begin": gen.begin_weight_update,
+            "transfer": mock_ray.get,
+            "end": gen.end_weight_update,
+        }[failure]
+        stage.side_effect = RuntimeError("refit failed")
+        with pytest.raises(RuntimeError, match="refit failed"):
+            sync.sync_weights()
+        gen.continue_generation.assert_not_called()
+        assert gen.end_weight_update.call_count == int(failure == "end")
+        assert sync.is_stale
+
     def test_sync_weights_skips_policy_offload(self, mock_ray):
         policy = _megatron_policy()
         gen = _mock_sglang_generation()

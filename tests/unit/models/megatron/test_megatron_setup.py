@@ -91,7 +91,7 @@ def _nvfp4_model_config() -> SimpleNamespace:
 
 @pytest.mark.mcore
 def test_mcore_bf16_boundary_defaults_match_driver_constants() -> None:
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         MCORE_DEFAULT_NUM_LAYERS_AT_END_IN_BF16,
         MCORE_DEFAULT_NUM_LAYERS_AT_START_IN_BF16,
     )
@@ -2363,7 +2363,10 @@ class TestApplyPrecisionConfig:
         assert "mlp.experts.linear_fc1 (evaluation): expected nvfp4, got" in message
         assert "(training)" not in message
 
-    def test_nvfp4_pertoken_rejects_unnormalized_rollout_boundary(self):
+    @pytest.mark.parametrize("backend", ["vllm", "sglang"])
+    def test_nvfp4_pertoken_rejects_unnormalized_rollout_boundary(
+        self, backend: str
+    ) -> None:
         """A missed driver-side normalization must fail here, not run split.
 
         ``normalize_nvfp4_pertoken_policy_config`` has to run on every entry
@@ -2379,7 +2382,7 @@ class TestApplyPrecisionConfig:
         config = {
             "precision": "bfloat16",
             "generation": {
-                "backend": "vllm",
+                "backend": backend,
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {

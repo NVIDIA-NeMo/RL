@@ -3666,10 +3666,10 @@ def test_nvfp4_policy_boundary_normalization_uses_mcore_count_defaults(
 
 
 def test_main_worker_configures_nvfp4_pertoken_engine_kwargs(monkeypatch):
-    from nemo_rl.models.generation.vllm import vllm_worker
-    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+    from nemo_rl.models.generation.nvfp4_pertoken_config import (
         DEFAULT_NVFP4_PERTOKEN_IGNORE,
     )
+    from nemo_rl.models.generation.vllm import vllm_worker
 
     module_name = "nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken"
     fake_vllm_module = types.ModuleType(module_name)
