@@ -3197,10 +3197,12 @@ def finalize_megatron_setup(
         pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
     )
 
+    # A base model may rely on an instruct tokenizer for its chat template.
+    policy_tokenizer = config["tokenizer"]
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
-        use_gigatoken=bool((config.get("tokenizer") or {}).get("use_gigatoken")),
-        tokenizer_model=hf_model_name,
+        use_gigatoken=bool(policy_tokenizer.get("use_gigatoken")),
+        tokenizer_model=policy_tokenizer["name"],
         hf_tokenizer_kwargs={
             "trust_remote_code": True,
             "use_fast": True,
