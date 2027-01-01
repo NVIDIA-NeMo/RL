@@ -1,7 +1,6 @@
 defaults: ../../grpo_math_1B.yaml
 grpo:
   async_grpo: null
-  batch_multiplier: 1
   num_prompts_per_step: 16
   max_num_epochs: 100
   max_num_steps: 1000
@@ -92,8 +91,6 @@ policy:
         enable_hf_state_dict_adapter: true
         enable_fsdp_optimizations: true
   sequence_packing:
-    enabled: false
-  dynamic_batching:
     enabled: false
   generation:
     max_new_tokens: 2048

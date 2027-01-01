@@ -240,7 +240,7 @@ For Qwen3 MoE W4A4:
 
 ```bash
 uv run --extra mcore --extra modelopt --extra vllm \
-  examples/run_grpo.py \
+  examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml
 ```
 
