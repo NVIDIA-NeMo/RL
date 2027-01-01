@@ -20,7 +20,12 @@ never does. Each model runs with the flag off (control) and on.
 """
 
 import argparse
+import errno
+import shutil
 import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import ray
 import torch
@@ -40,6 +45,26 @@ EXTRA_VLLM_KWARGS = {
         "compilation_config": {"backend": "eager"},
     },
 }
+
+
+@contextmanager
+def ray_session() -> Iterator[None]:
+    """Remove session logs only after Ray's owned processes have exited."""
+    ray_log_dir = tempfile.mkdtemp(prefix="nrl-ray-", dir="/tmp")
+    try:
+        init_ray(log_dir=ray_log_dir)
+        yield
+    finally:
+        ray.shutdown(wait_for_processes=True)
+        # A late log write can race recursive removal even after Ray's shutdown.
+        for attempt in range(5):
+            try:
+                shutil.rmtree(ray_log_dir)
+                break
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY or attempt == 4:
+                    raise
+                time.sleep(0.2)
 
 
 def sampled_raw_logits(model_name: str, fp32_lm_head: bool) -> torch.Tensor:
@@ -92,8 +117,7 @@ def sampled_raw_logits(model_name: str, fp32_lm_head: bool) -> torch.Tensor:
     for i, ids in enumerate(encoded):
         input_ids[i, : len(ids)] = torch.tensor(ids)
 
-    with tempfile.TemporaryDirectory(prefix="nrl-ray-", dir="/tmp") as ray_log_dir:
-        init_ray(log_dir=ray_log_dir)
+    with ray_session():
         cluster = RayVirtualCluster(
             bundle_ct_per_node_list=[1],
             use_gpus=True,
@@ -112,7 +136,6 @@ def sampled_raw_logits(model_name: str, fp32_lm_head: bool) -> torch.Tensor:
             if vllm_generation is not None:
                 vllm_generation.shutdown()
             cluster.shutdown()
-            ray.shutdown()
 
     # Generated tokens' values start right after each unpadded prompt.
     values = [

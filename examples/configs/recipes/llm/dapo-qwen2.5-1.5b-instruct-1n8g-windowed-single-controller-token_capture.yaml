@@ -52,6 +52,13 @@ policy:
       expose_http_server: true
       gpu_memory_utilization: 0.8
       enforce_eager: true
+    vllm_kwargs:
+      # Avoid the slower Transformers backend in eager mode. Match Qwen2 attention
+      # on vLLM's native Qwen3 decoder (vllm-project/vllm#66821).
+      hf_overrides:
+        architectures: [Qwen3ForCausalLM]
+        attention_bias: true
+        qk_norm: false
     colocated:
       resources:
         gpus_per_node: 4

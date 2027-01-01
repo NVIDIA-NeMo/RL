@@ -2694,6 +2694,9 @@ class MegatronGenerationRefitMixin:
             dst_rank_offset=0,
             execution_batch_bytes=execution_batch_bytes,
         )
+        # The checkpoint writer may still hold handles to the buffers freed below.
+        if self._async_checkpoint_cuda_cache_active:
+            self.finalize_async_save(release_cuda_cache=True)
         # Offload training model.
         self.model = self.move_model(
             self.model, "cpu", move_params=True, move_grads=False
