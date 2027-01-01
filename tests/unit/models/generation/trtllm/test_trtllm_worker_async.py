@@ -402,98 +402,6 @@ def test_an_explicit_cache_transceiver_config_is_not_overridden(recorded_async_l
     assert kwargs["cache_transceiver_config"] == {"backend": "NIXL"}
 
 
-@pytest.mark.parametrize(
-    "transceiver_cfg",
-    [
-        {"backend": "NIXL"},
-        {"backend": "NIXL", "transceiver_runtime": None},
-    ],
-)
-def test_disagg_in_flight_defaults_to_kvcm1_and_cpp_transceiver(
-    recorded_async_llm, transceiver_cfg
-):
-    cfg = _disagg_worker_config({"cache_transceiver_config": transceiver_cfg})
-    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
-    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
-
-    kwargs = _engine_kwargs(recorded_async_llm, cfg)
-
-    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
-    assert kwargs["cache_transceiver_config"] == {
-        "backend": "NIXL",
-        "transceiver_runtime": "CPP",
-    }
-
-
-def test_disagg_in_flight_default_cache_transceiver_uses_cpp_runtime(
-    recorded_async_llm,
-):
-    cfg = _disagg_worker_config()
-    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
-    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
-
-    kwargs = _engine_kwargs(recorded_async_llm, cfg)
-
-    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
-    assert kwargs["cache_transceiver_config"].model_dump(exclude_unset=True) == {
-        "backend": "DEFAULT",
-        "transceiver_runtime": "CPP",
-    }
-
-
-def test_aggregated_in_flight_defaults_to_kvcm1(recorded_async_llm):
-    cfg = _config()
-    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
-    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": None}}
-
-    kwargs = _engine_kwargs(recorded_async_llm, cfg)
-
-    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
-
-
-def test_trtllm_kv_cache_config_defaults_to_v2():
-    llm_args = pytest.importorskip("tensorrt_llm.llmapi.llm_args")
-
-    assert llm_args.KvCacheConfig().use_kv_cache_manager_v2 is True
-
-
-def test_non_in_flight_allows_explicit_kvcm2(recorded_async_llm):
-    cfg = _config()
-    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
-
-    kwargs = _engine_kwargs(recorded_async_llm, cfg)
-
-    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is True
-
-
-def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver(
-    recorded_async_llm,
-):
-    cfg = _disagg_worker_config(
-        {
-            "kv_cache_config": {"use_kv_cache_manager_v2": True},
-            "cache_transceiver_config": {
-                "backend": "NIXL",
-                "transceiver_runtime": "PYTHON",
-            },
-        }
-    )
-    cfg["trtllm_cfg"]["in_flight_weight_updates"] = False
-    cfg["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = True
-    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = False
-    cfg["trtllm_cfg"]["prefill_engine"]["recompute_kv_cache_after_weight_updates"] = (
-        True
-    )
-
-    kwargs = _engine_kwargs(recorded_async_llm, cfg)
-
-    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is True
-    assert kwargs["cache_transceiver_config"] == {
-        "backend": "NIXL",
-        "transceiver_runtime": "PYTHON",
-    }
-
-
 def test_a_role_kv_cache_config_adds_to_the_shared_one(recorded_async_llm):
     # A role naming only its pool size must keep the shared reuse settings:
     # replacing the whole block would bring back TRT-LLM's default
@@ -572,10 +480,10 @@ def test_a_disaggregated_engine_fixes_ucx_tls_before_the_engine_starts(
     assert seen["UCX_TLS"] == NIXL_UCX_TLS
 
 
-def test_default_cpp_transceiver_respects_legacy_ucx(recorded_async_llm, monkeypatch):
+def test_default_transceiver_respects_legacy_ucx(recorded_async_llm, monkeypatch):
     monkeypatch.setenv("TRTLLM_USE_UCX_KVCACHE", "1")
     monkeypatch.setenv("UCX_TLS", "tcp")
-    cfg = _disagg_worker_config({"kv_cache_config": {"use_kv_cache_manager_v2": False}})
+    cfg = _disagg_worker_config()
 
     _engine_kwargs(recorded_async_llm, cfg)
 

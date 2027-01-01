@@ -228,6 +228,16 @@ if p.exists():
         )
         p.write_text(src.replace(old, new, 1))
 PY
+
+# Skip building/embedding TRT-LLM's bundled nccl-extensions (NCCL-EP v0.3.1).
+# Its nccl_ep.cc enforces `#error "NCCL EP requires NCCL >= 2.31 headers
+# (get 2.31.2 or newer)"`, while our base image ships NCCL 2.30.4 and root
+# pyproject.toml pins `nvidia-nccl-cu13==2.30.7`. Embedding it would also
+# shadow NeMo-RL's own `nccl-extensions` package in the `nccl` namespace.
+assert_patch_target scripts/build_wheel.py \
+    'build_nccl_extensions_enabled = has_sm90_or_newer(cuda_architectures)'
+sed -i 's|build_nccl_extensions_enabled = has_sm90_or_newer(cuda_architectures)|build_nccl_extensions_enabled = False|' \
+    scripts/build_wheel.py
 JOBS="${TRTLLM_BUILD_JOBS:-64}"
 NPROC=$(nproc 2>/dev/null || echo "$JOBS")
 if (( JOBS > NPROC )); then

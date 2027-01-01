@@ -36,7 +36,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
-    requires_kv_cache_manager_v1,
     role_engine_config,
     to_trtllm_sampling_logprobs_mode,
 )
@@ -258,7 +257,6 @@ class TrtllmAsyncGenerationWorkerImpl:
             )
             or {}
         )
-        needs_kvcm1 = requires_kv_cache_manager_v1(engine_cfg)
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})
 
         # gpu_memory_utilization is a dedicated engine_cfg knob for
@@ -266,8 +264,6 @@ class TrtllmAsyncGenerationWorkerImpl:
         gpu_mem_util = engine_cfg.get("gpu_memory_utilization")
         if gpu_mem_util is not None:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
-        if needs_kvcm1 and kv_cache_kwargs.get("use_kv_cache_manager_v2") is None:
-            kv_cache_kwargs["use_kv_cache_manager_v2"] = False
         if kv_cache_kwargs:
             llm_kwargs["kv_cache_config"] = KvCacheConfig(**kv_cache_kwargs)
 
@@ -291,19 +287,9 @@ class TrtllmAsyncGenerationWorkerImpl:
             # the engine would come up and every context leg would come back
             # without disaggregated_params.
             if "cache_transceiver_config" not in extra_trtllm_kwargs:
-                transceiver_kwargs: dict[str, Any] = {"backend": "DEFAULT"}
-                if kv_cache_kwargs.get("use_kv_cache_manager_v2") is False:
-                    transceiver_kwargs["transceiver_runtime"] = "CPP"
                 llm_kwargs["cache_transceiver_config"] = CacheTransceiverConfig(
-                    **transceiver_kwargs
+                    backend="DEFAULT"
                 )
-            elif kv_cache_kwargs.get("use_kv_cache_manager_v2") is False and isinstance(
-                extra_trtllm_kwargs["cache_transceiver_config"], dict
-            ):
-                transceiver_cfg = dict(extra_trtllm_kwargs["cache_transceiver_config"])
-                if transceiver_cfg.get("transceiver_runtime") is None:
-                    transceiver_cfg["transceiver_runtime"] = "CPP"
-                extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
             configure_kv_transfer_ucx_env(
                 llm_kwargs.get("cache_transceiver_config")
                 or extra_trtllm_kwargs.get("cache_transceiver_config")
