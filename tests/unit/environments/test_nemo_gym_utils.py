@@ -468,6 +468,7 @@ def _stub_gym_spinup(run_helper):
             {
                 "nemo_gym": types.ModuleType("nemo_gym"),
                 "nemo_gym.cli": cli,
+                "nemo_gym.client": SimpleNamespace(raise_for_status=MagicMock()),
                 "nemo_gym.config": config,
                 "nemo_gym.global_config": global_config,
                 "nemo_gym.rollout_collection": rollout_collection,

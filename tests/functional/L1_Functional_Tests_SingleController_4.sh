@@ -40,6 +40,8 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_score_centering_filt
 # BrowseComp compaction smoke (valid rows must prove a context boundary), then
 # resumed from step 10 to 12.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_context_compaction_resume.sh
+# Exercise the trainer's group-weight column before and after restore, too.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_context_compaction_resume.sh loss_fn.normalization=group_token_mean
 # Periodic native-TQ snapshot while a streamed step owns only part of its
 # rollout batch, followed by SIGKILL and rollback to the durable trainer anchor.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_streaming_recovery.sh

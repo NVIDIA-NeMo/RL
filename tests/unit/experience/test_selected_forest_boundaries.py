@@ -10,10 +10,11 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 
@@ -47,6 +48,7 @@ from nemo_rl.experience.rollout_reassembler_actor import (
 )
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.capture_context import decide_capture_input
+from nemo_rl.utils.config import load_config_with_inheritance
 from tests.unit.algorithms.test_privileged_value import _store
 from tests.unit.experience.test_forest_dispatch import _env
 from tests.unit.experience.test_logical_owner_finalization import PublicationDataPlane
@@ -112,6 +114,41 @@ def _forest(
 @pytest.fixture
 def forest(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> ForestCapture:
     return _forest(monkeypatch, tmp_path)
+
+
+def test_webarena_bad_words_override_reaches_chat_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    cfg = load_config_with_inheritance(
+        Path(__file__).resolve().parents[3]
+        / "examples/nemo_gym/grpo_cuagym_web_cc_sc.yaml"
+    )
+    cfg.policy.generation.bad_words = ["<test-block>"]
+    options = OmegaConf.to_container(
+        cfg.env.nemo_gym.policy_model.responses_api_models.vllm_model, resolve=True
+    )
+    model = gym.VLLMModelConfig(
+        host="127.0.0.1",
+        port=8081,
+        base_url="http://worker.test/v1",
+        api_key="test-key",
+        model="test-model",
+        entrypoint="",
+        name="policy",
+        return_token_id_information=False,
+        **options,
+    )
+    forest = _forest(monkeypatch, tmp_path, model_config=model)
+    with patch.object(
+        gym.NeMoGymAsyncOpenAI,
+        "create_chat_completion",
+        autospec=True,
+        side_effect=gym.NeMoGymAsyncOpenAI.create_chat_completion,
+    ) as chat:
+        forest.capture([None])
+
+    chat.assert_awaited_once()
+    assert chat.await_args.kwargs["bad_words"] == ["<test-block>"]
 
 
 def ordinary(replies: list[dict], *, terminal: str | None = None) -> dict:
@@ -2233,3 +2270,98 @@ def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
         for sample_id in result.meta.sample_ids
     ]
     assert sample_mask == [1.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("parents", "cap", "expected_rows"),
+    [([None], None, 1), ([None, 0, 0], None, 2), ([None, 0, 0], 1, 1)],
+    ids=["single", "shared-scored-parent", "shared-parent-capped"],
+)
+@pytest.mark.parametrize(
+    ("finish_reason", "expected_reward", "expected_penalty"),
+    [
+        ("length", 1.0, 0),
+        ("max_output_tokens", 1.0, 0),
+        ("stop", 0.0, 1),
+    ],
+)
+def test_forest_unclosed_think_tag_exemption_requires_length_truncation(
+    forest: ForestCapture,
+    parents: list[int | None],
+    cap: int | None,
+    expected_rows: int,
+    finish_reason: str,
+    expected_reward: float,
+    expected_penalty: int,
+) -> None:
+    class _ThinkTokenizer:
+        def decode(self, token_ids: list[int], **_: Any) -> str:
+            return "".join(
+                {11: "<think>", 9999: "</think>"}.get(token, "x") for token in token_ids
+            )
+
+    # Call 0 is scored even when two workers continue it. Both paths see the
+    # same truncated generation, including the path checked only for penalties.
+    records, _ = forest.capture(parents)
+    row_receipt = receipt(records, terminal=records[0])
+    row_receipt["manifest"][0]["finish_reason"] = finish_reason
+    finalizer = RolloutReassembler(
+        forest.plane,
+        partition_id="canonical",
+        staging_partition="staged",
+        pad_token_id=0,
+        max_seq_len=1024,
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids={"think_open": 11, "think_close": 9999},
+        ),
+        tokenizer=_ThinkTokenizer(),
+        thinking_tags=("<think>", "</think>"),
+        forest_penalty_scope="all_segments",
+    )
+    result = finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [row_receipt],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=cap)],
+    )
+    assert result.valid_row_count == expected_rows
+    assert [obs.reward for obs in result.reward_observations] == [expected_reward]
+    assert (
+        result.metrics["finalize/penalty_count/malformed_think_tag"] == expected_penalty
+    )
+
+
+@pytest.mark.parametrize("cap", [None, 1])
+@pytest.mark.parametrize(("token", "expected_penalty"), [(1002, 0), (1003, 1)])
+def test_shared_scored_parent_still_checks_the_other_leaf(
+    forest: ForestCapture, cap: int | None, token: int, expected_penalty: int
+) -> None:
+    records, _ = forest.capture([None, 0, 0])
+    # The scored path stops at the parent (1001), before 1002. The other
+    # path still checks 1003, even when the row cap drops that path.
+    forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [token]}
+    )
+    forest.finalizer._forest_penalty_scope = "all_segments"
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [receipt(records, terminal=records[0])],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[replace(selection(records), max_rows_per_rollout=cap)],
+    )
+    assert result.valid_row_count == (2 if cap is None else 1)
+    assert [obs.reward for obs in result.reward_observations] == [
+        1.0 - expected_penalty
+    ]
+    assert result.metrics["finalize/penalty_count/unwanted_token"] == expected_penalty

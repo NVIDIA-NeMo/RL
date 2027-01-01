@@ -20,17 +20,21 @@ retries a doomed prompt; misclassifying infra as data fails a recoverable run.
 """
 
 import asyncio
+import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
 import pytest
 import ray.exceptions
 from multidict import CIMultiDict, CIMultiDictProxy
+from omegaconf import OmegaConf
 from ray import cloudpickle as ray_cloudpickle
 from yarl import URL
 
 from nemo_rl.environments.nemo_gym import (
+    _GYM_VALIDATION_PREFIX_BYTES,
     NemoGym,
     _gym_failure_row_error,
     _typed_gym_failure,
@@ -53,6 +57,7 @@ from nemo_rl.experience.failures import (
     http_status_is_infra,
     is_terminal_gym_episode_failure,
 )
+from tests.unit.environments.test_nemo_gym_health import _fake_gym_startup, _unspun
 
 
 class ClientOSError(OSError):
@@ -251,19 +256,9 @@ def test_terminal_episode_detection_ignores_context_and_terminates_on_cycles() -
 
 
 class TestTheRayActorBoundary:
-    """The Ray actor boundary is where classification information goes to die.
+    """Gym converts header proxies for pickling; raw aiohttp errors stress the boundary.
 
-    Every NeMo-Gym HTTP failure is raised inside the ``NemoGym`` actor and has to cross
-    back to the driver to reach the retry policy. ``_response_error`` above -- and every
-    other case in this file -- builds a *headerless* ``ClientResponseError``, which
-    pickles cleanly. Production never produces that shape: aiohttp's
-    ``raise_for_status`` passes ``headers=self.headers``, a ``CIMultiDictProxy``, which
-    cloudpickle cannot serialize. Ray then drops the cause and the driver receives a bare
-    error carrying neither type nor ``.status`` -- so the status split below classified
-    every gym failure DATA, capping the gym path at 2 attempts and leaving the 5-attempt
-    infra budget unreachable on the path it was built for.
-
-    These pin the real shape so that cannot silently come back.
+    Even a serializable HTTP 422 needs its body classified before reaching the driver.
     """
 
     @staticmethod
@@ -282,7 +277,7 @@ class TestTheRayActorBoundary:
         )
 
     def test_the_realistic_error_cannot_survive_pickling(self):
-        """The premise of the fix. If this ever passes, _typed_gym_failure is dead weight."""
+        """Raw header proxies can prevent the driver from receiving the status."""
         with pytest.raises(Exception):
             ray_cloudpickle.dumps(self._realistic_response_error(503))
 
@@ -316,8 +311,59 @@ class TestTheRayActorBoundary:
         """No status means no HTTP verdict to make; the caller re-raises as-is."""
         assert _typed_gym_failure(RuntimeError("not an HTTP failure")) is None
 
+    def test_wrapped_webarena_seed_failure_is_infrastructure(self):
+        """Gym's outer 422 must not hide a transient site/resource-server outage."""
+        inner_500 = self._realistic_response_error(500)
+        inner_500.response_content = (
+            b'{"detail":"WebArena seed failed: RuntimeError: '
+            b'Page.goto: net::ERR_CONNECTION_REFUSED"}'
+        )
+        # Pinned Gym formats /seed_session failures with repr(exc), which omits
+        # inner_500.response_content and leaves only ClientResponseError status=500.
+        assert "ERR_CONNECTION_REFUSED" not in repr(inner_500)
+        interrupted = aiohttp.ClientPayloadError("Response payload is not completed")
+        for detail in (
+            f'WebArenaRolloutError("WebArena seed failed: {inner_500!r}")',
+            f'WebArenaRolloutError("WebArena seed failed: {interrupted!r}")',
+            'WebArenaRolloutError("WebArena seed failed: '
+            "ClientConnectorError(ConnectionKey(), OSError(111, 'Connect call failed'))\")",
+            'WebArenaRolloutError("WebArena seed failed: '
+            'Page.goto: net::ERR_CONNECTION_REFUSED")',
+        ):
+            error = self._realistic_response_error(422)
+            error.response_content = json.dumps({"detail": detail}).encode()
+
+            typed = _typed_gym_failure(error)
+
+            assert isinstance(typed, GymTransportError)
+            restored = ray_cloudpickle.loads(ray_cloudpickle.dumps(typed))
+            assert classify_rollout_failure(restored) is FailureClass.INFRA
+            assert "WebArena seed failed" in str(restored)
+            assert detail not in str(restored)
+
+    def test_ordinary_422_remains_a_data_failure(self):
+        """A prompt-specific 422 still uses the bounded data retry budget."""
+        for detail in (
+            "invalid task payload",
+            f"WebArena seed failed: {self._realistic_response_error(400)!r}",
+            "Seed response contained no observation",
+        ):
+            error = self._realistic_response_error(422)
+            error.response_content = json.dumps({"detail": detail}).encode()
+
+            assert isinstance(_typed_gym_failure(error), RolloutDataFailure)
+
+    def test_webarena_setup_failure_remains_a_data_failure(self):
+        error = self._realistic_response_error(422)
+        error.response_content = (
+            b'{"detail":"WebArena seed failed: initial_setup failed for task 7: '
+            b'connection refused"}'
+        )
+
+        assert type(_typed_gym_failure(error)) is RolloutDataFailure
+
     def test_both_sides_of_the_boundary_share_one_status_policy(self):
-        """nemo_gym classifies at source, failures.py on the driver -- one rule, not two."""
+        """Ordinary statuses agree; only the Gym actor checks 422 bodies for outages."""
         for status in (400, 404, 408, 429, 500, 503):
             at_source = isinstance(
                 _typed_gym_failure(self._realistic_response_error(status)),
@@ -401,6 +447,28 @@ class TestGymFailureRowsKeepTheirRow:
         assert isinstance(failure, GymTransportError) is http_status_is_infra(status)
         assert str(status) in str(failure)
 
+    @pytest.mark.parametrize(
+        "code", ["webarena_seed_unavailable", "webarena_initial_setup_failed"]
+    )
+    def test_truncated_seed_code_is_not_a_known_failure(self, code: str) -> None:
+        # The read limit falls just before the suffix of a longer, unknown code.
+        field = f'","code":"{code}'.encode()
+        message = b'{"detail":{"message":"WebArena seed failed: status=500 '.ljust(
+            _GYM_VALIDATION_PREFIX_BYTES - len(field), b"x"
+        )
+        prefix = message + field
+        error = TestTheRayActorBoundary._realistic_response_error(422)
+        error.response_content = prefix + b'_unknown"}}'
+
+        for failure in (
+            _typed_gym_failure(error),
+            _gym_failure_row_error(
+                {"_rowidx": 0}, _gym_failure_row(status=422, body=prefix.decode())
+            ),
+        ):
+            assert type(failure) is RolloutDataFailure
+            assert str(failure) == "NeMo-Gym /run failed with HTTP 422"
+
     def test_no_http_reply_is_transport_unless_the_reply_was_not_json(self):
         transport = _gym_failure_row_error(
             {"_rowidx": 0},
@@ -413,22 +481,190 @@ class TestGymFailureRowsKeepTheirRow:
         assert isinstance(transport, GymTransportError)
         assert type(undecodable) is RolloutDataFailure
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stream", ["short", "truncated", "open", "broken"])
+    @pytest.mark.parametrize(
+        ("status_or_code", "expected", "reason"),
+        [
+            (400, RolloutDataFailure, "HTTP 422"),
+            (500, GymTransportError, "WebArena seed failed"),
+            (
+                "webarena_initial_setup_failed",
+                RolloutDataFailure,
+                "webarena_initial_setup_failed",
+            ),
+            ("webarena_seed_unavailable", GymTransportError, "WebArena seed failed"),
+        ],
+    )
+    async def test_seed_status_survives_gym_sidecar(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        stream: str,
+        status_or_code: int | str,
+        expected: type[Exception],
+        reason: str,
+    ) -> None:
+        """Exercise Gym's collector on short, truncated, open and interrupted 422 bodies."""
+        # Gym is optional outside the marked tests.
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import BaseServerConfig
+        from nemo_gym.rollouts.rollout_collection import (
+            _MAX_FAILURE_BODY_CHARS,
+            _truncated_body,
+        )
+
+        _fake_gym_startup(monkeypatch, start=MagicMock(), ports=[11000])
+
+        def load(cls: type[ServerClient], head: BaseServerConfig) -> ServerClient:
+            config = {
+                "agent": {"responses_api_agents": {"webarena_agent": {}}},
+                "env": {
+                    "environment_servers": {
+                        "legacy_agent": {"agent_server": {"name": "agent"}}
+                    }
+                },
+            }
+            return cls(
+                head_server_config=head, global_config_dict=OmegaConf.create(config)
+            )
+
+        monkeypatch.setattr(ServerClient, "load_from_global_config", classmethod(load))
+        padding = _MAX_FAILURE_BODY_CHARS if stream == "truncated" else 0
+        private = "PRIVATE" + "x" * padding
+        if isinstance(status_or_code, int):
+            headers = CIMultiDictProxy(CIMultiDict({"X-Test": private}))
+            request = aiohttp.RequestInfo(
+                URL("http://gym/seed_session"), "POST", headers
+            )
+            inner = aiohttp.ClientResponseError(request, (), status=status_or_code)
+            detail = f'WebArenaRolloutError("WebArena seed failed: {inner!r}")'
+            marker = "status="
+        else:
+            detail = {"message": private, "code": status_or_code}
+            marker = '"code"'
+        body = json.dumps({"detail": detail}).encode()
+        kept = _truncated_body(body)
+        assert kept is not None and (marker not in kept) == bool(padding)
+        response = MagicMock(status=422, ok=False, content=asyncio.StreamReader())
+        if stream == "open":
+            response.content.feed_data(body.ljust(_GYM_VALIDATION_PREFIX_BYTES))
+        elif stream == "broken":
+            response.content.set_exception(aiohttp.ClientPayloadError("PRIVATE"))
+            expected, reason = RolloutDataFailure, "HTTP 422"
+        else:
+            response.content.feed_data(body)
+            response.content.feed_eof()
+        response.raise_for_status.side_effect = (
+            TestTheRayActorBoundary._realistic_response_error(422)
+        )
+        post = AsyncMock(return_value=response)
+        monkeypatch.setattr(ServerClient, "post", post)
+        actor = _unspun()
+        actor._spinup()
+        actor._tokenizer = object()
+        actor._forest_training = True
+        rows = [{"_rowidx": 3, "agent_ref": {"name": "agent"}}]
+
+        async with asyncio.timeout(5):
+            (item,) = [item async for item in actor._stream_rollouts(rows, "timing/t")]
+
+        post.assert_awaited_once()
+        assert post.await_args.kwargs["_resend_after_disconnect"] is False
+        assert isinstance(item, GymRowFailure) and item.rowidx == 3
+        assert type(item.error) is expected
+        captured = capsys.readouterr()
+        for message in (str(item.error), captured.err):
+            assert "HTTP 422" in message and reason in message
+        assert "PRIVATE" not in str(item.error) + captured.out + captured.err
+
     @pytest.mark.parametrize(
         ("status", "body", "expected"),
         [
             (409, _ADMISSION_CLOSED_BODY.encode(), GymAdmissionClosed),
             (400, b"bad request", RolloutDataFailure),
+            (
+                422,
+                b"WebArena seed failed: ClientResponseError(req, (), status=500, message='Internal Server Error')",
+                GymTransportError,
+            ),
+            (
+                422,
+                b'{"detail":"WebArena seed failed: ClientPayloadError(\'incomplete\')"}',
+                GymTransportError,
+            ),
+            (
+                422,
+                b"WebArena seed failed: ClientResponseError(req, (), status=400, message='Bad Request')",
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b"WebArena seed failed: initial_setup failed for task 7",
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b'{"detail":{"code":"webarena_initial_setup_failed","message":"WebArena seed failed: status=500"}}',
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b'{"detail":{"code":"webarena_seed_unavailable"}}',
+                GymTransportError,
+            ),
+            (
+                422,
+                b'{"detail":{"code":"webarena_seed_unavailable","message":"<pad>"}}',
+                GymTransportError,
+            ),
+            (
+                422,
+                b'{"detail":[{"msg":"WebArena seed failed: status=500"}]}',
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b'{"detail":[{"msg":"WebArena seed failed: status=500","input":"<pad>"}]}',
+                RolloutDataFailure,
+            ),
+            (
+                422,
+                b'{"detail":"WebArena seed failed: status=500 <pad>"}',
+                GymTransportError,
+            ),
             (503, b"unavailable", GymTransportError),
             (None, None, GymTransportError),
         ],
-        ids=["admission-closed", "bad-request", "unavailable", "no-reply"],
+        ids=[
+            "admission-closed",
+            "bad-request",
+            "seed-outage",
+            "seed-interrupted-body",
+            "seed-400",
+            "bad-setup",
+            "coded-setup-error",
+            "coded-browser-outage",
+            "complete-code-truncated-message",
+            "schema-error-with-misleading-text",
+            "truncated-schema-error",
+            "truncated-seed-outage",
+            "unavailable",
+            "no-reply",
+        ],
     )
     def test_rows_built_by_gym_map_like_the_hand_built_ones(
         self, status, body, expected
     ):
         """Fail if Gym renames a ``_ng_failure_*`` key this mapping reads."""
-        from nemo_gym.rollout_collection import _agent_request_failure_row
+        from nemo_gym.rollouts.rollout_collection import (
+            _MAX_FAILURE_BODY_CHARS,
+            _agent_request_failure_row,
+        )
 
+        padded = body is not None and b"<pad>" in body
+        if padded:
+            body = body.replace(b"<pad>", b"x" * _MAX_FAILURE_BODY_CHARS)
         if status is None:
             error: BaseException = aiohttp.ServerDisconnectedError()
         else:
@@ -440,11 +676,76 @@ class TestGymFailureRowsKeepTheirRow:
             )
             error.response_content = body
 
-        failure = _gym_failure_row_error(
-            {"_rowidx": 0}, _agent_request_failure_row(error, status)
-        )
+        row = _agent_request_failure_row(error, status)
+        if padded:
+            assert len(row["_ng_failure_response_body"]) < len(body)
+        failure = _gym_failure_row_error({"_rowidx": 0}, row)
 
         assert type(failure) is expected
+        if status == 422 and expected is GymTransportError:
+            assert "WebArena seed failed" in str(failure)
+            assert body.decode() not in str(failure)
+
+    @pytest.mark.parametrize("sidecar", [False, True])
+    @pytest.mark.parametrize(
+        ("detail", "expected", "reason"),
+        [
+            (
+                {"code": "webarena_initial_setup_failed", "message": "LOG_SENTINEL"},
+                RolloutDataFailure,
+                "webarena_initial_setup_failed",
+            ),
+            (
+                {"code": "webarena_seed_unavailable", "message": "LOG_SENTINEL"},
+                GymTransportError,
+                "WebArena seed failed",
+            ),
+            (
+                "WebArena seed failed: status=500 LOG_SENTINEL",
+                GymTransportError,
+                "WebArena seed failed",
+            ),
+            ({"code": "LOG_SENTINEL"}, RolloutDataFailure, "HTTP 422"),
+        ],
+    )
+    def test_422_stream_reports_only_safe_reasons(
+        self, capsys, sidecar, detail, expected, reason
+    ):
+        actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
+        actor._require_spinup = lambda: None
+        actor._tokenizer = object()
+        actor.cfg = {}
+        actor.head_server_config = None
+        actor._token_capture_enabled = False
+        actor._forest_training = False
+        rows = [{"_rowidx": 0, "agent_ref": {"name": "agent"}}]
+        body = json.dumps({"detail": detail})
+
+        async def fail():
+            if sidecar:
+                return rows[0], _gym_failure_row(status=422, body=body)
+            error = TestTheRayActorBoundary._realistic_response_error(422)
+            error.response_content = body.encode()
+            raise error
+
+        actor.rch = SimpleNamespace(run_examples=lambda **_: [fail()])
+
+        async def stream() -> list:
+            return [item async for item in actor._stream_rollouts(rows, "timing/t")]
+
+        if sidecar:
+            (item,) = asyncio.run(stream())
+            assert isinstance(item, GymRowFailure)
+            failure = item.error
+        else:
+            with pytest.raises(expected) as caught:
+                asyncio.run(stream())
+            failure = caught.value
+
+        assert type(failure) is expected
+        for message in (str(failure), capsys.readouterr().err):
+            assert "HTTP 422" in message and reason in message
+            assert "LOG_SENTINEL" not in message
 
     def test_a_reply_whose_body_broke_off_after_200_is_re_sent(self):
         """Gym stamps the reply's own 200 when only reading its body failed."""
@@ -461,7 +762,7 @@ class TestGymFailureRowsKeepTheirRow:
     def test_an_environment_server_failure_is_re_sent_unless_terminal(
         self, terminal, expected
     ):
-        """Gym says a terminal episode must not be attempted again."""
+        """A flat row's terminal failure uses the ordinary data attempt budget."""
         failure = _gym_failure_row_error(
             {"_rowidx": 0},
             {

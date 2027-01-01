@@ -41,6 +41,7 @@ from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageStageConfig,
+    _log_group_rewards,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -61,6 +62,7 @@ from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_VALUE_TRAIN_FIELDS,
     GROUP_ID_TAG,
+    GROUP_TOKEN_MEAN_WEIGHT,
     ROUTER_EXCLUDED_ROWS,
 )
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
@@ -175,7 +177,13 @@ def test_forest_selection_config(policy):
 
 
 def _controller(
-    meta, data, *, grpo=None, loss=None, policy_logprobs_required: bool = False
+    meta,
+    data,
+    *,
+    grpo=None,
+    loss=None,
+    policy_logprobs_required: bool = False,
+    log_group_rewards=False,
 ):
     settings = dict(
         num_generations_per_prompt=2,
@@ -209,7 +217,9 @@ def _controller(
         policy={"generation": {"top_k": None, "top_p": 1.0}},
         token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
         async_rl=SimpleNamespace(
-            log_full_train_data=False, debug_writer=DebugWriterConfig()
+            log_full_train_data=False,
+            debug_writer=DebugWriterConfig(),
+            log_group_rewards=log_group_rewards,
         ),
     )
     ctrl._policy_logprobs_required = policy_logprobs_required
@@ -621,6 +631,145 @@ def test_sibling_rollouts_with_distinct_prompts_share_baseline(
         torch.testing.assert_close(data["advantages"][row], torch.full((3,), expected))
 
 
+def _group_token_mean_batch():
+    """Two dispatch groups with unequal segment counts, token counts and prompts."""
+    meta, data = _batch(
+        [("a", [(0.0, 3), (1.0, 1)]), ("b", [(1.0, 1), (0.0, 2)])], padding=True
+    )
+    # Padding borrows a live response. Only sample_mask excludes its tokens.
+    data["token_mask"] = torch.tensor(
+        [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]]
+        + [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0]]
+    )
+    # Live web sessions never repeat a seed prompt byte for byte; an owner's
+    # segments share its original prompt.
+    data["prompt_ids_for_adv"] = torch.tensor(
+        [[1, 2]] * 3 + [[3, 4]] + [[5, 6]] + [[7, 8]] * 2 + [[1, 2]]
+    )
+    return meta, data
+
+
+def test_group_token_mean_weights_give_each_dispatch_group_equal_mass():
+    """Every segment of every owner shares its dispatch group's 1/T_g."""
+    meta, data = _group_token_mean_batch()
+    ctrl = _controller(meta, data, loss={"normalization": "group_token_mean"})
+    asyncio.run(ctrl._advantage_stage(meta))
+    weights = data[GROUP_TOKEN_MEAN_WEIGHT]
+    tokens = data["token_mask"][:, 1:].sum(dim=-1)
+    mass: dict[str, float] = defaultdict(float)
+    for row, tag in enumerate(meta.tags):
+        contribution = weights[row] * tokens[row] * data["sample_mask"][row]
+        if tag["is_execution_padding"]:
+            assert tokens[row] > 0 and contribution == 0
+        mass[tag["dispatch_group_id"]] += float(contribution)
+    assert mass.keys() == {"a", "b"}
+    for value in mass.values():
+        assert math.isclose(value, 1.0, rel_tol=1e-6)
+    # Group a has 6 eligible tokens and group b has 5: per-token weights differ.
+    torch.testing.assert_close(weights[0], torch.tensor(1 / 6))
+    torch.testing.assert_close(weights[4], torch.tensor(1 / 5))
+
+
+def test_group_token_mean_weights_use_final_owner_masks() -> None:
+    meta, data = _group_token_mean_batch()
+    # One failed segment masks its whole rollout, even when its reward still votes.
+    data["mask_sample"][[1, 4, 5]] = True
+    ctrl = _controller(
+        meta,
+        data,
+        grpo={"masked_reward_policy": "include"},
+        loss={"normalization": "group_token_mean"},
+    )
+    train_meta, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert valid and GROUP_TOKEN_MEAN_WEIGHT in train_meta.fields
+    assert data["sample_mask"].tolist() == [0, 0, 0, 1, 0, 0, 0, 0]
+    weights = data[GROUP_TOKEN_MEAN_WEIGHT]
+    torch.testing.assert_close(weights[3], torch.tensor(0.5))
+    assert weights[4:7].count_nonzero() == 0
+    reduction = ctrl._advantage_stage_config.objective_reduction
+    _, tokens, groups = reduction.local_counts(data)
+    assert tokens.item() == 2 and groups.item() == 1
+
+
+def test_group_token_mean_weights_are_off_by_default():
+    meta, data = _group_token_mean_batch()
+    ctrl = _controller(meta, data)
+    asyncio.run(ctrl._advantage_stage(meta))
+    assert GROUP_TOKEN_MEAN_WEIGHT not in data.keys()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_group_rewards_log_one_line_per_group(capsys, enabled):
+    meta, data = _group_token_mean_batch()
+    for tag in meta.tags:
+        tag["prompt_idx"] = 7 if tag["dispatch_group_id"] == "a" else 9
+    data["mask_sample"][3] = True  # Group a's only owner with reward 1.
+    ctrl = _controller(
+        meta,
+        data,
+        log_group_rewards=enabled,
+        grpo={
+            "reward_scaling": {
+                "enabled": True,
+                "source_min": 0.0,
+                "source_max": 1.0,
+                "target_min": -1.0,
+                "target_max": 1.0,
+            }
+        },
+    )
+    ctrl._trainer_version = 3
+    asyncio.run(ctrl._advantage_stage(meta))
+    assert data["sample_mask"][3].item() == 0
+    # Group b trains on scaled rewards [-1, 1] but logs the original [0, 1].
+    torch.testing.assert_close(data["advantages"][4], torch.ones(3))
+    lines = [
+        line
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("GROUP_REWARDS")
+    ]
+    if not enabled:
+        assert not lines
+        return
+    assert len(lines) == 2
+    assert lines[0].startswith("GROUP_REWARDS trainer_version=3 ")
+    assert "prompt_idx=7 group=a n=2 rewards=[0.0, 1.0]" in lines[0]
+    assert "prompt_idx=9 group=b n=2 rewards=[0.0, 1.0]" in lines[1]
+
+
+@pytest.mark.parametrize("error", [ValueError, BrokenPipeError])
+def test_group_rewards_stream_failure_allows_advantage_writeback(
+    error: type[Exception],
+) -> None:
+    meta, data = _group_token_mean_batch()
+    ctrl = _controller(meta, data, log_group_rewards=True)
+    ctrl._trainer_version = 3
+    with patch(
+        "nemo_rl.algorithms.single_controller_utils.advantage_stage.print",
+        side_effect=error("stream unavailable"),
+    ) as write:
+        _, valid = asyncio.run(ctrl._advantage_stage(meta))
+
+    assert write.called and valid
+    torch.testing.assert_close(data["advantages"][3], torch.full((3,), 0.5))
+
+
+def test_group_rewards_preserves_ordinary_group_id(capsys):
+    meta = KVBatchMeta(
+        partition_id="train",
+        task_name="train",
+        sample_ids=["a_g0", "a_g1", "b_g0", "b_g1"],
+        tags=[{GROUP_ID_TAG: g, "prompt_idx": 7} for g in ("a", "a", "b", "b")],
+    )
+
+    _log_group_rewards(meta, torch.tensor([0.5, 0.0, 1.0, 0.25]), 3)
+
+    output = capsys.readouterr().out
+    assert "prompt_idx=7 group=a n=2 rewards=[0.0, 0.5]" in output
+    assert "prompt_idx=7 group=b n=2 rewards=[0.25, 1.0]" in output
+
+
 @pytest.mark.nemo_gym
 def test_real_capture_finalizer_rows_feed_sc_at_actual_segment_lengths(
     monkeypatch, tmp_path
@@ -968,6 +1117,13 @@ def test_forest_rejects_an_unsupported_runtime_estimator():
     assert not ctrl._dp_client.puts
 
 
+def test_forest_grpo_accepts_group_token_mean_and_ppo_rejects_it() -> None:
+    loss = ClippedPGLossConfig(normalization="group_token_mean")
+    _check_forest_objective(GRPOConfig(), loss)
+    with pytest.raises(ValueError, match="loss_fn.normalization"):
+        _check_forest_objective(PPOConfig(val_at_start=False, val_period=0), loss)
+
+
 def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
     """The GRPO harness above, switched to PPO with per-row GAE."""
     ctrl = _controller(meta, data)
@@ -1304,7 +1460,9 @@ def test_gae_advantage_stage_is_never_sharded() -> None:
         on_policy_distillation=None,
         policy={"generation": {"top_k": None, "top_p": 1.0}},
         async_rl=SimpleNamespace(
-            log_full_train_data=False, debug_writer=DebugWriterConfig()
+            log_full_train_data=False,
+            debug_writer=DebugWriterConfig(),
+            log_group_rewards=False,
         ),
         token_capture=TokenCaptureConfig(forest=ForestConfig(enabled=True)),
     )
@@ -1416,6 +1574,11 @@ def test_forest_reinforce_plus_plus_never_shards_across_actors() -> None:
 @pytest.mark.parametrize(
     "grpo_override,loss_override,expected_error",
     [
+        (
+            {},
+            {"normalization": "group_token_mean"},
+            "loss_fn.normalization=global_token_mean",
+        ),
         (
             {"adv_estimator": {"name": "reinforce_plus_plus", "minus_baseline": False}},
             {},

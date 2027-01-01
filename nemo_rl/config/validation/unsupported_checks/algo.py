@@ -833,8 +833,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         unsupported = {
             f"{section}.adv_estimator.name": algo.adv_estimator.name
             not in supported_estimators,
+            # Only Forest GRPO supports equal weighting of prompt groups in the loss.
             "loss_fn.normalization": loss_fn.resolved_normalization
-            != "global_token_mean",
+            not in (
+                ("global_token_mean",)
+                if ppo is not None or reinforce_pp
+                else ("global_token_mean", "group_token_mean")
+            ),
             "loss_fn.sequence_level_importance_ratios": loss_fn.sequence_level_importance_ratios,
             "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
             "loss_fn.use_kl_in_reward": loss_fn.use_kl_in_reward,
@@ -872,7 +877,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using Forest training",
-                suggestion="use token-level GRPO, Reinforce++ with minus_baseline=true, token-level importance sampling and seq-mask-tis, or PPO with GAE.",
+                suggestion=(
+                    "use token-level GRPO, REINFORCE++ with minus_baseline=true, "
+                    "token-level importance sampling and seq-mask-tis, or PPO with GAE. "
+                    "For REINFORCE++ and PPO, set loss_fn.normalization=global_token_mean. "
+                    "Only Forest GRPO also accepts group_token_mean."
+                ),
             )
 
     # ppo length penalty

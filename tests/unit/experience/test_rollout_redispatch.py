@@ -36,13 +36,20 @@ The invariants every test here upholds:
 
 import asyncio
 import copy
+import json
 import uuid
 
+import aiohttp
 import pytest
 import ray.exceptions
+from multidict import CIMultiDict, CIMultiDictProxy
+from yarl import URL
 
+from nemo_rl.data.interfaces import DatumSpec
+from nemo_rl.environments.nemo_gym import _typed_gym_failure
 from nemo_rl.experience.failures import (
     GenerationUnavailable,
+    GymTransportError,
     RolloutDataFailure,
     RolloutRedispatchExhausted,
 )
@@ -133,8 +140,14 @@ def _make_manager(buffer, impl, policy) -> RolloutManager:
     return manager
 
 
-def _sample(idx=3):
-    return {"idx": idx}
+def _sample(idx: int = 3) -> DatumSpec:
+    return {
+        "idx": idx,
+        "message_log": [],
+        "length": 0,
+        "extra_env_info": None,
+        "loss_multiplier": 1.0,
+    }
 
 
 @pytest.fixture
@@ -149,6 +162,53 @@ def no_sleep(monkeypatch):
 
     monkeypatch.setattr("nemo_rl.experience.rollout_manager.asyncio.sleep", _fake)
     return delays
+
+
+@pytest.mark.parametrize(
+    "code, message, failure_type, exhausted, attempts",
+    [
+        (
+            "webarena_initial_setup_failed",
+            "WebArena seed failed: status=500 connection refused",
+            RolloutDataFailure,
+            RolloutDataFailure,
+            2,
+        ),
+        (
+            "webarena_seed_unavailable",
+            "No browser available",
+            GymTransportError,
+            RolloutRedispatchExhausted,
+            5,
+        ),
+    ],
+)
+def test_webarena_seed_code_selects_retry_budget(
+    no_sleep, code, message, failure_type, exhausted, attempts
+):
+    # The human-readable message deliberately disagrees with the text heuristic.
+    headers = CIMultiDictProxy(CIMultiDict())
+    request = aiohttp.RequestInfo(URL("http://gym/run"), "POST", headers)
+    error = aiohttp.ClientResponseError(request, (), status=422)
+    error.response_content = json.dumps(
+        {"detail": {"code": code, "message": message}}
+    ).encode()
+    failure = _typed_gym_failure(error)
+    assert type(failure) is failure_type
+    buffer = _Buffer()
+    impl = _ScriptedImpl([failure] * 5)
+    policy = RolloutRetryPolicy.single_attempt(
+        max_data_attempts=2, max_infra_attempts=5
+    )
+    manager = _make_manager(buffer, impl, policy)
+
+    with pytest.raises(exhausted):
+        asyncio.run(manager.generate_and_push(_sample()))
+
+    assert impl.attempts == attempts
+    assert len(no_sleep) == (attempts - 1 if failure_type is GymTransportError else 0)
+    assert buffer.removals == buffer.reserved
+    assert not buffer.commits
 
 
 class TestInfraRedispatch:

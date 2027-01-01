@@ -6117,6 +6117,7 @@ class TestTrainerWarmupKwargs:
                 "is_ppo": False,
                 "teacher_logprobs_required": False,
                 "policy_logprobs_required": True,
+                "objective_reduction": SimpleNamespace(extra_fields=()),
                 "algo": SimpleNamespace(max_num_steps=10),
                 "train_fields": lambda master_config: ("input_ids", "sample_mask"),
                 **overrides,
@@ -6173,6 +6174,19 @@ class TestTrainerWarmupKwargs:
 
         assert kwargs is None
         assert f"Trainer warm-up skipped: {reason}." in capsys.readouterr().out
+
+    def test_forest_warmup_skips_reducers_that_need_group_weights(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        mc = _make_forest_master_config()
+        mc.policy["generation"]["top_p"] = 1.0
+        mc.async_rl.trainer_warmup = TrainerWarmupConfig(enabled=True)
+        mc.loss_fn = ClippedPGLossConfig(normalization="global_token_mean")
+        assert sc_setup_mod._trainer_warmup_kwargs(mc, current_step=0) is not None
+
+        mc.loss_fn = ClippedPGLossConfig(normalization="group_token_mean")
+        assert sc_setup_mod._trainer_warmup_kwargs(mc, current_step=0) is None
+        assert GROUP_TOKEN_MEAN_WEIGHT in capsys.readouterr().out
 
     def test_applies_with_the_step_fields_and_seqlens(self, monkeypatch):
         self._use_stage(monkeypatch)
