@@ -31,6 +31,7 @@ import functools
 import logging
 import os
 import random
+import socket
 import threading
 import time
 import uuid
@@ -1000,6 +1001,7 @@ def start_server(
     logprobs_mode: str | None = None,
     host: str = "0.0.0.0",
     port: int = 0,
+    reserved_socket: socket.socket | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
@@ -1017,6 +1019,7 @@ def start_server(
         stop_token_ids: Extra stop tokens to trim from generations.
         host: Bind address.
         port: Bind port; 0 picks a free one.
+        reserved_socket: Listening socket to serve on instead of binding ``port``.
         default_chat_template_kwargs: Server-side chat template defaults.
         tool_parser: Registered TRT-LLM tool parser name, or None to infer.
         reasoning_parser: Registered TRT-LLM reasoning parser name, or None.
@@ -1031,7 +1034,9 @@ def start_server(
         _get_node_ip_local,
     )
 
-    if port == 0:
+    if reserved_socket is not None:
+        port = reserved_socket.getsockname()[1]
+    elif port == 0:
         port = _get_free_port_local()
 
     node_ip = _get_node_ip_local()
@@ -1055,7 +1060,11 @@ def start_server(
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
 
-    thread = threading.Thread(target=server.run, daemon=True)
+    thread = threading.Thread(
+        target=server.run,
+        kwargs={"sockets": [reserved_socket] if reserved_socket is not None else None},
+        daemon=True,
+    )
     thread.start()
 
     logger.info("TRT-LLM HTTP server starting on %s", base_url)

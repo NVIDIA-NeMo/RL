@@ -782,7 +782,9 @@ def wait_ready(base_url: str, timeout_s: float = 300.0) -> None:
         time.sleep(0.5)
 
 
-@ray.remote(num_cpus=1, num_gpus=0)  # pragma: no cover
+# No CPU reservation: a deferred load starts the frontends after NeMo-Gym has claimed
+# its CPUs, and a node-pinned actor that finds none left would wait forever.
+@ray.remote(num_cpus=0, num_gpus=0)  # pragma: no cover
 class DisaggServerActor(DisaggServerActorImpl):
     """Ray actor wrapper around :class:`DisaggServerActorImpl`."""
 
