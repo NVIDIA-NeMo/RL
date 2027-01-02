@@ -117,6 +117,11 @@ class LoRAConfig(TypedDict):
     # from a NeMo RL training checkpoint (resumed weights take precedence for
     # the policy; the reference policy still anchors to the restored adapters).
     restore_from: NotRequired[str | None]
+    # How the reference policy is anchored under LoRA:
+    # - "init_snapshot" (default): snapshot initial trainable LoRA tensors on CPU before training.
+    # - "base_adapter": temporarily zero adapter scale during reference logprob evaluation,
+    #   anchoring KL to the clean base weights with zero CPU snapshot overhead.
+    reference_policy_mode: NotRequired[Literal["init_snapshot", "base_adapter"]]
 
 
 class AutomodelBackendConfig(TypedDict):
