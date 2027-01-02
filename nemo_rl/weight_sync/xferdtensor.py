@@ -27,9 +27,7 @@ try:
         reshard as _reshard,
     )
 except ImportError:
-    # Containers without the nccl4py M2N integration don't ship the real
-    # reshard op; xferdtensor() then defaults to the Python exact-transfer
-    # implementation (xferdtensor_python).
+    # Runtime images without nccl-extensions use exact Python shard transfers.
     _reshard = None
     logging.warning("nccl.m2n.reshard not found, defaulting to xferdtensor_python")
 
@@ -95,6 +93,11 @@ def _get_xferdtensor_selection() -> str:
 def uses_real_reshard_op() -> bool:
     """Whether this process transfers with ``nccl.m2n.reshard``."""
     return _reshard is not None and _get_xferdtensor_selection() == "NCCL_EXTENSION"
+
+
+def uses_golden() -> bool:
+    """Whether this process transfers with the broadcast-based golden path."""
+    return _get_xferdtensor_selection() == "NEMO_RL_GOLDEN"
 
 
 def follow_source_reshard_path(source_uses_real_op: bool) -> None:

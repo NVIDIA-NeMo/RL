@@ -180,6 +180,7 @@ def _packed_broadcast_consumer_batches(
     group: Any,
     src: int,
     *,
+    buffer_size_bytes: int | None = None,
     num_buffers: int | None = None,
 ) -> Iterator[list[tuple[str, torch.Tensor]]]:
     """Yield unpacked batches while retaining ownership of their receive buffers."""
@@ -222,7 +223,13 @@ def _packed_broadcast_consumer_batches(
             for i, tensor in enumerate(unpacked_tensor)
         ]
 
-    target_packed_tensor_size = get_target_packed_tensor_size()
+    if buffer_size_bytes is not None and buffer_size_bytes <= 0:
+        raise ValueError("buffer_size_bytes must be > 0")
+    target_packed_tensor_size = (
+        get_target_packed_tensor_size()
+        if buffer_size_bytes is None
+        else buffer_size_bytes
+    )
 
     if num_buffers is None:
         num_buffers = get_num_buffers()
@@ -322,6 +329,7 @@ def packed_broadcast_consumer(
     post_unpack_func: Callable[[list[tuple[str, torch.Tensor]]], None] | None,
     return_iterator: bool = False,
     *,
+    buffer_size_bytes: int | None = None,
     num_buffers: int | None = None,
 ) -> Iterator[tuple[str, torch.Tensor]] | None:
     """Consume a packed tensor as callbacks or a lazy weight iterator.
@@ -334,6 +342,9 @@ def packed_broadcast_consumer(
             when ``return_iterator`` is True.
         return_iterator: return a lazy, flattened weight iterator for consumers
             such as vLLM's ``reload_weights`` API.
+        buffer_size_bytes: packed-buffer target. Uses the NeMo-RL default when
+            unset. It sets the batch boundaries, so it must equal the
+            producer's ``buffer_size_bytes``.
         num_buffers: number of alternating CUDA buffers/streams. Uses the
             NRL_REFIT_NUM_BUFFERS default when unset. Chunk boundaries only
             depend on the packed-buffer target size, so the producer and
@@ -344,7 +355,11 @@ def packed_broadcast_consumer(
 
     """
     batches = _packed_broadcast_consumer_batches(
-        iterator, group, src, num_buffers=num_buffers
+        iterator,
+        group,
+        src,
+        buffer_size_bytes=buffer_size_bytes,
+        num_buffers=num_buffers,
     )
     if return_iterator:
 

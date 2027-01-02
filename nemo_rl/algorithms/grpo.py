@@ -1767,6 +1767,8 @@ def setup(
             generation_backend=backend,
             colocated=colocated_inference,
             refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
+            train_cluster=train_cluster,
+            inference_cluster=inference_cluster,
         )
         # Only exchanges refit metadata. SGLang's own weight-update group is
         # established lazily on the first refit.

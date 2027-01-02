@@ -198,7 +198,10 @@ from nemo_rl.utils import compile_cache
 from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
-from nemo_rl.utils.packed_tensor import packed_broadcast_producer
+from nemo_rl.utils.packed_tensor import (
+    get_target_packed_tensor_size,
+    packed_broadcast_producer,
+)
 from nemo_rl.utils.path_utils import maybe_enable_msc
 from nemo_rl.utils.r3_trace import maybe_r3_trace_stage
 from nemo_rl.utils.tensor_ops import pad_and_concat
@@ -4420,9 +4423,13 @@ class MegatronPolicyWorkerImpl(
         # Keep the misc_meta in the nccl_reshard_refit_info
         # misc_meta[hf_name] -> [shape, dtype]
         refit_info["misc_meta"] = misc_meta
-        from nemo_rl.weight_sync.xferdtensor import uses_real_reshard_op
+        from nemo_rl.weight_sync.xferdtensor import uses_golden, uses_real_reshard_op
 
         refit_info["source_uses_real_reshard_op"] = uses_real_reshard_op()
+        refit_info["source_uses_golden"] = uses_golden()
+        # The packed misc broadcast's batch boundaries depend on this target, so
+        # the plan carries the trainer's value for every receiver to reuse.
+        refit_info["misc_buffer_bytes"] = get_target_packed_tensor_size()
         # Filter conversion_tasks to the misc subset.
         _misc_names = set(misc_meta.keys())
 
@@ -4823,7 +4830,8 @@ class MegatronPolicyWorkerImpl(
 
     def _broadcast_misc_params_packed(self, kv_scales=None) -> None:
         """Broadcast misc params via the existing packed_broadcast machinery."""
-        misc_meta = self.nccl_reshard_refit_infos[0]["misc_meta"]
+        plan = self.nccl_reshard_refit_infos[0]
+        misc_meta = plan["misc_meta"]
         if not misc_meta:
             return
 
@@ -4841,6 +4849,7 @@ class MegatronPolicyWorkerImpl(
             group=self.model_update_group,
             src=0,
             post_iter_func=lambda x: x[1].contiguous(),
+            buffer_size_bytes=plan["misc_buffer_bytes"],
         )
 
     def prepare_for_lp_inference(self, keep_train_buffers: bool = False) -> None:

@@ -473,8 +473,11 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/5354",
             )
 
-        # refit deadline
-        if config.async_rl.generation_fleet_health.refit_timeout_s is not None:
+        # refit deadline; nccl_reshard enforces it in its mover and receiver watchdog
+        if (
+            config.async_rl.generation_fleet_health.refit_timeout_s is not None
+            and generation.get("refit_transport") != "nccl_reshard"
+        ):
             raise_unsupported_feature(
                 feature="a refit deadline",
                 condition="using SingleController with SGLang",
@@ -948,5 +951,5 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise_unsupported_feature(
             feature=f"refit_transport={refit_transport!r}",
             condition=f"using generation backend={backend!r}",
-            suggestion="set policy.generation.refit_transport=null, or use vLLM, TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
+            suggestion="set policy.generation.refit_transport=null, or use vLLM, SGLang or TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
         )

@@ -40,11 +40,13 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.sglang.config import SGLangConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
@@ -332,11 +334,11 @@ def _check_nccl_reshard_refit(
         )
 
     # generation backend
-    if backend not in ("vllm", "megatron", "trtllm"):
+    if backend not in ("vllm", "megatron", "trtllm", "sglang"):
         raise_unsupported_feature(
             feature="nccl_reshard refit",
             condition=f"using policy.generation.backend={backend}",
-            suggestion="set policy.generation.backend to vllm, megatron or trtllm.",
+            suggestion="set policy.generation.backend to vllm, megatron, trtllm or sglang.",
         )
 
     # distillation only creates a weight synchronizer for managed vLLM refits
@@ -505,6 +507,99 @@ def _check_nccl_reshard_refit(
                 feature="TRT-LLM generation pipeline parallelism",
                 condition="using nccl_reshard refit",
                 suggestion="set policy.generation.trtllm_cfg.pipeline_parallel_size=1.",
+            )
+
+    # sglang destination supports dense bf16 weights on one engine
+    elif backend == "sglang":
+        # resolve config
+        sglang = cast("SGLangConfig", generation)["sglang_cfg"]
+        server = sglang["sglang_server_config"]
+        condition = "using nccl_reshard refit with SGLang generation"
+
+        # training precision
+        if policy.get("precision") != "bfloat16" or (megatron.get("fp8_cfg") or {}).get(
+            "enabled"
+        ):
+            raise_unsupported_feature(
+                feature="non-BF16 or FP8 training",
+                condition=condition,
+                suggestion="set policy.precision=bfloat16 and policy.megatron_cfg.fp8_cfg.enabled=false.",
+            )
+
+        # the bulk path sends frozen base FFN shards, not the merged lora export
+        if is_lora_enabled(policy):
+            raise_unsupported_feature(
+                feature="Megatron PEFT/LoRA",
+                condition=condition,
+                suggestion="set policy.generation.refit_transport=null.",
+            )
+
+        # generation dtype
+        if sglang.get("dtype") != "bfloat16":
+            raise_unsupported_feature(
+                feature=f"policy.generation.sglang_cfg.dtype={sglang.get('dtype')}",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.dtype=bfloat16.",
+            )
+
+        # kv cache quantization
+        if sglang.get("kv_cache_dtype") not in (None, "auto", "bf16", "bfloat16"):
+            raise_unsupported_feature(
+                feature="a quantized KV cache",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.kv_cache_dtype=auto.",
+            )
+
+        # generation parallelism
+        for key in ("pp_size", "ep_size", "dp_size"):
+            if sglang.get(key, 1) != 1:
+                raise_unsupported_feature(
+                    feature=f"policy.generation.sglang_cfg.{key}={sglang.get(key)}",
+                    condition=condition,
+                    suggestion=f"set policy.generation.sglang_cfg.{key}=1.",
+                )
+
+        # multiple engines
+        if server.get("num_gpus") not in (None, sglang["tp_size"]):
+            raise_unsupported_feature(
+                feature="multiple SGLang engines",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.sglang_server_config.num_gpus to tp_size.",
+            )
+
+        # in-place pause keeps requests running against the weights being replaced
+        if server["pause_generation_mode"] == "in_place":
+            raise_unsupported_feature(
+                feature="pause_generation_mode=in_place",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.sglang_server_config.pause_generation_mode to abort or retract.",
+            )
+
+        # memory offload
+        if server["needs_offload"]:
+            raise_unsupported_feature(
+                feature="SGLang memory offload",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.sglang_server_config.needs_offload=false.",
+            )
+
+        # cpu weight offload
+        if (sglang.get("cpu_offload_gb") or 0) > 0:
+            raise_unsupported_feature(
+                feature="SGLang CPU weight offload",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.cpu_offload_gb=0.",
+            )
+
+        # engine recovery
+        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+            sglang.get("sglang_fault_tolerance_config", {})
+        )
+        if fault_tolerance.use_fault_tolerance:
+            raise_unsupported_feature(
+                feature="SGLang fault tolerance",
+                condition=condition,
+                suggestion="set policy.generation.sglang_cfg.sglang_fault_tolerance_config.use_fault_tolerance=false.",
             )
 
 

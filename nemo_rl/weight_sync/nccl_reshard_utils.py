@@ -599,6 +599,143 @@ def check_trtllm_nccl_reshard_bulk_params(refit_info: dict[str, Any]) -> None:
         )
 
 
+def _sglang_nccl_reshard_model_type_violations(
+    policy: Any, generation: Any
+) -> list[str]:
+    """Validate that the configured SGLang/policy model resolves to dense Qwen2."""
+    config = generation["sglang_cfg"]
+    hf_overrides = dict(policy.get("hf_config_overrides") or {})
+    policy_model = policy.get("model_name")
+    sglang_model = config.get("model_path")
+
+    checks: list[tuple[str, str | None, dict[str, Any]]] = []
+    if policy_model:
+        checks.append(("policy.model_name", policy_model, hf_overrides))
+    elif "model_type" in hf_overrides:
+        if hf_overrides["model_type"] != "qwen2":
+            return [
+                "SGLang NCCL reshard currently supports dense Qwen2 only "
+                f"(got hf_config_overrides model_type={hf_overrides['model_type']!r})."
+            ]
+    if sglang_model and sglang_model != policy_model:
+        checks.append(("sglang_cfg.model_path", sglang_model, {}))
+    if not checks:
+        return []
+
+    from transformers import AutoConfig
+
+    violations: list[str] = []
+    for label, source, overrides in checks:
+        if "model_type" in overrides:
+            model_type = overrides["model_type"]
+        else:
+            try:
+                model_cfg = AutoConfig.from_pretrained(
+                    source, trust_remote_code=True, **overrides
+                )
+            except Exception as exc:
+                violations.append(
+                    f"SGLang NCCL reshard could not verify model_type for "
+                    f"{label}={source!r}: {exc}"
+                )
+                continue
+            model_type = getattr(model_cfg, "model_type", None)
+        if model_type != "qwen2":
+            violations.append(
+                "SGLang NCCL reshard currently supports dense Qwen2 only "
+                f"(got {label}={source!r} with model_type={model_type!r})."
+            )
+    return violations
+
+
+def _sglang_nccl_reshard_tied_embedding_violations(
+    policy: Any, generation: Any
+) -> list[str]:
+    """Reject a trainer/serving mismatch in tied input/output embeddings.
+
+    The trainer only sends ``lm_head.weight`` when its embeddings are untied,
+    and a serving checkpoint with ``tie_word_embeddings`` drops a received
+    ``lm_head.weight`` (or never receives one it needs) while still reporting
+    success, so the two sides must agree before any transfer.
+    """
+    policy_model = policy.get("model_name")
+    serving_model = generation["sglang_cfg"].get("model_path") or policy_model
+    if not serving_model:
+        return []
+    hf_overrides = dict(policy.get("hf_config_overrides") or {})
+    model_overrides = dict(policy["megatron_cfg"].get("model_overrides") or {})
+
+    from transformers import AutoConfig
+
+    loaded: dict[str, Any] = {}
+
+    def tied(source: str) -> bool:
+        if source not in loaded:
+            loaded[source] = AutoConfig.from_pretrained(source, trust_remote_code=True)
+        return bool(getattr(loaded[source], "tie_word_embeddings", False))
+
+    try:
+        if "share_embeddings_and_output_weights" in model_overrides:
+            train_tied = bool(model_overrides["share_embeddings_and_output_weights"])
+            train_source = "policy.megatron_cfg.model_overrides.share_embeddings_and_output_weights"
+        elif "tie_word_embeddings" in hf_overrides:
+            train_tied = bool(hf_overrides["tie_word_embeddings"])
+            train_source = "policy.hf_config_overrides.tie_word_embeddings"
+        elif policy_model:
+            train_tied = tied(policy_model)
+            train_source = f"policy.model_name={policy_model!r}"
+        else:
+            return []
+        serving_tied = tied(serving_model)
+    except Exception as exc:
+        return [
+            "SGLang NCCL reshard could not verify tie_word_embeddings for "
+            f"{serving_model!r}: {exc}"
+        ]
+    if train_tied != serving_tied:
+        return [
+            "SGLang NCCL reshard requires the trainer and the SGLang checkpoint to "
+            "agree on tied embeddings: the trainer has "
+            f"share_embeddings_and_output_weights={train_tied} (from {train_source}) "
+            f"but {serving_model!r} has tie_word_embeddings={serving_tied}, so "
+            "lm_head.weight would be dropped or left stale. Make them match."
+        ]
+    return []
+
+
+def sglang_nccl_reshard_model_violations(policy: Any, generation: Any) -> list[str]:
+    """Return checkpoint-dependent violations for the dense BF16 SGLang reshard path.
+
+    Config-only restrictions live in ``nemo_rl/config/validation``; these need the
+    model configs, so they run when the synchronizer is built.
+    """
+    violations = _sglang_nccl_reshard_model_type_violations(policy, generation)
+    if not violations:
+        violations = _sglang_nccl_reshard_tied_embedding_violations(policy, generation)
+    return violations
+
+
+def check_misc_buffer_bytes_agree(plans: list[Optional[dict[str, Any]]]) -> int:
+    """Return the shared packed misc-broadcast size of the trainers' plans.
+
+    Each trainer computes ``misc_buffer_bytes`` from its own
+    ``NRL_REFIT_BUFFER_MEMORY_RATIO`` and GPU memory. The packed broadcast cuts
+    batches at that size, so trainers that disagree would split the stream
+    differently and hang or corrupt the collective.
+    """
+    sizes = {plan["misc_buffer_bytes"] for plan in plans if plan is not None}
+    if len(sizes) != 1:
+        raise ValueError(
+            "NCCL reshard trainers disagree on the packed misc-broadcast size "
+            f"(misc_buffer_bytes={sorted(sizes)}). Set NRL_REFIT_BUFFER_MEMORY_RATIO "
+            "identically on every trainer."
+        )
+    (size,) = sizes
+    if not isinstance(size, int) or size <= 0:
+        raise ValueError(f"misc_buffer_bytes must be a positive int, got {size!r}.")
+    return size
+
+
 def build_nccl_reshard_refit_info(
     state_dict_metadata: dict[str, dict[str, Any]],
     train_parallelism: dict[str, int],
