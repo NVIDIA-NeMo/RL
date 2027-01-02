@@ -40,6 +40,7 @@ from nemo_rl.models.generation.fleet_health import (
     FleetHealthPolicy,
     GenerationFleetExhausted,
     GenerationFleetHealth,
+    GenerationShardUnavailableError,
     ShardState,
 )
 
@@ -415,6 +416,57 @@ class TestGenerationFleetProbe:
             "every policy worker must be told to stand its refit deadline down once a "
             f"generation shard is confirmed gone; saw {ctrl._stood_down}"
         )
+
+    def test_shard_unavailable_task_error_condemns_immediately_without_standing_down_deadline(
+        self,
+    ):
+        """A dead frontend pool condemns the shard on one probe without standing down refit.
+
+        Unlike a RayActorError, the Ray actor and its NCCL peer process may still be
+        alive, so standing down the trainers' refit deadline would risk leaving a live
+        peer wedged without a timeout.
+        """
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=3)
+        )
+        ctrl = self._with_fleet(monitor, worker_alive=[True, True])
+        task_error = ray.exceptions.RayTaskError(
+            function_name="shard_liveness",
+            traceback_str="traceback",
+            cause=GenerationShardUnavailableError("HTTP API child exited"),
+        )
+        ctrl._gen.shard_liveness_ref = lambda shard_idx: (
+            _failed(task_error) if shard_idx == 1 else _completed()
+        )
+
+        asyncio.run(ctrl._probe_generation_fleet())
+
+        assert monitor.state_of(0) is ShardState.HEALTHY
+        assert monitor.state_of(1) is ShardState.DEAD
+        assert monitor.absent_shards() == [1]
+        assert ctrl._stood_down == []
+
+    def test_ordinary_task_error_is_counted_rather_than_condemning_immediately(self):
+        """A RayTaskError wrapping a generic exception follows the probe threshold."""
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=3)
+        )
+        ctrl = self._with_fleet(monitor, worker_alive=[True, True])
+        task_error = ray.exceptions.RayTaskError(
+            function_name="shard_liveness",
+            traceback_str="traceback",
+            cause=RuntimeError("transient"),
+        )
+        ctrl._gen.shard_liveness_ref = lambda shard_idx: (
+            _failed(task_error) if shard_idx == 1 else _completed()
+        )
+
+        asyncio.run(ctrl._probe_generation_fleet())
+
+        assert monitor.state_of(0) is ShardState.HEALTHY
+        assert monitor.state_of(1) is ShardState.SUSPECT
+        assert monitor.absent_shards() == []
+        assert ctrl._stood_down == []
 
     def test_a_simulator_run_has_no_trainer_deadline_to_stand_down(self, capsys):
         """The no-op trainer has no policy workers, so a confirmed death reports nothing about them."""

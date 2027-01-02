@@ -224,7 +224,10 @@ from nemo_rl.experience.rollout_manager import (
 )
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
-from nemo_rl.models.generation.fleet_health import ShardState
+from nemo_rl.models.generation.fleet_health import (
+    ShardState,
+    is_generation_shard_unavailable,
+)
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
@@ -4874,9 +4877,16 @@ class SingleControllerActor:
                 # stand_down_armed_watchdogs.
                 self._stand_down_refit_deadline(shard_idx)
             except (Exception, asyncio.TimeoutError) as error:
-                self._gen_fleet.record_probe(
-                    shard_idx, ok=False, error=f"{type(error).__name__}: {error}"
-                )
+                if is_generation_shard_unavailable(error):
+                    # Shard is conclusively unavailable while its actor is still up: condemn
+                    # immediately, but keep the refit deadline since the NCCL peer may be alive.
+                    self._gen_fleet.record_actor_death(
+                        shard_idx, error=f"{type(error).__name__}: {error}"
+                    )
+                else:
+                    self._gen_fleet.record_probe(
+                        shard_idx, ok=False, error=f"{type(error).__name__}: {error}"
+                    )
             else:
                 self._gen_fleet.record_probe(shard_idx, ok=True)
 

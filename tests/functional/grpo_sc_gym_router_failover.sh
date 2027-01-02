@@ -29,8 +29,17 @@ git config --global --add safe.directory "$PROJECT_ROOT"
 
 set -eou pipefail
 
+KILL_TARGET=${KILL_TARGET:-worker}
+# quarantine checks shard isolation; survival also requires training to complete.
+EXPECT=${EXPECT:-quarantine}
+case "$KILL_TARGET" in worker|frontend) ;; *) echo "Invalid KILL_TARGET=$KILL_TARGET"; exit 1 ;; esac
+case "$EXPECT" in quarantine|survival) ;; *) echo "Invalid EXPECT=$EXPECT"; exit 1 ;; esac
+COMPLETION_DEADLINE_S=${COMPLETION_DEADLINE_S:-1800}
+# Ray hides repeated actor log lines from a second worker; the frontend PID lookup
+# below needs every shard's "NRL HTTP frontend ready" line.
+export RAY_DEDUP_LOGS=0
 EXP_NAME=$(basename "$0" .sh)
-EXP_DIR=$SCRIPT_DIR/$EXP_NAME
+EXP_DIR=$SCRIPT_DIR/$EXP_NAME/$KILL_TARGET-$EXPECT
 LOG_DIR=$EXP_DIR/logs
 JSON_METRICS=$EXP_DIR/metrics.json
 RUN_LOG=$EXP_DIR/run.log
@@ -52,16 +61,6 @@ export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 KILL_AFTER_STEPS=${KILL_AFTER_STEPS:-3}
 # Ceiling on that wait. Generous: it covers Gym data prep, engine load and spinup.
 STEADY_STATE_WAIT_S=${STEADY_STATE_WAIT_S:-1800}
-# What this run is allowed to prove, which differs by where in the stack it runs.
-#   quarantine (default) -- the ledger condemns the dead shard and the router's serving
-#                           set shrinks, i.e. NeMo-Gym stops being handed the corpse.
-#                           That is everything fleet health + the router deliver.
-#   survival             -- and the run then continues to completion. That needs the
-#                           communicator rebuild from the elastic-recovery part of the
-#                           stack: without it the next weight refit broadcasts to a rank
-#                           that no longer exists and hangs inside NCCL, so the run wedges
-#                           with the stall watchdog warning (observed: job 6258553).
-EXPECT=${EXPECT:-quarantine}
 # How long to wait for the ledger to condemn the killed shard.
 QUARANTINE_WAIT_S=${QUARANTINE_WAIT_S:-300}
 # Watchdog ticks to let pass so the post-quarantine metrics are published and flushed.
@@ -129,6 +128,14 @@ trap cleanup EXIT
 # line for the same reason (job 5892910); this one was written without it and job 6262310
 # paid for that exactly as predicted: the step gate saw 0 steps for 26 minutes and then
 # 150 at once, so the kill had nothing left to land on.
+FRONTEND_ARGS=()
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    FRONTEND_ARGS=(
+        ++policy.generation.vllm_cfg.http_api_server_count=8
+        ++async_rl.generation_fleet_health.restart_dead_shards=false
+    )
+fi
+
 PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     --config "$PROJECT_ROOT/examples/nemo_gym/grpo_qwen3_30ba3b_instruct.yaml" \
     policy.model_name=Qwen/Qwen3-0.6B \
@@ -141,6 +148,7 @@ PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     policy.megatron_cfg.sequence_parallel=false \
     policy.generation.vllm_cfg.tensor_parallel_size=1 \
     policy.generation.vllm_cfg.async_engine=true \
+    "${FRONTEND_ARGS[@]}" \
     policy.max_total_sequence_length=512 \
     policy.generation.colocated.enabled=false \
     policy.generation.colocated.resources.num_nodes=1 \
@@ -258,15 +266,40 @@ if [[ -n "$TOTAL_STEPS" ]] && (( STEPS > TOTAL_STEPS - 5 )); then
 fi
 
 VICTIM=${ACTORS[0]}
-echo "[failover] killing generation actor $VICTIM"
-kill -9 "$VICTIM" 2>/dev/null || true
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    OWNER_PID=$VICTIM
+    VICTIM=$(uv run --no-sync python - "$RUN_LOG" "$OWNER_PID" <<'PYCODE'
+import re
+import sys
+from pathlib import Path
+
+pattern = rf"NRL HTTP frontend ready: owner_pid={int(sys.argv[2])} index=1 pid=(\d+)"
+matches = re.findall(pattern, Path(sys.argv[1]).read_text())
+if not matches:
+    raise SystemExit("No frontend PID recorded for the selected Ray owner")
+print(matches[-1])
+PYCODE
+    )
+    if [[ "$(awk '/^PPid:/{print $2}' "/proc/$VICTIM/status")" != "$OWNER_PID" ]]; then
+        echo "[failover] FAIL: frontend $VICTIM is not a child of $OWNER_PID"
+        exit 1
+    fi
+fi
+STEPS_AT_KILL=$(grep -cE "train step [0-9]+/" "$RUN_LOG" || true)
+LOG_LINES_BEFORE_KILL=$(wc -l < "$RUN_LOG")
+echo "[failover] killing $KILL_TARGET pid=$VICTIM"
+kill -9 "$VICTIM"
+COMPLETION_END=$((SECONDS + COMPLETION_DEADLINE_S))
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    kill -0 "$OWNER_PID" || { echo "[failover] FAIL: owner died with the frontend"; exit 1; }
+fi
 
 # The ledger condemning the shard is the first thing to establish either way: without it
 # the kill landed somewhere irrelevant and nothing below means anything.
 echo "[failover] waiting up to ${QUARANTINE_WAIT_S}s for the shard to be quarantined..."
 QUARANTINED=0
 for _ in $(seq 1 "$QUARANTINE_WAIT_S"); do
-    if grep -qE "gen_fleet: shard [0-9]+ (healthy|suspect) -> dead" "$RUN_LOG"; then
+    if tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -E "gen_fleet: shard [0-9]+ (healthy|suspect) -> dead" >/dev/null; then
         QUARANTINED=1
         break
     fi
@@ -280,10 +313,33 @@ if (( QUARANTINED == 0 )); then
     exit 1
 fi
 echo "[failover] shard quarantined:"
-grep -oE "gen_fleet: shard [0-9]+ [a-z]+ -> [a-z]+" "$RUN_LOG" | sed 's/^/[failover]   /'
+tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -oE "gen_fleet: shard [0-9]+ [a-z]+ -> [a-z]+" | sed 's/^/[failover]   /'
+
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    if ! kill -0 "$OWNER_PID" 2>/dev/null; then
+        echo "[failover] FAIL: owning Ray worker pid=$OWNER_PID died before or during quarantine"
+        tail -60 "$RUN_LOG"
+        exit 1
+    fi
+    if ! tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -E "HTTP API process .*pid ${VICTIM}" >/dev/null; then
+        echo "[failover] FAIL: post-kill log is missing frontend-failure attribution for pid=$VICTIM"
+        tail -60 "$RUN_LOG"
+        exit 1
+    fi
+fi
 
 if [[ "$EXPECT" == "survival" ]]; then
     echo "[failover] EXPECT=survival: waiting for the run to finish on the survivor..."
+    FINISHED=0
+    while (( SECONDS < COMPLETION_END )); do
+        if ! kill -0 "$TRAIN_PID" 2>/dev/null; then FINISHED=1; break; fi
+        sleep 1
+    done
+    if (( FINISHED == 0 )); then
+        echo "[failover] FAIL: training did not complete within ${COMPLETION_DEADLINE_S}s after the fault"
+        tail -80 "$RUN_LOG"
+        exit 1
+    fi
     set +e
     wait $TRAIN_PID
     RUN_RC=$?
@@ -324,6 +380,11 @@ COMMON_CHECKS=(
 )
 
 if [[ "$EXPECT" == "survival" ]]; then
+    STEPS_AFTER_RUN=$(grep -cE "train step [0-9]+/" "$RUN_LOG" || true)
+    if (( STEPS_AFTER_RUN <= STEPS_AT_KILL )); then
+        echo "[failover] FAIL: no training step completed after the fault"
+        exit 1
+    fi
     uv run tests/check_metrics.py "$JSON_METRICS" \
         "${COMMON_CHECKS[@]}" \
         'max(data["train/reward"]) > 0'
@@ -331,4 +392,4 @@ else
     uv run tests/check_metrics.py "$JSON_METRICS" "${COMMON_CHECKS[@]}"
 fi
 
-echo "[failover] PASS (EXPECT=$EXPECT)"
+echo "[failover] PASS (EXPECT=$EXPECT, KILL_TARGET=$KILL_TARGET)"

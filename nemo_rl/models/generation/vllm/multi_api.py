@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import copy
+import logging
 import multiprocessing
 import os
 import socket
@@ -25,8 +26,16 @@ import time
 from multiprocessing.connection import Connection
 from typing import TYPE_CHECKING, Any
 
+from nemo_rl.models.generation.fleet_health import GenerationShardUnavailableError
+
 if TYPE_CHECKING:
     from nemo_rl.models.generation.vllm.config import VllmConfig
+
+logger = logging.getLogger(__name__)
+
+
+class HTTPAPIPoolUnavailableError(GenerationShardUnavailableError):
+    """Raised when the multi-process HTTP API pool is no longer available."""
 
 
 class MultiAPIServerPool:
@@ -47,13 +56,31 @@ class MultiAPIServerPool:
         self._zmq_listeners: Any = None
         self._command_lock = asyncio.Lock()
         self._failure: BaseException | None = None
+        self._stopping: bool = False
+
+    def _dead_child_message(self) -> str | None:
+        """Return a diagnostic message for the first exited child frontend, if any."""
+        for process in self.children:
+            if not process.is_alive():
+                return (
+                    f"HTTP API process {process.name} (pid {process.pid}) exited "
+                    f"with code {process.exitcode}"
+                )
+        return None
 
     def raise_if_unavailable(self) -> None:
-        """Reject operations after the first failure."""
+        """Raise if the pool is stopping, already failed, or any child exited."""
+        if self._stopping:
+            raise HTTPAPIPoolUnavailableError("HTTP API pool is stopping")
         if self._failure is not None:
-            raise RuntimeError(
+            if isinstance(self._failure, HTTPAPIPoolUnavailableError):
+                raise self._failure
+            raise HTTPAPIPoolUnavailableError(
                 f"HTTP API pool failed: {self._failure}"
             ) from self._failure
+        if dead_msg := self._dead_child_message():
+            self._failure = HTTPAPIPoolUnavailableError(dead_msg)
+            raise self._failure
 
     def create_engine(self, engine_args: Any, stat_loggers: list[Any]) -> Any:
         """Launch one shared engine and attach its frontend clients.
@@ -185,8 +212,14 @@ class MultiAPIServerPool:
                 parent_thread.start()
                 launch.watched_frontend_processes = self.children
             engine = parent_result.result(timeout=600)
-            for connection in self.connections:
+            for index, (process, connection) in enumerate(
+                zip(self.children, self.connections, strict=True), 1
+            ):
                 self.receive_reply(connection)
+                print(
+                    f"NRL HTTP frontend ready: owner_pid={os.getpid()} index={index} pid={process.pid}",
+                    flush=True,
+                )
             print(f"NRL HTTP API pool ready: {self.count} processes, one engine")
             return engine
         except BaseException as error:
@@ -212,55 +245,147 @@ class MultiAPIServerPool:
             Reply payloads in child frontend order.
         """
         async with self._command_lock:
-            if name != "stop":
-                self.raise_if_unavailable()
             try:
-                for process, connection in zip(
-                    self.children, self.connections, strict=True
-                ):
-                    if not process.is_alive():
-                        raise RuntimeError(f"HTTP API process {process.name} exited")
-                    connection.send((name, args))
-                replies = await asyncio.gather(
-                    *(
-                        asyncio.to_thread(self.receive_reply, connection)
-                        for connection in self.connections
+                self.raise_if_unavailable()
+                sent_connections: list[Connection] = []
+                send_error: Exception | None = None
+                for connection in self.connections:
+                    try:
+                        connection.send((name, args))
+                    except Exception as error:
+                        send_error = error
+                        break
+                    sent_connections.append(connection)
+                replies: list[Any] = []
+                if sent_connections:
+                    replies = list(
+                        await asyncio.gather(
+                            *(
+                                asyncio.to_thread(self.receive_reply, connection)
+                                for connection in sent_connections
+                            ),
+                            return_exceptions=True,
+                        )
                     )
-                )
-                return list(replies)
-            except BaseException as error:
+                if send_error is not None:
+                    raise send_error
+                first_error: BaseException | None = None
+                for reply in replies:
+                    if isinstance(reply, asyncio.CancelledError):
+                        raise reply
+                    if isinstance(reply, BaseException) and first_error is None:
+                        first_error = reply
+                if first_error is not None:
+                    raise first_error
+                return replies
+            except (asyncio.CancelledError, HTTPAPIPoolUnavailableError) as error:
                 if self._failure is None:
                     self._failure = error
-                self.stop_children()
-                self.close_engines()
                 raise
+            except Exception as error:
+                unavailable = HTTPAPIPoolUnavailableError(
+                    self._dead_child_message() or f"HTTP API pool failed: {error}"
+                )
+                if self._failure is None:
+                    self._failure = unavailable
+                raise unavailable from error
+
+    async def stop(self, timeout_s: float = 15.0) -> bool:
+        """Request a graceful shutdown of child frontends if the pool is healthy and idle.
+
+        Args:
+            timeout_s: Maximum seconds to wait for each child acknowledgement.
+
+        Returns:
+            ``True`` if graceful stop was attempted, ``False`` if the pool is
+            already failed or busy and callers should take forced teardown.
+        """
+        self._stopping = True
+        if self._failure is not None or self._command_lock.locked():
+            return False
+        async with self._command_lock:
+            if self._failure is not None:
+                return False
+            live_connections: list[Connection] = []
+            for process, connection in zip(
+                self.children, self.connections, strict=True
+            ):
+                if not process.is_alive():
+                    continue
+                try:
+                    connection.send(("stop", ()))
+                except (EOFError, OSError):
+                    continue
+                live_connections.append(connection)
+            replies = await asyncio.gather(
+                *(
+                    asyncio.to_thread(self.receive_reply, connection, timeout_s)
+                    for connection in live_connections
+                ),
+                return_exceptions=True,
+            )
+            for reply in replies:
+                if isinstance(reply, asyncio.CancelledError):
+                    raise reply
+                if isinstance(reply, BaseException):
+                    logger.warning(
+                        "Ignoring error while stopping HTTP API process: %s",
+                        reply,
+                    )
+            return True
 
     def stop_children(self) -> None:
         """Terminate and join child frontends, then close their control pipes."""
-        for process in self.children:
-            if process.is_alive():
-                process.terminate()
-        for process in self.children:
-            process.join(timeout=10)
-            if process.is_alive():
-                process.kill()
-                process.join(timeout=10)
-        for connection in self.connections:
-            connection.close()
-        self.children.clear()
-        self.connections.clear()
+        try:
+            for action in ("terminate", "kill"):
+                signaled: list[Any] = []
+                for process in self.children:
+                    try:
+                        if process.is_alive():
+                            getattr(process, action)()
+                            signaled.append(process)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to %s HTTP API process %s: %s",
+                            action,
+                            process,
+                            exc,
+                        )
+                to_join = self.children if action == "terminate" else signaled
+                deadline = time.monotonic() + 5.0
+                for process in to_join:
+                    try:
+                        remaining = max(0.0, deadline - time.monotonic())
+                        process.join(timeout=remaining)
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to join HTTP API process %s: %s", process, exc
+                        )
+        finally:
+            for connection in self.connections:
+                try:
+                    connection.close()
+                except Exception as exc:
+                    logger.warning(
+                        "Failed to close HTTP API control connection: %s", exc
+                    )
+            self.children.clear()
+            self.connections.clear()
 
     def close_engines(self) -> None:
         """Shut down the shared engines and clean up frontend IPC listeners."""
-        if self.engine_manager is not None:
-            self.engine_manager.shutdown()
-            self.engine_manager = None
-        if self.coordinator is not None:
-            self.coordinator.shutdown()
-            self.coordinator = None
-        if self._zmq_listeners is not None:
-            self._zmq_listeners.cleanup()
-            self._zmq_listeners = None
+        for attr, method, description in (
+            ("engine_manager", "shutdown", "shut down vLLM engine manager"),
+            ("coordinator", "shutdown", "shut down vLLM coordinator"),
+            ("_zmq_listeners", "cleanup", "clean up vLLM ZMQ listeners"),
+        ):
+            resource = getattr(self, attr)
+            setattr(self, attr, None)
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception as exc:
+                    logger.warning("Failed to %s: %s", description, exc)
 
     @staticmethod
     def receive_reply(connection: Connection, timeout: float = 600) -> Any:

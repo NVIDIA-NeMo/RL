@@ -28,7 +28,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any, AsyncGenerator, Optional, cast
+from typing import Any, AsyncGenerator, Literal, Optional, cast
 
 import ray
 import torch
@@ -419,6 +419,7 @@ class VllmAsyncGenerationWorkerImpl(
     # built without it runs capture I/O on the event loop's default executor.
     _capture_read_executor: Optional[ThreadPoolExecutor] = None
     _capture_write_executor: Optional[ThreadPoolExecutor] = None
+    _api_server_pool: Any = None
 
     def __init__(
         self,
@@ -479,7 +480,7 @@ class VllmAsyncGenerationWorkerImpl(
         self._deferred_bundle_indices = bundle_indices
         self._deferred_seed = seed
 
-        self.llm = None
+        self.llm: Any = None
         self.vllm_device_ids = None
 
     def _init_frontend_state(self) -> None:
@@ -558,6 +559,12 @@ class VllmAsyncGenerationWorkerImpl(
         # policy.generation.top_logprobs: sampler top-k log-probs staged next to each
         # captured call's delta; 0 leaves captured calls as they are.
         self._capture_top_logprobs = 0
+
+    def is_alive(self) -> Literal[True]:
+        """Report HTTP frontend exits to the generation fleet's liveness probe."""
+        if self._api_server_pool is not None:
+            self._api_server_pool.raise_if_unavailable()
+        return True
 
     async def start_gpu_profiling(self) -> None:
         """Start GPU profiling on the inner TP workers.
@@ -2427,6 +2434,9 @@ class VllmAsyncGenerationWorkerImpl(
 
     async def pause_generation_async(self, *, clear_cache: bool) -> bool:
         """Pause vLLM generation for an in-flight weight update."""
+        if self._api_server_pool is not None:
+            self._api_server_pool.raise_if_unavailable()
+
         assert self.llm is not None, (
             "Attempting to pause generation with either an uninitialized vLLM or non-model-owner"
         )
@@ -2445,13 +2455,9 @@ class VllmAsyncGenerationWorkerImpl(
         Returns once the delete is done: TQ must not clear rows while the
         snapshot is saved.
         """
-        if self._api_server_pool is None:
-            await self._prefix_recovery.flush(epoch)
-        else:
-            await asyncio.gather(
-                self._prefix_recovery.flush(epoch),
-                self._api_server_pool.command("flush", epoch),
-            )
+        await self._prefix_recovery.flush(epoch)
+        if self._api_server_pool is not None:
+            await self._api_server_pool.command("flush", epoch)
         return True
 
     def get_generation_prefix_counts(self) -> dict[str, int]:
@@ -2469,6 +2475,9 @@ class VllmAsyncGenerationWorkerImpl(
 
     async def resume_generation_async(self) -> bool:
         """Resume vLLM generation after an in-flight weight update."""
+        if self._api_server_pool is not None:
+            self._api_server_pool.raise_if_unavailable()
+
         assert self.llm is not None, (
             "Attempting to resume generation with either an uninitialized vLLM or non-model-owner"
         )
@@ -2524,8 +2533,26 @@ class VllmAsyncGenerationWorkerImpl(
 
         await self.llm.wake_up(**wake_up_args)
 
-    async def shutdown(self) -> bool:
-        """Clean up vLLM resources."""
+    def _release_engine_and_pool(self) -> None:
+        """Shut down the local vLLM engine, release pool resources, and free GPU memory."""
+        if self.llm is not None:
+            try:
+                self.llm.shutdown()
+            except Exception as e_stop:
+                print(f"Error calling shutdown_background_loop: {e_stop}")
+        self.llm = None
+        pool, self._api_server_pool = self._api_server_pool, None
+        if pool is not None:
+            pool.stop_children()
+            pool.close_engines()
+        self.tokenizer = None
+
+        # Force garbage collection
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    async def _shutdown_runtime(self) -> None:
+        """Tear down frontends, capture hooks, and engine, always releasing resources."""
         try:
             # Teardown must unblock an in-flight remote PUT, not await it forever.
             prefix_writer = getattr(self, "_prefix_writer", None)
@@ -2541,9 +2568,10 @@ class VllmAsyncGenerationWorkerImpl(
             if prefix_recovery is not None:
                 await prefix_recovery.aclose()
                 prefix_recovery.shutdown()
-            if self._api_server_pool is not None:
-                await self._api_server_pool.command("stop")
-                self._api_server_pool.stop_children()
+            graceful_stop = True
+            if (pool := self._api_server_pool) is not None:
+                graceful_stop = await pool.stop()
+                pool.stop_children()
             for executor in (
                 self._capture_read_executor,
                 self._capture_write_executor,
@@ -2558,31 +2586,16 @@ class VllmAsyncGenerationWorkerImpl(
             if self._sparse_refit_receiver is not None:
                 await asyncio.to_thread(self._sparse_refit_receiver.shutdown)
 
-            if self.llm is not None:
+            if self.llm is not None and graceful_stop:
                 # Clean up extension resources (e.g., ZMQ sockets)
-                if (
-                    self._api_server_pool is None
-                    or self._api_server_pool._failure is None
-                ):
-                    await self.llm.collective_rpc("cleanup", args=tuple())
-                try:
-                    self.llm.shutdown()
-                except Exception as e_stop:
-                    print(f"Error calling shutdown_background_loop: {e_stop}")
+                await self.llm.collective_rpc("cleanup", args=tuple())
+        finally:
+            self._release_engine_and_pool()
 
-                # Explicitly delete the engine. This may trigger its __del__ method.
-                del self.llm
-
-            self.llm = None
-            if self._api_server_pool is not None:
-                self._api_server_pool.close_engines()
-                self._api_server_pool = None
-            self.tokenizer = None
-
-            # Force garbage collection
-            gc.collect()
-            torch.cuda.empty_cache()
-
+    async def shutdown(self) -> bool:
+        """Clean up vLLM resources."""
+        try:
+            await self._shutdown_runtime()
             return True
         except Exception as e:
             print(f"Error during vLLM shutdown: {e}")

@@ -57,6 +57,12 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
 )
 from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation.fleet_health import (
+    FleetHealthPolicy,
+    GenerationFleetExhausted,
+    GenerationFleetHealth,
+    ShardState,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     SamplerReplayConfig,
@@ -78,7 +84,10 @@ from nemo_rl.models.generation.vllm.generation_cut_route import (
     FRONTEND_CUT_ROUTE,
     GENERATION_CUT_ROUTE,
 )
-from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
+from nemo_rl.models.generation.vllm.multi_api import (
+    HTTPAPIPoolUnavailableError,
+    MultiAPIServerPool,
+)
 from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
     VllmGenerationWorkerImpl,
@@ -1510,7 +1519,8 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
     engine = worker.llm
     pool = MultiAPIServerPool(worker, 2)
     pool.children = [MagicMock(is_alive=MagicMock(return_value=False))]
-    pool.connections = [MagicMock()]
+    connection = MagicMock()
+    pool.connections = [connection]
     manager, coordinator = MagicMock(), MagicMock()
     pool.engine_manager = manager
     pool.coordinator = coordinator
@@ -1530,10 +1540,168 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
     assert worker.server_thread is None
     engine.collective_rpc.assert_not_awaited()
     engine.shutdown.assert_called_once_with()
+    connection.send.assert_not_called()
+    connection.close.assert_called_once_with()
     manager.shutdown.assert_called_once_with()
     coordinator.shutdown.assert_called_once_with()
     assert worker._api_server_pool is None
     assert worker.llm is None
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_cleans_up_pool_marked_dead_by_is_alive(
+    monkeypatch,
+) -> None:
+    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+    worker._init_frontend_state()
+    worker.server_thread = MagicMock()
+    worker.http_server = MagicMock()
+    worker._sparse_refit_receiver = None
+    worker.llm = MagicMock(collective_rpc=AsyncMock())
+    engine = worker.llm
+    pool = MultiAPIServerPool(worker, 2)
+    dead_child = MagicMock(
+        is_alive=MagicMock(return_value=False),
+        pid=4321,
+        exitcode=-9,
+    )
+    dead_child.name = "NRL-HTTP-1"
+    pool.children = [dead_child]
+    connection = MagicMock()
+    pool.connections = [connection]
+    manager, coordinator = MagicMock(), MagicMock()
+    pool.engine_manager = manager
+    pool.coordinator = coordinator
+    stop_children = MagicMock(wraps=pool.stop_children)
+    close_engines = MagicMock(wraps=pool.close_engines)
+    monkeypatch.setattr(pool, "stop_children", stop_children)
+    monkeypatch.setattr(pool, "close_engines", close_engines)
+    worker._api_server_pool = pool
+
+    with pytest.raises(HTTPAPIPoolUnavailableError, match="NRL-HTTP-1.*exited"):
+        worker.is_alive()
+
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.shutdown_telemetry",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.torch.cuda.empty_cache",
+        lambda: None,
+    )
+    assert await worker.shutdown()
+    assert worker.http_server.should_exit
+    assert worker.server_thread is None
+    engine.collective_rpc.assert_not_awaited()
+    engine.shutdown.assert_called_once_with()
+    stop_children.assert_called()
+    close_engines.assert_called_once_with()
+    connection.send.assert_not_called()
+    connection.close.assert_called_once_with()
+    manager.shutdown.assert_called_once_with()
+    coordinator.shutdown.assert_called_once_with()
+    assert worker._api_server_pool is None
+    assert worker.llm is None
+
+
+@pytest.mark.asyncio
+async def test_pause_and_resume_generation_async_raise_on_dead_pool_child() -> None:
+    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.cfg = {"vllm_cfg": {"async_engine": True}}
+    worker.llm = MagicMock(
+        pause_generation=AsyncMock(),
+        resume_generation=AsyncMock(),
+    )
+    pool = MultiAPIServerPool(worker, 2)
+    dead_child = MagicMock(
+        is_alive=MagicMock(return_value=False),
+        pid=4321,
+        exitcode=1,
+    )
+    dead_child.name = "vllm-api-1"
+    pool.children = [dead_child]
+    worker._api_server_pool = pool
+
+    with pytest.raises(HTTPAPIPoolUnavailableError, match="exited"):
+        await worker.pause_generation_async(clear_cache=True)
+    with pytest.raises(HTTPAPIPoolUnavailableError, match="exited"):
+        await worker.resume_generation_async()
+
+    worker.llm.pause_generation.assert_not_awaited()
+    worker.llm.resume_generation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_flush_obsolete_generation_cut_rows_runs_local_flush_before_pool() -> (
+    None
+):
+    call_order: list[str] = []
+
+    async def _local_flush(epoch: int) -> None:
+        assert epoch == 7
+        call_order.append("local")
+
+    async def _pool_command(cmd: str, epoch: int) -> None:
+        assert (cmd, epoch) == ("flush", 7)
+        call_order.append("pool")
+        raise HTTPAPIPoolUnavailableError("child died")
+
+    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+    worker._prefix_recovery = MagicMock(flush=AsyncMock(side_effect=_local_flush))
+    worker._api_server_pool = MagicMock(command=AsyncMock(side_effect=_pool_command))
+
+    with pytest.raises(HTTPAPIPoolUnavailableError, match="child died"):
+        await worker.flush_obsolete_generation_cut_rows_async(7)
+    assert call_order == ["local", "pool"]
+
+    worker._prefix_recovery.flush = AsyncMock(
+        side_effect=RuntimeError("local flush failed")
+    )
+    worker._api_server_pool.command = AsyncMock(
+        side_effect=HTTPAPIPoolUnavailableError("child died")
+    )
+    with pytest.raises(RuntimeError, match="local flush failed"):
+        await worker.flush_obsolete_generation_cut_rows_async(7)
+    worker._api_server_pool.command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_shutdown_cleans_up_engine_and_pool_when_collective_rpc_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+    worker._init_frontend_state()
+    worker.server_thread = None
+    worker.http_server = MagicMock()
+    worker._sparse_refit_receiver = None
+    engine = MagicMock(
+        collective_rpc=AsyncMock(side_effect=RuntimeError("cleanup failed")),
+        shutdown=MagicMock(),
+    )
+    worker.llm = engine
+    pool = MagicMock(
+        _failure=None,
+        stop=AsyncMock(return_value=True),
+        stop_children=MagicMock(),
+        close_engines=MagicMock(),
+    )
+    worker._api_server_pool = pool
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.shutdown_telemetry",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.torch.cuda.empty_cache",
+        lambda: None,
+    )
+
+    assert await worker.shutdown() is False
+    pool.stop.assert_awaited_once_with()
+    engine.collective_rpc.assert_awaited_once_with("cleanup", args=tuple())
+    engine.shutdown.assert_called_once_with()
+    pool.close_engines.assert_called_once_with()
+    assert worker.llm is None
+    assert worker._api_server_pool is None
 
 
 @pytest.mark.parametrize("timeout_s", [None, 0.25])
@@ -1625,6 +1793,282 @@ def test_vllm_generation_rejects_partial_refit_pause_and_resume(
         generation.pause_generation_for_refit(clear_cache=False)
     with pytest.raises(RuntimeError, match="resume every async vLLM engine"):
         generation.resume_generation_after_refit()
+
+
+def _make_fleet_vllm_generation(
+    *,
+    num_shards: int = 2,
+    min_healthy: int = 1,
+    monitored: bool = True,
+) -> tuple[VllmGeneration, list[MagicMock], GenerationFleetHealth | None]:
+    fleet_monitor = (
+        GenerationFleetHealth(
+            shard_count=num_shards,
+            policy=FleetHealthPolicy(
+                unhealthy_threshold=3, min_healthy_shards=min_healthy
+            ),
+        )
+        if monitored
+        else None
+    )
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {"vllm_cfg": {"async_engine": True}}
+    leaders = [MagicMock() for _ in range(num_shards)]
+    generation.worker_group = MagicMock(workers=leaders)
+    generation._refit_membership = None
+    generation.dp_size = num_shards
+    generation.fleet_monitor = fleet_monitor
+    return generation, leaders, fleet_monitor
+
+
+def _pool_unavailable_task_error(
+    function_name: str,
+    message: str = "HTTP API process exited",
+) -> ray.exceptions.RayTaskError:
+    return ray.exceptions.RayTaskError(
+        function_name=function_name,
+        traceback_str="traceback",
+        cause=HTTPAPIPoolUnavailableError(message),
+    )
+
+
+def _stub_rpc_outcomes(
+    leaders: list[MagicMock],
+    rpc_name: str,
+    shard_outcomes: dict[int, Any],
+    outcomes: dict[Any, Any] | None = None,
+) -> dict[Any, Any]:
+    outcomes = {} if outcomes is None else outcomes
+    for shard_idx, outcome in shard_outcomes.items():
+        future = object()
+        getattr(leaders[shard_idx], rpc_name).remote.return_value = future
+        outcomes[future] = outcome
+    return outcomes
+
+
+def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
+    def _get(future: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        result = outcomes[future]
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    return _get
+
+
+@pytest.mark.parametrize(
+    (
+        "invoke",
+        "rpc_name",
+        "rpc_kwargs",
+        "shard2_result",
+        "expected_result",
+    ),
+    [
+        pytest.param(
+            lambda gen: gen.set_rollout_weight_version(5),
+            "set_rollout_weight_version",
+            {"version": 5},
+            None,
+            None,
+            id="set_rollout_weight_version",
+        ),
+        pytest.param(
+            lambda gen: gen.flush_obsolete_generation_cut_rows(epoch=9, timeout_s=1.0),
+            "flush_obsolete_generation_cut_rows_async",
+            {"epoch": 9},
+            True,
+            True,
+            id="flush_obsolete_generation_cut_rows",
+        ),
+        pytest.param(
+            lambda gen: gen.get_generation_prefix_counts(),
+            "get_generation_prefix_counts_per_frontend",
+            {},
+            [{"restored": 2}, {"restored": 3, "read": 1}],
+            {"restored": 5, "read": 1},
+            id="get_generation_prefix_counts",
+        ),
+        pytest.param(
+            lambda gen: gen.get_data_plane_snapshots(),
+            "get_data_plane_snapshots",
+            {},
+            [{"frontend": 0, "puts": 4}, {"frontend": 1, "puts": 7}],
+            [{"frontend": 0, "puts": 4}, {"frontend": 1, "puts": 7}],
+            id="get_data_plane_snapshots",
+        ),
+    ],
+)
+def test_dp_leader_fleet_rpc_skips_absent_and_condemns_unavailable_shard(
+    monkeypatch: pytest.MonkeyPatch,
+    invoke: Callable[[VllmGeneration], Any],
+    rpc_name: str,
+    rpc_kwargs: dict[str, Any],
+    shard2_result: Any,
+    expected_result: Any,
+) -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(num_shards=3)
+    assert fleet_monitor is not None
+    fleet_monitor.record_actor_death(0, error="already dead")
+    f1, f2 = object(), object()
+    getattr(leaders[1], rpc_name).remote.return_value = f1
+    getattr(leaders[2], rpc_name).remote.return_value = f2
+    err = _pool_unavailable_task_error(rpc_name)
+
+    def _ordered_get(future: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        if future is f1:
+            raise err
+        assert future is f2
+        assert fleet_monitor.state_of(1) is ShardState.DEAD
+        return shard2_result
+
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
+    monkeypatch.setattr(ray, "get", _ordered_get)
+
+    assert invoke(generation) == expected_result
+
+    if rpc_name == "set_rollout_weight_version":
+        assert generation._rollout_weight_version == 5
+    getattr(leaders[0], rpc_name).remote.assert_not_called()
+    getattr(leaders[1], rpc_name).remote.assert_called_once_with(**rpc_kwargs)
+    getattr(leaders[2], rpc_name).remote.assert_called_once_with(**rpc_kwargs)
+    assert fleet_monitor.state_of(1) is ShardState.DEAD
+    assert fleet_monitor.state_of(2) is ShardState.HEALTHY
+
+
+def test_set_rollout_weight_version_without_monitor_raises_on_pool_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    unmonitored, leaders, _ = _make_fleet_vllm_generation(monitored=False)
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "set_rollout_weight_version",
+        {0: None, 1: _pool_unavailable_task_error("set_rollout_weight_version")},
+    )
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
+
+    with pytest.raises(ray.exceptions.RayTaskError):
+        unmonitored.set_rollout_weight_version(6)
+
+
+def test_pause_generation_for_refit_aborts_when_committed_shard_is_absent() -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
+    fleet_monitor.record_actor_death(1, error="already dead")
+
+    with pytest.raises(RefitAborted, match="absent"):
+        generation.pause_generation_for_refit(clear_cache=True)
+
+    for worker in leaders:
+        worker.pause_generation_async.remote.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("first_result", "expected_exc", "match", "shard1_state"),
+    [
+        pytest.param(
+            True,
+            RefitAborted,
+            "unavailable",
+            ShardState.DEAD,
+            id="unavailable_condemns_and_aborts",
+        ),
+        pytest.param(
+            False,
+            RuntimeError,
+            "pause every async vLLM engine",
+            ShardState.HEALTHY,
+            id="false_ack_precedence",
+        ),
+    ],
+)
+def test_pause_generation_for_refit_handles_unavailable_and_false_ack(
+    monkeypatch: pytest.MonkeyPatch,
+    first_result: bool,
+    expected_exc: type[Exception],
+    match: str,
+    shard1_state: ShardState,
+) -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation()
+    assert fleet_monitor is not None
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "pause_generation_async",
+        {
+            0: first_result,
+            1: _pool_unavailable_task_error("pause_generation_async"),
+        },
+    )
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
+
+    with pytest.raises(expected_exc, match=match):
+        generation.pause_generation_for_refit(clear_cache=True, timeout_s=1.0)
+
+    assert fleet_monitor.state_of(0) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(1) is shard1_state
+
+
+@pytest.mark.parametrize("min_healthy_shards", [1, 2])
+def test_resume_generation_after_refit_condemns_unavailable_and_checks_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+    min_healthy_shards: int,
+) -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(
+        min_healthy=min_healthy_shards
+    )
+    assert fleet_monitor is not None
+    outcomes = _stub_rpc_outcomes(
+        leaders,
+        "resume_generation_async",
+        {0: True, 1: _pool_unavailable_task_error("resume_generation_async")},
+    )
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
+    monkeypatch.setattr(ray, "get", _fake_ray_get(outcomes))
+
+    if min_healthy_shards == 1:
+        assert generation.resume_generation_after_refit(timeout_s=1.0) is True
+    else:
+        with pytest.raises(GenerationFleetExhausted):
+            generation.resume_generation_after_refit(timeout_s=1.0)
+    assert fleet_monitor.state_of(0) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(1) is ShardState.DEAD
+
+
+def test_resume_generation_after_refit_skips_dead_and_ignores_stale_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generation, leaders, fleet_monitor = _make_fleet_vllm_generation(num_shards=3)
+    assert fleet_monitor is not None
+    leader0, old_leader1, leader2 = leaders
+    replacement = MagicMock()
+    fleet_monitor.record_actor_death(0, error="already dead")
+    f1, f2 = object(), object()
+    old_leader1.resume_generation_async.remote.return_value = f1
+    leader2.resume_generation_async.remote.return_value = f2
+    err = _pool_unavailable_task_error("resume_generation_async")
+
+    def _get(future: Any, *args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        if future is f1:
+            generation.worker_group.workers[1] = replacement
+            raise err
+        assert future is f2
+        return True
+
+    monkeypatch.setattr(ray, "wait", lambda futures, **kwargs: (list(futures), []))
+    monkeypatch.setattr(ray, "get", _get)
+
+    assert generation.resume_generation_after_refit(timeout_s=1.0) is True
+    leader0.resume_generation_async.remote.assert_not_called()
+    old_leader1.resume_generation_async.remote.assert_called_once_with()
+    replacement.resume_generation_async.remote.assert_not_called()
+    leader2.resume_generation_async.remote.assert_called_once_with()
+    assert fleet_monitor.state_of(0) is ShardState.DEAD
+    assert fleet_monitor.state_of(1) is ShardState.HEALTHY
+    assert fleet_monitor.state_of(2) is ShardState.HEALTHY
 
 
 def test_sampling_params_preserve_bad_words():
@@ -7051,3 +7495,23 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
+
+
+@pytest.mark.parametrize("alive", [None, True, False])
+def test_async_worker_liveness_includes_http_frontends(alive):
+    if alive is None:
+        worker = types.SimpleNamespace(_api_server_pool=None)
+        assert VllmAsyncGenerationWorkerImpl.is_alive(worker)
+        return
+    pool = MultiAPIServerPool(types.SimpleNamespace(), 2)
+    pool.children = [
+        types.SimpleNamespace(
+            name="NRL-HTTP-1", pid=1234, exitcode=-9, is_alive=lambda: alive
+        )
+    ]
+    worker = types.SimpleNamespace(_api_server_pool=pool)
+    if alive:
+        assert VllmAsyncGenerationWorkerImpl.is_alive(worker)
+    else:
+        with pytest.raises(HTTPAPIPoolUnavailableError, match="NRL-HTTP-1.*exited"):
+            VllmAsyncGenerationWorkerImpl.is_alive(worker)
