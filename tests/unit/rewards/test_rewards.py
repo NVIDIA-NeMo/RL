@@ -281,3 +281,27 @@ def test_rewards_score_the_last_answer_block():
     reward, is_correct = bbox_giou_reward(bbox, repeated)
     assert_allclose(reward, 1.0, atol=1e-6)
     assert is_correct is True
+
+
+def test_rewards_skip_an_answer_tag_that_is_never_closed():
+    # The reasoning mentions the tag without closing it.
+    unclosed = "<think>i will reply in <answer> tags</think> <answer>{}</answer>"
+    bbox = "[0.1, 0.1, 0.5, 0.5]"
+    assert exact_answer_alphanumeric_reward("42", unclosed.format("42")) == (1.0, True)
+    assert math_expression_reward("42", unclosed.format("42"))[1] is True
+    assert bbox_giou_reward(bbox, unclosed.format(bbox))[1] is True
+
+    # An earlier LaTeX answer does not change which block is graded.
+    boxed_first = r"<think><answer>\boxed{7}</answer>, in <answer> tags</think> <answer>7</answer>"
+    assert math_expression_reward("7", boxed_first)[1] is True
+
+    # A tag left open after the answer does not hide the answer.
+    assert exact_answer_alphanumeric_reward("42", "<answer>42</answer> <answer>") == (
+        1.0,
+        True,
+    )
+
+    # A custom tag name is matched literally, not as a regex.
+    assert exact_answer_alphanumeric_reward(
+        "42", "<x-y>42</x-y>", answer_tag="x.y"
+    ) == (0.0, False)

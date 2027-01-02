@@ -36,10 +36,11 @@ def _extract_last_tag_content(response: str, tag: str) -> Optional[str]:
 
     The last block is the final answer, so a tag mentioned earlier in the
     reasoning or an answer the model later revised is not scored. This matches
-    the `<answer>` split in math_environment and the last boxed answer in
-    geo3k_reward.
+    the last boxed answer in geo3k_reward.
     """
-    matches = re.findall(rf"<{tag}>([\s\S]*?)</{tag}>", response)
+    tag = re.escape(tag)
+    # Do not match across another opening tag, so one that is never closed is skipped.
+    matches = re.findall(rf"<{tag}>((?:(?!<{tag}>)[\s\S])*?)</{tag}>", response)
     return matches[-1] if matches else None
 
 
