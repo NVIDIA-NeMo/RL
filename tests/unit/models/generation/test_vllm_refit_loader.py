@@ -145,6 +145,48 @@ def test_refit_load_weights_uses_full_weight_path_by_default():
     assert loaded == [("model.weight", weight)]
 
 
+def _refit_extension(load_weights):
+    from nemo_rl.models.generation.vllm.vllm_backend import (
+        VllmInternalWorkerExtension,
+    )
+
+    ext = VllmInternalWorkerExtension.__new__(VllmInternalWorkerExtension)
+    ext.model_runner = SimpleNamespace(
+        model=SimpleNamespace(load_weights=load_weights),
+        vllm_config=SimpleNamespace(model_config=SimpleNamespace(architectures=[])),
+    )
+    return ext
+
+
+@pytest.mark.vllm
+def test_refit_load_weights_marks_a_partial_weight_update():
+    lifecycle = pytest.importorskip("vllm.model_executor.model_loader.reload.lifecycle")
+    seen = []
+    ext = _refit_extension(
+        lambda *, weights: seen.append(lifecycle.weight_update_active())
+    )
+
+    ext._load_weights([("model.weight", torch.ones(2, 2))])
+
+    assert seen == [True]
+    assert not lifecycle.weight_update_active()
+
+
+@pytest.mark.vllm
+def test_refit_load_weights_restores_the_update_flag_when_the_load_fails():
+    lifecycle = pytest.importorskip("vllm.model_executor.model_loader.reload.lifecycle")
+
+    def fail(*, weights):
+        raise RuntimeError("load failed")
+
+    ext = _refit_extension(fail)
+
+    with pytest.raises(RuntimeError, match="load failed"):
+        ext._load_weights([("model.weight", torch.ones(2, 2))])
+
+    assert not lifecycle.weight_update_active()
+
+
 @pytest.mark.vllm
 def test_refit_load_weights_dispatches_to_sharded_path_when_enabled():
     from nemo_rl.models.generation.vllm.vllm_backend import (

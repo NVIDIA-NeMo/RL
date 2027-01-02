@@ -238,6 +238,37 @@ class TestModelForward:
             model.pixel_values is processed_inputs_multimodal.vlm_kwargs["pixel_values"]
         )
 
+    def test_forward_drops_use_cache_for_fixed_signature_without_it(
+        self, processed_inputs_no_flash
+    ):
+        class FixedSignatureModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.received = None
+
+            def forward(self, input_ids, *, attention_mask=None, position_ids=None):
+                self.received = {"input_ids": input_ids}
+                return MagicMock(logits=torch.randn(2, 64, 1000))
+
+        model = FixedSignatureModel()
+        prepared = _prepare_cp1(model, processed_inputs_no_flash)
+
+        assert "use_cache" not in prepared.model_batch
+        # Would raise TypeError if use_cache were still passed.
+        model_forward(model, prepared.model_batch)
+        assert model.received is not None
+
+    def test_forward_keeps_use_cache_when_forward_takes_var_kwargs(
+        self, processed_inputs_no_flash
+    ):
+        class VarKwargsModel(torch.nn.Module):
+            def forward(self, input_ids, **kwargs):
+                return MagicMock(logits=torch.randn(2, 64, 1000))
+
+        prepared = _prepare_cp1(VarKwargsModel(), processed_inputs_no_flash)
+
+        assert prepared.model_batch["use_cache"] is False
+
     def test_forward_rejects_mixed_resolution_without_imgs_sizes_support(
         self, processed_inputs_multimodal
     ):
