@@ -29,6 +29,7 @@ from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
     ClippedPGLossFn,
+    FIPOLossConfig,
     prepare_loss_input,
 )
 from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
@@ -44,7 +45,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     MasterConfig,
 )
-from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_common,
+    check_single_controller,
+)
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
     OPD_FULL_FIELDS,
@@ -252,6 +257,19 @@ def test_opd_full_rejects_knobs_with_no_code_path(overrides, match):
     )
     with pytest.raises(ValueError, match=match):
         check_single_controller(config)
+
+
+@pytest.mark.parametrize("disable_ratio", [False, True])
+def test_opd_full_rejects_fipo_before_ratio_checks(disable_ratio: bool) -> None:
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(async_grpo=None, adv_estimator={"name": "opd"}),
+        loss_fn=ClippedPGLossConfig(
+            disable_ppo_ratio=disable_ratio, fipo=FIPOLossConfig(enabled=True)
+        ),
+        on_policy_distillation=OnPolicyDistillationConfig(enabled=True, full=_full()),
+    )
+    with pytest.raises(ValueError, match=r"opd_full.*loss_fn\.fipo\.enabled=false"):
+        check_common(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_opd_full_warns_but_allows_a_second_reference_kl():

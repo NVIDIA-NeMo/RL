@@ -67,6 +67,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     path = "ppo" if ppo is not None else "grpo"
     penalties = getattr(config, "reward_penalties", None)
+    opd = getattr(config, "on_policy_distillation", None)
 
     # dpo and mpo
     if entrypoint in (EntryPoint.DPO, EntryPoint.MPO):
@@ -97,6 +98,38 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         tis_type = loss_fn.truncated_importance_sampling_type
         tis_max = loss_fn.truncated_importance_sampling_ratio
         tis_min = loss_fn.truncated_importance_sampling_ratio_min
+
+        # fipo
+        if loss_fn.fipo.enabled:
+            if (
+                opd is not None
+                and opd.enabled
+                and opd.full is not None
+                and opd.full.enabled
+            ):
+                raise ValueError(
+                    "opd_full computes reverse KL directly. Set loss_fn.fipo.enabled=false."
+                )
+
+            if loss_fn.disable_ppo_ratio:
+                raise ValueError(
+                    "loss_fn.fipo.enabled requires loss_fn.disable_ppo_ratio=false."
+                )
+
+            if loss_fn.force_on_policy_ratio:
+                raise ValueError(
+                    "loss_fn.fipo.enabled requires loss_fn.force_on_policy_ratio=false."
+                )
+
+            if sequence_ratios:
+                raise ValueError(
+                    "loss_fn.fipo.enabled requires loss_fn.sequence_level_importance_ratios=false."
+                )
+
+            if loss_fn.score_centering:
+                raise ValueError(
+                    "loss_fn.fipo.enabled is incompatible with loss_fn.score_centering=true."
+                )
 
         # group token mean
         if normalization == "group_token_mean":
@@ -425,7 +458,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         estimator = grpo.adv_estimator
         length_penalty = grpo.length_penalty
         overrides = grpo.agent_overrides
-        opd = getattr(config, "on_policy_distillation", None)
 
         # length penalty
         if length_penalty is not None:

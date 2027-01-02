@@ -37,6 +37,11 @@ from nemo_rl.algorithms.loss.draft import (
     DraftLossStats,
     streaming_vocab_parallel_soft_ce,
 )
+from nemo_rl.algorithms.loss.fipo import (
+    FIPOLossConfig,
+    compute_fipo_influence,
+    fipo_target_boundaries,
+)
 from nemo_rl.algorithms.loss.interfaces import (
     CURR_LOGPROBS_KEY,
     ROW_OUTPUTS_KEY,
@@ -167,6 +172,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     ratio_clip_max: float = 0.2
     # Dual-clipping value (should be >1 if enabled; usually set to 3 empirically). None to disable.
     ratio_clip_c: Optional[float] = Field(default=None, gt=1)
+    # FIPO weights the actor objective by discounted future policy changes.
+    fipo: FIPOLossConfig = Field(default_factory=FIPOLossConfig)
 
     # --- KL regularization ---
     reference_policy_kl_penalty: float = Field(default=0.01, ge=0, allow_inf_nan=False)
@@ -265,6 +272,10 @@ class ClippedPGLossDataDict(TypedDict):
     __extra__: Any
 
 
+def _promote_half(value: torch.Tensor) -> torch.Tensor:
+    return value.float() if value.dtype in (torch.float16, torch.bfloat16) else value
+
+
 class ClippedPGLossFn(LossFunction):
     """Generalized Clipped Policy Gradient loss function w/ KL regularization.
 
@@ -275,6 +286,7 @@ class ClippedPGLossFn(LossFunction):
     - REINFORCE/RLOO (set disable_ppo_ratio = True and ignores ratio_clip_min/ratio_clip_max) - https://arxiv.org/abs/2402.14740
     - GSPO (set sequence_level_importance_ratios = True and normalization = "sequence_mean") - https://arxiv.org/abs/2507.18071
     - CISPO (set use_cispo = True) - https://arxiv.org/abs/2506.13585
+    - FIPO (set fipo.enabled = True) - https://arxiv.org/abs/2603.19835
     - Truly on-policy (set force_on_policy_ratio = True to force ratio = 1.0, requires one update per rollout)
 
     Formula:
@@ -421,6 +433,7 @@ class ClippedPGLossFn(LossFunction):
         self.objective_reduction = make_objective_reduction(self.normalization)
         self.loss_type = self.objective_reduction.loss_type
         self.use_cispo = cfg.use_cispo
+        self.fipo: FIPOLossConfig = cfg.fipo
 
         # adaptive-ppo-clip controller state. The driver advances it once per
         # training step; workers receive it with the serialized loss function.
@@ -513,6 +526,15 @@ class ClippedPGLossFn(LossFunction):
         if self.score_centering:
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
+            )
+        if self.fipo.enabled:
+            self.metric_normalizations.update(
+                {
+                    "fipo_future_kl": MetricNormalizer.TOKENS,
+                    "fipo_influence_weight": MetricNormalizer.TOKENS,
+                    "fipo_safety_triggered_ratio": MetricNormalizer.TOKENS,
+                    "fipo_clipfrac": MetricNormalizer.TOKENS,
+                }
             )
         if self.opd_full is not None:
             # opd_full returns its own metric set from _opd_full_call; the
@@ -671,6 +693,15 @@ class ClippedPGLossFn(LossFunction):
             None if self.force_on_policy_ratio else data["prev_logprobs"][:, 1:]
         )
         generation_logprobs = data["generation_logprobs"][:, 1:]
+        if self.fipo.enabled:
+            # Half precision can overflow the actor ratio or round the empty-mask
+            # denominator's epsilon to zero before the FIPO weights are applied.
+            curr_logprobs = _promote_half(curr_logprobs)
+            if prev_logprobs is not None:
+                prev_logprobs = _promote_half(prev_logprobs)
+            token_mask = _promote_half(token_mask)
+            global_valid_toks = _promote_half(global_valid_toks)
+            global_valid_seqs = _promote_half(global_valid_seqs)
         if self.reference_policy_kl_penalty != 0:
             reference_policy_logprobs = data["reference_policy_logprobs"][:, 1:]
             curr_logprobs_unfiltered = data.get(
@@ -765,6 +796,8 @@ class ClippedPGLossFn(LossFunction):
         generation_logprobs = torch.where(mask.bool(), generation_logprobs, 0.0)
         if self.score_centering:
             advantages = torch.where(mask.bool(), advantages.detach(), 0.0)
+        elif self.fipo.enabled:
+            advantages = torch.where(mask.bool(), advantages, 0.0)
         if self.seq_logprob_error_in_loss:
             seq_error_metrics["seq_logprob_error_valid_tokens"] = mask.sum().item()
             seq_error_metrics["seq_logprob_error_valid_seqs"] = sample_mask.sum().item()
@@ -970,6 +1003,35 @@ class ClippedPGLossFn(LossFunction):
         else:
             importance_weights_to_use = None
 
+        if self.fipo.enabled:
+            fipo_cu_seqlens = None
+            if "cu_seqlens" in data:
+                if curr_logprobs.shape[0] != 1:
+                    raise ValueError("FIPO cu_seqlens requires a single packed row.")
+                # The mask follows physical offsets, including per-source padding.
+                boundaries = (
+                    data["cu_seqlens_padded"]
+                    if "cu_seqlens_padded" in data
+                    else data["cu_seqlens"]
+                )
+                fipo_cu_seqlens = fipo_target_boundaries(
+                    boundaries, length=curr_logprobs.shape[1]
+                )
+            fipo_weights, fipo_stats = compute_fipo_influence(
+                curr_logprobs=curr_logprobs,
+                prev_logprobs=prev_logprobs,
+                advantages=advantages,
+                mask=mask,
+                cfg=self.fipo,
+                ratio_clip_c=self.ratio_clip_c,
+                cu_seqlens=fipo_cu_seqlens,
+            )
+            importance_weights_to_use = (
+                fipo_weights
+                if importance_weights_to_use is None
+                else importance_weights_to_use * fipo_weights
+            )
+
         if self.enable_torch_compile and self._compiled_actor_objective is None:
             self._compiled_actor_objective = torch.compile(
                 clipped_pg_actor_objective,
@@ -1073,6 +1135,20 @@ class ClippedPGLossFn(LossFunction):
         # To get the true metric, you'll need to sum over the microbatch.
         metric_tensors = {"loss": loss.detach()}
         with torch.no_grad():
+            if self.fipo.enabled:
+                metric_dtype = fipo_stats["future_kl"].dtype
+                for name, values in (
+                    ("fipo_future_kl", fipo_stats["future_kl"]),
+                    ("fipo_influence_weight", fipo_stats["influence_weight"]),
+                    (
+                        "fipo_safety_triggered_ratio",
+                        fipo_stats["safety_triggered"].to(metric_dtype),
+                    ),
+                    ("fipo_clipfrac", fipo_stats["clipped"].to(metric_dtype)),
+                ):
+                    metric_tensors[name] = masked_mean(
+                        values, mask, global_normalization_factor=global_valid_toks
+                    )
             lp_error = torch.abs(generation_logprobs - prev_logprobs)
             metric_tensors["gen_prev_logprob_mismatch_tokens"] = (
                 (lp_error != 0) & mask.bool()

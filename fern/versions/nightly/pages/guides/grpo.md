@@ -634,6 +634,66 @@ This is one reported result on one class of workloads, not a settled rule. The o
 
 ### Improvements to the GRPO Loss Formulation for Stability and Accuracy
 
+#### Future-KL Influenced Policy Optimization (FIPO)
+
+An outcome reward can give every token in a response the same advantage, even when a single reasoning step changes what follows.
+[FIPO (arXiv:2603.19835)](https://arxiv.org/abs/2603.19835) uses changes in the probabilities of the current and subsequent tokens to vary the strength of each token's policy update.
+
+To enable FIPO in GRPO, PPO, or their SingleController runs, add this override to your training config.
+
+```yaml
+loss_fn:
+  fipo:
+    enabled: true
+    decay_rate: 32.0
+    clip_range: 0.2
+```
+
+For a sampled token $a_k$ in context $s_k$, define the log probability ratio $\Delta_k$ between the current and previous training policies.
+The discount halves every $\tau$ token positions, and $L$ is the end of the current sequence.
+
+$$
+\Delta_k = \operatorname{clip}\left(\log \frac{\pi_\theta(a_k\mid s_k)}{\pi_{\mathrm{prev}}(a_k\mid s_k)}, -20, 20\right),
+\qquad F_t = \sum_{k=t}^{L-1} 2^{-(k-t)/\tau} m_k \Delta_k.
+$$
+
+The participation mask $m_k$ excludes masked tokens and optionally tokens above the dual-clip threshold.
+Excluded positions still count toward distance, and the sum stops at each packed sequence boundary.
+The sampled sum $F_t$ can be negative.
+
+FIPO starts with $w_t=\exp(F_t)$, with numerical bounds applied before exponentiation.
+It then clips the weight to the configured range and applies the safety clamp for negative advantages.
+The actor loss becomes $\operatorname{stopgrad}(w_t)\,\ell_t^{\mathrm{actor}}$, including any rollout importance correction already in $\ell_t^{\mathrm{actor}}$.
+The reference-policy KL penalty and the `sampling_importance_ratio` metric remain independent of FIPO.
+When the two training policies agree, all weights equal one.
+
+All settings below are under `loss_fn.fipo`. Numeric values must be finite.
+
+| Key | Type | Default | Valid values and effect |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Set to `true` to reweight the actor loss. |
+| `decay_rate` | float | `32.0` | Positive half-life $\tau$ in tokens. Larger values give distant tokens more influence. |
+| `clip_range` | float or null | `0.2` | For $c\geq 0$, clip to $[\max(0,1-c),1+c]$. Use `0.0` for unit weights or `null` to disable range clipping. |
+| `clip_high_only` | bool | `false` | Set to `true` to raise the lower bound to one. Requires a non-null `clip_range`. |
+| `safety_threshold` | float or null | `1.2` | Positive threshold for $e^{\Delta_t}$. Above it, tokens with $A_t < 0$ have weights clamped to `[safety_min_weight, 1]`. Use `null` to disable this clamp. |
+| `safety_min_weight` | float | `0.5` | Lower safety bound in $[0,1]$. |
+| `dual_clip_participation_mask` | bool | `true` | When `loss_fn.ratio_clip_c` is set, exclude contributions with $e^{\Delta_k}$ above that value. Those tokens still receive weights. Set to `false` to include them. |
+| `max_future_kl` | float | `20.0` | Positive magnitude limit on $F_t$ before exponentiation. The exponent is also bounded below by $\log(\mathrm{tiny})$ and above by $\frac{1}{2}\log(\mathrm{max})$ for the compute dtype (float32 or float64). |
+| `chunk_size` | int | `128` | Use a positive, unquoted integer for the scan block width. Smaller blocks reduce temporary memory while preserving the discount horizon. |
+
+Both `full` and `minimal` metrics use the global valid-token count for these four diagnostics.
+
+| Metric | Interpretation |
+| --- | --- |
+| `fipo_future_kl` | Mean discounted log-ratio sum before numerical clipping. |
+| `fipo_influence_weight` | Mean final actor multiplier after both clamps. |
+| `fipo_safety_triggered_ratio` | Fraction of tokens meeting both safety conditions, even if the weight was already in range. |
+| `fipo_clipfrac` | Fraction of tokens outside the configured weight range before the safety clamp. |
+
+For token-level policy ratios, set `loss_fn.disable_ppo_ratio`, `loss_fn.force_on_policy_ratio`, `loss_fn.sequence_level_importance_ratios`, and `loss_fn.score_centering` to `false`.
+Keep `loss_fn.seq_logprob_error_in_loss=false` because in-loss filtering replaces the previous policy with the current policy.
+Full-vocabulary distillation (`on_policy_distillation.full.enabled=true`) computes reverse KL directly. Set `loss_fn.fipo.enabled=false` for that objective.
+
 #### On-Policy KL Approximation
 
 This feature is controlled by the parameter `use_on_policy_kl_approximation`. It enables the use of an estimator for KL divergence based on [Schulman (2020)](http://joschu.net/blog/kl-approx.html), which is both unbiased and guaranteed to be positive.
