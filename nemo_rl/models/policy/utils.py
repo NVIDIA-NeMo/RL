@@ -1285,3 +1285,73 @@ def broadcast_hf_buckets_via_distributed_impl(
             ray.get(refs)
         finally:
             ray.get(rollout_engine_lock.release.remote())
+
+
+def resolve_weight_exporter(exporter_fqn: str) -> Any:
+    """Resolve ``'package.module:callable_name'`` for :meth:`Policy.export_weights`."""
+    import importlib
+
+    if not isinstance(exporter_fqn, str) or ":" not in exporter_fqn:
+        raise ValueError(
+            "exporter_fqn must have form 'package.module:callable_name', "
+            f"got {exporter_fqn!r}"
+        )
+    mod_name, attr_name = exporter_fqn.split(":", 1)
+    if not mod_name or not attr_name:
+        raise ValueError(
+            "exporter_fqn must have non-empty module and attribute names, "
+            f"got {exporter_fqn!r}"
+        )
+    fn = getattr(importlib.import_module(mod_name), attr_name)
+    if not callable(fn):
+        raise TypeError(f"Resolved weight exporter {exporter_fqn!r} is not callable")
+    return fn
+
+
+def run_weight_exporter(
+    *,
+    exporter_fqn: str,
+    raw_param_info: dict[str, tuple[Any, torch.dtype]],
+    raw_param_iter: Any,
+    exporter_kwargs: Optional[dict[str, Any]] = None,
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+    local_rank: Optional[int] = None,
+) -> dict[str, Any]:
+    """Stream HF-layout parameters into ``exporter_fqn`` with lockstep draining.
+
+    Always drains unconsumed items from ``raw_param_iter`` in ``finally`` so peer
+    ranks never deadlock on collective gathers if the exporter returns early or raises.
+    """
+    raw_it = iter(raw_param_iter)
+    try:
+        exporter_fn = resolve_weight_exporter(exporter_fqn)
+        dist_ready = dist.is_available() and dist.is_initialized()
+        eff_rank = (
+            int(rank) if rank is not None else (dist.get_rank() if dist_ready else 0)
+        )
+        eff_world_size = (
+            int(world_size)
+            if world_size is not None
+            else (dist.get_world_size() if dist_ready else 1)
+        )
+        eff_local_rank = (
+            int(local_rank)
+            if local_rank is not None
+            else int(os.environ.get("LOCAL_RANK", eff_rank))
+        )
+        param_info = {
+            name: (tuple(int(d) for d in shape), dtype)
+            for name, (shape, dtype) in raw_param_info.items()
+        }
+        return exporter_fn(
+            raw_it,
+            param_info=param_info,
+            rank=eff_rank,
+            world_size=eff_world_size,
+            local_rank=eff_local_rank,
+            **(exporter_kwargs or {}),
+        )
+    finally:
+        for _name, _tensor in raw_it:
+            del _tensor
