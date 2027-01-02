@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from nemo_rl.algorithms.loss.fipo import FIPOLossConfig
 from nemo_rl.algorithms.loss.loss_functions import (
     ClippedPGLossConfig,
     ClippedPGLossDataDict,
@@ -47,6 +48,7 @@ __all__ = [
     "ClippedPGLossConfig",
     "ClippedPGLossDataDict",
     "ClippedPGLossFn",
+    "FIPOLossConfig",
     "DistillationLossConfig",
     "DistillationLossDataDict",
     "DistillationLossFn",
