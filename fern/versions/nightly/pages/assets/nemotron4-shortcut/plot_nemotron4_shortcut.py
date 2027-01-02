@@ -14,7 +14,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Plot the Nemotron 4 Shortcut Lightning reference run: nine result panels and a step-timing figure."""
+"""Plot the Nemotron 4 Shortcut reference runs: nine result panels and a step-timing figure for each."""
 
 import json
 from pathlib import Path
@@ -106,7 +106,7 @@ def save(fig, directory: Path, stem: str) -> None:
     plt.close(fig)
 
 
-def plot_results(exp: dict, directory: Path, xmax: int) -> None:
+def plot_results(exp: dict, directory: Path, xmax: int, meta: dict) -> None:
     fig, axes = plt.subplots(3, 3, figsize=(15, 11.5))
     fig.patch.set_facecolor("#fcfcfb")
     for ax, (group, key, title, ylabel, scale) in zip(axes.flat, PANELS):
@@ -155,17 +155,17 @@ def plot_results(exp: dict, directory: Path, xmax: int) -> None:
                 )
     header(
         fig,
-        "Nemotron 4 Shortcut Lightning GRPO · DAPO-Math-17k",
+        f"Nemotron 4 Shortcut {meta['model']} GRPO · DAPO-Math-17k",
         "Full-parameter GRPO, vLLM BF16 with Router Replay  ·  "
         "3,072 response / 4,096 total tokens  ·  LR 1e−6  ·  "
-        "32 prompts × 8 responses  ·  5 GB200 nodes",
+        f"32 prompts × 8 responses  ·  {meta['nodes']} GB200 nodes",
         0.985,
         0.948,
     )
     fig.text(
         0.055,
         0.018,
-        "Raw values, no smoothing; one seed, one 5 h 40 min job.\n"
+        f"Raw values, no smoothing; one seed, {meta['job']}.\n"
         "AIME: 256 of the 960 rows, one response each, every 10 steps; there is no step-0 evaluation.\n"
         "AIME truncation is not logged, so the third top-row panel shows the training gradient norm.",
         color="#475569",
@@ -175,10 +175,10 @@ def plot_results(exp: dict, directory: Path, xmax: int) -> None:
     fig.subplots_adjust(
         left=0.065, right=0.98, top=0.875, bottom=0.115, wspace=0.30, hspace=0.55
     )
-    save(fig, directory, "nemotron4-shortcut-nine-panels")
+    save(fig, directory, f"{meta['stem']}-nine-panels")
 
 
-def plot_step_time(exp: dict, directory: Path, xmax: int) -> None:
+def plot_step_time(exp: dict, directory: Path, xmax: int, meta: dict) -> None:
     """Where each step's time goes, and AIME validation time."""
     fig, (left, right) = plt.subplots(
         1, 2, figsize=(15, 5.6), gridspec_kw={"width_ratios": [2, 1]}
@@ -224,13 +224,32 @@ def plot_step_time(exp: dict, directory: Path, xmax: int) -> None:
     )
     header(
         fig,
-        "Nemotron 4 Shortcut Lightning GRPO · step timing",
-        "5 GB200 nodes: 16 training GPUs and 4 generation GPUs, non-colocated",
+        f"Nemotron 4 Shortcut {meta['model']} GRPO · step timing",
+        f"{meta['nodes']} GB200 nodes: {meta['gpus']}, non-colocated",
         0.975,
         0.895,
     )
     fig.subplots_adjust(left=0.065, right=0.98, top=0.70, bottom=0.12, wspace=0.17)
-    save(fig, directory, "nemotron4-shortcut-step-time")
+    save(fig, directory, f"{meta['stem']}-step-time")
+
+
+# Per-model text for the figures. The Lightning file names are the stem alone.
+MODELS = {
+    "lightning-5n4g": {
+        "model": "Lightning",
+        "stem": "nemotron4-shortcut",
+        "nodes": "5",
+        "gpus": "16 training GPUs and 4 generation GPUs",
+        "job": "one 5 h 40 min job",
+    },
+    "super-18n4g": {
+        "model": "Super",
+        "stem": "nemotron4-shortcut-super",
+        "nodes": "18",
+        "gpus": "64 training GPUs and 8 generation GPUs",
+        "job": "one 7 h 54 min job, stopped at step 110 by scheduler preemption",
+    },
+}
 
 
 def main() -> None:
@@ -238,7 +257,6 @@ def main() -> None:
     data = json.loads((directory / "nemotron4-shortcut.json").read_text())[
         "experiments"
     ]
-    exp = data["lightning-5n4g"]
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -247,10 +265,12 @@ def main() -> None:
             "svg.hashsalt": "nemotron4-shortcut",
         }
     )
-    last_step = max(row[STEP] for row in exp["training"])
-    xmax = 10 * ((last_step + 9) // 10)
-    plot_results(exp, directory, xmax)
-    plot_step_time(exp, directory, xmax)
+    for key, meta in MODELS.items():
+        exp = data[key]
+        last_step = max(row[STEP] for row in exp["training"])
+        xmax = 10 * ((last_step + 9) // 10)
+        plot_results(exp, directory, xmax, meta)
+        plot_step_time(exp, directory, xmax, meta)
 
 
 if __name__ == "__main__":
