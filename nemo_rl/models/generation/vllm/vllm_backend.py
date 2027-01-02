@@ -40,6 +40,7 @@ from nemo_rl.models.generation.vllm.draft_utils import (
     _validate_draft_refit_info,
     disable_draft_module_sharing,
 )
+from nemo_rl.models.generation.vllm.engram_refit import load_deepseek_v41_weights
 from nemo_rl.models.generation.vllm.lora_utils import (
     NATIVE_LORA_ADAPTER_ID,
     NativeLoraRefitSettings,
@@ -1493,7 +1494,13 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 )
 
         policy_weights, draft_weights = self._split_policy_and_draft_weights(weights)
-        self._load_hf_weights(self._without_tied_embedding_aliases(policy_weights))
+        is_deepseek_v41 = self._uses_deepseek_v41_refit()
+        if is_deepseek_v41:
+            policy_weights = load_deepseek_v41_weights(
+                self.model_runner.model, policy_weights
+            )
+        if policy_weights or not is_deepseek_v41:
+            self._load_hf_weights(self._without_tied_embedding_aliases(policy_weights))
         if coverage is not None:
             coverage.record_loaded(policy_input_names)
         # Eagle3 draft weights are exported with the `draft.` prefix.
@@ -1695,6 +1702,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             or (transport != "nccl_reshard" and self._uses_deepseek_v4_fp8_refit())
             or bool(self._get_mxfp8_linear_reload_roots())
         )
+
+    def _uses_deepseek_v41_refit(self) -> bool:
+        config = getattr(self.model_runner.model, "config", None)
+        return getattr(config, "model_type", None) == "deepseek_v41"
 
     def _uses_deepseek_v4_fp8_refit(self) -> bool:
         """Return whether the realized rollout model needs DSV4 FP8 reload hooks."""
@@ -2508,6 +2519,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             "state_dict_info is not prepared. "
             "Please call prepare_refit_info when initializing the worker."
         )
+
+        if refit_with_reload_api and self._uses_deepseek_v41_refit():
+            raise RuntimeError(
+                "DeepSeek V4.1 requires the Engram row loader. "
+                "Set refit_with_reload_api=False to use collective refit."
+            )
 
         if refit_with_reload_api and self._uses_deepseek_v4_fp8_refit():
             raise RuntimeError(

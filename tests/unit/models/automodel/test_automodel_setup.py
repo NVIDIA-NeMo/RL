@@ -757,6 +757,42 @@ class TestSetupDistributed:
         assert result.fsdp2_config == mock_fsdp2_config_instance
         assert result.moe_config == mock_moe_config_instance
 
+    @pytest.mark.parametrize("ep_size", [1, 24])
+    def test_deepseek_v41_preserves_mixed_block_activations(
+        self,
+        mock_config: dict,
+        mock_runtime_config: RuntimeConfig,
+        mock_device_mesh: MagicMock,
+        ep_size: int,
+    ) -> None:
+        mock_runtime_config.model_config.model_type = "deepseek_v41"
+        mock_config["automodel_cfg"]["expert_parallel_size"] = ep_size
+        with (
+            patch("nemo_rl.models.automodel.setup.torch.distributed") as dist,
+            patch("nemo_rl.models.automodel.setup.MeshContext") as mesh,
+        ):
+            dist.get_world_size.return_value = 24
+            mesh.build.return_value = SimpleNamespace(
+                device_mesh=mock_device_mesh,
+                moe_mesh=MagicMock() if ep_size > 1 else None,
+            )
+            context = setup_distributed(mock_config, mock_runtime_config)
+
+        assert context.moe_config.mp_policy is None
+        mp_policy = context.fsdp2_config.mp_policy
+        assert mp_policy.param_dtype == torch.bfloat16
+        assert mp_policy.reduce_dtype == torch.float32
+        assert mp_policy.output_dtype is None
+        assert not mp_policy.cast_forward_inputs
+
+    def test_deepseek_v41_rejects_fsdp_output_dtype(
+        self, mock_config: dict, mock_runtime_config: RuntimeConfig
+    ) -> None:
+        mock_runtime_config.model_config.model_type = "deepseek_v41"
+        mock_config["automodel_cfg"]["fsdp_output_dtype"] = "bfloat16"
+        with pytest.raises(ValueError, match="fsdp_output_dtype"):
+            setup_distributed(mock_config, mock_runtime_config)
+
     @pytest.mark.parametrize(
         "configured_dtype,expected_output_dtype",
         [
@@ -795,6 +831,7 @@ class TestSetupDistributed:
         assert mp_policy.param_dtype == torch.bfloat16
         assert mp_policy.reduce_dtype == torch.float32
         assert mp_policy.output_dtype == expected_output_dtype
+        assert mp_policy.cast_forward_inputs
 
     @patch("nemo_rl.models.automodel.setup.MoEParallelizerConfig")
     @patch("nemo_rl.models.automodel.setup.MeshContext")

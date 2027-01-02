@@ -4363,12 +4363,13 @@ def test_gemma4_unified_refit_logs_dropped_weights_once(monkeypatch):
         vllm_backend.VllmInternalWorkerExtension
     )
     ext.model_runner = SimpleNamespace(
+        model=torch.nn.Module(),
         vllm_config=SimpleNamespace(
             model_config=SimpleNamespace(
                 architectures=["Gemma4UnifiedForConditionalGeneration"],
                 multimodal_config=SimpleNamespace(language_model_only=True),
             )
-        )
+        ),
     )
     ext._load_hf_weights = MagicMock()
     ext._load_draft_weights = MagicMock()

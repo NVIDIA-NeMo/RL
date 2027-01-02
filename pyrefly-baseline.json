@@ -3698,48 +3698,6 @@
       "severity": "error"
     },
     {
-      "column": 57,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `sequence_parallel`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `int` and `object`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `int` and `object`",
-      "severity": "error"
-    },
-    {
-      "column": 8,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "unsupported-operation",
-      "concise_description": "`%` is not supported between `int` and `object`",
-      "severity": "error"
-    },
-    {
-      "column": 42,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "bad-index",
-      "concise_description": "Invalid key for dict, got `object`",
-      "severity": "error"
-    },
-    {
-      "column": 58,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `activation_checkpointing`",
-      "severity": "error"
-    },
-    {
       "column": 45,
       "path": "nemo_rl/models/automodel/setup.py",
       "name": "bad-index",

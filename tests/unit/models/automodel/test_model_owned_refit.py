@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU refit of a small owner-sharded Qwen3.8-Flash-Next embedding."""
+"""CPU refit of owner-sharded Qwen3.8 and DeepSeek V4.1 embeddings."""
 
 from datetime import timedelta
 from pathlib import Path
@@ -26,6 +26,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41Config
+from nemo_automodel.components.models.deepseek_v41.engram import DeepseekV41Engram
+from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
+    DeepseekV41StateDictAdapter,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.config import (
     Qwen3_8_FlashNextTextConfig,
 )
@@ -49,6 +54,62 @@ from nemo_rl.models.policy.workers.automodel_policy_worker import (
 )
 
 pytestmark = pytest.mark.automodel
+
+
+def _check_deepseek_refit(rank: int) -> None:
+    config = DeepseekV41Config(
+        text_config={
+            "engram_layer_ids": [1],
+            "engram_num_embeddings": [7],
+            "engram_head_dim": 32,
+            "engram_n_heads": 1,
+        }
+    )
+    backend = BackendConfig(linear="torch", attn="sdpa", rms_norm="torch")
+    layer = nn.Module()
+    layer.engram = DeepseekV41Engram(
+        config.text_config, layer_idx=1, backend=backend, process_group=dist.group.WORLD
+    )
+    table = layer.engram.embed
+    table.parallelize_weight(init_device_mesh("cpu", (2,)))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([nn.Identity(), checkpoint_wrapper(layer)])
+    model.state_dict_adapter = DeepseekV41StateDictAdapter(
+        config=config,
+        moe_config=Mock(
+            spec=MoEConfig,
+            n_routed_experts=config.text_config.n_routed_experts,
+            moe_inter_dim=config.text_config.moe_intermediate_size,
+        ),
+        backend=backend,
+    )
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+    table.weight.requires_grad_(False)
+    rows = torch.arange(256).reshape(8, 32).bfloat16()
+    with torch.no_grad():
+        table.weight.to_local().copy_(rows.chunk(2)[rank])
+
+    with (
+        patch.object(DTensor, "full_tensor", side_effect=AssertionError("full_tensor")),
+        patch(
+            "nemo_rl.models.automodel.deepseek_v41_refit._REFIT_ROW_CHUNK_BYTES", 128
+        ),
+    ):
+        for worker.dtype in (torch.bfloat16, torch.float32):
+            info = worker.prepare_refit_info()
+            stream = dict(automodel_params_generator(model, worker.dtype))
+            assert list(stream) == list(info)
+            assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
+            prefix = "layers.1.engram.embed.weight.__nrl_rows_"
+            keys = [key for key in stream if key.startswith(prefix)]
+            assert keys == [prefix + suffix for suffix in ("0_2", "2_2", "4_2", "6_1")]
+            torch.testing.assert_close(torch.cat([stream[k] for k in keys]), rows[:7])
 
 
 def _check_model_owned_refit(rank: int, init_method: str) -> None:
@@ -119,6 +180,8 @@ def _check_model_owned_refit(rank: int, init_method: str) -> None:
         model.state_dict_adapter = None
         with pytest.raises(TypeError, match="rank-local tensors"):
             list(automodel_params_generator(model, worker.dtype))
+
+        _check_deepseek_refit(rank)
     finally:
         dist.destroy_process_group()
 

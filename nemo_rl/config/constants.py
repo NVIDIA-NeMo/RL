@@ -21,6 +21,9 @@ SPECULATOR_TYPES = ("eagle3", "dflash", "dspark")
 # vLLM sparse weight refit
 VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
 
+# Engram refit keys append the global row offset and count after this marker.
+ENGRAM_ROW_SLICE_MARKER = ".__nrl_rows_"
+
 # vLLM KV caches with separately refittable scales
 REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 

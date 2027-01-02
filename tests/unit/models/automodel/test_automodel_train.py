@@ -217,7 +217,6 @@ class TestModelForward:
                 input_ids,
                 attention_mask=None,
                 position_ids=None,
-                use_cache=False,
                 pixel_values=None,
             ):
                 self.pixel_values = pixel_values
@@ -232,6 +231,7 @@ class TestModelForward:
         )
 
         prepared = _prepare_cp1(model, processed_inputs_multimodal)
+        assert "use_cache" not in prepared.model_batch
         model_forward(model, prepared.model_batch)
 
         assert (

@@ -494,6 +494,16 @@ def setup_distributed(
     Returns:
         DistributedContext containing device meshes and distributed configuration
     """
+    automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
+
+    # V4.1 blocks carry FP32 mHC coefficients alongside BF16 residuals.
+    is_deepseek_v41 = runtime_config.model_config.model_type == "deepseek_v41"
+    if is_deepseek_v41 and "fsdp_output_dtype" in automodel_cfg:
+        raise ValueError(
+            "Leave automodel_cfg.fsdp_output_dtype unset for DeepSeek V4.1 "
+            "to preserve each block's mixed activation dtypes."
+        )
+
     # Initialize process group
     backend = "nccl" if not runtime_config.cpu_offload else "cuda:nccl,cpu:gloo"
     torch.distributed.init_process_group(backend=backend)
@@ -502,15 +512,15 @@ def setup_distributed(
     # Extract configuration values
     dtype = runtime_config.dtype
     cpu_offload = runtime_config.cpu_offload
-    fsdp_output_dtype = config["automodel_cfg"].get("fsdp_output_dtype", "float32")
+    output_dtype = automodel_cfg.get("fsdp_output_dtype", "float32")
 
     # Extract parallelization config
-    tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
-    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
-    ep_size = config["automodel_cfg"].get("expert_parallel_size", 1)
-    pp_size = cast(AutomodelConfig, config["automodel_cfg"])["pipeline_parallel_size"]
-    dp_replicate_size = config["automodel_cfg"].get("dp_replicate_size", 1)
-    sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
+    tp_size = automodel_cfg.get("tensor_parallel_size", 1)
+    cp_size = automodel_cfg.get("context_parallel_size", 1)
+    ep_size = automodel_cfg.get("expert_parallel_size", 1)
+    pp_size = automodel_cfg["pipeline_parallel_size"]
+    dp_replicate_size = automodel_cfg.get("dp_replicate_size", 1)
+    sequence_parallel_enabled = automodel_cfg["sequence_parallel"]
 
     # HSDP requires the data-parallel axis to evenly contain the replicate dim.
     model_parallel_size = pp_size * tp_size * cp_size
@@ -523,7 +533,7 @@ def setup_distributed(
         )
 
     # Build tp_plan from custom_parallel_plan config if set, else None (auto-select)
-    tp_plan = config["automodel_cfg"].get("custom_parallel_plan", None)
+    tp_plan = automodel_cfg.get("custom_parallel_plan", None)
 
     # Create FSDP2Config
     fsdp2_config = FSDP2Config(
@@ -532,15 +542,16 @@ def setup_distributed(
         mp_policy=MixedPrecisionPolicy(
             param_dtype=dtype,
             reduce_dtype=torch.float32,
-            output_dtype=STRING_TO_DTYPE[fsdp_output_dtype],
+            output_dtype=None if is_deepseek_v41 else STRING_TO_DTYPE[output_dtype],
+            cast_forward_inputs=not is_deepseek_v41,
         ),
         offload_policy=CPUOffloadPolicy(pin_memory=False) if cpu_offload else None,
-        activation_checkpointing=config["automodel_cfg"]["activation_checkpointing"],
-        defer_fsdp_grad_sync=config["automodel_cfg"].get("defer_fsdp_grad_sync", True),
+        activation_checkpointing=automodel_cfg["activation_checkpointing"],
+        defer_fsdp_grad_sync=automodel_cfg.get("defer_fsdp_grad_sync", True),
     )
 
     # Create MoEParallelizerConfig from nested moe_parallelizer options
-    moe_parallelizer_cfg = config["automodel_cfg"].get("moe_parallelizer", {})
+    moe_parallelizer_cfg = automodel_cfg.get("moe_parallelizer", {})
     moe_config = MoEParallelizerConfig(**moe_parallelizer_cfg)
 
     # Handle world_size=1 + cpu_offload
