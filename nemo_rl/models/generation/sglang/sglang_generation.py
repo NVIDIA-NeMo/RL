@@ -80,6 +80,11 @@ class SGLangGeneration(GenerationInterface):
     # another process does not (see ``__getstate__``). Class default for shutdown().
     _owns_engines: bool = True
 
+    @staticmethod
+    def nvlink_domain_span(config: SGLangConfig) -> int:
+        """Return the GPU count of one engine, including all parallelism dimensions."""
+        return config["sglang_cfg"]["sglang_server_config"]["num_gpus_per_engine"]
+
     def __init__(
         self,
         cluster: RayVirtualCluster,
@@ -104,6 +109,7 @@ class SGLangGeneration(GenerationInterface):
         # GenerationInterface consumers (create_weight_synchronizer, the refit
         # transports) read ``cfg``; keep the sglang-specific name as the alias.
         self.cfg = sglang_cfg
+        self._colocated = sglang_cfg["colocated"]["enabled"]
         self._async_loop = AsyncLoopThread()
 
         pgs = cluster._init_placement_groups(
@@ -118,7 +124,7 @@ class SGLangGeneration(GenerationInterface):
 
         # --- Engine topology (formerly ``ServerGroup``) ------------------
         sglang_server_cfg = sglang_cfg["sglang_cfg"]["sglang_server_config"]
-        gpus_per_engine = sglang_server_cfg["num_gpus_per_engine"]
+        gpus_per_engine = self.nvlink_domain_span(sglang_cfg)
         num_gpus_per_node = cluster.num_gpus_per_node
         num_gpu_per_engine_local = min(gpus_per_engine, num_gpus_per_node)
         num_engines = sglang_server_cfg["num_gpus"] // num_gpu_per_engine_local
@@ -134,12 +140,18 @@ class SGLangGeneration(GenerationInterface):
         self.gpu_offset: int = 0
         self.needs_offload: bool = sglang_server_cfg["needs_offload"]
         self.model_path: str | None = sglang_cfg["sglang_cfg"]["model_path"]
+        self.context_length: int | None = sglang_cfg["sglang_cfg"].get("context_length")
 
         # --- Weight-refit / fault-tolerance state ------------------------
         # Number of engines created by the most recent ``_start_engines``
         # call that the refit dispatch has not connected yet.
         self.num_new_engines: int = 0
         self.pause_generation_mode: str = sglang_server_cfg["pause_generation_mode"]
+        # SGLang's memory-saver endpoints are not idempotent: resuming a tag
+        # that is already resident raises ``KeyError``. Async disaggregated
+        # rollout keeps engines resident between refits, so remember the
+        # driver-issued phase and only send transitions that change it.
+        self._offloaded_memory_tags: set[str] = set()
 
         # --- Router bootstrap --------------------------------------------
         # Resolved router endpoint is held only on the instance; we don't
@@ -160,6 +172,16 @@ class SGLangGeneration(GenerationInterface):
         if init_handles:
             ray.get(init_handles)
 
+        if self.context_length is None:
+            context_lengths = ray.get(
+                [engine.get_context_length.remote() for engine in self.engines]
+            )
+            if len(set(context_lengths)) != 1:
+                raise ValueError(
+                    f"SGLang engines must agree on their context length: {context_lengths}"
+                )
+            self.context_length = context_lengths[0]
+
         # Serializes weight-update broadcasts. Acquired per bucket by trainer
         # rank 0 in policy/utils.py; nothing on the generation side takes it.
         self.rollout_engine_lock = Lock.options(num_cpus=0, num_gpus=0).remote()
@@ -172,6 +194,15 @@ class SGLangGeneration(GenerationInterface):
     # ------------------------------------------------------------------
     # Engine topology properties (formerly ``ServerGroup``)
     # ------------------------------------------------------------------
+    @property
+    def dp_openai_server_base_urls(self) -> list[str]:
+        """Return the stable router URL used by NeMo Gym.
+
+        Individual engine URLs change when fault tolerance replaces an engine;
+        the router address remains stable and tracks the replacement.
+        """
+        return [f"http://{self.router_ip}:{self.router_port}/v1"]
+
     @property
     def nodes_per_engine(self) -> int:
         return max(1, self.num_gpus_per_engine // self.num_gpus_per_node)
@@ -384,20 +415,16 @@ class SGLangGeneration(GenerationInterface):
 
         if self.needs_offload and dead_indices:
             new_engines = [self.all_engines[i] for i in dead_indices]
-            ray.get(
-                [
-                    engine.release_memory_occupation.remote(tags=["weights"])
-                    for engine in new_engines
-                ]
-            )
-            ray.get(
-                [
-                    engine.release_memory_occupation.remote(tags=["kv_cache"])
-                    for engine in new_engines
-                ]
-            )
-            # The synchronizer onloads weights after recovery for all engines.
-            # Resuming here too would onload a replacement twice.
+            # Fresh engines start with both tags resident. Match replacements
+            # to the surviving engines' driver-tracked state before refit.
+            for tag in ("weights", "kv_cache"):
+                if tag in self._offloaded_memory_tags:
+                    ray.get(
+                        [
+                            engine.release_memory_occupation.remote(tags=[tag])
+                            for engine in new_engines
+                        ]
+                    )
 
     def get_updatable_engines(self) -> tuple[list, int, list[int], list[int]]:
         """Return engines eligible for weight updates."""
@@ -574,10 +601,12 @@ class SGLangGeneration(GenerationInterface):
         """Drop the driver's event-loop thread; the copy does not own the engines.
 
         The engine, router and lock actor handles, the placement group and
-        the config pickle as they are. ``HttpClient`` drops its own
-        loop-bound ``httpx`` client. The health monitor cannot cross
-        processes: its thread would keep restarting engines in this
-        process while the copy still holds the dead handles.
+        the config pickle as they are. The cluster does not: collecting a
+        copy of it would remove the driver's placement groups, and only the
+        driver starts engines. ``HttpClient`` drops its own loop-bound
+        ``httpx`` client. The health monitor cannot cross processes: its
+        thread would keep restarting engines in this process while the copy
+        still holds the dead handles.
         """
         if self._health_monitor is not None:
             raise NotImplementedError(
@@ -589,6 +618,9 @@ class SGLangGeneration(GenerationInterface):
         state = self.__dict__.copy()
         state["_async_loop"] = None
         state["_owns_engines"] = False
+        state["cluster"] = None
+        # The synchronizer also holds the training cluster through the policy's worker group.
+        state["weight_synchronizer"] = None
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -711,7 +743,7 @@ class SGLangGeneration(GenerationInterface):
 
         batch_size = len(input_lengths)
         padded_input_length = input_ids.size(1)
-        context_length = self.sglang_cfg["sglang_cfg"]["context_length"]
+        context_length = self.context_length
 
         # verify inputs have correct padding
         verify_right_padding(data, pad_value=self.sglang_cfg["_pad_token_id"])
@@ -890,7 +922,7 @@ class SGLangGeneration(GenerationInterface):
 
         # Clamp max_new_tokens against the per-sample remaining context window,
         # mirroring the logic in ``generate``.
-        context_length = self.sglang_cfg["sglang_cfg"].get("context_length")
+        context_length = self.context_length
         if context_length is not None:
             max_new_tokens = min(
                 self.sglang_cfg["max_new_tokens"],
@@ -1021,23 +1053,54 @@ class SGLangGeneration(GenerationInterface):
         tags = kwargs.get("tags", None)
         if self.needs_offload:
             engines = [e for e in self.engines if e is not None]
-            if engines:
-                ray.get([e.resume_memory_occupation.remote(tags=tags) for e in engines])
+            requested_tags = (
+                ["weights", "kv_cache"]
+                if tags is None
+                else [tag for tag in ("weights", "kv_cache") if tag in tags]
+            )
+            tags_to_resume = [
+                tag for tag in requested_tags if tag in self._offloaded_memory_tags
+            ]
+            if engines and tags_to_resume:
+                ray.get(
+                    [
+                        e.resume_memory_occupation.remote(tags=tags_to_resume)
+                        for e in engines
+                    ]
+                )
+                self._offloaded_memory_tags.difference_update(tags_to_resume)
         # The weights-only stage is mid-refit; only kv_cache can serve a probe.
         if self._health_monitor and (tags is None or "kv_cache" in tags):
             self._health_monitor.resume()
+        return True
 
     def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
-        """Sleep workers and reset prefix cache."""
+        """Release colocated workers' memory between training and generation."""
+        if not self._colocated:
+            return True
         if self._health_monitor:
             self._health_monitor.pause()
         if not self.needs_offload:
-            return
+            return True
         tags = kwargs.get("tags", None)
         engines = [e for e in self.engines if e is not None]
         if not engines:
-            return
-        ray.get([e.release_memory_occupation.remote(tags=tags) for e in engines])
+            return True
+        requested_tags = (
+            ["weights", "kv_cache"]
+            if tags is None
+            else [tag for tag in ("weights", "kv_cache") if tag in tags]
+        )
+        tags_to_release = [
+            tag for tag in requested_tags if tag not in self._offloaded_memory_tags
+        ]
+        if not tags_to_release:
+            return True
+        ray.get(
+            [e.release_memory_occupation.remote(tags=tags_to_release) for e in engines]
+        )
+        self._offloaded_memory_tags.update(tags_to_release)
+        return True
 
     def invalidate_kv_cache(self) -> bool:
         """Invalidate KV cache before weight updates (Megatron-style).

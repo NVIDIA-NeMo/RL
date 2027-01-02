@@ -188,7 +188,7 @@ def _prompt_token_ids(body: dict[str, Any]) -> list[int]:
 class _ScriptedPolicyGeneration:
     """Minimum policy-generation surface consumed by the Gym rollout path."""
 
-    cfg = _GENERATION_CONFIG
+    cfg = {"max_total_sequence_length": _GENERATION_CONFIG["max_total_sequence_length"]}
 
 
 class _ScriptedOpenAIHandler(BaseHTTPRequestHandler):
