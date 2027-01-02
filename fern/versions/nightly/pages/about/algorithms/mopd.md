@@ -48,13 +48,24 @@ Enable MOPD in two places: select the advantage estimator and add the `on_policy
 
 ```yaml
 grpo:
-  # MOPD runs on async GRPO with NeMo Gym rollouts.
-  async_grpo:
-    enabled: true
+  # Single-Controller consumes async_rl and requires grpo.async_grpo to be null
+  # (the legacy async GRPO runtime uses grpo.async_grpo.enabled: true instead).
+  async_grpo: null
   adv_estimator:
     name: opd
   # OPD subtracts a real prev_logprobs, so it must not be skipped.
   seq_logprob_error_threshold: 2.0
+
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: 64
+
+data_plane:
+  enabled: true
 
 loss_fn:
   # REINFORCE form (drop the PPO probability-ratio clipping); on-policy
@@ -64,6 +75,8 @@ loss_fn:
   # weight falls outside bounds, correcting async off-policy drift.
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: icepop
+  truncated_importance_sampling_ratio: 5.0
+  truncated_importance_sampling_ratio_min: 0.2
   # Teacher distillation is the entire learning signal — no reference-policy KL.
   reference_policy_kl_penalty: 0.0
 
@@ -166,7 +179,7 @@ Rejected at construction rather than silently ignored:
 
 ## Running MOPD
 
-MOPD collects rollouts through NeMo Gym and supports both the legacy async GRPO runtime and the Single-Controller runtime. The checked-in recipes use placeholder dataset paths; override them for your local data.
+MOPD collects rollouts through NeMo Gym and supports both the legacy async GRPO runtime and the Single-Controller runtime. The checked-in recipes default to `${oc.env:HF_HOME}/nanov3_data/{train,val}-split.jsonl`; override `data.train.data_path` and `data.validation.data_path` for your local data.
 
 ### Single-Controller text path
 
@@ -183,16 +196,7 @@ See [Train with Single-Controller](/guides/single-controller) for the runtime's 
 
 The full-vocabulary variants of that recipe are `mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller-fullvocab.yaml` (H100) and `mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml` (GB200), run the same way.
 
-### Legacy async GRPO path
-
-```sh
-uv run examples/nemo_gym/run_grpo_nemo_gym.py \
-  --config examples/configs/recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml \
-  data.train.data_path=/path/to/train.jsonl \
-  data.validation.data_path=/path/to/val.jsonl
-```
-
-Both reference recipes self-distill `Qwen/Qwen3-1.7B` (student == teacher) across 3 nodes (1 policy + 1 vLLM + 1 teacher) with sequence packing enabled.
+This reference recipe self-distills `Qwen/Qwen3-1.7B` (student == teacher) across 3 nodes (1 policy + 1 vLLM + 1 teacher) with sequence packing enabled.
 Because student and teacher are identical, the OPD loss stays near zero — it is a correctness smoke test, not a demonstration of distillation gains.
 
 ## References
