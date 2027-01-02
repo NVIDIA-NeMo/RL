@@ -172,6 +172,38 @@ class PolicyInterface(ABC):
     def finish_training(self, *args: Any, **kwargs: Any) -> None:
         pass
 
+    def begin_train_step(
+        self,
+        loss_fn: LossFunction,
+        gbs: Optional[int] = None,
+        mbs: Optional[int] = None,
+    ) -> None:
+        """Open a streaming train step without committing the optimizer."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement begin_train_step()."
+        )
+
+    def train_microbatch(
+        self,
+        data: BatchedDataDict[Any],
+    ) -> list[dict[str, Any]]:
+        """Accumulate gradients for one DP-sharded microbatch within an open train step."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement train_microbatch()."
+        )
+
+    def finish_train_step(self) -> dict[str, Any]:
+        """Finalize gradient sync, step the optimizer/scheduler, and return step metrics."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement finish_train_step()."
+        )
+
+    def abort_train_step(self) -> None:
+        """Discard accumulated gradients and close an open streaming train step."""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement abort_train_step()."
+        )
+
     @abstractmethod
     def save_checkpoint(self, *args: Any, **kwargs: Any) -> None:
         pass
