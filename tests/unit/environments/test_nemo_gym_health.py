@@ -215,6 +215,28 @@ class TestHealthCheck:
         assert env.head_server_config.port == 11500
         assert load.call_args.args[0].port == 11500
 
+    @pytest.mark.nemo_gym
+    @pytest.mark.parametrize("configured, expected", [(None, True), (False, False)])
+    def test_spinup_points_uv_pip_at_each_server_venv_unless_configured(
+        self, monkeypatch: pytest.MonkeyPatch, configured: bool | None, expected: bool
+    ) -> None:
+        from nemo_gym.config.global_config import UV_PIP_SET_PYTHON_KEY_NAME
+
+        start = MagicMock()
+        _fake_gym_startup(monkeypatch, start=start, ports=[11000])
+        env = _unspun()
+        if configured is not None:
+            env.cfg["initial_global_config_dict"][UV_PIP_SET_PYTHON_KEY_NAME] = (
+                configured
+            )
+
+        NemoGymClass._spinup(env)
+
+        config = start.call_args.kwargs[
+            "global_config_dict_parser_config"
+        ].initial_global_config_dict
+        assert config[UV_PIP_SET_PYTHON_KEY_NAME] is expected
+
     def test_a_healthy_gym_polls_the_run_helper(self):
         env = _unspun()
         env.rh = _FakeRunHelper()
