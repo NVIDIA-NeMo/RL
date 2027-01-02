@@ -51,8 +51,8 @@ from nemo_rl.models.generation.dynamo.config import (
 )
 from nemo_rl.models.generation.fleet_health import (
     GenerationFleetHealth,
-    GenerationShardUnavailableError,
     HealthyShardSelector,
+    is_generation_shard_unavailable,
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -104,12 +104,8 @@ logger = logging.getLogger(__name__)
 
 def _is_shard_unavailable_error(exc: BaseException) -> bool:
     return isinstance(
-        exc,
-        (ray.exceptions.ActorDiedError, GenerationShardUnavailableError),
-    ) or (
-        isinstance(exc, ray.exceptions.RayTaskError)
-        and isinstance(exc.cause, GenerationShardUnavailableError)
-    )
+        exc, ray.exceptions.ActorDiedError
+    ) or is_generation_shard_unavailable(exc)
 
 
 def resolve_refit_rank_prefixes(
@@ -932,6 +928,10 @@ class VllmGeneration(GenerationInterface):
 
     def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
         """Capture-client counters from every frontend on each DP-leader worker."""
+        if self.fleet_monitor is not None:
+            leaders = self._dp_leaders_by_shard(exclude_absent=True)
+            results, _ = self._call_dp_leaders(leaders, "get_data_plane_snapshots")
+            return [snapshot for snapshots in results for snapshot in snapshots]
         futures = self.worker_group.run_all_workers_single_data(
             "get_data_plane_snapshots",
             run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],

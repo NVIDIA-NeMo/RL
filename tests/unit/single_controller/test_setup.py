@@ -1877,6 +1877,22 @@ class TestSetup:
         with pytest.raises(ValueError, match="restart_dead_shards"):
             check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_fleet_health_gym_multiple_http_api_servers_requires_generation_router(
+        self,
+    ):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.policy["generation"]["vllm_cfg"].update(
+            async_engine=True, expose_http_server=True, http_api_server_count=2
+        )
+        mc.async_rl.generation_fleet_health.enabled = True
+        mc.async_rl.generation_fleet_health.restart_dead_shards = False
+        mc.async_rl.generation_router.enabled = False
+        with pytest.raises(ValueError, match="generation_router.enabled=true"):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.async_rl.generation_router.enabled = True
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_raises_when_data_plane_disabled(self):
         mc = _make_master_config(dp_enabled=False)
         with pytest.raises(ValueError, match="data_plane.enabled=True"):

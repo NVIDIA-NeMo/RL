@@ -135,7 +135,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=f"use local vLLM DP=1 or set {path}.vllm_cfg.http_api_server_count=1.",
             )
 
-        # automatic dead-shard restart
+        # fleet health on single-controller
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             sc = cast("SingleControllerMasterConfig", config)
             fleet = sc.async_rl.generation_fleet_health
@@ -144,6 +144,20 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     feature="automatic dead-shard restart",
                     condition=f"using {path}.vllm_cfg.http_api_server_count > 1",
                     suggestion="set async_rl.generation_fleet_health.restart_dead_shards=false.",
+                )
+            if (
+                fleet.enabled
+                and bool(sc.env and sc.env.get("should_use_nemo_gym"))
+                and not sc.async_rl.generation_router.enabled
+            ):
+                raise_unsupported_feature(
+                    feature="async_rl.generation_fleet_health.enabled=true without async_rl.generation_router.enabled=true",
+                    condition=(
+                        f"using {path}.vllm_cfg.http_api_server_count > 1 with "
+                        "NeMo-Gym (the router is required so quarantined shards "
+                        "stop receiving Gym traffic)"
+                    ),
+                    suggestion="set async_rl.generation_router.enabled=true.",
                 )
 
     # router replay

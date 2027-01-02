@@ -75,7 +75,7 @@ Counts greater than one require:
 - Local vLLM internal data parallelism of size one, without the Ray data-parallel backend, and colocated frontend-to-engine IPC connections. Tensor parallelism and multiple NeMo RL generation replicas remain supported.
 - A refit transport other than `vllm_s3_sparse` or `vllm_zmq_sparse`.
 
-With `async_rl.generation_fleet_health.enabled: true`, an exited HTTP frontend marks its generation shard unhealthy so the router continues serving on remaining healthy shards. Automatic dead-shard restart is not yet supported with `http_api_server_count > 1`, so `async_rl.generation_fleet_health.restart_dead_shards: false` (the default) is required.
+With `async_rl.generation_fleet_health.enabled: true`, an exited HTTP frontend marks its generation shard unhealthy so the router continues serving on remaining healthy shards. On NeMo-Gym with `http_api_server_count > 1`, this requires `async_rl.generation_router.enabled: true` (so the router stops sending traffic to quarantined shards) and `async_rl.generation_fleet_health.restart_dead_shards: false` (the default, since automatic dead-shard restart is not yet supported with `http_api_server_count > 1`).
 
 Use multiple frontends when CPU-side HTTP handling, chat-template rendering, or tokenization limits throughput. Additional frontends consume CPU and host memory; they share GPU inference capacity. A count of one keeps the single-frontend construction path.
 

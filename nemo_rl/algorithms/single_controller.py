@@ -67,7 +67,7 @@ from typing import (
 )
 
 import ray
-from ray.exceptions import RayActorError, RayTaskError
+from ray.exceptions import RayActorError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
@@ -225,8 +225,8 @@ from nemo_rl.experience.rollout_manager import (
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import (
-    GenerationShardUnavailableError,
     ShardState,
+    is_generation_shard_unavailable,
 )
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
@@ -290,13 +290,6 @@ log = logging.getLogger(__name__)
 # budget: at this point the run is over, so the only thing a completed restart buys is a
 # cleaner exit. Not configurable for the same reason.
 _SUPERVISOR_DRAIN_TIMEOUT_S = 30.0
-
-
-def _is_generation_shard_unavailable(error: BaseException) -> bool:
-    return isinstance(error, GenerationShardUnavailableError) or (
-        isinstance(error, RayTaskError)
-        and isinstance(error.cause, GenerationShardUnavailableError)
-    )
 
 
 def _latest_generation_values(
@@ -4884,7 +4877,7 @@ class SingleControllerActor:
                 # stand_down_armed_watchdogs.
                 self._stand_down_refit_deadline(shard_idx)
             except (Exception, asyncio.TimeoutError) as error:
-                if _is_generation_shard_unavailable(error):
+                if is_generation_shard_unavailable(error):
                     # Shard is conclusively unavailable while its actor is still up: condemn
                     # immediately, but keep the refit deadline since the NCCL peer may be alive.
                     self._gen_fleet.record_actor_death(

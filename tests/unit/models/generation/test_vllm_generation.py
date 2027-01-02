@@ -1549,6 +1549,62 @@ async def test_worker_shutdown_cleans_up_an_unavailable_pool(monkeypatch) -> Non
 
 
 @pytest.mark.asyncio
+async def test_worker_shutdown_cleans_up_pool_marked_dead_by_is_alive(
+    monkeypatch,
+) -> None:
+    worker = object.__new__(VllmAsyncGenerationWorkerImpl)
+    worker._init_frontend_state()
+    worker.server_thread = MagicMock()
+    worker.http_server = MagicMock()
+    worker._sparse_refit_receiver = None
+    worker.llm = MagicMock(collective_rpc=AsyncMock())
+    engine = worker.llm
+    pool = MultiAPIServerPool(worker, 2)
+    dead_child = MagicMock(
+        is_alive=MagicMock(return_value=False),
+        pid=4321,
+        exitcode=-9,
+    )
+    dead_child.name = "NRL-HTTP-1"
+    pool.children = [dead_child]
+    connection = MagicMock()
+    pool.connections = [connection]
+    manager, coordinator = MagicMock(), MagicMock()
+    pool.engine_manager = manager
+    pool.coordinator = coordinator
+    stop_children = MagicMock(wraps=pool.stop_children)
+    close_engines = MagicMock(wraps=pool.close_engines)
+    monkeypatch.setattr(pool, "stop_children", stop_children)
+    monkeypatch.setattr(pool, "close_engines", close_engines)
+    worker._api_server_pool = pool
+
+    with pytest.raises(HTTPAPIPoolUnavailableError, match="NRL-HTTP-1.*exited"):
+        worker.is_alive()
+
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.shutdown_telemetry",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.torch.cuda.empty_cache",
+        lambda: None,
+    )
+    assert await worker.shutdown()
+    assert worker.http_server.should_exit
+    assert worker.server_thread is None
+    engine.collective_rpc.assert_not_awaited()
+    engine.shutdown.assert_called_once_with()
+    stop_children.assert_called()
+    close_engines.assert_called_once_with()
+    connection.send.assert_not_called()
+    connection.close.assert_called_once_with()
+    manager.shutdown.assert_called_once_with()
+    coordinator.shutdown.assert_called_once_with()
+    assert worker._api_server_pool is None
+    assert worker.llm is None
+
+
+@pytest.mark.asyncio
 async def test_pause_and_resume_generation_async_raise_on_dead_pool_child() -> None:
     worker = object.__new__(VllmAsyncGenerationWorkerImpl)
     worker.cfg = {"vllm_cfg": {"async_engine": True}}
@@ -1833,6 +1889,14 @@ def _fake_ray_get(outcomes: dict[Any, Any]) -> Callable[..., Any]:
             [{"restored": 2}, {"restored": 3, "read": 1}],
             {"restored": 5, "read": 1},
             id="get_generation_prefix_counts",
+        ),
+        pytest.param(
+            lambda gen: gen.get_data_plane_snapshots(),
+            "get_data_plane_snapshots",
+            {},
+            [{"frontend": 0, "puts": 4}, {"frontend": 1, "puts": 7}],
+            [{"frontend": 0, "puts": 4}, {"frontend": 1, "puts": 7}],
+            id="get_data_plane_snapshots",
         ),
     ],
 )
@@ -7449,5 +7513,5 @@ def test_async_worker_liveness_includes_http_frontends(alive):
     if alive:
         assert VllmAsyncGenerationWorkerImpl.is_alive(worker)
     else:
-        with pytest.raises(RuntimeError, match="NRL-HTTP-1.*exited"):
+        with pytest.raises(HTTPAPIPoolUnavailableError, match="NRL-HTTP-1.*exited"):
             VllmAsyncGenerationWorkerImpl.is_alive(worker)

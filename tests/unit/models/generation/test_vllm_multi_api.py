@@ -735,6 +735,112 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.children, [])
         self.assertEqual(pool.connections, [])
 
+    async def test_command_settles_sibling_replies_before_raising(self):
+        orig_receive_reply = module.MultiAPIServerPool.receive_reply
+        real_to_thread = asyncio.to_thread
+
+        for case in ("recv_error", "partial_send_error"):
+            with self.subTest(case=case):
+                sibling_entered = threading.Event()
+                child2_done = asyncio.Event()
+                parent1, child1 = multiprocessing.Pipe()
+                pipes_to_close = [parent1, child1]
+                child2 = None
+                if case == "recv_error":
+                    parent2, child2 = multiprocessing.Pipe()
+                    pipes_to_close.extend([parent2, child2])
+                    child2.send(("error", "child 2 failed"))
+                    expected_pattern = "child 2 failed"
+                    expected_cause = RuntimeError
+                else:
+                    parent2 = Mock()
+                    parent2.send.side_effect = BrokenPipeError("broken pipe")
+                    expected_pattern = "broken pipe"
+                    expected_cause = BrokenPipeError
+
+                pool = self._make_pool(
+                    children=[
+                        (self._make_child(1, pid=1234), parent1),
+                        (self._make_child(2, pid=1235), parent2),
+                    ],
+                    with_engines=True,
+                )
+
+                def tracked_receive_reply(connection, timeout=600):
+                    if connection is parent1:
+                        sibling_entered.set()
+                    return orig_receive_reply(connection, timeout)
+
+                async def tracked_to_thread(func, *args, **kwargs):
+                    try:
+                        return await real_to_thread(func, *args, **kwargs)
+                    finally:
+                        if args and args[0] is parent2:
+                            child2_done.set()
+
+                task = None
+                try:
+                    with (
+                        patch.object(
+                            pool, "receive_reply", side_effect=tracked_receive_reply
+                        ),
+                        patch.object(
+                            module.asyncio, "to_thread", side_effect=tracked_to_thread
+                        ),
+                    ):
+                        task = asyncio.create_task(pool.command("flush", 1))
+                        self.assertTrue(await real_to_thread(sibling_entered.wait, 5))
+                        if case == "recv_error":
+                            await asyncio.wait_for(child2_done.wait(), timeout=5)
+                            loop = asyncio.get_running_loop()
+                            for _ in range(2):
+                                turn = loop.create_future()
+                                loop.call_soon(turn.set_result, None)
+                                await turn
+                            assert child2 is not None
+                            self.assertEqual(child2.recv(), ("flush", (1,)))
+
+                        self.assertEqual(child1.recv(), ("flush", (1,)))
+                        self.assertFalse(task.done())
+                        child1.send(("ok", None))
+
+                        with self.assertRaisesRegex(
+                            module.HTTPAPIPoolUnavailableError, expected_pattern
+                        ) as failure:
+                            await asyncio.wait_for(task, timeout=5)
+
+                    self.assertIsInstance(failure.exception.__cause__, expected_cause)
+                    self.assertIs(pool._failure, failure.exception)
+                finally:
+                    for pipe in pipes_to_close:
+                        pipe.close()
+                    if task is not None and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+
+    async def test_raise_if_unavailable_latches_dead_child_for_stop(self):
+        live_process = self._make_child(1, pid=1234)
+        dead_process = self._make_child(2, alive=False, pid=1235)
+        live_conn, dead_conn = Mock(), Mock()
+        pool = self._make_pool(
+            children=[(live_process, live_conn), (dead_process, dead_conn)],
+            with_engines=True,
+        )
+
+        with self.assertRaisesRegex(
+            module.HTTPAPIPoolUnavailableError, r"NRL-HTTP-2.*pid 1235.*-9"
+        ) as failure:
+            pool.raise_if_unavailable()
+
+        self.assertIs(pool._failure, failure.exception)
+        self.assertFalse(await pool.stop())
+        self.assertTrue(pool._stopping)
+        live_conn.send.assert_not_called()
+        dead_conn.send.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,7 +79,8 @@ class MultiAPIServerPool:
                 f"HTTP API pool failed: {self._failure}"
             ) from self._failure
         if dead_msg := self._dead_child_message():
-            raise HTTPAPIPoolUnavailableError(dead_msg)
+            self._failure = HTTPAPIPoolUnavailableError(dead_msg)
+            raise self._failure
 
     def create_engine(self, engine_args: Any, stat_loggers: list[Any]) -> Any:
         """Launch one shared engine and attach its frontend clients.
@@ -246,15 +247,37 @@ class MultiAPIServerPool:
         async with self._command_lock:
             try:
                 self.raise_if_unavailable()
+                sent_connections: list[Connection] = []
+                send_error: Exception | None = None
                 for connection in self.connections:
-                    connection.send((name, args))
-                replies = await asyncio.gather(
-                    *(
-                        asyncio.to_thread(self.receive_reply, connection)
-                        for connection in self.connections
+                    try:
+                        connection.send((name, args))
+                    except Exception as error:
+                        send_error = error
+                        break
+                    sent_connections.append(connection)
+                replies: list[Any] = []
+                if sent_connections:
+                    replies = list(
+                        await asyncio.gather(
+                            *(
+                                asyncio.to_thread(self.receive_reply, connection)
+                                for connection in sent_connections
+                            ),
+                            return_exceptions=True,
+                        )
                     )
-                )
-                return list(replies)
+                if send_error is not None:
+                    raise send_error
+                first_error: BaseException | None = None
+                for reply in replies:
+                    if isinstance(reply, asyncio.CancelledError):
+                        raise reply
+                    if isinstance(reply, BaseException) and first_error is None:
+                        first_error = reply
+                if first_error is not None:
+                    raise first_error
+                return replies
             except (asyncio.CancelledError, HTTPAPIPoolUnavailableError) as error:
                 if self._failure is None:
                     self._failure = error

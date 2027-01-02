@@ -2533,63 +2533,69 @@ class VllmAsyncGenerationWorkerImpl(
 
         await self.llm.wake_up(**wake_up_args)
 
+    def _release_engine_and_pool(self) -> None:
+        """Shut down the local vLLM engine, release pool resources, and free GPU memory."""
+        if self.llm is not None:
+            try:
+                self.llm.shutdown()
+            except Exception as e_stop:
+                print(f"Error calling shutdown_background_loop: {e_stop}")
+        self.llm = None
+        pool, self._api_server_pool = self._api_server_pool, None
+        if pool is not None:
+            pool.stop_children()
+            pool.close_engines()
+        self.tokenizer = None
+
+        # Force garbage collection
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    async def _shutdown_runtime(self) -> None:
+        """Tear down frontends, capture hooks, and engine, always releasing resources."""
+        try:
+            # Teardown must unblock an in-flight remote PUT, not await it forever.
+            prefix_writer = getattr(self, "_prefix_writer", None)
+            if prefix_writer is not None:
+                prefix_writer.close()
+                self._prefix_writer = None
+            packed_hook = getattr(self, "_packed_capture_hook", None)
+            if packed_hook is not None:
+                packed_hook.close()
+                self._packed_capture_hook = None
+            # Waiting for a wedged TQ write here would make actor shutdown hang.
+            prefix_recovery = getattr(self, "_prefix_recovery", None)
+            if prefix_recovery is not None:
+                await prefix_recovery.aclose()
+                prefix_recovery.shutdown()
+            graceful_stop = True
+            if (pool := self._api_server_pool) is not None:
+                graceful_stop = await pool.stop()
+                pool.stop_children()
+            for executor in (
+                self._capture_read_executor,
+                self._capture_write_executor,
+            ):
+                if executor is not None:
+                    executor.shutdown(wait=False, cancel_futures=True)
+            if self.server_thread is not None:
+                self.http_server.should_exit = True
+                await asyncio.to_thread(self.server_thread.join)
+                self.server_thread = None
+
+            if self._sparse_refit_receiver is not None:
+                await asyncio.to_thread(self._sparse_refit_receiver.shutdown)
+
+            if self.llm is not None and graceful_stop:
+                # Clean up extension resources (e.g., ZMQ sockets)
+                await self.llm.collective_rpc("cleanup", args=tuple())
+        finally:
+            self._release_engine_and_pool()
+
     async def shutdown(self) -> bool:
         """Clean up vLLM resources."""
         try:
-            try:
-                # Teardown must unblock an in-flight remote PUT, not await it forever.
-                prefix_writer = getattr(self, "_prefix_writer", None)
-                if prefix_writer is not None:
-                    prefix_writer.close()
-                    self._prefix_writer = None
-                packed_hook = getattr(self, "_packed_capture_hook", None)
-                if packed_hook is not None:
-                    packed_hook.close()
-                    self._packed_capture_hook = None
-                # Waiting for a wedged TQ write here would make actor shutdown hang.
-                prefix_recovery = getattr(self, "_prefix_recovery", None)
-                if prefix_recovery is not None:
-                    await prefix_recovery.aclose()
-                    prefix_recovery.shutdown()
-                graceful_stop = True
-                if (pool := self._api_server_pool) is not None:
-                    graceful_stop = await pool.stop()
-                    pool.stop_children()
-                for executor in (
-                    self._capture_read_executor,
-                    self._capture_write_executor,
-                ):
-                    if executor is not None:
-                        executor.shutdown(wait=False, cancel_futures=True)
-                if self.server_thread is not None:
-                    self.http_server.should_exit = True
-                    await asyncio.to_thread(self.server_thread.join)
-                    self.server_thread = None
-
-                if self._sparse_refit_receiver is not None:
-                    await asyncio.to_thread(self._sparse_refit_receiver.shutdown)
-
-                if self.llm is not None and graceful_stop:
-                    # Clean up extension resources (e.g., ZMQ sockets)
-                    await self.llm.collective_rpc("cleanup", args=tuple())
-            finally:
-                if self.llm is not None:
-                    try:
-                        self.llm.shutdown()
-                    except Exception as e_stop:
-                        print(f"Error calling shutdown_background_loop: {e_stop}")
-                self.llm = None
-                pool, self._api_server_pool = self._api_server_pool, None
-                if pool is not None:
-                    pool.stop_children()
-                    pool.close_engines()
-
-            self.tokenizer = None
-
-            # Force garbage collection
-            gc.collect()
-            torch.cuda.empty_cache()
-
+            await self._shutdown_runtime()
             return True
         except Exception as e:
             print(f"Error during vLLM shutdown: {e}")

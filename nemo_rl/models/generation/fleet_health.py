@@ -107,6 +107,19 @@ class GenerationShardUnavailableError(RuntimeError):
     """Raised when a generation shard is conclusively unavailable (e.g. an HTTP frontend child exited)."""
 
 
+def is_generation_shard_unavailable(error: BaseException) -> bool:
+    """Return True when ``error`` is a direct or Ray-wrapped ``GenerationShardUnavailableError``."""
+    if isinstance(error, GenerationShardUnavailableError):
+        return True
+    try:
+        from ray.exceptions import RayTaskError
+    except ImportError:
+        return False
+    return isinstance(error, RayTaskError) and isinstance(
+        error.cause, GenerationShardUnavailableError
+    )
+
+
 @dataclass
 class FleetHealthPolicy:
     """Thresholds resolved from ``async_rl.generation_fleet_health``.
@@ -307,13 +320,15 @@ class GenerationFleetHealth:
             self._transition(shard, ShardState.SUSPECT)
 
     def record_actor_death(self, shard_idx: int, error: str = "") -> None:
-        """Record proof that a shard's process is gone. DEAD at once, no counting.
+        """Record definitive shard unavailability. DEAD at once, no counting.
 
         The counters in :meth:`record_probe` exist to tell a slow shard from a dead one,
         because a probe timeout cannot distinguish them. Some evidence carries no such
-        ambiguity: Ray reporting its actor dead means the process is gone, full stop, and
-        making that wait for ``unhealthy_threshold`` more rounds of the same answer only
-        delays the conclusion.
+        ambiguity: Ray reporting its actor dead means the process is gone, and a shard
+        reporting :class:`GenerationShardUnavailableError` (for example, after an HTTP
+        frontend child exits) means it can no longer serve. Making either wait for
+        ``unhealthy_threshold`` more rounds of the same answer only delays the
+        conclusion.
 
         The delay was not academic. Detection took ``probe_interval_s *
         unhealthy_threshold``, which the refit deadline could expire inside -- so a refit
@@ -336,10 +351,12 @@ class GenerationFleetHealth:
     def condemn_silent_participant(self, shard_idx: int, *, reason: str) -> None:
         """Quarantine a shard that is alive but did not take part in a collective.
 
-        Distinct from :meth:`record_actor_death`, which means "Ray says the process is
-        gone". This one means "the process answers and still broke the refit", which is the
-        failure mode ``is_alive`` cannot see: it is answered by the Ray actor and never
-        touches the engine, so a wedged engine reads as healthy forever.
+        Distinct from :meth:`record_actor_death`, which handles definitive shard
+        unavailability (either Ray reporting the actor dead or the shard itself
+        reporting :class:`GenerationShardUnavailableError`). This one means "the process
+        answers and still broke the refit", which is the failure mode ``is_alive`` cannot
+        see: it is answered by the Ray actor and never touches the engine, so a wedged
+        engine reads as healthy forever.
 
         DEAD rather than STALE, because the point is to make it *absent*: STALE keeps it in
         the refit, which is precisely what just hung. The caller owes an independent reason
