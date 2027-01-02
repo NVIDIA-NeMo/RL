@@ -129,6 +129,7 @@ def test_mixed_and_row_only_buckets(
 @pytest.mark.parametrize(
     ("name", "error"),
     [
+        (f"layers.1.mlp.weight{ENGRAM_ROW_SLICE_MARKER}0_2", "Unsupported"),
         (f"{ROW_PREFIX}8_2", "bounds"),
         (f"{ROW_PREFIX}0_1", "payload"),
     ],
