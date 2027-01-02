@@ -153,7 +153,7 @@ Choose among colocated IPC, NCCL, sparse delta, and NIXL refit transports.
 
 <Card title="Checkpoint-Engine Refit" href="/guides/checkpoint-engine-refit">
 
-Use NIXL checkpoint-engine refit to update non-colocated vLLM generation workers from policy workers.
+Use NIXL checkpoint-engine refit to update non-colocated vLLM or SGLang generation workers from policy workers.
 </Card>
 
 <Card title="Single-Controller (Async GRPO and PPO)" href="/guides/single-controller">

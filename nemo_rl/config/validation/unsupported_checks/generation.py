@@ -32,6 +32,7 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
+    is_checkpoint_engine_transport,
     is_megatron_enabled,
     uses_async_rollouts,
 )
@@ -40,7 +41,11 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
-from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
+from nemo_rl.models.generation.vllm.config import (
+    VllmCheckpointEnginePluginConfig,
+    VllmRefitConfig,
+    parse_nvfp4_pertoken_rollout,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -75,9 +80,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     colocated = generation.get("colocated")
     colocated_enabled = bool(colocated and colocated["enabled"])
-    checkpoint_engine = refit_transport == "nixl" or (
-        refit_transport is not None and ":" in refit_transport
-    )
+    checkpoint_engine = is_checkpoint_engine_transport(refit_transport)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -459,12 +462,18 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = cast("SGLangConfig", get_generation_config(config))
     sglang = generation["sglang_cfg"]
+    transport = generation.get("refit_transport")
+    checkpoint_engine = is_checkpoint_engine_transport(transport)
+    if not checkpoint_engine and entrypoint != EntryPoint.SINGLE_CONTROLLER:
+        return
+    fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+        sglang["sglang_fault_tolerance_config"]
+        if checkpoint_engine
+        else sglang.get("sglang_fault_tolerance_config", {})
+    )
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # rollout health monitor
-        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
-            sglang.get("sglang_fault_tolerance_config", {})
-        )
         if fault_tolerance.use_fault_tolerance:
             raise_unsupported_feature(
                 feature="SGLang fault tolerance",
@@ -479,6 +488,51 @@ def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 feature="a refit deadline",
                 condition="using SingleController with SGLang",
                 suggestion="set async_rl.generation_fleet_health.refit_timeout_s=null.",
+            )
+
+    # checkpoint-engine refit
+    if checkpoint_engine:
+        path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
+        refit = VllmRefitConfig.model_validate(generation.get("refit_cfg") or {})
+
+        # each receiver supplies the payload for one tensor-parallel rank
+        for key in ("dp_size", "pp_size"):
+            if sglang.get(key) != 1:
+                raise_unsupported_feature(
+                    feature=f"{path}.sglang_cfg.{key}={sglang.get(key)}",
+                    condition="using SGLang checkpoint-engine refit",
+                    suggestion=f"set {path}.sglang_cfg.{key}=1.",
+                )
+
+        # only NIXL can disconnect and rebind peers after a restart
+        if fault_tolerance.use_fault_tolerance and transport != "nixl":
+            raise_unsupported_feature(
+                feature=f"{path}.refit_transport={transport!r}",
+                condition="using SGLang fault tolerance",
+                suggestion=f"use the built-in 'nixl' backend by setting {path}.refit_transport=nixl.",
+            )
+
+        # SGLang loads full expert weights on every receiver
+        if transport == "nixl":
+            sharded = refit.nixl.shard_expert_weights
+        else:
+            plugin = VllmCheckpointEnginePluginConfig.model_validate(
+                (refit.model_extra or {}).get(transport)
+            )
+            sharded = (plugin.model_extra or {}).get("shard_expert_weights")
+        if sharded:
+            raise_unsupported_feature(
+                feature=f"{path}.refit_cfg[{transport!r}].shard_expert_weights=true",
+                condition="using SGLang checkpoint-engine refit",
+                suggestion="disable expert sharding to refit full weights.",
+            )
+
+        # in_place keeps KV entries computed with the outgoing weights
+        if sglang["sglang_server_config"]["pause_generation_mode"] == "in_place":
+            raise_unsupported_feature(
+                feature="pause_generation_mode='in_place'",
+                condition="using SGLang checkpoint-engine refit",
+                suggestion=f"set {path}.sglang_cfg.sglang_server_config.pause_generation_mode to 'abort' or 'retract'.",
             )
 
 
@@ -943,10 +997,16 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # refit_transport
     if refit_transport not in (None, "nccl_reshard") and not (
-        backend == "vllm" or (backend == "megatron" and refit_transport == "mcore")
+        backend == "vllm"
+        or (
+            backend == "sglang"
+            and not (colocated and colocated["enabled"])
+            and is_checkpoint_engine_transport(refit_transport)
+        )
+        or (backend == "megatron" and refit_transport == "mcore")
     ):
         raise_unsupported_feature(
             feature=f"refit_transport={refit_transport!r}",
             condition=f"using generation backend={backend!r}",
-            suggestion="set policy.generation.refit_transport=null, or use vLLM, TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
+            suggestion="set policy.generation.refit_transport=null, or use vLLM, non-colocated SGLang (nixl or module:ClassName), TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
         )

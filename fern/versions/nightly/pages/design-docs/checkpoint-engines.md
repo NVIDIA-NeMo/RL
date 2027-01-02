@@ -4,7 +4,7 @@ title: "Checkpoint Engine Design"
 Checkpoint engines are runtime refit transports for non-colocated generation.
 They let GRPO move policy weights directly from policy workers to generation workers without using the driver as a model-sized staging point.
 
-The first built-in backend is NIXL. The current implementation targets policy workers refitting non-colocated vLLM generation workers. Without checkpoint engines, vLLM uses ZMQ/CUDA IPC when colocated and NCCL when non-colocated.
+The built-in NIXL backend supports non-colocated vLLM and SGLang generation workers. Without checkpoint engines, vLLM uses ZMQ/CUDA IPC when colocated and NCCL when non-colocated.
 SGLang uses Ray CUDA IPC when colocated and its own NCCL weight-update group with Automodel or Megatron policies when non-colocated.
 
 The user-facing guide is [Checkpoint-Engine Refit](/guides/checkpoint-engine-refit).
@@ -25,20 +25,20 @@ Checkpoint engines do not replace durable training checkpoints. They are used on
 The refit lifecycle is coordinated by `CheckpointEngineWeightSynchronizer`:
 
 1. Read `policy.generation.refit_transport` and its matching `refit_cfg` scope.
-2. Resolve the configured bucket size from the smallest fixed GPU capacity reported by policy and vLLM workers before transfer buffers are allocated.
-3. Instantiate the backend on policy workers and vLLM internal workers.
+2. Resolve the configured bucket size from the smallest fixed GPU capacity reported by policy and generation workers before transfer buffers are allocated.
+3. Instantiate the backend on policy workers and on vLLM internal workers or SGLang generation actors.
 4. Call `prepare()` and collect Ray-serializable metadata from every backend instance.
 5. Initialize policy and rollout peers with the combined metadata list.
 6. Keep the backend initialized across refits for that synchronizer.
 7. For each refit, ask policy workers to send weights through the backend.
-8. Ask generation workers to receive batches, directly copy supported destination-local expert shards, and pass remaining tensors through vLLM's normal weight-loading path.
+8. Ask generation workers to receive batches and load them through the backend's weight-update API. vLLM can also copy supported destination-local expert shards directly.
 9. Call `shutdown()` to finalize backend state when the synchronizer is no longer needed.
 
 Policy metadata appears first in the combined metadata list, followed by generation metadata. Backends receive `train_world_size` and `rollout_world_size` so they can interpret that list.
 
 ## Configuration Contract
 
-Checkpoint-engine refit uses the same selector as other non-colocated vLLM transports:
+The same selector controls checkpoint-engine refit for vLLM and SGLang.
 
 ```yaml
 policy:
@@ -160,6 +160,10 @@ Concrete policy workers opt into `PolicyCheckpointEngineMixin` beside their back
 
 Some policy iterators materialize weights through distributed collectives. A checkpoint backend must still drain the iterator on policy ranks without a rollout peer so those collectives are entered by every required rank.
 
+SGLang runs one receiver per local tensor-parallel rank in the generation worker actor. The worker aligns batches by weight name and sends each dtype group to the server subprocess over same-node CUDA IPC using `update_weights_from_tensor` with `load_format="flattened_bucket"`.
+
+The synchronizer prepares weight memory, pauses generation, invalidates the KV cache and calls `begin_weight_update` before transferring batches. The server accepts tensor updates only inside that session. After `end_weight_update` rebuilds the kernel layouts, the synchronizer restores KV-cache memory and resumes generation. If a transfer or finalization fails, serving stays paused until the job restarts.
+
 vLLM generation workers forward checkpoint-engine calls through `collective_rpc()` into vLLM internal workers. A normal vLLM worker uses `VllmInternalWorkerExtension`, which contains the generic full and FP8 loaders but no checkpoint-engine lifecycle methods. Enabling checkpoint-engine refit selects `VllmInternalWorkerExtensionWithCheckpointEngine`, which adds backend creation, metadata preparation, receiving, and sharded-expert dispatch. Its explicit full-weight path delegates complete HF tensors to `model.load_weights()` when `shard_expert_weights` is false. With sharded-expert refit, it instead loads supported local expert shards through validated destination-local views of canonical vLLM expert parameters. Dense or otherwise unhandled tensors use the full-weight path. Before advertising a sharded layout, the worker checks the physical expert storage shape and backend. The vLLM worker prints timing for each update:
 
 ```text
@@ -236,15 +240,15 @@ To add a backend:
 3. Return only Ray-serializable metadata from `prepare()`.
 4. Implement policy and rollout peer setup using the combined metadata list.
 5. Stream policy weights from the input generator without replaying it.
-6. Yield vLLM-loadable `(name, tensor)` batches from `receive_weight_batches()`.
+6. Yield backend-compatible `(name, tensor)` batches from `receive_weight_batches()`.
 7. Add backend-specific config under `refit_cfg.<backend>`.
 8. Use a `module:ClassName` `refit_transport` value, or add a short-name mapping in `create_checkpoint_engine()` if the backend should be built in.
-9. Run a non-colocated GRPO job and verify the `[vLLM refit]` timing line.
+9. Run a non-colocated GRPO job and verify the `[vLLM refit]` or `[SGLang refit]` timing line.
 
 Current limitations:
 
-- Checkpoint-engine refit targets non-colocated policy-to-vLLM refit.
-- SGLang and Megatron generation do not implement checkpoint-engine refit; [issue #3288](https://github.com/NVIDIA-NeMo/RL/issues/3288) tracks generation-side support. Megatron and Automodel policy backends are supported when the generation backend is vLLM.
+- Automodel and Megatron policies can refit non-colocated vLLM and SGLang generation workers. [Issue #3288](https://github.com/NVIDIA-NeMo/RL/issues/3288) tracks support for Megatron generation.
+- SGLang requires full BF16 weights, `shard_expert_weights=false`, `dp_size=1`, `pp_size=1` and one node per logical engine (`num_gpus_per_engine <= gpus_per_node`). Setup rejects `pause_generation_mode=in_place`. Engine fault tolerance requires the built-in `nixl` backend.
 - The built-in NIXL backend uses paired policy-to-rollout transfer only.
 - Sharded vLLM EP refit supports static expert ownership and canonical unquantized Triton expert storage. Dynamic EPLB, redundant experts, and quantized or shuffled layouts require a destination layout adapter and are rejected during setup.
 

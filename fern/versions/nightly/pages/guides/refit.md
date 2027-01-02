@@ -43,9 +43,10 @@ ModelOpt real-quant rollout (`policy.generation.real_quant: true`) passes canoni
 | NCCL reshard | vLLM, Megatron or TensorRT-LLM | Megatron | Supports BF16 and the documented FP8/MXFP8 combinations; see the [NCCL Reshard Refit design](/design-docs/nccl-reshard-refit). TensorRT-LLM moves only routed MoE experts shard-to-shard and needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, generation PP 1) on every engine role, with no expert load balancer; models with dense MLP layers or expert TP use the default NCCL transport (generation-side expert TP support is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131)). Example: [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml). |
 | Sparse delta | vLLM | Megatron | BF16/FP16, unquantized rollout only. |
 | NIXL, full weights | vLLM | Automodel or Megatron | Supports the standard full-weight FP8 loader. Automodel FP8 KV-cache scale transfer is not yet supported. |
+| NIXL, full weights | SGLang | Automodel or Megatron | BF16 only. Each logical engine must fit on one node with `dp_size=1` and `pp_size=1`. |
 | NIXL, sharded experts | vLLM | Automodel or Megatron | Unquantized BF16/FP16 Triton MoE only; FP8/MXFP8 and dynamic expert placement are rejected. |
 
-Non-colocated SGLang generation is supported with Automodel or Megatron policies and `refit_transport: null`; it creates its own NCCL weight-update group. The NIXL restrictions are on the generation backend; both Megatron and Automodel policy workers can send weights. Sparse delta is currently limited to GRPO. NIXL is initialized by the GRPO and distillation setup paths; PPO currently requires colocated generation.
+For non-colocated SGLang generation with Automodel or Megatron, use `refit_transport: null` for SGLang's own NCCL weight-update group or `refit_transport: nixl` for [checkpoint-engine refit](/guides/checkpoint-engine-refit). GRPO supports NIXL with both generation backends. Distillation supports NIXL with vLLM. Legacy PPO with SGLang requires colocated generation. Sparse delta is limited to GRPO.
 
 ## Refit Performance Options
 

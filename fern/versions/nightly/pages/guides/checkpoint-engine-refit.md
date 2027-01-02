@@ -1,13 +1,21 @@
 ---
 title: "Checkpoint-Engine Refit"
 ---
-Checkpoint-engine refit updates non-colocated generation workers directly from policy workers. The built-in backend is NIXL, which can use UCX/RDMA for large policy-to-vLLM refits.
+Checkpoint-engine refit updates non-colocated generation workers directly from policy workers. The built-in backend is NIXL, which can use UCX/RDMA for large weight transfers.
 
-Use it only for non-colocated vLLM generation:
+For non-colocated GRPO, set the following options.
 
-- `policy.generation.backend=vllm`
+- `policy.generation.backend=vllm` or `policy.generation.backend=sglang`
 - `policy.generation.colocated.enabled=false`
 - `policy.generation.refit_transport=nixl`
+
+| Generation backend | Checkpoint-engine support |
+| --- | --- |
+| vLLM | Full weights or sharded experts with `shard_expert_weights`. |
+| SGLang | Full BF16 weights only. Each logical engine must fit on one node. Set `sglang_cfg.dp_size=1`, `sglang_cfg.pp_size=1` and `shard_expert_weights=false`. Use `abort` or `retract` for `sglang_cfg.sglang_server_config.pause_generation_mode`. |
+| Megatron | Tracked in [issue #3288](https://github.com/NVIDIA-NeMo/RL/issues/3288). |
+
+SGLang pauses generation and invalidates the KV cache before loading the first batch. It resumes serving after the last batch and the weight update have completed. The `in_place` pause mode would retain KV entries computed with the previous weights, so setup rejects it.
 
 Without checkpoint-engine refit, colocated vLLM uses ZMQ/CUDA IPC and non-colocated vLLM uses NCCL. SGLang uses Ray CUDA IPC when colocated and its own NCCL weight-update group with Automodel or Megatron policies when non-colocated.
 
@@ -52,14 +60,14 @@ Key settings:
 
 The built-in NIXL topology is paired policy-to-rollout transfer, so allocate at least as many policy workers as rollout workers.
 
-The driver queries fixed total GPU memory from every policy and vLLM worker before creating the engines and uses the smallest capacity. It multiplies that capacity by `update_weights_bucket_memory_ratio` and rounds down to a MiB. For example, the default `0.05` selects a 4 GiB bucket on an 80 GiB GPU. Because NIXL uses two buffers, that configuration reserves about 8 GiB per participating engine. The selected size is fixed for the synchronizer lifetime.
+The driver queries fixed total GPU memory from every policy and generation worker before creating the engines and uses the smallest capacity. It multiplies that capacity by `update_weights_bucket_memory_ratio` and rounds down to a MiB. For example, the default `0.05` selects a 4 GiB bucket on an 80 GiB GPU. Because NIXL uses two buffers, that configuration reserves about 8 GiB per participating engine. The selected size is fixed for the synchronizer lifetime.
 
 ## Runtime Setup
 
 NIXL must be importable in every participating environment:
 
 - policy worker environment
-- vLLM worker environment, including async vLLM workers
+- generation worker environment for SGLang or vLLM, including async vLLM workers
 
 Keep refit selection and NIC/rail selection in YAML or Hydra overrides so they are captured in the logged run configuration. Prefer `refit_cfg.nixl.backend_init_params.device_list` for a validated topology.
 Cluster-wide `UCX_*` environment variables remain useful for UCX behavior that NIXL does not expose through `backend_init_params`:
@@ -177,7 +185,11 @@ policy:
           ucx_error_handling_mode: peer
 ```
 
-Changing the rollout actor set is orchestration outside NIXL: stop routing to the old actor, create or remove the Ray/vLLM actor, shut down and reinitialize the checkpoint-engine communicator, then run a full refit before routing prompts to the new set.
+For vLLM, changing the rollout actor set requires orchestration outside NIXL. Stop routing to the old actor, create or remove the Ray/vLLM actor, and reinitialize the checkpoint-engine communicator. Run a full refit before routing prompts to the new set.
+
+For SGLang GRPO, enable `policy.generation.sglang_cfg.sglang_fault_tolerance_config.use_fault_tolerance` to restart dead engines at the next refit. This requires the built-in `nixl` backend. The synchronizer reconnects NIXL receivers on surviving and replacement engines before sending weights.
+
+A failure while preparing a weight update can be retried after cleanup. Restart the job if replacement rollback or NIXL setup fails, or if a transfer or its final weight update fails. SGLang keeps serving and health monitoring paused after a failed transfer to avoid exposing partially updated weights.
 
 `tools/nixl_elastic_rollout_demo.py` exercises that communicator teardown and reinitialization sequence with synthetic weights. It demonstrates the NIXL lifecycle boundary, not automatic Ray actor recovery.
 
@@ -195,7 +207,13 @@ Each vLLM update should also print:
 [vLLM refit] Loaded ... via checkpoint engine; bytes=... total=... receive=... load=...
 ```
 
-Use `tools/refit_verifier.py` for a refit correctness smoke test:
+For SGLang, check for this line after each update.
+
+```text
+[SGLang refit] Loaded ... rank-local tensors in ... batches via checkpoint engine; bytes=... total=...
+```
+
+Use `tools/refit_verifier.py` for a vLLM refit correctness smoke test:
 
 ```sh
 uv run --extra mcore --extra vllm python tools/refit_verifier.py \

@@ -1620,6 +1620,8 @@ def setup(
 
     elif backend == "sglang":
         generation_config = cast(SGLangConfig, generation_config)
+        if generation_config.get("refit_transport") is not None:
+            checkpoint_engine_config = checkpoint_engine_refit_config(generation_config)
 
         # Set model_path if not already set
         if "model_path" not in generation_config["sglang_cfg"]:
@@ -1742,7 +1744,7 @@ def setup(
         )
     elif checkpoint_engine_config is not None:
         t0 = time.perf_counter()
-        assert isinstance(policy_generation, VllmGeneration)
+        assert isinstance(policy_generation, (VllmGeneration, SGLangGeneration))
         policy_generation.weight_synchronizer = create_weight_synchronizer(
             policy=policy,
             generation=policy_generation,
@@ -1752,7 +1754,7 @@ def setup(
             inference_cluster=inference_cluster,
         )
         policy_generation.weight_synchronizer.init_communicator()
-        setup_timing_metrics.vllm_checkpoint_engine_init_time_s = (
+        setup_timing_metrics.extras[f"{backend}_checkpoint_engine_init_time_s"] = (
             time.perf_counter() - t0
         )
         print(
