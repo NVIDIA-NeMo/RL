@@ -27,7 +27,7 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth for 
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
-| MiniMax-M3.1-Flash | GRPO (SingleController) | AutoModel | 32n8g | [`grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml) |
+| MiniMax-M3.1-Flash | GRPO (SingleController) | AutoModel | 32n8g | [`grpo-minimax-m3-1-32n8g-automodel-ep128-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-full-batch.yaml) |
 
 Use the standard NeMo RL environment described in the [installation guide](/about/installation) and [Dependency Management](/design-docs/dependency-management). Set `HF_HOME` to a shared cache visible from every node, and launch from a 32-node (8 H100 GPUs per node) allocation:
 
@@ -36,7 +36,7 @@ export HF_HOME=<path-to-shared-huggingface-cache>
 export WANDB_API_KEY=<your-wandb-api-key>  # or pass logger.wandb_enabled=false
 
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml
+  --config examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-full-batch.yaml
 ```
 
 See the [SingleController guide](/guides/single-controller) and [Cluster Setup](/environment-start/cluster) for multi-node launch and checkpoint recovery details. Before changing the node count, update `policy.automodel_cfg.expert_parallel_size`, `policy.generation.vllm_cfg.{tensor_parallel_size,expert_parallel_size}`, and `policy.generation.colocated.resources.num_nodes` together with `cluster.num_nodes`.
@@ -51,7 +51,7 @@ See the [SingleController guide](/guides/single-controller) and [Cluster Setup](
 
 ## Reference Training Curves
 
-The EMA-smoothed curves below were produced by running [`grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml) for 100 steps on 32 H100 nodes (256 GPUs) across chained Slurm jobs resuming from checkpoints at steps 21, 43, 64, and 85. Over 100 steps:
+The EMA-smoothed curves below were produced by running [`grpo-minimax-m3-1-32n8g-automodel-ep128-full-batch.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-full-batch.yaml) for 100 steps on 32 H100 nodes (256 GPUs) across chained Slurm jobs resuming from checkpoints at steps 21, 43, 64, and 85. Over 100 steps:
 
 - `train/reward` increases from `0.505` (steps 1–10 mean) to `0.727` (steps 91–100 mean), while `train/mean_gen_tokens_per_sample` decreases from `1,565` to `1,052`.
 - Train/inference numerical alignment stays tight throughout: `train/gen_kl_error` averages `0.0025` (`0.0019`–`0.0036`), median `train/token_mult_prob_error` is `1.033`, `train/grad_norm` stays within `0.06`–`0.18`, and `train/weight_version_lag_max` remains `0` at every step.

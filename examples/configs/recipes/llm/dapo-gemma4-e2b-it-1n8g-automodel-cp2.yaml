@@ -1,4 +1,4 @@
-defaults: ./dapo-gemma4-e2b-it-1n8g-automodel.yaml
+defaults: ./dapo-gemma4-e2b-it-1n8g-automodel-legacy.yaml
 policy:
   automodel_cfg:
     context_parallel_size: 2
